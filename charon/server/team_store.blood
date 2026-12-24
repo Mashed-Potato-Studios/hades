@@ -1,5 +1,159 @@
 /// What the server keeps about teams and invites.
 namespace charon.server
 
-// ponytail: an empty script until the tables are here.
-priv fn open_team_store() needs { sql.Db } fails { sql.Error } { sql.exec_script("")? }
+/// Only `IF NOT EXISTS`, so that a database from part 1 opens as it is. The database itself keeps a team
+/// to one owner and a person to one seat.
+priv const TEAM_SCHEMA: str = """
+    CREATE TABLE IF NOT EXISTS teams(
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        made_ms BIGINT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS members(
+        team_id TEXT NOT NULL,
+        person_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        since_ms BIGINT NOT NULL,
+        PRIMARY KEY(team_id, person_id)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS members_one_owner ON members(team_id) WHERE role = 'owner';
+    CREATE INDEX IF NOT EXISTS members_by_person ON members(person_id);
+    CREATE TABLE IF NOT EXISTS invites(
+        id TEXT PRIMARY KEY,
+        print TEXT NOT NULL UNIQUE,
+        team_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        by_person TEXT NOT NULL,
+        made_ms BIGINT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS invites_by_team ON invites(team_id);
+    """
+
+priv fn open_team_store() needs { sql.Db } fails { sql.Error } { sql.exec_script(TEAM_SCHEMA)? }
+
+priv fn role_word(role: charon.core.Role) -> str { match role { .Owner => "owner", .Admin => "admin", .Member => "member" } }
+
+/// A word nobody wrote gives the least.
+priv fn role_of_word(word: str) -> charon.core.Role { if word == "owner" { .Owner } else if word == "admin" { .Admin } else { .Member } }
+
+priv fn role_in(team: str, person_id: str) -> Option<charon.core.Role> needs { sql.Db } fails { sql.Error } {
+    let word = sql"SELECT role FROM members WHERE team_id = $team AND person_id = $person_id".scalar_opt<str>()?
+    match word { .Some(w) => .Some(role_of_word(w)), .None => .None }
+}
+
+priv fn team_title(team: str) -> Option<str> needs { sql.Db } fails { sql.Error } { sql"SELECT name FROM teams WHERE id = $team".scalar_opt<str>()? }
+
+@derive(sql.Row)
+priv struct MineRow { id: str, name: str, role: str }
+
+priv fn teams_of(person_id: str) -> Vec<charon.core.Mine> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT t.id, t.name, m.role FROM members m JOIN teams t ON t.id = m.team_id WHERE m.person_id = $person_id ORDER BY m.since_ms, t.id".query_as<MineRow>()?
+    [charon.core.Mine { team: charon.core.Team { id: r.id.clone(), name: r.name.clone() }, role: role_of_word(r.role) } for r in rows]
+}
+
+@derive(sql.Row)
+priv struct MemberRow { id: str, name: str, email: str, picture: str, role: str, since_ms: i64 }
+
+priv fn members_of(team: str) -> Vec<charon.core.Member> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT p.id, p.name, p.email, p.picture, m.role, m.since_ms FROM members m JOIN people p ON p.id = m.person_id
+        WHERE m.team_id = $team ORDER BY m.since_ms, p.id".query_as<MemberRow>()?
+    [charon.core.Member {
+        person: charon.core.Person { id: r.id.clone(), name: r.name.clone(), email: r.email.clone(), picture: r.picture.clone() }
+        role: role_of_word(r.role), since_ms: r.since_ms
+    } for r in rows]
+}
+
+priv fn owned_by(person_id: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM members WHERE person_id = $person_id AND role = 'owner'".scalar<i64>()? }
+
+priv fn member_count(team: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM members WHERE team_id = $team".scalar<i64>()? }
+
+priv fn add_member(team: str, person_id: str, role: charon.core.Role, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO members(team_id, person_id, role, since_ms) VALUES($team, $person_id, ${role_word(role)}, $now)".exec()?
+}
+
+priv fn add_team(id: str, name: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO teams(id, name, made_ms) VALUES($id, $name, $now)".exec()?
+}
+
+priv fn set_name(team: str, name: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE teams SET name = $name WHERE id = $team".exec()?
+}
+
+priv fn set_role(team: str, person_id: str, role: charon.core.Role) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE members SET role = ${role_word(role)} WHERE team_id = $team AND person_id = $person_id".exec()?
+}
+
+priv fn drop_member(team: str, person_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM members WHERE team_id = $team AND person_id = $person_id".exec()?
+}
+
+priv fn drop_team(team: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM invites WHERE team_id = $team".exec()?
+    let _ = sql"DELETE FROM members WHERE team_id = $team".exec()?
+    let _ = sql"DELETE FROM teams WHERE id = $team".exec()?
+}
+
+/// Removes invites that are over, as `forget_old` does for sign-ins.
+priv fn forget_invites(now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM invites WHERE made_ms <= ${now - charon.core.INVITE_MS} OR made_ms > ${now + charon.core.INVITE_MS}".exec()?
+}
+
+priv fn add_invite(id: str, print: str, team: str, role: charon.core.Role, by_person: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO invites(id, print, team_id, role, by_person, made_ms) VALUES($id, $print, $team, ${role_word(role)}, $by_person, $now)".exec()?
+}
+
+priv fn invite_count(team: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM invites WHERE team_id = $team".scalar<i64>()? }
+
+priv fn invite_role(team: str, id: str) -> Option<charon.core.Role> needs { sql.Db } fails { sql.Error } {
+    let word = sql"SELECT role FROM invites WHERE team_id = $team AND id = $id".scalar_opt<str>()?
+    match word { .Some(w) => .Some(role_of_word(w)), .None => .None }
+}
+
+priv fn drop_invite(team: str, id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM invites WHERE team_id = $team AND id = $id".exec()?
+}
+
+priv fn drop_invite_by_print(print: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM invites WHERE print = $print".exec()?
+}
+
+/// Ends what `person_id` may no longer make with the role they have now, or all of it if they are gone. Without
+/// this an old link would work again as soon as its maker got the role back.
+priv fn end_invites_of(team: str, person_id: str, now_role: Option<charon.core.Role>) needs { sql.Db } fails { sql.Error } {
+    let roles: Vec<charon.core.Role> = [.Admin, .Member]
+    for role in roles {
+        if now_role is .Some(r) && charon.core.may(r, .Invite { role: role }) { continue }
+        let _ = sql"DELETE FROM invites WHERE team_id = $team AND by_person = $person_id AND role = ${role_word(role)}".exec()?
+    }
+}
+
+@derive(sql.Row)
+priv struct InviteRow { id: str, role: str, by_name: str, maker_role: str, made_ms: i64 }
+
+/// The invites that would still work: young enough, and made by someone who may still make them.
+priv fn open_invites(team: str, now: i64) -> Vec<charon.core.OpenInvite> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT i.id, i.role, p.name AS by_name, m.role AS maker_role, i.made_ms FROM invites i
+        JOIN members m ON m.team_id = i.team_id AND m.person_id = i.by_person JOIN people p ON p.id = i.by_person
+        WHERE i.team_id = $team ORDER BY i.made_ms, i.id".query_as<InviteRow>()?
+    [charon.core.OpenInvite { id: r.id.clone(), role: role_of_word(r.role), by: r.by_name.clone(), until_ms: r.made_ms + charon.core.INVITE_MS }
+        for r in rows if !charon.core.is_over(r.made_ms, charon.core.INVITE_MS, now) && charon.core.may(role_of_word(r.maker_role), .Invite { role: role_of_word(r.role) })]
+}
+
+@derive(sql.Row)
+priv struct FoundInvite { team_id: str, team: str, role: str, by_person: str, by_name: str, made_ms: i64 }
+
+/// The invite with this fingerprint, if it still works. The maker is asked again, every time.
+priv fn live_invite(print: str, now: i64) -> Option<FoundInvite> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT i.team_id, t.name AS team, i.role, i.by_person, p.name AS by_name, i.made_ms FROM invites i
+        JOIN teams t ON t.id = i.team_id JOIN people p ON p.id = i.by_person WHERE i.print = $print".query_opt<FoundInvite>()?
+    let .Some(i) = found else { return .None }
+    if charon.core.is_over(i.made_ms, charon.core.INVITE_MS, now) { return .None }
+    let .Some(maker) = role_in(i.team_id, i.by_person)? else { return .None }
+    if !charon.core.may(maker, .Invite { role: role_of_word(i.role) }) { return .None }
+    .Some(move i)
+}
+
+/// Takes the invite out, so that it works once. Says whether it was still there.
+priv fn claim_invite(print: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM invites WHERE print = $print RETURNING team_id".scalar_opt<str>()? is .Some(_)
+}

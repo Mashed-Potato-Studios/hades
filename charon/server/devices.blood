@@ -1,13 +1,47 @@
-/// The devices a person is signed in on.
+/// The devices a person is signed in on. A device is a session.
 namespace charon.server
 
-/// `s` is here for whatever the list needs of the settings.
-priv fn list_devices(s: Settings, session: Option<str>) -> std.Result<charon.api.Devices, charon.api.Problem> needs { Serving } fails { sql.Error } {
-    open_team_store()?
-    .Err(.Broken)
+/// A name for a session that is safe to show: it opens nothing and does not give the stored fingerprint away.
+priv fn device_id(print: str) -> str { charon.core.fingerprint("device $print")[0..22].clone() }
+
+@derive(sql.Row)
+priv struct DeviceRow { print: str, device: str, begun_ms: i64, used_ms: i64 }
+
+/// The person's sessions that are still good, the one used last first.
+priv fn sessions_of(person_id: str, now: i64) -> Vec<DeviceRow> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT print, device, begun_ms, used_ms FROM sessions WHERE person_id = $person_id ORDER BY used_ms DESC, begun_ms DESC, print".query_as<DeviceRow>()?
+    [r.clone() for r in rows if !charon.core.is_over(r.used_ms, charon.core.SESSION_MS, now)]
+}
+
+/// Who is asking, and the fingerprint of the session they ask with.
+priv struct Asking { person: str, print: str }
+
+priv fn asking(session: Option<str>) -> std.Result<Asking, charon.api.Problem> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Ok(person) = session_person(session)? else { return .Err(.NotSignedIn) }
+    let .Some(token) = charon.api.token_of(session) else { return .Err(.NotSignedIn) }
+    .Ok(Asking { person, print: charon.core.fingerprint(token) })
+}
+
+/// The settings have nothing the list needs.
+priv fn list_devices(_s: Settings, session: Option<str>) -> std.Result<charon.api.Devices, charon.api.Problem> needs { Serving } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> std.Result<charon.api.Devices, charon.api.Problem> { provide { sql.InTx(tx.id()) } {
+        let who = match asking(session)? { .Ok(a) => a, .Err(e) => return .Err(e) }
+        let list = [charon.core.Device { id: device_id(r.print), name: r.device.clone(), here: r.print == who.print, begun_ms: r.begun_ms, used_ms: r.used_ms }
+            for r in sessions_of(who.person, now_ms())?]
+        .Ok(charon.api.Devices { list })
+    } })?
 }
 
 priv fn drop_device(session: Option<str>, id: str) -> std.Result<(), charon.api.Problem> needs { Serving } fails { sql.Error } {
-    open_team_store()?
-    .Err(.Broken)
+    sql.tx_write(|mut tx: sql.Tx| -> std.Result<(), charon.api.Problem> { provide { sql.InTx(tx.id()) } {
+        let who = match asking(session)? { .Ok(a) => a, .Err(e) => return .Err(e) }
+        let now = now_ms()
+        // Looked for among the person's own, so another person's device is not there.
+        let .Some(r) = sessions_of(who.person, now)?.find { r => device_id(r.print) == id } else { return .Err(.NotThere) }
+        let _ = sql"DELETE FROM sessions WHERE print = ${r.print} AND person_id = ${who.person}".exec()?
+        // As signing out does, or a lost device could still connect a provider afterwards.
+        drop_attempts_of(who.person)?
+        note("device-ended", who.person, "", now)?
+        .Ok(())
+    } })?
 }

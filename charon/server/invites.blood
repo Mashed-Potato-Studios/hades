@@ -1,0 +1,55 @@
+/// Invites: a link that lets one person in, once. Only the fingerprint of its secret is kept.
+namespace charon.server
+
+/// `s` has the server's address, for the link.
+priv fn new_invite(s: Settings, session: Option<str>, id: str, i: charon.api.NewInvite) -> std.Result<charon.api.Invited, charon.api.Problem> needs { Serving } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> std.Result<charon.api.Invited, charon.api.Problem> { provide { sql.InTx(tx.id()) } {
+        let seat = match seat_in(session, id)? { .Ok(x) => x, .Err(e) => return .Err(e) }
+        if !charon.core.may(seat.role, .Invite { role: i.role }) { return .Err(.NotAllowed) }
+        let now = now_ms()
+        forget_invites(now)?
+        if invite_count(id)? >= charon.core.MOST_INVITES { return .Err(.TooMany) }
+        let token = secret()?
+        add_invite(secret()?[0..22].clone(), charon.core.fingerprint(token), id, i.role, seat.person, now)?
+        note("invited", seat.person, id, now)?
+        .Ok(charon.api.Invited { link: charon.core.invite_link(s.address, token), until_ms: now + charon.core.INVITE_MS })
+    } })?
+}
+
+/// Changes nothing: it only says who invites to what.
+priv fn read_invite(session: Option<str>, sent: charon.api.InviteSecret) -> std.Result<charon.core.Invitation, charon.api.Problem> needs { Serving } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> std.Result<charon.core.Invitation, charon.api.Problem> { provide { sql.InTx(tx.id()) } {
+        if session_person(session)? is .Err(_) { return .Err(.NotSignedIn) }
+        if !charon.core.is_secret(sent.secret) { return .Err(.Wrong) }
+        let .Some(i) = live_invite(charon.core.fingerprint(sent.secret), now_ms())? else { return .Err(.Over) }
+        .Ok(charon.core.Invitation { team: i.team.clone(), by: i.by_name.clone(), role: role_of_word(i.role) })
+    } })?
+}
+
+/// Lets `person_id` in with an invite that works. Someone who is in already and a full team use nothing up.
+priv fn join_with(print: str, i: FoundInvite, person_id: str, now: i64) -> std.Result<charon.core.Mine, charon.api.Problem> needs { sql.Db } fails { sql.Error } {
+    let team = charon.core.Team { id: i.team_id.clone(), name: i.team.clone() }
+    if role_in(i.team_id, person_id)? is .Some(role) { return .Ok(charon.core.Mine { team, role }) }
+    if member_count(i.team_id)? >= charon.core.MOST_MEMBERS { return .Err(.TooMany) }
+    if !claim_invite(print)? { return .Err(.Over) }
+    forget_invites(now)?
+    let role = role_of_word(i.role)
+    add_member(i.team_id, person_id, role, now)?
+    note("joined-team", person_id, i.team_id, now)?
+    .Ok(charon.core.Mine { team, role })
+}
+
+priv fn take_invite(session: Option<str>, sent: charon.api.InviteSecret) -> std.Result<charon.core.Mine, charon.api.Problem> needs { Serving } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> std.Result<charon.core.Mine, charon.api.Problem> { provide { sql.InTx(tx.id()) } {
+        let .Ok(person_id) = session_person(session)? else { return .Err(.NotSignedIn) }
+        if !charon.core.is_secret(sent.secret) { return .Err(.Wrong) }
+        let print = charon.core.fingerprint(sent.secret)
+        let now = now_ms()
+        let .Some(i) = live_invite(print, now)? else {
+            // A dead invite is gone for good.
+            drop_invite_by_print(print)?
+            return .Err(.Over)
+        }
+        join_with(print, i, person_id, now)?
+    } })?
+}

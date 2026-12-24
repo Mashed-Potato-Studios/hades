@@ -1,51 +1,147 @@
-/// Teams and invites.
+/// Teams: who is in them and what they may change. Each call runs as one transaction, so two at once cannot
+/// leave a team with two owners, none, or more than the limits.
+///
+/// Returning `.Err` commits, only `fail` undoes. So everything is checked before the first write.
 namespace charon.server
 
 /// What a browser sees at an invite link. It takes no secret, so it is the same for every one and tells nothing.
 priv fn join_page() -> http.Response { charon.api.page(200, "You are invited to a team", "Copy the address of this page. Then open the app and choose Join a team.") }
 
+/// Who is asking, and what they are in the team.
+priv struct Seat { person: str, role: charon.core.Role }
+
+/// A team that is not there and one the person is not in are the same answer.
+priv fn seat_in(session: Option<str>, team: str) -> std.Result<Seat, charon.api.Problem> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Ok(person) = session_person(session)? else { return .Err(.NotSignedIn) }
+    let .Some(role) = role_in(team, person)? else { return .Err(.NotThere) }
+    .Ok(Seat { person, role })
+}
+
+priv fn view_of(team: str, s: Seat, now: i64) -> std.Result<charon.core.TeamView, charon.api.Problem> needs { sql.Db } fails { sql.Error } {
+    let .Some(name) = team_title(team)? else { return .Err(.NotThere) }
+    let mine = charon.core.Mine { team: charon.core.Team { id: team.clone(), name }, role: s.role }
+    // Open invites are shown only to those who may take them back.
+    let invites = [i.clone() for i in open_invites(team, now)? if charon.core.may(s.role, .DropInvite { role: i.role })]
+    .Ok(charon.core.TeamView { mine, members: members_of(team)?, invites })
+}
+
 priv fn list_teams(session: Option<str>) -> std.Result<charon.api.Teams, charon.api.Problem> needs { Serving } fails { sql.Error } {
-    open_team_store()?
-    .Err(.Broken)
+    sql.tx_write(|mut tx: sql.Tx| -> std.Result<charon.api.Teams, charon.api.Problem> { provide { sql.InTx(tx.id()) } {
+        let .Ok(person) = session_person(session)? else { return .Err(.NotSignedIn) }
+        .Ok(charon.api.Teams { list: teams_of(person)? })
+    } })?
 }
 
 priv fn new_team(session: Option<str>, t: charon.api.NewTeam) -> std.Result<charon.core.Mine, charon.api.Problem> needs { Serving } fails { sql.Error } {
-    open_team_store()?
-    .Err(.Broken)
+    sql.tx_write(|mut tx: sql.Tx| -> std.Result<charon.core.Mine, charon.api.Problem> { provide { sql.InTx(tx.id()) } {
+        let .Ok(person) = session_person(session)? else { return .Err(.NotSignedIn) }
+        let .Some(name) = charon.core.team_name(t.name) else { return .Err(.Wrong) }
+        if owned_by(person)? >= charon.core.MOST_TEAMS { return .Err(.TooMany) }
+        let id = secret()?[0..22].clone()
+        let now = now_ms()
+        add_team(id, name, now)?
+        add_member(id, person, .Owner, now)?
+        note("made-team", person, id, now)?
+        .Ok(charon.core.Mine { team: charon.core.Team { id, name }, role: .Owner })
+    } })?
 }
 
 priv fn show_team(session: Option<str>, id: str) -> std.Result<charon.core.TeamView, charon.api.Problem> needs { Serving } fails { sql.Error } {
-    open_team_store()?
-    .Err(.Broken)
+    sql.tx_write(|mut tx: sql.Tx| -> std.Result<charon.core.TeamView, charon.api.Problem> { provide { sql.InTx(tx.id()) } {
+        match seat_in(session, id)? { .Ok(s) => view_of(id, s, now_ms())?, .Err(e) => .Err(e) }
+    } })?
+}
+
+priv fn rename(team: str, s: Seat, name: str) -> std.Result<(), charon.api.Problem> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !charon.core.may(s.role, .Rename) { return .Err(.NotAllowed) }
+    let .Some(clean) = charon.core.team_name(name) else { return .Err(.Wrong) }
+    set_name(team, clean)?
+    note("renamed-team", s.person, team, now_ms())?
+    .Ok(())
+}
+
+/// Only between admin and member: there is `hand_over` for the owner.
+priv fn change_role(team: str, s: Seat, person_id: str, role: charon.core.Role) -> std.Result<(), charon.api.Problem> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !charon.core.may(s.role, .SetRole) { return .Err(.NotAllowed) }
+    if person_id == s.person || role == .Owner { return .Err(.Wrong) }
+    let .Some(old) = role_in(team, person_id)? else { return .Err(.NotThere) }
+    if old == .Owner { return .Err(.NotAllowed) }
+    set_role(team, person_id, role)?
+    end_invites_of(team, person_id, .Some(role))?
+    note("role", s.person, team, now_ms())?
+    .Ok(())
+}
+
+priv fn hand_over(team: str, s: Seat, person_id: str) -> std.Result<(), charon.api.Problem> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !charon.core.may(s.role, .HandOver) { return .Err(.NotAllowed) }
+    if person_id == s.person { return .Err(.Wrong) }
+    if role_in(team, person_id)? is .None { return .Err(.NotThere) }
+    if owned_by(person_id)? >= charon.core.MOST_TEAMS { return .Err(.TooMany) }
+    // The old owner first: the database allows one owner at any moment.
+    set_role(team, s.person, .Admin)?
+    set_role(team, person_id, .Owner)?
+    end_invites_of(team, s.person, .Some(.Admin))?
+    note("handed-over", s.person, team, now_ms())?
+    .Ok(())
+}
+
+priv fn remove(team: str, s: Seat, person_id: str) -> std.Result<(), charon.api.Problem> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // One leaves with `leave_team`.
+    if person_id == s.person { return .Err(.Wrong) }
+    let .Some(role) = role_in(team, person_id)? else { return .Err(.NotThere) }
+    if !charon.core.may(s.role, .Remove { role }) { return .Err(.NotAllowed) }
+    drop_member(team, person_id)?
+    end_invites_of(team, person_id, .None)?
+    note("removed", s.person, team, now_ms())?
+    .Ok(())
+}
+
+priv fn take_back(team: str, s: Seat, invite: str) -> std.Result<(), charon.api.Problem> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    // Someone who may take back no invite at all is not told which ones there are.
+    if !charon.core.may(s.role, .DropInvite { role: .Member }) { return .Err(.NotAllowed) }
+    let .Some(role) = invite_role(team, invite)? else { return .Err(.NotThere) }
+    if !charon.core.may(s.role, .DropInvite { role }) { return .Err(.NotAllowed) }
+    drop_invite(team, invite)?
+    note("invite-dropped", s.person, team, now_ms())?
+    .Ok(())
+}
+
+priv fn make_change(team: str, s: Seat, c: charon.api.Change) -> std.Result<(), charon.api.Problem> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    match c {
+        .Rename { name } => rename(team, s, name)?
+        .SetRole { person, role } => change_role(team, s, person, role)?
+        .HandOver { person } => hand_over(team, s, person)?
+        .Remove { person } => remove(team, s, person)?
+        .DropInvite { invite } => take_back(team, s, invite)?
+    }
 }
 
 priv fn apply_change(session: Option<str>, id: str, c: charon.api.Change) -> std.Result<charon.core.TeamView, charon.api.Problem> needs { Serving } fails { sql.Error } {
-    open_team_store()?
-    .Err(.Broken)
+    sql.tx_write(|mut tx: sql.Tx| -> std.Result<charon.core.TeamView, charon.api.Problem> { provide { sql.InTx(tx.id()) } {
+        let seat = match seat_in(session, id)? { .Ok(s) => s, .Err(e) => return .Err(e) }
+        if make_change(id, seat, c)? is .Err(e) { return .Err(e) }
+        // Asked again: handing over changed the asking person's own role.
+        match seat_in(session, id)? { .Ok(s) => view_of(id, s, now_ms())?, .Err(e) => .Err(e) }
+    } })?
 }
 
 priv fn end_team(session: Option<str>, id: str) -> std.Result<(), charon.api.Problem> needs { Serving } fails { sql.Error } {
-    open_team_store()?
-    .Err(.Broken)
+    sql.tx_write(|mut tx: sql.Tx| -> std.Result<(), charon.api.Problem> { provide { sql.InTx(tx.id()) } {
+        let s = match seat_in(session, id)? { .Ok(s) => s, .Err(e) => return .Err(e) }
+        if !charon.core.may(s.role, .Delete) { return .Err(.NotAllowed) }
+        drop_team(id)?
+        note("deleted-team", s.person, id, now_ms())?
+        .Ok(())
+    } })?
 }
 
 priv fn quit_team(session: Option<str>, id: str) -> std.Result<(), charon.api.Problem> needs { Serving } fails { sql.Error } {
-    open_team_store()?
-    .Err(.Broken)
-}
-
-/// `s` has the server's address, for the link.
-priv fn new_invite(s: Settings, session: Option<str>, id: str, i: charon.api.NewInvite) -> std.Result<charon.api.Invited, charon.api.Problem> needs { Serving } fails { sql.Error } {
-    open_team_store()?
-    .Err(.Broken)
-}
-
-priv fn read_invite(session: Option<str>, sent: charon.api.InviteSecret) -> std.Result<charon.core.Invitation, charon.api.Problem> needs { Serving } fails { sql.Error } {
-    open_team_store()?
-    .Err(.Broken)
-}
-
-priv fn take_invite(session: Option<str>, sent: charon.api.InviteSecret) -> std.Result<charon.core.Mine, charon.api.Problem> needs { Serving } fails { sql.Error } {
-    open_team_store()?
-    .Err(.Broken)
+    sql.tx_write(|mut tx: sql.Tx| -> std.Result<(), charon.api.Problem> { provide { sql.InTx(tx.id()) } {
+        let s = match seat_in(session, id)? { .Ok(s) => s, .Err(e) => return .Err(e) }
+        if !charon.core.may(s.role, .Leave) { return .Err(.NotAllowed) }
+        drop_member(id, s.person)?
+        end_invites_of(id, s.person, .None)?
+        note("left", s.person, id, now_ms())?
+        .Ok(())
+    } })?
 }

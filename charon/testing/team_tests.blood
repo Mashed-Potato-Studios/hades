@@ -1,0 +1,452 @@
+/// Teams, invites and devices from the outside, through the same HTTP messages as the sign-in tests.
+/// Maya owns the team, Tomás and Eve come and go.
+namespace charon.testing
+
+/// The session tokens of the three, their IDs, and Maya's team.
+priv struct Crew { maya: str, tomas: str, eve: str, mayas: str, tomass: str, eves: str, team: str }
+
+priv fn auth(token: str) -> Option<str> { .Some(charon.api.bearer(token)) }
+
+priv fn crew() -> Crew needs { World } fails { http.ClientError, std.os.Errno } {
+    let maya = sign_in("google", "maya", "")?
+    let tomas = sign_in("google", "tomas", "")?
+    let eve = sign_in("google", "eve", "")?
+    let team = api().make_team(auth(token_in(maya)), charon.api.NewTeam { name: "Night Shift" })?.team.id.clone()
+    Crew { maya: token_in(maya), tomas: token_in(tomas), eve: token_in(eve), mayas: person_in(maya), tomass: person_in(tomas), eves: person_in(eve), team }
+}
+
+priv fn invite_for(by: str, team: str, role: charon.core.Role) -> str needs { http.Call } fails { http.ClientError } {
+    let made = api().invite(auth(by), team, charon.api.NewInvite { role })?
+    charon.core.invite_secret(HOME, made.link) ?? ""
+}
+
+priv fn accept(token: str, secret: str) -> u16 needs { http.Call } { code_of(try api().accept_invite(auth(token), charon.api.InviteSecret { secret: secret.clone() })) }
+priv fn look(token: str, secret: str) -> u16 needs { http.Call } { code_of(try api().look_at_invite(auth(token), charon.api.InviteSecret { secret: secret.clone() })) }
+
+priv fn bring(c: Crew, token: str, role: charon.core.Role) needs { http.Call } fails { http.ClientError } {
+    let secret = invite_for(c.maya, c.team, role)?
+    assert accept(token, secret) == 200
+}
+
+priv fn change(token: str, team: str, to: charon.api.Change) -> u16 needs { http.Call } { code_of(try api().change_team(auth(token), team, to)) }
+priv fn see(token: str, team: str) -> u16 needs { http.Call } { code_of(try api().team(auth(token), team)) }
+priv fn view(token: str, team: str) -> charon.core.TeamView needs { http.Call } fails { http.ClientError } { api().team(auth(token), team)? }
+
+priv fn role_change(person: str, role: charon.core.Role) -> charon.api.Change { .SetRole { person: person.clone(), role } }
+
+/// Somebody who only has to be there, without a browser.
+priv fn plant(id: str, team: str, role: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO people(id, name, email, picture, joined_ms) VALUES($id, $id, '', '', 0)".exec()?
+    let _ = sql"INSERT INTO members(team_id, person_id, role, since_ms) VALUES($team, $id, $role, 0)".exec()?
+}
+
+priv fn owners(team: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM members WHERE team_id = $team AND role = 'owner'".scalar<i64>()? }
+
+/// One thing to try in a team that has Bo, a member, and Ada, an admin, and an open invite for each role.
+priv fn act(name: str, token: str, team: str, mayas: str, member_invite: str, admin_invite: str) -> u16 needs { http.Call } {
+    match name {
+        "see" => see(token, team)
+        "rename" => change(token, team, .Rename { name: "Day Shift" })
+        "invite member" => code_of(try api().invite(auth(token), team, charon.api.NewInvite { role: .Member }))
+        "invite admin" => code_of(try api().invite(auth(token), team, charon.api.NewInvite { role: .Admin }))
+        "drop member invite" => change(token, team, .DropInvite { invite: member_invite.clone() })
+        "drop admin invite" => change(token, team, .DropInvite { invite: admin_invite.clone() })
+        "remove member" => change(token, team, .Remove { person: "bo" })
+        "remove admin" => change(token, team, .Remove { person: "ada" })
+        "remove owner" => change(token, team, .Remove { person: mayas.clone() })
+        "change owner" => change(token, team, role_change(mayas, .Member))
+        "make admin" => change(token, team, role_change("bo", .Admin))
+        "make member" => change(token, team, role_change("ada", .Member))
+        "hand over" => change(token, team, .HandOver { person: "ada" })
+        "leave" => code_of(try api().leave_team(auth(token), team))
+        "delete" => code_of(try api().delete_team(auth(token), team))
+        _ => 0
+    }
+}
+
+test "every role with every act" {
+    // What the owner, an admin and a member are answered.
+    let table: Vec<(str, u16, u16, u16)> = [
+        ("see", 200, 200, 200), ("rename", 200, 200, 403), ("invite member", 200, 200, 403), ("invite admin", 200, 403, 403)
+        ("drop member invite", 200, 200, 403), ("drop admin invite", 200, 403, 403), ("remove member", 200, 200, 403)
+        ("remove admin", 200, 403, 403), ("remove owner", 400, 403, 403), ("change owner", 400, 403, 403), ("make admin", 200, 403, 403)
+        ("make member", 200, 403, 403), ("hand over", 200, 403, 403), ("leave", 403, 200, 200), ("delete", 200, 403, 403)
+    ]
+    for (name, as_owner, as_admin, as_member) in table {
+        for (who, wanted) in [(0u8, as_owner), (1u8, as_admin), (2u8, as_member)] {
+            provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+                charon.server.open_store()?
+                provide { charon.api.Accounts.App, http.Call.Loopback } {
+                    let c = crew()?
+                    bring(c, c.tomas, .Admin)?
+                    bring(c, c.eve, .Member)?
+                    plant("bo", c.team, "member")?
+                    plant("ada", c.team, "admin")?
+                    let _ = invite_for(c.maya, c.team, .Member)?
+                    let _ = invite_for(c.maya, c.team, .Admin)?
+                    let open = view(c.maya, c.team)?.invites
+                    let member_invite = open.find { i => i.role == .Member }.map { move i => i.id.clone() } ?? ""
+                    let admin_invite = open.find { i => i.role == .Admin }.map { move i => i.id.clone() } ?? ""
+                    let token = if who == 0 { c.maya.clone() } else if who == 1 { c.tomas.clone() } else { c.eve.clone() }
+                    let got = act(name, token, c.team, c.mayas, member_invite, admin_invite)
+                    if got != wanted { std.sys.Stdio.eprintln("$name as $who gave $got") }
+                    assert got == wanted
+                    assert owners(c.team)? == if name == "delete" && got == 200 { 0 } else { 1 }
+                }
+            }
+        }
+    }
+}
+
+test "a team from making it to deleting it" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let c = crew()?
+            let made = api().make_team(auth(c.tomas), charon.api.NewTeam { name: "  Day\n  Shift " })?
+            assert made.team.name == "Day Shift" && made.role == .Owner
+            wait(1)
+            bring(c, c.tomas, .Admin)?
+            wait(1)
+            bring(c, c.eve, .Member)?
+            let mine = api().teams(auth(c.tomas))?.list
+            assert mine.len() == 2 && mine[0].team.id == made.team.id && mine[1].role == .Admin
+            let _ = invite_for(c.maya, c.team, .Admin)?
+            let _ = invite_for(c.tomas, c.team, .Member)?
+            let all = view(c.maya, c.team)?
+            assert all.mine.role == .Owner && all.mine.team.name == "Night Shift"
+            assert [m.person.id.clone() for m in all.members] == [c.mayas.clone(), c.tomass.clone(), c.eves.clone()]
+            assert all.members[1].person.name == "Tomás Reyes" && all.members[1].person.email == "tomas@example.com" && all.members[1].role == .Admin
+            assert all.invites.len() == 2 && all.invites[0].until_ms > all.members[2].since_ms
+            // Invites are shown only to those who may take them back.
+            let admins = view(c.tomas, c.team)?.invites
+            assert admins.len() == 1 && admins[0].role == .Member && admins[0].by == "Tomás Reyes"
+            assert view(c.eve, c.team)?.invites.is_empty()
+            assert api().change_team(auth(c.tomas), c.team, .Rename { name: "Late Shift" })?.mine.team.name == "Late Shift"
+            let after = api().change_team(auth(c.maya), c.team, .HandOver { person: c.tomass.clone() })?
+            assert after.mine.role == .Admin && view(c.tomas, c.team)?.mine.role == .Owner && owners(c.team)? == 1
+            assert code_of(try api().leave_team(auth(c.tomas), c.team)) == 403
+            assert code_of(try api().leave_team(auth(c.maya), c.team)) == 200
+            assert see(c.maya, c.team) == 404 && api().teams(auth(c.maya))?.list.is_empty()
+            assert code_of(try api().delete_team(auth(c.tomas), c.team)) == 200
+            assert see(c.eve, c.team) == 404 && count("teams")? == 1 && count("members")? == 1 && count("invites")? == 0
+        }
+    }
+}
+
+test "attack: no session is 401, and a stranger learns nothing about a team" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let c = crew()?
+            let secret = invite_for(c.maya, c.team, .Member)?
+            let invite = view(c.maya, c.team)?.invites[0].id.clone()
+            for (token, wanted) in [("", 401u16), (c.eve.clone(), 404u16)] {
+                for team in [c.team.clone(), "no-such-team"] {
+                    assert see(token, team) == wanted
+                    assert change(token, team, .Rename { name: "Mine now" }) == wanted
+                    assert change(token, team, .Rename { name: "" }) == wanted
+                    assert change(token, team, role_change(c.mayas, .Member)) == wanted
+                    assert change(token, team, .HandOver { person: c.eves.clone() }) == wanted
+                    assert change(token, team, .Remove { person: c.mayas.clone() }) == wanted
+                    assert change(token, team, .DropInvite { invite: invite.clone() }) == wanted
+                    assert code_of(try api().delete_team(auth(token), team)) == wanted
+                    assert code_of(try api().leave_team(auth(token), team)) == wanted
+                    assert code_of(try api().invite(auth(token), team, charon.api.NewInvite { role: .Member })) == wanted
+                }
+            }
+            assert code_of(try api().teams(.None)) == 401 && code_of(try api().devices(.None)) == 401
+            assert code_of(try api().end_device(.None, "x")) == 401
+            assert code_of(try api().make_team(.None, charon.api.NewTeam { name: "x" })) == 401
+            assert look("", secret) == 401 && accept("", secret) == 401
+            assert view(c.maya, c.team)?.mine.team.name == "Night Shift" && count("teams")? == 1 && count("invites")? == 1
+        }
+    }
+}
+
+test "what cannot be right is 400, and what is not there is 404" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let c = crew()?
+            bring(c, c.tomas, .Member)?
+            assert code_of(try api().make_team(auth(c.maya), charon.api.NewTeam { name: " \n " })) == 400
+            assert change(c.maya, c.team, .Rename { name: "" }) == 400
+            assert change(c.maya, c.team, role_change(c.mayas, .Admin)) == 400
+            assert change(c.maya, c.team, role_change(c.tomass, .Owner)) == 400
+            assert change(c.maya, c.team, .HandOver { person: c.mayas.clone() }) == 400
+            assert change(c.maya, c.team, .Remove { person: c.mayas.clone() }) == 400
+            assert change(c.tomas, c.team, .Remove { person: c.tomass.clone() }) == 400
+            assert accept(c.eve, "short") == 400 && look(c.eve, "") == 400
+            // Eve has an account but is not in this team.
+            assert change(c.maya, c.team, role_change(c.eves, .Admin)) == 404
+            assert change(c.maya, c.team, .HandOver { person: c.eves.clone() }) == 404
+            assert change(c.maya, c.team, .Remove { person: "nobody" }) == 404
+            assert change(c.maya, c.team, .DropInvite { invite: "nothing" }) == 404
+            // An invite of another team is not there either.
+            let other = api().make_team(auth(c.eve), charon.api.NewTeam { name: "Eve's" })?.team.id.clone()
+            let _ = invite_for(c.eve, other, .Member)?
+            let theirs = view(c.eve, other)?.invites[0].id.clone()
+            assert change(c.maya, c.team, .DropInvite { invite: theirs }) == 404 && count("invites")? == 1
+            assert owners(c.team)? == 1
+        }
+    }
+}
+
+test "attack: an invite works once, for 7 days, and only until it is taken back" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let c = crew()?
+            let once = invite_for(c.maya, c.team, .Member)?
+            assert accept(c.tomas, once) == 200
+            assert accept(c.eve, once) == 410 && look(c.eve, once) == 410 && accept(c.tomas, once) == 410
+            assert count("members")? == 2
+            assert accept(c.eve, charon.core.new_secret()?) == 410
+            let back = invite_for(c.maya, c.team, .Member)?
+            assert change(c.maya, c.team, .DropInvite { invite: view(c.maya, c.team)?.invites[0].id.clone() }) == 200
+            assert accept(c.eve, back) == 410 && look(c.eve, back) == 410
+            let old = invite_for(c.maya, c.team, .Member)?
+            wait(charon.core.INVITE_MS - 1)
+            assert look(c.eve, old) == 200
+            wait(1)
+            assert look(c.eve, old) == 410 && view(c.maya, c.team)?.invites.is_empty()
+            assert accept(c.eve, old) == 410 && count("members")? == 2
+        }
+    }
+}
+
+test "attack: an invite dies with its maker's role and stays dead" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let c = crew()?
+            bring(c, c.tomas, .Admin)?
+            let demoted = invite_for(c.tomas, c.team, .Member)?
+            assert change(c.maya, c.team, role_change(c.tomass, .Member)) == 200
+            assert look(c.eve, demoted) == 410 && view(c.maya, c.team)?.invites.is_empty()
+            assert change(c.maya, c.team, role_change(c.tomass, .Admin)) == 200
+            assert accept(c.eve, demoted) == 410
+            let removed = invite_for(c.tomas, c.team, .Member)?
+            assert change(c.maya, c.team, .Remove { person: c.tomass.clone() }) == 200
+            assert accept(c.eve, removed) == 410 && view(c.maya, c.team)?.invites.is_empty()
+            bring(c, c.tomas, .Admin)?
+            let left = invite_for(c.tomas, c.team, .Member)?
+            assert code_of(try api().leave_team(auth(c.tomas), c.team)) == 200
+            assert accept(c.eve, left) == 410
+            // Handing over keeps an invite for a member and ends the one for an admin.
+            bring(c, c.tomas, .Admin)?
+            let kept = invite_for(c.maya, c.team, .Member)?
+            let lost = invite_for(c.maya, c.team, .Admin)?
+            assert change(c.maya, c.team, .HandOver { person: c.tomass.clone() }) == 200
+            assert look(c.eve, kept) == 200 && look(c.eve, lost) == 410
+            // The maker is asked again when the invite is used, however the role was lost.
+            let _ = sql"UPDATE members SET role = 'member' WHERE person_id = ${c.mayas}".exec()?
+            assert view(c.tomas, c.team)?.invites.is_empty()
+            assert look(c.eve, kept) == 410 && accept(c.eve, kept) == 410 && count("invites")? == 0 && count("members")? == 2
+        }
+    }
+}
+
+test "looking changes nothing, and someone who is in already uses nothing up" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let c = crew()?
+            let secret = invite_for(c.maya, c.team, .Admin)?
+            let before = team_rows()?
+            let seen = api().look_at_invite(auth(c.tomas), charon.api.InviteSecret { secret: secret.clone() })?
+            assert seen == charon.core.Invitation { team: "Night Shift", by: "Maya Odunsi", role: .Admin }
+            let tab = Tab {}
+            assert tab.visit("$HOME/v1/join/$secret")?.body == tab.visit("$HOME/v1/join/made-up")?.body
+            assert team_rows()? == before
+            let mine = api().accept_invite(auth(c.maya), charon.api.InviteSecret { secret: secret.clone() })?
+            assert mine.role == .Owner && count("invites")? == 1
+            assert accept(c.tomas, secret) == 200 && view(c.tomas, c.team)?.mine.role == .Admin
+        }
+    }
+}
+
+test "a full team leaves the invite usable, and a claim that fails is undone" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let c = crew()?
+            for i in 1..charon.core.MOST_MEMBERS { plant("p$i", c.team, "member")? }
+            let secret = invite_for(c.maya, c.team, .Member)?
+            assert accept(c.tomas, secret) == 429 && count("invites")? == 1 && count("members")? == charon.core.MOST_MEMBERS
+            assert change(c.maya, c.team, .Remove { person: "p1" }) == 200
+            // The event is written last, after the invite was taken and the member added.
+            sql.exec_script("ALTER TABLE events RENAME TO away")?
+            assert accept(c.tomas, secret) == 500
+            sql.exec_script("ALTER TABLE away RENAME TO events")?
+            assert count("invites")? == 1 && count("members")? == charon.core.MOST_MEMBERS - 1
+            assert accept(c.tomas, secret) == 200 && count("invites")? == 0
+        }
+    }
+}
+
+test "attack: only so many teams and open invites" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let c = crew()?
+            for _ in 1..charon.core.MOST_TEAMS { let _ = api().make_team(auth(c.maya), charon.api.NewTeam { name: "More" })? }
+            assert code_of(try api().make_team(auth(c.maya), charon.api.NewTeam { name: "One more" })) == 429
+            // Nor can a team be handed to someone who owns as many as one may.
+            let theirs = api().make_team(auth(c.tomas), charon.api.NewTeam { name: "Theirs" })?.team.id.clone()
+            let secret = invite_for(c.tomas, theirs, .Member)?
+            assert accept(c.maya, secret) == 200
+            assert change(c.tomas, theirs, .HandOver { person: c.mayas.clone() }) == 429 && view(c.tomas, theirs)?.mine.role == .Owner
+            for _ in 0..charon.core.MOST_INVITES { let _ = invite_for(c.maya, c.team, .Member)? }
+            assert code_of(try api().invite(auth(c.maya), c.team, charon.api.NewInvite { role: .Member })) == 429
+            wait(charon.core.INVITE_MS)
+            let _ = invite_for(c.maya, c.team, .Member)?
+            assert count("invites")? == 1
+        }
+    }
+}
+
+test "a removed member's next call is refused" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let c = crew()?
+            bring(c, c.tomas, .Admin)?
+            assert see(c.tomas, c.team) == 200
+            assert change(c.maya, c.team, .Remove { person: c.tomass.clone() }) == 200
+            assert see(c.tomas, c.team) == 404 && change(c.tomas, c.team, .Rename { name: "Still mine" }) == 404
+            assert api().teams(auth(c.tomas))?.list.is_empty() && me_status(c.tomas) == 200
+        }
+    }
+}
+
+test "a person sees and ends their own devices, and nobody else's" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let one = token_in(sign_in("google", "maya", "")?)
+            wait(3_600_000)
+            let two = token_in(sign_in("google", "maya", "")?)
+            let tomas = token_in(sign_in("google", "tomas", "")?)
+            let list = api().devices(auth(one))?.list
+            assert list.len() == 2 && [d.here for d in list] == [false, true] && list[0].name == "Test Mac"
+            assert list[0].begun_ms > list[1].begun_ms && list[0].used_ms == list[0].begun_ms
+            let shown = std.json.encode(api().devices(auth(one))?)
+            for token in [one.clone(), two.clone()] {
+                let print = charon.core.fingerprint(token)
+                assert !shown.contains(token) && !shown.contains(print)
+                assert list.any { d => d.id == charon.core.fingerprint("device $print")[0..22] }
+            }
+            let other = list[0].id.clone()
+            assert code_of(try api().end_device(auth(tomas), other)) == 404 && me_status(two) == 200
+            assert code_of(try api().end_device(auth(one), "nothing")) == 404
+            assert code_of(try api().end_device(auth(one), other)) == 200
+            assert me_status(two) == 401 && me_status(one) == 200 && me_status(tomas) == 200
+            // The one asking is signed out like any other.
+            assert code_of(try api().end_device(auth(one), list[1].id)) == 200
+            assert me_status(one) == 401 && me_status(tomas) == 200
+            wait(charon.core.SESSION_MS - 3_600_000)
+            let new = token_in(sign_in("google", "tomas", "")?)
+            wait(3_600_000)
+            assert api().devices(auth(new))?.list.len() == 1
+        }
+    }
+}
+
+test "attack: ending a device ends what the person had begun with a provider" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let lost = token_in(sign_in("google", "maya", "")?)
+            let kept = token_in(sign_in("google", "maya", "")?)
+            let t = begin("github", lost)?
+            let tab = Tab {}
+            let code = query_of(browse(mut tab, t, "eve")?, "code")
+            let print = charon.core.fingerprint(lost)
+            assert code_of(try api().end_device(auth(kept), charon.core.fingerprint("device $print")[0..22])) == 200
+            assert code_of(try enter(code, t.secret)) == 410 && count("identities")? == 1
+        }
+    }
+}
+
+/// Every row of the team tables and the events, as text.
+priv fn team_rows() -> str needs { sql.Db } fails { sql.Error } {
+    let out = ""
+    for q in [
+        "SELECT id || name || made_ms AS text FROM teams", "SELECT team_id || person_id || role || since_ms AS text FROM members"
+        "SELECT id || print || team_id || role || by_person || made_ms AS text FROM invites", "SELECT kind || ' ' || person_id || ' ' || way AS text FROM events"
+    ] { for l in sql.query_as<Line>(q, [])? { out.push("${l.text}\n") } }
+    out
+}
+
+test "who did what is written down, without names, links or secrets" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let c = crew()?
+            let secret = invite_for(c.maya, c.team, .Member)?
+            let kept = team_rows()?
+            assert accept(c.tomas, secret) == 200
+            assert change(c.maya, c.team, .Rename { name: "Day Shift" }) == 200
+            assert change(c.maya, c.team, role_change(c.tomass, .Admin)) == 200
+            let _ = invite_for(c.maya, c.team, .Member)?
+            assert change(c.maya, c.team, .DropInvite { invite: view(c.maya, c.team)?.invites[0].id.clone() }) == 200
+            assert change(c.maya, c.team, .HandOver { person: c.tomass.clone() }) == 200
+            assert change(c.tomas, c.team, .Remove { person: c.mayas.clone() }) == 200
+            let again = invite_for(c.tomas, c.team, .Member)?
+            assert accept(c.maya, again) == 200 && code_of(try api().leave_team(auth(c.maya), c.team)) == 200
+            assert code_of(try api().delete_team(auth(c.tomas), c.team)) == 200
+            let print = charon.core.fingerprint(c.eve)
+            assert code_of(try api().end_device(auth(c.eve), charon.core.fingerprint("device $print")[0..22])) == 200
+            kept.push(team_rows()?)
+            assert !kept.contains(secret) && !kept.contains(again) && !kept.contains("/v1/join/")
+            let events = [l.text.clone() for l in sql.query_as<Line>("SELECT kind || ' ' || person_id || ' ' || way AS text FROM events", [])?]
+            let team = c.team.clone()
+            for (kind, who) in [
+                ("made-team", c.mayas.clone()), ("invited", c.mayas.clone()), ("joined-team", c.tomass.clone()), ("renamed-team", c.mayas.clone())
+                ("role", c.mayas.clone()), ("invite-dropped", c.mayas.clone()), ("handed-over", c.mayas.clone()), ("removed", c.tomass.clone())
+                ("left", c.mayas.clone()), ("deleted-team", c.tomass.clone())
+            ] { assert events.contains("$kind $who $team") }
+            assert events.contains("device-ended ${c.eves} ")
+        }
+    }
+}
+
+test "the database itself allows one owner and no member twice" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        charon.server.open_store()?
+        plant("a", "t", "owner")?
+        for (who, role) in [("b", "owner"), ("a", "member")] {
+            let added = try { let _ = sql"INSERT INTO members(team_id, person_id, role, since_ms) VALUES('t', $who, $role, 0)".exec()?; true } catch { sql.Error.UniqueViolation => false, e => fail e }
+            assert !added
+        }
+    }
+}
+
+/// The tables as part 1 made them, word for word.
+priv const PART_1: str = """
+    CREATE TABLE IF NOT EXISTS people(id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, picture TEXT NOT NULL, joined_ms BIGINT NOT NULL);
+    CREATE UNIQUE INDEX IF NOT EXISTS people_by_email ON people(email) WHERE email <> '';
+    CREATE TABLE IF NOT EXISTS identities(way TEXT NOT NULL, subject TEXT NOT NULL, person_id TEXT NOT NULL, added_ms BIGINT NOT NULL, PRIMARY KEY(way, subject));
+    CREATE INDEX IF NOT EXISTS identities_by_person ON identities(person_id);
+    CREATE TABLE IF NOT EXISTS sessions(print TEXT PRIMARY KEY, person_id TEXT NOT NULL, device TEXT NOT NULL, begun_ms BIGINT NOT NULL, used_ms BIGINT NOT NULL);
+    CREATE TABLE IF NOT EXISTS attempts(print TEXT PRIMARY KEY, way TEXT NOT NULL, challenge TEXT NOT NULL, port BIGINT NOT NULL, app_state TEXT NOT NULL, device TEXT NOT NULL, person_id TEXT NOT NULL, begun_ms BIGINT NOT NULL, browser_print TEXT NOT NULL, state_print TEXT NOT NULL, verifier TEXT NOT NULL, nonce TEXT NOT NULL, code_print TEXT NOT NULL, code_ms BIGINT NOT NULL, profile TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS events(at_ms BIGINT NOT NULL, kind TEXT NOT NULL, person_id TEXT NOT NULL, way TEXT NOT NULL);
+    """
+
+test "a database from part 1 opens and keeps its people signed in" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        let token = charon.core.new_secret()?
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        sql.exec_script(PART_1)?
+        let _ = sql"INSERT INTO people(id, name, email, picture, joined_ms) VALUES('old', 'Maya', '', '', $now)".exec()?
+        let _ = sql"INSERT INTO sessions(print, person_id, device, begun_ms, used_ms) VALUES(${charon.core.fingerprint(token)}, 'old', 'Old Mac', $now, $now)".exec()?
+        charon.server.open_store()?
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            assert me_status(token) == 200 && api().devices(auth(token))?.list[0].name == "Old Mac"
+            assert api().make_team(auth(token), charon.api.NewTeam { name: "Old friends" })?.role == .Owner
+        }
+    }
+}
