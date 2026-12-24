@@ -93,6 +93,9 @@ Terminal, Spec and plan. Settings and New task open as panels too.
 - Everything always fits the window. Every kind of panel has a least size. When they do not all fit, the
   column used longest ago folds to a strip in its place. It opens again when there is room. The panel in
   use never folds by itself, and at least one panel is always open.
+- A column too short for all its panels shows only the title of those used longest ago.
+- When the open task moves to another agent's station and that agent has no panel, the agent panel used last
+  shows that agent, in the same place. A person who opened several agents keeps them all.
 - A person can move a panel by its title, resize by the gap, fold, close, and let one panel fill the
   window. Each of these also has a keyboard shortcut and a name for screen readers.
 - The layout is saved for each workspace half a second after the last change, and when Hades quits. A
