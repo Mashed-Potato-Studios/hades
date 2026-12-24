@@ -26,6 +26,8 @@ pub struct Wires {
     /// To the services thread.
     pub asks: std.sync.Channel<Ask>
     pub wishes: std.sync.Channel<hades.connect.Wish>
+    /// To the diff thread.
+    pub work: std.sync.Channel<WorkJob>
     /// Shared by the threads that ask for the plan's token.
     pub pass: PassLock
 }
@@ -40,21 +42,23 @@ pub fn Wires.send(w: Wires, c: Command) {
 }
 
 pub fn new_wires() -> Wires {
-    Wires { commands: std.sync.Channel.unbounded<Command>(), jobs: std.sync.Channel.unbounded<Job>(), news: std.sync.Channel.unbounded<News>(), asks: std.sync.Channel.unbounded<Ask>(), wishes: std.sync.Channel.unbounded<hades.connect.Wish>(), pass: new_pass_lock() }
+    Wires { commands: std.sync.Channel.unbounded<Command>(), jobs: std.sync.Channel.unbounded<Job>(), news: std.sync.Channel.unbounded<News>(), asks: std.sync.Channel.unbounded<Ask>(), wishes: std.sync.Channel.unbounded<hades.connect.Wish>(), work: std.sync.Channel.unbounded<WorkJob>(), pass: new_pass_lock() }
 }
 
 pub fn drop_wires(move w: Wires) {
-    let Wires { commands, jobs, news, asks, wishes, pass } = move w
+    let Wires { commands, jobs, news, asks, wishes, work, pass } = move w
     drop_pass_lock(move pass)
     std.sync.Channel.release(move commands)
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move news)
     std.sync.Channel.release(move asks)
     std.sync.Channel.release(move wishes)
+    std.sync.Channel.release(move work)
 }
 
 priv fn tell(w: Wires, n: News) { let _ = w.news.try_send(n.clone()) }
 priv fn give(w: Wires, j: Job) { let _ = w.jobs.try_send(j.clone()) }
+priv fn tell_work(w: Wires, j: WorkJob) { let _ = w.work.try_send(j.clone()) }
 
 priv fn Desk.find(d: Desk, id: str) -> hades.core.Task fails { hades.core.RuleError } {
     for t in d.tasks { if t.id == id { return t.clone() } }
@@ -73,6 +77,16 @@ priv fn Desk.decide(d: Desk, w: Wires, id: str, body: hades.core.Body) needs { s
     give(w, .Drive { task: id.clone() })
 }
 
+priv fn Desk.snapshot(d: Desk, id: str) -> Option<hades.core.Task> {
+    for t in d.tasks { if t.id == id { return .Some(t.clone()) } }
+    .None
+}
+
+/// Tells the diff thread which task is open now.
+priv fn Desk.tell_open(d: Desk, w: Wires) {
+    tell_work(w, .Open { task: d.open.clone(), state: d.snapshot(d.open) })
+}
+
 priv fn Desk.create(mut d: Desk, w: Wires, repo: str, title: str, branch: str, local_network: bool) needs { Desking } fails { sql.Error, std.sys.IoError, hades.engine.GitError } {
     let real = hades.engine.find_repo(repo)?
     let base = hades.engine.commit_id(hades.engine.repo_place(real), "refs/heads/$branch")?
@@ -80,6 +94,7 @@ priv fn Desk.create(mut d: Desk, w: Wires, repo: str, title: str, branch: str, l
     let _ = hades.engine.append(d.config.device, id, d.me(), .TaskCreated { title: title.clone(), repo: real.clone(), base_branch: branch.clone(), base_commit: base, local_network })?
     d.open = id.clone()
     d.shown = ""
+    d.tell_open(w)
     tell(w, .Created { task: id.clone() })
     give(w, .Drive { task: id.clone() })
     d.visit(w, real, branch, id)?
@@ -115,6 +130,7 @@ priv fn Desk.follow_up(mut d: Desk, w: Wires, t: hades.core.Task, text: str) nee
     })?
     d.open = id.clone()
     d.shown = ""
+    d.tell_open(w)
     tell(w, .Created { task: id.clone() })
     give(w, .Drive { task: id.clone() })
     d.visit(w, t.repo, t.base_branch, id)?
@@ -144,6 +160,7 @@ priv fn Desk.open_task(mut d: Desk, w: Wires, id: str) needs { sql.Db } fails { 
     d.open = id.clone()
     d.shown = ""
     tell(w, .Log { task: id.clone(), events: hades.engine.load(id)? })
+    d.tell_open(w)
 }
 
 /// Saves new settings and shows them.
@@ -276,8 +293,9 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
         .ShowProject { repo } => d.remember(d.places.visit(repo, "", ""))?
         .HideProject { repo } => d.remember(d.places.hide(repo))?
         .SideTabs { on } => d.remember(Workspaces { side_tabs: on, ..d.places.clone() })?
+        .WatchWork { task } => tell_work(w, .Watch { task: task.clone() })
         // `Wires.send` takes the first two to the services thread.
-        .Ask(_) | .Wish(_) | .WatchWork { .. } | .Quit => {}
+        .Ask(_) | .Wish(_) | .Quit => {}
     }
 }
 
@@ -289,10 +307,15 @@ priv fn Desk.look(mut d: Desk, w: Wires) needs { Desking } fails { sql.Error, ha
         let since: u64 = if known is .Some(k) { k.events } else { 0 }
         let added = hades.engine.load_after(id, since)?
         if added.len() == 0 { continue }
+        let tool_done = added.any { e => e.body is .ToolFinished { .. } }
         for e in added { known = .Some(hades.core.apply(known, e)?) }
         if known is .Some(t) {
             d.keep(t)
             tell(w, .TaskChanged { task: t.clone(), added })
+            if t.id == d.open {
+                if tool_done { tell_work(w, .ToolDone { task: t.clone() }) }
+                else { tell_work(w, .Task { task: t.clone() }) }
+            }
         }
     }
 }
@@ -307,19 +330,12 @@ priv fn Desk.keep(mut d: Desk, t: hades.core.Task) {
     d.tasks.push(t.clone())
 }
 
-/// Sends the open task's change when it has a new commit. A git failure is shown, not hidden.
-priv fn Desk.show_change(mut d: Desk, w: Wires) needs { Desking } {
+/// Hands the open task's new commit to the diff thread. A git failure there is shown, not hidden.
+priv fn Desk.show_change(mut d: Desk, w: Wires) {
     for t in d.tasks {
         if t.id != d.open || t.head.is_empty() || d.shown == t.head || t.is_finished() { continue }
         d.shown = t.head.clone()
-        try {
-            let place = hades.engine.open_workspace(d.dir, t)?
-            let tests: Vec<str> = [c.path.clone() for c in hades.engine.weakened_tests(hades.engine.changes(place, t.base_branch)?)]
-            tell(w, .Diff { task: t.id.clone(), head: t.head.clone(), text: hades.engine.diff_text(place, t.base_branch)?, tests })
-        } catch {
-            hades.engine.GitError.Failed { command, detail } => tell(w, .Problem("The change could not be shown: git $command: $detail. Open the task again to try again."))
-            std.sys.IoError { kind, path } => tell(w, .Problem("The change could not be shown: $path: $kind. Open the task again to try again."))
-        }
+        tell_work(w, .Commit { task: t.clone() })
     }
 }
 
