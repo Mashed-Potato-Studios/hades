@@ -3,7 +3,8 @@
 A login kit for apps written in [Blood](https://github.com/anomalyco/blood): the screens, the client behind
 them, and an accounts server you run yourself. People sign in with Google or GitHub in their own browser. Your
 app never sees a password. They can make teams, invite others with a link that works once, give them roles, and
-see and end their own devices.
+see and end their own devices. An invite link keeps its secret after the `#`, which a browser never sends, so
+it stays out of requests, logs and any program that holds the port.
 
 > **Before you use it for real accounts, have someone outside the project review its security.** Charon has
 > its own tests and reviews, and nobody else has looked at it yet. It runs on one Mac. Apple and a server on

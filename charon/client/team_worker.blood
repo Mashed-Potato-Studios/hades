@@ -8,14 +8,6 @@ priv fn status_of(e: http.ClientError) -> u16 {
     }
 }
 
-/// The wishes that are about the current team, where "not there" may mean that the person is out of it.
-priv fn on_current(ask: TeamAsk) -> bool {
-    match ask {
-        .Rename { .. } | .Invite { .. } | .DropInvite { .. } | .SetRole { .. } | .HandOver { .. } | .Remove { .. } | .Leave | .Delete => true
-        .Clear | .LoadDevices | .LoadTeam | .PickTeam { .. } | .MakeTeam { .. } | .CopyLink | .LookAtInvite { .. } | .Accept { .. } | .EndDevice { .. } => false
-    }
-}
-
 /// The same status means different things for different wishes.
 priv fn refusal_of(status: u16, ask: TeamAsk) -> Refusal {
     match status {
@@ -40,13 +32,16 @@ priv fn Worker.ended(mut k: Worker) needs { ui.desktop.CredentialHost } {
 
 priv fn Worker.clear_page(mut k: Worker) {
     k.shown.invitation = .None
-    k.shown.link = ""
+    k.shown.link = charon.core.Private {}
     k.shown.copied = false
 }
 
 /// Makes `id` the team to show at the next start.
 priv fn Worker.keep(mut k: Worker, id: str) needs { ui.desktop.CredentialHost } {
     if k.kept.team == id { return }
+    // A link lets people into the team it was made for, so it must not stand under another.
+    k.shown.link = charon.core.Private {}
+    k.shown.copied = false
     k.kept.team = id.clone()
     // If it cannot be kept, the next start shows the first team, which does no harm.
     let _ = k.save()
@@ -105,6 +100,7 @@ priv fn Worker.load_current(mut k: Worker) needs { http.Call, ui.desktop.Credent
 /// Takes the server's list of teams. Returns whether the current team is no longer on it.
 priv fn Worker.take_teams(mut k: Worker, teams: Vec<charon.core.Mine>) -> bool needs { ui.desktop.CredentialHost } {
     k.shown.teams = teams.clone()
+    k.shown.teams_known = true
     let id = k.kept.team.clone()
     if teams.any({ m => m.team.id == id }) { return false }
     k.shown.team = .None
@@ -152,14 +148,14 @@ priv fn Worker.end_device(mut k: Worker, device: str) needs { http.Call, ui.desk
 
 priv fn Worker.invite(mut k: Worker, role: charon.core.Role) needs { http.Call, ui.desktop.CredentialHost } fails { http.ClientError } {
     let made = k.api().invite(k.session(), k.kept.team, charon.api.NewInvite { role })?
-    k.shown.link = made.link.clone()
+    k.shown.link = charon.core.hide(made.link)
     k.shown.copied = false
     k.load_current()
 }
 
 priv fn Worker.copy_link(mut k: Worker) needs { Clipboard } {
-    if k.shown.link.is_empty() { k.shown.refusal = .Some(.NoCopy); return }
-    try { Clipboard.put(k.shown.link)?; k.shown.copied = true } catch {
+    if k.shown.link.text.is_empty() { k.shown.refusal = .Some(.NoCopy); return }
+    try { Clipboard.put(k.shown.link.text)?; k.shown.copied = true } catch {
         ClipboardError.Failed => k.shown.refusal = .Some(.NoCopy)
     }
 }
@@ -167,25 +163,25 @@ priv fn Worker.copy_link(mut k: Worker) needs { Clipboard } {
 /// The wishes that need the server.
 priv fn Worker.call_for(mut k: Worker, ask: TeamAsk) needs { http.Call, ui.desktop.CredentialHost } fails { http.ClientError } {
     match ask {
-        .Clear | .CopyLink => {}
+        .Clear | .Dismiss | .CopyLink => {}
         .LoadDevices => k.shown.devices = k.api().devices(k.session())?.list.clone()
         .LoadTeam => k.load_teams()?
         .PickTeam { team } => k.open_team(team)?
         .MakeTeam { name } => k.enter_team(k.api().make_team(k.session(), charon.api.NewTeam { name: name.clone() })?)
-        .Rename { name } => k.change(.Rename { name: name.clone() })?
-        .Invite { role } => k.invite(role)?
-        .DropInvite { invite } => k.change(.DropInvite { invite: invite.clone() })?
-        .SetRole { person, role } => k.change(.SetRole { person: person.clone(), role })?
-        .HandOver { person } => k.change(.HandOver { person: person.clone() })?
-        .Remove { person } => k.change(.Remove { person: person.clone() })?
-        .Leave => { k.api().leave_team(k.session(), k.kept.team)?; k.gone() }
-        .Delete => { k.api().delete_team(k.session(), k.kept.team)?; k.gone() }
+        .Rename { name, .. } => k.change(.Rename { name: name.clone() })?
+        .Invite { role, .. } => k.invite(role)?
+        .DropInvite { invite, .. } => k.change(.DropInvite { invite: invite.clone() })?
+        .SetRole { person, role, .. } => k.change(.SetRole { person: person.clone(), role })?
+        .HandOver { person, .. } => k.change(.HandOver { person: person.clone() })?
+        .Remove { person, .. } => k.change(.Remove { person: person.clone() })?
+        .Leave { .. } => { k.api().leave_team(k.session(), k.kept.team)?; k.gone() }
+        .Delete { .. } => { k.api().delete_team(k.session(), k.kept.team)?; k.gone() }
         .LookAtInvite { link } => {
-            let secret = charon.core.invite_secret(k.set.server, link) ?? ""
+            let secret = charon.core.invite_secret(k.set.server, link.text) ?? ""
             k.shown.invitation = .Some(k.api().look_at_invite(k.session(), charon.api.InviteSecret { secret })?)
         }
         .Accept { link } => {
-            let secret = charon.core.invite_secret(k.set.server, link) ?? ""
+            let secret = charon.core.invite_secret(k.set.server, link.text) ?? ""
             k.enter_team(k.api().accept_invite(k.session(), charon.api.InviteSecret { secret })?)
         }
         .EndDevice { device } => k.end_device(device)?
@@ -196,8 +192,8 @@ priv fn Worker.call_for(mut k: Worker, ask: TeamAsk) needs { http.Call, ui.deskt
 priv fn checked(server: str, ask: TeamAsk) -> std.Result<TeamAsk, Refusal> {
     match ask {
         .MakeTeam { name } => if charon.core.team_name(name) is .Some(safe) { .Ok(.MakeTeam { name: safe.clone() }) } else { .Err(.BadName) }
-        .Rename { name } => if charon.core.team_name(name) is .Some(safe) { .Ok(.Rename { name: safe.clone() }) } else { .Err(.BadName) }
-        .LookAtInvite { link } | .Accept { link } => if charon.core.invite_secret(server, link) is .Some(_) { .Ok(ask.clone()) } else { .Err(.BadLink) }
+        .Rename { name, team } => if charon.core.team_name(name) is .Some(safe) { .Ok(.Rename { name: safe.clone(), team: team.clone() }) } else { .Err(.BadName) }
+        .LookAtInvite { link } | .Accept { link } => if charon.core.invite_secret(server, link.text) is .Some(_) { .Ok(ask.clone()) } else { .Err(.BadLink) }
         _ => .Ok(ask.clone())
     }
 }
@@ -205,8 +201,9 @@ priv fn checked(server: str, ask: TeamAsk) -> std.Result<TeamAsk, Refusal> {
 priv fn Worker.refuse(mut k: Worker, ask: TeamAsk, e: http.ClientError) needs { http.Call, ui.desktop.CredentialHost } {
     let status = status_of(e)
     if status == 401 { k.ended(); return }
-    // It may also be only a person or an invite that is not there, so the team itself is asked for.
-    if status == 404 && on_current(ask) { k.load_current() }
+    // It may also be only a person or an invite that is not there, so the team itself is asked for. After a
+    // 403 the role has changed, and controls the person may no longer use must go.
+    if (status == 404 || status == 403) && team_of(ask) is .Some(_) { k.load_current() }
     // That load can have found the session over.
     if k.kept.token.is_empty() { return }
     if status == 410 { k.shown.invitation = .None }
@@ -216,16 +213,21 @@ priv fn Worker.refuse(mut k: Worker, ask: TeamAsk, e: http.ClientError) needs { 
 /// Does one wish of a page.
 pub fn Worker.team_ask(mut k: Worker, ask: TeamAsk) needs { Working } {
     k.shown.busy = false
+    if waits(ask) { k.shown.answered += 1 }
     // The window has dropped the old refusal, so the thread must not send it back.
     k.shown.refusal = .None
     if ask is .Clear | .LoadDevices | .LoadTeam | .PickTeam { .. } { k.clear_page() }
     if ask is .CopyLink { k.copy_link(); return }
-    if ask is .Clear || k.kept.token.is_empty() { return }
+    if ask is .Clear | .Dismiss || k.kept.token.is_empty() { return }
+    if team_of(ask) is .Some(team) && team != k.kept.team { k.shown.refusal = .Some(.TeamChanged); return }
     match checked(k.set.server, ask) {
         .Err(why) => k.shown.refusal = .Some(why)
         .Ok(safe) => {
             let done = try k.call_for(safe)
-            if done is .Err(e) { k.refuse(safe, e) }
+            match done {
+                .Ok(_) => k.shown.offline = false
+                .Err(e) => k.refuse(safe, e)
+            }
         }
     }
 }

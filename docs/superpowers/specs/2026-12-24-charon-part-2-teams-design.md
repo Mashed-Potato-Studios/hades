@@ -38,7 +38,8 @@ plain function, `charon.core.may`, and the server asks it for every call.
 ## 3. Invites
 
 - An invite is 32 random bytes. The server keeps only the fingerprint, as it does for sessions.
-- The link is `{server}/v1/join/{secret}`. It works once and for 7 days.
+- The link is `{server}/v1/join#{secret}`. It works once and for 7 days. A browser never sends what stands after
+  the `#`, so the secret stays out of requests, logs and any program that holds the port.
 - Opening the link in a browser changes nothing and tells nothing about the team. The page says to copy the link
   and choose **Join a team** in the app.
 - The app sends the secret in the body of a request, never in an address. First it asks who invites to what, then

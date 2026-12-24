@@ -32,10 +32,13 @@ fn Worker.api(k: Worker) -> charon.api.Accounts.Client { charon.api.Accounts.Cli
 
 fn Worker.session(k: Worker) -> Option<str> { if k.kept.token.is_empty() { .None } else { .Some(charon.api.bearer(k.kept.token)) } }
 
-priv fn Worker.tell(k: Worker, w: Wires) needs { std.sys.Clock } {
+/// Sends news with the time it was told at.
+priv fn tell_news(w: Wires, move news: Shown) needs { std.sys.Clock } {
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
-    let _ = w.news.try_send(Shown { now_ms, ..k.shown.clone() })
+    let _ = w.news.try_send(Shown { now_ms, ..news })
 }
+
+priv fn Worker.tell(k: Worker, w: Wires) needs { std.sys.Clock } { tell_news(w, k.shown.clone()) }
 
 /// What an earlier start kept. Trouble comes with it if there is something that cannot be read: it must not
 /// look as if the person had never signed in.
@@ -87,7 +90,7 @@ fn Worker.forget(mut k: Worker) needs { ui.desktop.CredentialHost } {
 /// What was known about teams and devices belongs to the person who was signed in.
 priv fn Worker.forget_teams(mut k: Worker) {
     k.kept.team = ""
-    k.shown = Shown { me: k.shown.me.clone(), ways: k.shown.ways.clone(), waiting: k.shown.waiting.clone(), last_way: k.shown.last_way.clone(), trouble: k.shown.trouble.clone(), offline: k.shown.offline, arrived: k.shown.arrived }
+    k.shown = Shown { me: k.shown.me.clone(), ways: k.shown.ways.clone(), waiting: k.shown.waiting.clone(), last_way: k.shown.last_way.clone(), trouble: k.shown.trouble.clone(), offline: k.shown.offline, arrived: k.shown.arrived, answered: k.shown.answered }
 }
 
 /// Asks the server who this is and what it offers.
@@ -113,12 +116,12 @@ pub fn Worker.look(mut k: Worker) needs { http.Call, ui.desktop.CredentialHost }
 }
 
 /// The first page may still be open, so the wait goes on also if the browser does not open this time.
-priv fn Worker.open_again(k: Worker, w: Wires, url: str, later: Later) needs { Browser } {
+priv fn Worker.open_again(k: Worker, w: Wires, url: str, later: Later) needs { Browser, std.sys.Clock } {
     try { Browser.open(url)? } catch { BrowserError.Failed => {
         let told = Shown { trouble: .Some(.NoBrowser), ..k.shown.clone() }
         // A page closed during the wait is only cleared after it, so this news must not bring its link back.
         let closed = kept_wishes(later).any({ ask => ask is .Clear })
-        let _ = w.news.try_send(if closed { Shown { link: "", copied: false, invitation: .None, ..told } } else { told })
+        tell_news(w, if closed { Shown { link: charon.core.Private {}, copied: false, invitation: .None, ..told } } else { told })
     } }
 }
 
@@ -169,7 +172,10 @@ pub fn Worker.sign_in(mut k: Worker, w: Wires, way: str) -> bool needs { Working
     if on {
         // What one person asked for is not done for another. Forgetting what the pages said is safe for anyone.
         let same = k.person_id() == before
-        for ask in kept_wishes(later) { if same || ask is .Clear { k.team_ask(ask) } }
+        for ask in kept_wishes(later) {
+            // One that is dropped still counts as done, or its page would wait for ever.
+            if same || ask is .Clear { k.team_ask(ask) } else if waits(ask) { k.shown.answered += 1 }
+        }
     }
     on
 }
@@ -222,6 +228,9 @@ pub fn Worker.sign_out(mut k: Worker) needs { http.Call, ui.desktop.CredentialHo
     if !known { k.shown.trouble = .Some(.OnlyHere) }
 }
 
+/// How much of the time between two looks is still to go.
+priv fn wait_left(looked: u64, now: u64, every: u64) -> u64 { if now >= looked + every { 0 } else { looked + every - now } }
+
 /// Does what the window asks until it says `Quit`. `run` gives it the real browser and `curl`.
 pub fn work(s: Settings, w: Wires) needs { Working } {
     try { charon.core.check_address(s.server)? } catch { charon.core.BadAddress.Refused { why } => {
@@ -234,15 +243,19 @@ pub fn work(s: Settings, w: Wires) needs { Working } {
     // The person as last seen is shown before the server has answered.
     if k.shown.me is .Some(_) { k.tell(w) }
     k.look()
+    let looked = std.sys.Clock.now()
     k.tell(w)
     loop {
         let lost = k.shown.offline || k.shown.ways.is_empty()
-        let ask = w.asks.recv_timeout(if lost { RETRY_NS } else { LOOK_AGAIN_NS })
+        let ask = w.asks.recv_timeout(wait_left(looked, std.sys.Clock.now(), if lost { RETRY_NS } else { LOOK_AGAIN_NS }))
         match ask {
             .Ok(.Start { way }) => if !k.sign_in(w, way) { return }
             .Ok(.SignOut) => k.sign_out()
             .Ok(.Quit) | .Err(.Closed) => return
-            .Ok(.TryAgain) | .Err(_) => k.look()
+            .Ok(.TryAgain) | .Err(_) => {
+                k.look()
+                looked = std.sys.Clock.now()
+            }
             .Ok(.Team(wish)) => k.team_ask(wish)
             // Left over from a wait that has ended.
             .Ok(.Cancel) | .Ok(.OpenAgain) => {}

@@ -53,7 +53,7 @@ pub struct Shown {
     /// What the pasted invite says.
     pub invitation: Option<charon.core.Invitation> = .None
     /// The link that was just made, or empty. It is forgotten when the page closes.
-    pub link: str = ""
+    pub link: charon.core.Private = charon.core.Private {}
     pub copied: bool = false
     /// A page's wish is under way.
     pub busy: bool = false
@@ -62,6 +62,10 @@ pub struct Shown {
     pub arrived: u64 = 0
     /// When this was told, to say how long ago something was.
     pub now_ms: i64 = 0
+    /// The list of teams has been heard from the server, so an empty one means that there is none.
+    pub teams_known: bool = false
+    /// How many wishes that a page waits for the thread has done.
+    pub answered: u64 = 0
 }
 
 /// Keep one of these in the app's state.
@@ -72,7 +76,11 @@ pub struct Auth {
     pub ready: bool = false
     pub menu_open: bool = false
     pub page: Page = .Closed
-    pub draft: str = ""
+    pub draft: charon.core.Private = charon.core.Private {}
+    /// The invite link that was last looked at.
+    pub looked: charon.core.Private = charon.core.Private {}
+    /// How many wishes that a page waits for were sent to the thread.
+    pub asked: u64 = 0
     pub invite_as: charon.core.Role = .Member
     /// A question that waits for Yes or No.
     pub sure: Option<TeamAsk> = .None
@@ -114,10 +122,32 @@ pub fn Auth.user(a: Auth) -> Option<charon.core.Person> {
     if a.shown.me is .Some(me) { .Some(me.person.clone()) } else { .None }
 }
 
+priv fn Auth.team_id(a: Auth) -> str { if a.shown.team is .Some(v) { v.mine.team.id.clone() } else { "" } }
+
+/// Whether the waiting question is still about the current team and someone who is in it.
+priv fn Auth.still_holds(a: Auth, ask: TeamAsk) -> bool {
+    if team_of(ask) != .Some(a.team_id()) { return false }
+    let person = match ask { .HandOver { person, .. } => person.clone(), .Remove { person, .. } => person.clone(), _ => "" }
+    if person.is_empty() { return true }
+    if a.shown.team is .Some(v) { v.members.any({ m => m.person.id == person }) } else { false }
+}
+
+/// What the window holds must still fit the news. `team` is the one that was current before it.
+priv fn Auth.follow_news(mut a: Auth, team: str) {
+    // Signed out, nothing can be under way any more.
+    if a.shown.me is .None { a.asked = a.shown.answered }
+    a.shown.busy = a.shown.answered < a.asked
+    // Join must never accept another link than the one the invitation is about.
+    if a.shown.invitation is .Some(_) && a.draft != a.looked { a.shown.invitation = .None }
+    if a.team_id() != team && a.page is .Team { a.draft = charon.core.Private {} }
+    if a.sure is .Some(ask) && !a.still_holds(ask) { a.sure = .None }
+}
+
 /// Takes what the thread has to tell. Call it on every tick. Returns whether anything changed.
 pub fn Auth.take_news(mut a: Auth, w: Wires) -> bool {
     let any = false
     let arrived = a.shown.arrived
+    let team = a.team_id()
     while w.news.try_recv() is .Ok(n) {
         // A page belongs to whoever opened it, and must not be there again at the next sign-in.
         if a.shown.me is .Some(_) && n.me is .None { a.close_page() }
@@ -128,8 +158,9 @@ pub fn Auth.take_news(mut a: Auth, w: Wires) -> bool {
     // A team was entered from the page that asked for it, so the window goes there.
     if a.shown.arrived > arrived && (a.page is .NewTeam || a.page is .Join) {
         a.page = .Team
-        a.draft = ""
+        a.draft = charon.core.Private {}
     }
+    if any { a.follow_news(team) }
     any
 }
 

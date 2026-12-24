@@ -1,0 +1,154 @@
+/// What a review of teams and devices found: nothing may happen to a team or a link the person did not mean.
+namespace charon.client
+
+priv fn view_of(id: str, members: Vec<str>) -> charon.core.TeamView {
+    let list: Vec<charon.core.Member> = [charon.core.Member { person: charon.core.Person { id: p.clone(), name: "N" }, role: .Member, since_ms: 1 } for p in members]
+    charon.core.TeamView { mine: mine(id, "Tide", .Owner), members: list, invites: [] }
+}
+
+/// The window hears `news`, with a person signed in.
+priv fn hears(mut a: Auth, move news: Shown) {
+    let w = new_wires()
+    defer drop_wires(move w)
+    let me = charon.api.Me { person: charon.core.Person { id: "p1", name: "Maya" }, ways: [] }
+    let _ = w.news.try_send(Shown { me: .Some(me), ..news })
+    let _ = a.take_news(w)
+}
+
+test "an invitation is only shown while the field holds its link" {
+    let about_a = Shown { invitation: .Some(charon.core.Invitation { team: "Kelp", by: "Tomás", role: .Member }), answered: 1 }
+    let a = Auth { page: .Join }
+    let _ = a.wish(.Team(.Draft { text: charon.core.hide("A") }))
+    let _ = a.wish(.Team(.Do { ask: .LookAtInvite { link: charon.core.hide("A") } }))
+    let _ = a.wish(.Team(.Draft { text: charon.core.hide("B") }))
+    hears(mut a, about_a.clone())
+    assert a.shown.invitation is .None
+    let _ = a.wish(.Team(.Draft { text: charon.core.hide("A") }))
+    hears(mut a, about_a)
+    assert a.shown.invitation is .Some(_)
+}
+
+test "older news does not end the wait for a change" {
+    let a = Auth { page: .Team }
+    assert a.wish(.Team(.Do { ask: .Invite { role: .Member, team: "t1" } })) is .Some(_)
+    hears(mut a, Shown {})
+    assert a.shown.busy && a.wish(.Team(.Do { ask: .Invite { role: .Member, team: "t1" } })) is .None
+    hears(mut a, Shown { answered: 1 })
+    assert !a.shown.busy
+}
+
+test "the thread counts the wishes a page waits for, and a sign-out keeps the count" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            for ask in [TeamAsk.LoadTeam, .LoadDevices, .Clear, .Dismiss] { k.team_ask(ask) }
+            assert k.shown.answered == 0
+            k.team_ask(.Invite { role: .Member, team: "t1" })
+            k.team_ask(.CopyLink)
+            assert k.shown.answered == 2
+            k.forget()
+            assert k.shown.answered == 2
+        }
+    }
+}
+
+test "a change of the current team closes the question and drops the typed name" {
+    let a = Auth { page: .Team }
+    hears(mut a, Shown { team: .Some(view_of("t1", ["p1", "p2"])) })
+    a.draft = charon.core.hide("New name")
+    a.sure = .Some(.Delete { team: "t1" })
+    hears(mut a, Shown { team: .Some(view_of("t1", ["p1", "p2"])) })
+    assert a.sure is .Some(_) && a.draft.text == "New name"
+    hears(mut a, Shown { team: .Some(view_of("t2", ["p1"])) })
+    assert a.sure is .None && a.draft.text == ""
+}
+
+test "a question about someone who is gone is closed" {
+    let a = Auth { page: .Team }
+    hears(mut a, Shown { team: .Some(view_of("t1", ["p1", "p2"])) })
+    a.sure = .Some(.Remove { person: "p2", team: "t1" })
+    hears(mut a, Shown { team: .Some(view_of("t1", ["p1"])) })
+    assert a.sure is .None
+}
+
+test "a wish made for another team is refused without a call, also after a look switched the team" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            k.shown.link = charon.core.hide("l")
+            // Queued while `t1` was shown. Before it is done, a look finds that only `t2` is left.
+            let asks: Vec<TeamAsk> = [
+                .Delete { team: "t1" }, .Leave { team: "t1" }, .Rename { name: "Kelp", team: "t1" }, .Invite { role: .Member, team: "t1" }
+                .DropInvite { invite: "i1", team: "t1" }, .SetRole { person: "p2", role: .Admin, team: "t1" }
+                .HandOver { person: "p2", team: "t1" }, .Remove { person: "p2", team: "t1" }
+            ]
+            s.put_teams([mine("t2", "Reef", .Owner)])
+            k.look()
+            assert team_in(k) == "t2" && k.shown.link.text == ""
+            let _ = s.heard()
+            for ask in asks { assert refused(mut k, ask.clone(), .TeamChanged) }
+            assert s.heard() == ""
+        }
+    }
+}
+
+test "after a refusal for want of a role the team is loaded again" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            s.refuse("change t1 rename Kelp", .NotAllowed)
+            assert refused(mut k, .Rename { name: "Kelp", team: "t1" }, .NotAllowed)
+            assert s.heard() == "change t1 rename Kelp; team t1"
+        }
+    }
+}
+
+test "a wish that the server answered ends being offline, and the list is then known" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            assert k.shown.teams_known
+            k.shown.offline = true
+            k.team_ask(.CopyLink)
+            assert k.shown.offline
+            k.team_ask(.LoadDevices)
+            assert !k.shown.offline
+            k.forget()
+            assert !k.shown.teams_known
+        }
+    }
+}
+
+test "a wish does not put off the next look" {
+    assert wait_left(100, 100, RETRY_NS) == RETRY_NS
+    assert wait_left(100, 100 + RETRY_NS - 5, RETRY_NS) == 5
+    assert wait_left(100, 100 + RETRY_NS + 5, RETRY_NS) == 0
+}
+
+test "typing after a refusal tells the thread, which forgets it and keeps the link" {
+    let a = Auth { page: .Team, shown: Shown { refusal: .Some(.BadName) } }
+    assert a.wish(.Team(.Draft { text: charon.core.hide("x") })) == .Some(.Team(.Dismiss))
+    let k = Worker { set: set(), kept: Kept {}, shown: Shown { refusal: .Some(.BadName), link: charon.core.hide("l") } }
+    provide { NoBrowser, NoClipboard, Down, ui.desktop.CredentialHost.Memory, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        k.team_ask(.Dismiss)
+    }
+    assert k.shown.refusal is .None && k.shown.link.text == "l"
+}
+
+test "printing a wish, the window or the news does not give an invite link away" {
+    let link = charon.core.hide("https://a.example/v1/join#SECRET")
+    let printed = [
+        std.text.show(TeamAsk.LookAtInvite { link: link.clone() }), std.text.show(TeamAsk.Accept { link: link.clone() })
+        std.text.show(Msg.Team(.Draft { text: link.clone() })), std.text.show(Shown { link: link.clone() })
+        std.text.show(Auth { draft: link.clone(), looked: link })
+    ]
+    for p in printed { assert !p.contains("SECRET") }
+}

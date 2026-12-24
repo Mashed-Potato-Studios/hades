@@ -6,38 +6,63 @@ pub enum Page { Closed, Devices, Team, NewTeam, Join }
 
 /// Why a page could not do what was asked. Words for each are in `charon.ui.Words`.
 @derive(Copy, Eq, Show)
-pub enum Refusal { NotAllowed, NotThere, DeadInvite, BadLink, BadName, Full, NoServer, NoCopy }
+pub enum Refusal { NotAllowed, NotThere, DeadInvite, BadLink, BadName, Full, NoServer, NoCopy, TeamChanged }
 
+/// A wish that changes a team names the one it was made for, so it can never hit another.
 @derive(Eq, Show)
 pub enum TeamAsk {
     /// Forget what the last page was told: its refusal, its invitation and its link. The two loads do that too.
-    Clear, LoadDevices, LoadTeam, PickTeam { team: str }, MakeTeam { name: str }, Rename { name: str }
-    Invite { role: charon.core.Role }, CopyLink, DropInvite { invite: str }, SetRole { person: str, role: charon.core.Role }
-    HandOver { person: str }, Remove { person: str }, Leave, Delete, LookAtInvite { link: str }, Accept { link: str }, EndDevice { device: str }
+    Clear, Dismiss, LoadDevices, LoadTeam, PickTeam { team: str }, MakeTeam { name: str }, Rename { name: str, team: str }
+    Invite { role: charon.core.Role, team: str }, CopyLink, DropInvite { invite: str, team: str }, SetRole { person: str, role: charon.core.Role, team: str }
+    HandOver { person: str, team: str }, Remove { person: str, team: str }, Leave { team: str }, Delete { team: str }
+    LookAtInvite { link: charon.core.Private }, Accept { link: charon.core.Private }, EndDevice { device: str }
 }
 
 @derive(Eq, Show)
-pub enum TeamMsg { Open { page: Page }, Close, Draft { text: str }, InviteAs { role: charon.core.Role }, Do { ask: TeamAsk }, Yes, No }
+pub enum TeamMsg { Open { page: Page }, Close, Draft { text: charon.core.Private }, InviteAs { role: charon.core.Role }, Do { ask: TeamAsk }, Yes, No }
 
 /// Goes to `page` and empties what belonged to the one before. An invite link is shown only once.
 fn Auth.show_page(mut a: Auth, page: Page) {
     a.page = page
-    a.draft = ""
+    a.draft = charon.core.Private {}
     a.sure = .None
     a.shown.refusal = .None
     a.shown.invitation = .None
-    a.shown.link = ""
+    a.shown.link = charon.core.Private {}
     a.shown.copied = false
 }
 
 fn Auth.close_page(mut a: Auth) { a.show_page(.Closed) }
 
+/// The team that a change was asked for. A wish that changes no team has none.
+fn team_of(ask: TeamAsk) -> Option<str> {
+    match ask {
+        .Rename { team, .. } => .Some(team.clone())
+        .Invite { team, .. } => .Some(team.clone())
+        .DropInvite { team, .. } => .Some(team.clone())
+        .SetRole { team, .. } => .Some(team.clone())
+        .HandOver { team, .. } => .Some(team.clone())
+        .Remove { team, .. } => .Some(team.clone())
+        .Leave { team } => .Some(team.clone())
+        .Delete { team } => .Some(team.clone())
+        .Clear | .Dismiss | .LoadDevices | .LoadTeam | .PickTeam { .. } | .MakeTeam { .. } | .CopyLink | .LookAtInvite { .. } | .Accept { .. } | .EndDevice { .. } => .None
+    }
+}
+
+/// Whether the page stays busy until this is done. The window and the thread count these, so that older news
+/// cannot end the wait and let a second press through.
+fn waits(ask: TeamAsk) -> bool { !(ask is .Clear | .Dismiss | .LoadDevices | .LoadTeam) }
+
 /// One wish at a time, and none that the server could not hear now.
 priv fn Auth.blocked(a: Auth) -> bool { a.shown.busy || !a.shown.waiting.is_empty() || a.shown.offline }
 
 priv fn Auth.send(mut a: Auth, ask: TeamAsk) -> Option<Ask> {
-    a.shown.busy = true
+    if waits(ask) {
+        a.asked += 1
+        a.shown.busy = true
+    }
     a.shown.refusal = .None
+    if ask is .LookAtInvite { link } { a.looked = link.clone() }
     .Some(.Team(ask.clone()))
 }
 
@@ -56,7 +81,7 @@ priv fn Auth.open_page(mut a: Auth, page: Page) -> Option<Ask> {
 priv fn Auth.do_or_ask(mut a: Auth, ask: TeamAsk) -> Option<Ask> {
     if a.blocked() { return .None }
     match ask {
-        .HandOver { .. } | .Remove { .. } | .Leave | .Delete => { a.sure = .Some(ask.clone()); .None }
+        .HandOver { .. } | .Remove { .. } | .Leave { .. } | .Delete { .. } => { a.sure = .Some(ask.clone()); .None }
         _ => a.send(ask)
     }
 }
@@ -69,10 +94,12 @@ pub fn Auth.team_wish(mut a: Auth, m: TeamMsg) -> Option<Ask> {
         .Draft { text } => {
             // An invitation must never stand beside another link than its own.
             let stale = a.shown.invitation is .Some(_)
+            let refused = a.shown.refusal is .Some(_)
             a.draft = text.clone()
             a.shown.invitation = .None
             a.shown.refusal = .None
-            if stale { .Some(.Team(.Clear)) } else { .None }
+            // The thread has its own copy of both, and would bring them back with its next news.
+            if stale { .Some(.Team(.Clear)) } else if refused { .Some(.Team(.Dismiss)) } else { .None }
         }
         .InviteAs { role } => { a.invite_as = role; .None }
         .Do { ask } => a.do_or_ask(ask)
