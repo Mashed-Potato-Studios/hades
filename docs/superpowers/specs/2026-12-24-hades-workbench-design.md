@@ -161,19 +161,19 @@ where a thing is. The dock keeps moving, resizing, stacking and filling the wind
 ## 9. Work packages
 
 DeepSeek writes the code through opencode, one agent for each package, each in its own worktree. The main
-session writes each task, reviews and tests each result, and merges. `v4-pro` gets the difficult ones,
-`v4.1-flash` the others.
+session writes each task, reviews and tests each result, and merges. Every agent runs
+DeepSeek `v4.1-flash` (1214) at max effort.
 
 | # | Package | Files it owns | Agent | After |
 |---|---|---|---|---|
-| 1 | Window: top bar, sidebar, dock, old layouts | `pkg/panels`, `view`, `panels*`, `tabs_view`, `head_view`, `types`, `update` | v4-pro | |
-| 2 | Live change in the engine, on its own thread | `commit`, new `live_change`, `desk`, `main` | v4-pro | |
+| 1 | Window: top bar, sidebar, dock, old layouts | `pkg/panels`, `view`, `panels*`, `tabs_view`, `head_view`, `types`, `update` | v4.1-flash | |
+| 2 | Live change in the engine, on its own thread | `commit`, new `live_change`, `desk`, `main` | v4.1-flash | |
 | 3 | Session: quiet failures, open steps, less drawing | `session_view`, `follow` | v4.1-flash | |
 | 4 | Sandbox input, and an honest Spec | `sandbox`, `prompts`, `spec_view` | v4.1-flash | |
 | 5 | Change view | `change_view`, `diff_view` | v4.1-flash | 1, 2 |
 | 6 | Files | new `files_*` in app and engine | v4.1-flash | 1 |
-| 7 | Terminal | new `terminal_*` | v4-pro | 1 |
-| 8 | Browser | new `browser_pane_*`, `mac/webview.m` | v4-pro | 1 |
+| 7 | Terminal | new `terminal_*` | v4.1-flash | 1 |
+| 8 | Browser | new `browser_pane_*`, `mac/webview.m` | v4.1-flash | 1 |
 
 Packages 1 to 4 run side by side, then 5 to 8. If 2 or 3 needs a line in `types` or `update`, it says so in
 its report and the main session adds it while merging. After each round there is one review of the code and
