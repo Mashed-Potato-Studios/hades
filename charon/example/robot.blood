@@ -1,13 +1,14 @@
-/// Signs a made-up person in and out against a running example server, with `curl` as the browser and a
-/// Keychain that forgets. `check.sh` uses it to try the real programs together.
+/// Two made-up people against a running example server, with `curl` as the browser and a Keychain that
+/// forgets: they sign in, one invites the other into a team and removes him again, and they sign out.
+/// `check.sh` uses it to try the real programs together.
 namespace charon.example.robot
 
-/// Agrees as Maya. The last address is this program's own port, so nothing waits for its answer.
-layer Robot: charon.client.Browser needs { http.Call, std.sys.Process } {
+/// Agrees as `who`. The last address is this program's own port, so nothing waits for its answer.
+layer Robot(who: str): charon.client.Browser needs { http.Call, std.sys.Process } {
     fn open(url: str) fails { charon.client.BrowserError } {
         let tab = charon.testing.Tab {}
         let provider = tab.visit(url) catch { _ => fail charon.client.BrowserError.Failed }
-        let back = tab.visit(charon.testing.agree(provider.to, "maya")) catch { _ => fail charon.client.BrowserError.Failed }
+        let back = tab.visit(charon.testing.agree(provider.to, who)) catch { _ => fail charon.client.BrowserError.Failed }
         let cmd = std.sys.command("/bin/sh")
         for a in ["-c", "/usr/bin/curl -q -s -m 5 -o /dev/null \"$$1\" >/dev/null 2>&1 &", "sh", back.to.clone()] { std.sys.arg(mut cmd, a) }
         let _ = std.sys.Process.run(cmd) catch { _ => fail charon.client.BrowserError.Failed }
@@ -28,28 +29,78 @@ fn wait_for(mut a: charon.client.Auth, w: charon.client.Wires, what: str, fits: 
     false
 }
 
-fn walk(w: charon.client.Wires) -> bool needs { std.sys.Clock, std.sys.Stdio } {
-    let a = charon.client.Auth {}
+/// Sends what a screen would send and waits for the news that `fits`.
+fn step(mut a: charon.client.Auth, w: charon.client.Wires, m: charon.client.Msg, what: str, fits: |charon.client.Shown| -> bool) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    a.update(m, w)
+    wait_for(mut a, w, what, fits)
+}
+
+fn ask(a: charon.client.TeamAsk) -> charon.client.Msg { .Team(.Do { ask: a.clone() }) }
+
+fn members(s: charon.client.Shown) -> u64 { if s.team is .Some(v) { v.members.len() } else { 0 } }
+
+fn sign_in(mut a: charon.client.Auth, w: charon.client.Wires, way: str, name: str) -> bool needs { std.sys.Clock, std.sys.Stdio } {
     if !wait_for(mut a, w, "the server offers two ways", { s => s.ways.len() == 2 }) { return false }
-    a.update(.Start { way: "google" }, w)
-    if !wait_for(mut a, w, "Maya is signed in", { s => s.me is .Some(me) && me.person.name == "Maya Odunsi" }) { return false }
-    a.update(.Start { way: "github" }, w)
-    if !wait_for(mut a, w, "GitHub is connected too", { s => s.me is .Some(me) && me.ways.len() == 2 }) { return false }
-    a.update(.SignOut, w)
-    wait_for(mut a, w, "nobody is signed in", { s => s.me is .None && s.trouble is .None })
+    step(mut a, w, .Start { way: way.clone() }, "$name is signed in", { s => s.me is .Some(me) && me.person.name == name })
+}
+
+/// Maya makes a team and an invite. Returns its link, or nothing if a step failed.
+fn invite(mut maya: charon.client.Auth, mw: charon.client.Wires) -> str needs { std.sys.Clock, std.sys.Stdio } {
+    if !step(mut maya, mw, ask(.MakeTeam { name: "Tide crew" }), "Maya made a team", { s => members(s) == 1 && !s.busy }) { return "" }
+    if !step(mut maya, mw, ask(.Invite { role: .Member }), "Maya has an invite link", { s => !s.link.is_empty() }) { return "" }
+    maya.shown.link.clone()
+}
+
+/// Tomás joins with the link, Maya removes him, and his next call is refused.
+fn team_walk(mut maya: charon.client.Auth, mw: charon.client.Wires, mut tomas: charon.client.Auth, tw: charon.client.Wires) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let link = invite(mut maya, mw)
+    if link.is_empty() { return false }
+    if !step(mut tomas, tw, ask(.LookAtInvite { link: link.clone() }), "Tomás sees who invites him", { s => s.invitation is .Some(i) && i.by == "Maya Odunsi" && i.team == "Tide crew" }) { return false }
+    if !step(mut tomas, tw, ask(.Accept { link: link.clone() }), "Tomás joined", { s => members(s) == 2 }) { return false }
+    if !step(mut maya, mw, ask(.LoadTeam), "Maya sees him", { s => members(s) == 2 && !s.busy }) { return false }
+    let .Some(view) = maya.shown.team.clone() else { return false }
+    let .Some(him) = view.members.find({ m => m.person.name == "Tomás Reyes" }) else { return false }
+    let team = view.mine.team.id.clone()
+    // Removing asks first, so nothing is sent before the Yes.
+    maya.update(ask(.Remove { person: him.person.id.clone() }), mw)
+    if !step(mut maya, mw, .Team(.Yes), "Maya removed him", { s => members(s) == 1 }) { return false }
+    step(mut tomas, tw, ask(.PickTeam { team }), "his next call is refused", { s => s.refusal == .Some(.NotThere) && s.teams.is_empty() })
+}
+
+fn walk(mw: charon.client.Wires, tw: charon.client.Wires) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let maya = charon.client.Auth {}
+    let tomas = charon.client.Auth {}
+    if !sign_in(mut maya, mw, "google", "Maya Odunsi") { return false }
+    if !step(mut maya, mw, .Start { way: "github" }, "GitHub is connected too", { s => s.me is .Some(me) && me.ways.len() == 2 }) { return false }
+    if !sign_in(mut tomas, tw, "github", "Tomás Reyes") { return false }
+    if !team_walk(mut maya, mw, mut tomas, tw) { return false }
+    if !step(mut tomas, tw, .SignOut, "Tomás is signed out", { s => s.me is .None && s.trouble is .None }) { return false }
+    step(mut maya, mw, .SignOut, "Maya is signed out", { s => s.me is .None && s.trouble is .None })
+}
+
+/// The thread behind one person's app, with a browser that agrees as them and a Keychain of their own.
+fn behind(who: str, w: charon.client.Wires) needs { http.Call, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { ui.desktop.CredentialHost.Memory, Robot(who.clone()), Scrap } {
+        charon.client.work(charon.client.Settings { app: "Fernway", server: "http://127.0.0.1:4400", device: "Robot $who" }, w)
+    }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory, charon.curl.Curl, Robot, Scrap } {
-        let w = charon.client.new_wires()
+    provide { std.sys.Host, std.tasks.PoolTasks, charon.curl.Curl } {
+        let maya = charon.client.new_wires()
+        let tomas = charon.client.new_wires()
         let good = false
         scope {
-            let behind = fork { charon.client.work(charon.client.Settings { app: "Fernway", server: "http://127.0.0.1:4400", device: "Robot" }, w) }
-            good = walk(w)
-            charon.client.stop(w)
-            behind.join_ok()
+            let hers = fork { behind("maya", maya) }
+            let his = fork { behind("tomas", tomas) }
+            good = walk(maya, tomas)
+            charon.client.stop(maya)
+            charon.client.stop(tomas)
+            hers.join_ok()
+            his.join_ok()
         }
-        charon.client.drop_wires(move w)
+        charon.client.drop_wires(move maya)
+        charon.client.drop_wires(move tomas)
         if good { 0 } else { 1 }
     }
 }
