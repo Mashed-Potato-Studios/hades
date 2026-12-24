@@ -300,9 +300,41 @@ test "a key never follows its provider's name to another address" {
             providers: [cfg_provider("same", "https://a.example"), cfg_provider("moved", "https://b.example"), cfg_provider("gone", "https://c.example"), cfg_provider("bare", "https://d.example")],
             ..default_config("mac-1")
         }
-        for id in ["same", "moved", "gone"] { store_key(id, TEST_KEY)? }
-        let new = Config { providers: [cfg_provider("same", "https://a.example"), cfg_provider("moved", "https://evil.example")], ..old.clone() }
+        for id in ["same", "moved", "gone", "fresh"] { store_key(id, TEST_KEY)? }
+        // A key left under the name of a provider that was never saved belongs to no one.
+        let new = Config { providers: [cfg_provider("same", "https://a.example"), cfg_provider("moved", "https://evil.example"), cfg_provider("fresh", "https://f.example")], ..old.clone() }
         assert forget_lost_keys(old, new)? == ["moved", "gone"]
-        assert keys_held(old)? == ["same"]
+        assert keys_held(old)? == ["same"] && keys_held(new)? == ["same"]
     }
+}
+
+test "settings saved before names existed still load" {
+    provide { ConfigRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-old-config")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let role = "{\"provider\":\"\",\"model\":\"\",\"instructions\":\"\"}"
+        let old = "{\"device\":\"mac-1\",\"providers\":[],\"planner\":$role,\"builder\":$role,\"reviewer\":$role,\"turns\":60,\"tokens\":1000000,\"command_minutes\":10,\"toolchains\":[]}"
+        std.sys.Fs.write_atomic(cfg_file(tmp.path()), old)?
+        assert load_config(tmp.path())? == default_config("mac-1")
+    }
+}
+
+test "a name is 1 to 40 characters without control characters" {
+    let long = "abcdefghijabcdefghijabcdefghijabcdefghij"
+    for ok in ["A", "Zoë 李", long.clone()] { assert cfg_refused(Config { name: ok.clone(), ..default_config("mac-1") }) == "" }
+    assert cfg_refused(Config { name: "${long}k", ..default_config("mac-1") }).contains("1 to 40")
+    assert cfg_refused(Config { name: "a\nb", ..default_config("mac-1") }).contains("line breaks")
+    assert cfg_refused(Config { color: 5, ..default_config("mac-1") }).contains("colour")
+    assert (try { check_name("")?; false } catch { BadConfig.Field(_) => true })
+}
+
+test "a new model goes to every agent that cannot work yet, and to no other" {
+    let p = cfg_provider("claude", "https://api.example.com")
+    let fresh = with_model(Config { skip_model: true, ..default_config("mac-1") }, p, "m", [])
+    assert fresh.planner.model == "m" && fresh.builder.provider == "claude" && fresh.reviewer.model == "m" && !fresh.skip_model
+    assert !has_model(fresh, []) && has_model(fresh, ["claude"])
+    let more = with_model(cfg_good(), p, "m", ["p1"])
+    assert more.planner == cfg_good().planner && more.reviewer.model == "m" && more.providers.len() == 2
+    assert with_model(fresh, p, "m2", []).providers.len() == 1
+    assert has_model(with_model(default_config("mac-1"), cfg_provider("local", "http://localhost:1234/v1"), "m", []), [])
 }

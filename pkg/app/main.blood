@@ -1,7 +1,9 @@
 /// Opens the window and starts the two threads behind it.
 namespace hades.app.main
 
-bundle System = { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost, sql.Db }
+bundle Mac = { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost }
+
+bundle System = { Mac, sql.Db }
 
 priv enum Part { Desk { config: hades.app.Config }, Line }
 
@@ -27,12 +29,26 @@ priv fn part_thread(part: Part, dir: str, w: hades.app.Wires) needs { System } {
         | hades.core.RuleError.UnknownVersion | hades.core.RuleError.NotReady => "The log breaks the rules of the line."
         e => "The log cannot be used: $e."
     }
-    if !why.is_empty() { let _ = w.news.try_send(.Problem("$why All work has stopped. Close Hades and open it again.")) }
+    if !why.is_empty() { let _ = w.news.try_send(.Broken("$why All work has stopped. Close Hades and open it again.")) }
     w.jobs.close()
     if part is .Line { w.news.close() }
 }
 
-priv fn open_window(move s: hades.app.State, w: hades.app.Wires) needs { ui.WindowHost } {
+/// Asks for a project folder with the Mac's own picker. Nothing happens if the person cancels.
+priv fn choose_folder(mut s: hades.app.State, w: hades.app.Wires) needs { ui.desktop.Host } {
+    let picked = try {
+        ui.desktop.open_files(ui.desktop.OpenFileOptions { prompt: .Some("Choose"), can_choose_files: false, can_choose_directories: true })?
+    } catch { e => {
+        s.problem = "The folder picker did not open: $e"
+        .None
+    } }
+    if picked is .Some(paths) && paths.len() > 0 {
+        s.problem = ""
+        let _ = w.commands.try_send(.OpenProject { path: paths[0].clone() })
+    }
+}
+
+priv fn open_window(move s: hades.app.State, w: hades.app.Wires) needs { ui.WindowHost, ui.desktop.Host } {
     let still = s.still
     let r = ui.app.Runner.open<ui.app.Main, hades.app.Msg>()
     r.set_fonts(hades.app.fonts())
@@ -44,12 +60,37 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires) needs { ui.Wind
             sh.every("news", std.time.millis(100), .Tick)
         },
         { _, s, mut v => hades.app.draw(s, mut v) },
-        { mut s, move m, mut _cmds =>
+        { mut s, move m, mut cmds =>
+            if m is .Quit { cmds.quit() }
             while w.news.try_recv() is .Ok(n) { hades.app.take_news(mut s, n) }
+            if m is .ChooseFolder { choose_folder(mut s, w) }
             for c in hades.app.update(mut s, m) { let _ = w.commands.try_send(c.clone()) }
         },
     ) { hades.app.keep_end(mut follow, mut r, s.open) }
     r.close()
+}
+
+/// A window with nothing behind it, for a start that failed. Otherwise the person would see nothing at all.
+priv fn show_stopped(why: str, file: str) needs { ui.WindowHost, ui.desktop.Host } {
+    let s = hades.app.State { screen: .Stopped, stopped: hades.app.Stopped { why: why.clone(), file: file.clone() }, settings: hades.app.draft_of(hades.app.default_config("mac")) }
+    let r = ui.app.Runner.open<ui.app.Main, hades.app.Msg>()
+    r.set_fonts(hades.app.fonts())
+    while r.next(
+        mut s,
+        { _, mut sh => sh.window_with(ui.app.MAIN, "Hades", hades.app.window_spec(true)) },
+        { _, s, mut v => hades.app.draw(s, mut v) },
+        { mut s, move m, mut cmds =>
+            if m is .Quit { cmds.quit() }
+            if m is .ShowFile { try { ui.desktop.reveal_file(s.stopped.file)? } catch { e => s.problem = "Finder could not show it: $e" } }
+        },
+    ) {}
+    r.close()
+}
+
+/// Why the start failed, in words a person can act on, and the file to look at.
+priv fn why_stopped(e: std.sys.IoError, dir: str) -> (str, str) {
+    if e.kind is .WouldBlock { return ("Hades is already open. Use the window that is there, or quit it first.", "") }
+    ("Hades could not use its data folder. ${if e.path.is_empty() { dir.clone() } else { e.path.clone() }}: ${e.kind}.", dir.clone())
 }
 
 /// Whether this Mac is set to Reduce Motion. The window library does not report it.
@@ -72,43 +113,43 @@ priv fn open_home(dir: str) -> std.os.Fd needs { std.sys.Process, std.sys.Clock,
     fd
 }
 
+/// Opens everything saved and runs until the window closes.
+priv fn run_app(dir: str) needs { Mac, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
+    let lock = open_home(dir)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let config = hades.app.load_config(dir)?
+    let still = reduce_motion()
+    // Both threads share this connection. Two that open at the same instant refuse each other.
+    provide { sql.sqlite.Open("$dir/hades.db", .{}) } {
+        hades.engine.open_store()?
+        let w = hades.app.new_wires()
+        scope {
+            let desk = fork { part_thread(.Desk { config: config.clone() }, dir, w) }
+            let line = fork { part_thread(.Line, dir, w) }
+            open_window(hades.app.State { screen: .Splash, settings: hades.app.draft_of(config), still }, w)
+            let _ = w.commands.try_send(.Quit)
+            desk.join_ok()
+            line.join_ok()
+        }
+        hades.app.drop_wires(move w)
+    }
+}
+
 pub fn main() -> u8 {
-    provide { ui.WindowHost, hades.app.Keychain, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Env.Snapshot, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, hades.app.Keychain, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Env.Snapshot, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         let args = std.os.args()
         let dir = if args.len() > 0 { args[0].clone() } else { "${std.sys.Env.var("HOME") ?? "/var/empty"}/Library/Application Support/Hades" }
-        try {
-            let lock = open_home(dir)?
-            defer std.sys.Fs.close_quiet(move lock)
-            let config = hades.app.load_config(dir)?
-            let still = reduce_motion()
-            // Both threads share this connection. Two that open at the same instant refuse each other.
-            provide { sql.sqlite.Open("$dir/hades.db", .{}) } {
-                hades.engine.open_store()?
-                let w = hades.app.new_wires()
-                scope {
-                    let desk = fork { part_thread(.Desk { config: config.clone() }, dir, w) }
-                    let line = fork { part_thread(.Line, dir, w) }
-                    open_window(hades.app.State { settings: hades.app.draft_of(config), still }, w)
-                    let _ = w.commands.try_send(.Quit)
-                    desk.join_ok()
-                    line.join_ok()
-                }
-                hades.app.drop_wires(move w)
-            }
-            0
+        let (why, file) = try {
+            run_app(dir)?
+            ("", "")
         } catch {
-            std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("Hades could not start: $path: $kind. Is it already open?")
-                1
-            }
-            hades.app.BadConfig.Field(why) => {
-                std.sys.Stdio.eprintln("The settings file cannot be used: $why")
-                1
-            }
-            e => {
-                std.sys.Stdio.eprintln("The log cannot be opened: $e")
-                1
-            }
+            std.sys.IoError { kind, path } => why_stopped(std.sys.IoError { kind, path: path.clone() }, dir)
+            hades.app.BadConfig.Field(text) => (text.clone(), "$dir/settings.json")
+            e => ("The log at $dir/hades.db cannot be opened ($e). Check that this Mac has free space and try again. If that does not help, put back a copy of the file, or move it away to start with no tasks.", "$dir/hades.db")
         }
+        if why.is_empty() { return 0 }
+        std.sys.Stdio.eprintln("Hades could not start: $why")
+        show_stopped(why, file)
+        1
     }
 }

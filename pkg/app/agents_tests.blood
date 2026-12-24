@@ -38,6 +38,7 @@ priv fn ag_worker(r: hades.engine.Request) -> hades.engine.Reply {
 layer Acted: hades.engine.Model needs { std.sys.Clock } {
     fn ask(m: hades.engine.ModelRef, r: hades.engine.Request, on_text: hades.engine.LiveText -> (), keep_going: () -> bool) -> hades.engine.Reply fails { hades.engine.ModelError, std.sys.IoError } {
         on_text(.Text("thinking"))
+        if r.system.contains("test a connection") && m.model == "worker" { return ag_call("ready", "{}") }
         if m.model == "worker" { return ag_worker(r) }
         if m.model == "online" {
             let (n, _) = ag_seen(r)
@@ -153,5 +154,174 @@ test "a check never shows the key that the provider repeats, and closing the win
         let ended = w.news.recv_timeout(1_000_000)
         assert ended is .Ok(.Problem(why)) && why == "The check was stopped."
         drop_wires(move w)
+    }
+}
+
+/// Runs both threads on `dir` while `play` acts as the window, then closes it.
+priv fn ag_threads(dir: str, mut s: State, steps: Vec<Msg>, until: str) needs { std.r#test.Asserts, Parts, sql.sqlite.Sqlite, std.tasks.Tasks } {
+    let w = new_wires()
+    scope {
+        let desk = fork { desk_part(dir, w) ?? false }
+        let line = fork { ag_line(dir, w) ?? false }
+        let end = std.sys.Clock.now() + 8_000_000_000
+        while !s.ready && std.sys.Clock.now() < end { if w.news.recv_timeout(50_000_000) is .Ok(n) { take_news(mut s, n) } }
+        for m in steps { s.does(w, m.clone()) }
+        while !ag_heard(s, until) && std.sys.Clock.now() < end { if w.news.recv_timeout(50_000_000) is .Ok(n) { take_news(mut s, n) } }
+        let _ = w.commands.try_send(.Quit)
+        assert desk.join_ok()
+        assert line.join_ok()
+    }
+    drop_wires(move w)
+}
+
+priv fn ag_heard(s: State, what: str) -> bool {
+    match what {
+        "a model" => s.saved is .Some(c) && has_model(c, s.keys)
+        "a project" => !s.places.list.is_empty()
+        "a name" => s.saved is .Some(c) && !c.name.is_empty()
+        _ => !s.problem.is_empty()
+    }
+}
+
+priv fn ag_empty(root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BadConfig } {
+    let dir = "$root/$name"
+    std.sys.Fs.make_dir_all(dir)?
+    save_config(dir, default_config("mac-1"))?
+    dir
+}
+
+priv fn ag_typing(model: str) -> State { State { model_draft: ModelDraft { api: .OpenAi, url: "http://localhost:1/v1", model: model.clone() }, ..a_state() } }
+
+test "setup saves a name, a model that answers and a project, and they are there next time" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-setup")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = make_repo(tmp.path())?
+        let dir = ag_empty(tmp.path(), "data")?
+        hades.engine.open_store()?
+        let s = ag_typing("worker")
+        ag_threads(dir, mut s, [.DraftName { text: "Ada" }, .SaveYou], "a name")
+        ag_threads(dir, mut s, [.ConnectModel { with_key: false }], "a model")
+        s.does_open(dir, repo)
+        let again = State { screen: .Splash, ..a_state() }
+        ag_threads(dir, mut again, [], "a project")
+        assert next_step(again) == .None
+        assert again.saved is .Some(c) && c.name == "Ada" && c.reviewer.model == "worker"
+        assert again.places.now() is .Some(p) && p.repo.ends_with("/repo") && p.branch == "main"
+    }
+}
+
+priv fn State.does_open(mut s: State, dir: str, path: str) needs { std.r#test.Asserts, Parts, sql.sqlite.Sqlite, std.tasks.Tasks } {
+    let w = new_wires()
+    scope {
+        let desk = fork { desk_part(dir, w) ?? false }
+        let line = fork { ag_line(dir, w) ?? false }
+        let _ = w.commands.try_send(.OpenProject { path: path.clone() })
+        let end = std.sys.Clock.now() + 8_000_000_000
+        s.problem = ""
+        while s.places.list.is_empty() && s.problem.is_empty() && std.sys.Clock.now() < end { if w.news.recv_timeout(50_000_000) is .Ok(n) { take_news(mut s, n) } }
+        let _ = w.commands.try_send(.Quit)
+        assert desk.join_ok()
+        assert line.join_ok()
+    }
+    drop_wires(move w)
+}
+
+test "a model that fails is not saved, its key is deleted, and the key is never repeated" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-no-model")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = ag_empty(tmp.path(), "data")?
+        hades.engine.open_store()?
+        store_key("server", "sk-secret-0123456789")?
+        let w = new_wires()
+        // Straight to the line: through the window the key would have to come from the clipboard.
+        provide { Acted } { connect_model(dir, w, ag_server(), "echo") }
+        assert w.news.recv_timeout(1_000_000) is .Ok(.Problem(said)) && said.contains("refused") && !said.contains("sk-secret")
+        drop_wires(move w)
+        assert load_config(dir)? == default_config("mac-1")
+        assert !ag_has_key("server")?
+    }
+}
+
+priv fn ag_server() -> Provider { Provider { id: "server", api: .OpenAi, base_url: "http://localhost:1/v1" } }
+
+priv fn ag_has_key(id: str) -> bool needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    try { let _ = ui.desktop.CredentialHost.get("hades", id)?; true } catch { ui.desktop.CredentialError.NotFound => false, _ => ? }
+}
+
+test "a key left over from a try that never ended is not sent to the next server" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-left-key")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = ag_empty(tmp.path(), "data")?
+        hades.engine.open_store()?
+        store_key("server", "sk-secret-0123456789")?
+        let s = ag_typing("worker")
+        ag_threads(dir, mut s, [.ConnectModel { with_key: false }], "a model")
+        assert has_model(load_config(dir)?, []) && !ag_has_key("server")?
+    }
+}
+
+test "a model that never answers ends the check by itself" {
+    provide { Rig, Acted } {
+        let w = new_wires()
+        let settings = hades.engine.Settings { agents: [], keys: [], toolchains: [], limits: hades.engine.Limits { turns: 1, tokens: 1, command_ns: 1 } }
+        let m = hades.engine.ModelRef { api: .OpenAi, base_url: "http://localhost:1/v1", model: "slow", key: "" }
+        assert ask_model(settings, "This", m, w, 200_000_000) is .Err(why) && why.contains("did not answer")
+        drop_wires(move w)
+    }
+}
+
+test "a list of projects that cannot be read is never written over" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-locked")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = make_repo(tmp.path())?
+        let dir = ag_empty(tmp.path(), "data")?
+        hades.engine.open_store()?
+        save_workspaces(dir, (Workspaces {}).visit("/mine", "main", "t1"))?
+        sh("chmod 000 '$dir/workspaces.json'")?
+        let s = a_state()
+        s.does_open(dir, repo)
+        sh("chmod 600 '$dir/workspaces.json'")?
+        let (kept, _) = load_workspaces(dir)?
+        assert kept.open == "/mine" && kept.list.len() == 1
+    }
+}
+
+test "a folder that cannot be a project is refused in words" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-no-repo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = ag_empty(tmp.path(), "data")?
+        hades.engine.open_store()?
+        sh("mkdir -p '${tmp.path()}/plain' '${tmp.path()}/unborn' && cd '${tmp.path()}/unborn' && git init -q")?
+        let s = a_state()
+        s.does_open(dir, "${tmp.path()}/plain")
+        assert s.problem.contains("is not a Git project")
+        s.does_open(dir, "${tmp.path()}/unborn")
+        assert s.problem.contains("has no commits yet")
+        let repo = make_repo(tmp.path())?
+        sh("mkdir -p '$repo/deep'")?
+        s.does_open(dir, "$repo/deep")
+        assert s.problem.contains("is inside the project")
+        assert !std.sys.Fs.exists("$dir/workspaces.json")?
+    }
+}
+
+test "tasks from before projects were saved get their project back" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-old-tasks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = ag_empty(tmp.path(), "data")?
+        hades.engine.open_store()?
+        for (id, repo) in [("t1", "/other"), ("t2", "/old"), ("t3", "/old")] {
+            let _ = hades.engine.append("mac-1", id, hades.core.person("mac-1"), .TaskCreated { title: "Old", repo: repo.clone(), base_branch: "dev", base_commit: "b0", local_network: false })?
+            let _ = hades.engine.append("mac-1", id, hades.core.person("mac-1"), .Cancelled("done"))?
+        }
+        let s = a_state()
+        ag_threads(dir, mut s, [], "a project")
+        assert s.places.now() == .Some(Workspace { repo: "/old", branch: "dev", task: "t3" }) && s.places.list.len() == 2
     }
 }

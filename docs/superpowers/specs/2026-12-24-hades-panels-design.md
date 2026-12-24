@@ -1,9 +1,9 @@
 # Hades: launch, workspaces, panels and people
 
-Date: 2026-12-24. Status: waiting for approval.
+Date: 2026-12-24. Status: approved. Part 1 is built; parts 2 to 5 are not.
 
-This replaces section 10 (Desktop app) of `2026-12-23-hades-step-1-design.md` and all of
-`2026-12-24-hades-look.md`. The engine, the event log, the six stations and the safety rules do not change.
+This replaces section 10 (Desktop app) of `2026-12-23-hades-step-1-design.md` and the earlier
+look document, which is gone. The engine, the event log, the six stations and the safety rules do not change.
 
 ## 1. Purpose
 
@@ -48,7 +48,7 @@ Mobile stays after these.
 |---|---|---|---|
 | You | Name and avatar colour | The name is 1 to 40 characters after trimming, with no control characters | No |
 | A model | Claude or an OpenAI-compatible server, its address, a model name, and a key | A short test request succeeds | Yes |
-| A project | A folder, from the Mac's own folder picker | The folder is in a Git repository with at least one commit | Yes |
+| A project | A folder, from the Mac's own folder picker | The folder is the top of a Git project with at least one commit | Yes |
 | Your team | An invite link | Joined | Yes |
 
 - **Your team** appears only once part 4 is built. Until then setup has three steps.
@@ -142,6 +142,16 @@ The window is black, grey and white. Red is rare, so it is always worth looking 
   the monospaced one.
 - Panels glide when they move, and an avatar travels to the panel it goes to. With Reduce Motion both
   simply change place.
+
+### Rules that stay
+
+- Colours are defined only in `pkg/app/look.blood`. Colour never stands alone: the same fact is always in words.
+- Every button is an `action(...)`, with at most one `.Main` on a screen. `.Danger` is only for what cannot
+  be undone or refuses something. Every field is an `entry(...)` with its name above it.
+- Sentence case. No all-caps labels, no dots or dashes between facts, no arrows on buttons.
+- Motion answers a person or shows a change of state. With Reduce Motion (`State.still`) nothing moves on its own.
+- Every control stays on screen at 1080 x 700 and 1360 x 860, whatever the length of the content, and says
+  its name to a screen reader. Text from a model or a person is never cut without a way to read all of it.
 
 ## 9. How it is built
 

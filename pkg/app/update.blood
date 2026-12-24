@@ -1,7 +1,8 @@
 /// What each message from the window, and each piece of news, does to the state. No system access.
 namespace hades.app
 
-priv fn State.clear_task(mut s: State, id: str) {
+/// Opens the task with nothing yet known about it.
+pub fn State.clear_task(mut s: State, id: str) {
     s.open = id.clone()
     s.log = []
     s.diff = ""
@@ -122,10 +123,9 @@ priv fn State.role_is_saved(s: State, role: Role) -> bool {
 priv fn State.change_settings(mut s: State, msg: Msg) -> Vec<Command> {
     match msg {
         .AddProvider { api } => {
-            let base_url = match api { .Claude => "https://api.anthropic.com", .OpenAi => "https://api.openai.com/v1" }
             let n: u64 = 1
             while (s.settings.config.providers.any { p => p.id == "provider-$n" }) { n += 1 }
-            s.settings.config.providers.push(Provider { id: "provider-$n", api, base_url })
+            s.settings.config.providers.push(Provider { id: "provider-$n", api, base_url: api_address(api) })
         }
         .DraftProvider { at, provider } => if at < s.settings.config.providers.len() { s.settings.config.providers[at] = provider.clone() }
         .DropProvider { at } => s.settings.config.providers = without(s.settings.config.providers, at)
@@ -134,6 +134,8 @@ priv fn State.change_settings(mut s: State, msg: Msg) -> Vec<Command> {
             .Builder => s.settings.config.builder = model.clone()
             .Reviewer => s.settings.config.reviewer = model.clone()
         }
+        .DraftName { text } => s.settings.config.name = text.clone()
+        .PickColor { at } => if at < AVATAR_COLORS { s.settings.config.color = at }
         .DraftTurns { text } => s.settings.turns = text.clone()
         .DraftTokens { text } => s.settings.tokens = text.clone()
         .DraftMinutes { text } => s.settings.command_minutes = text.clone()
@@ -174,7 +176,7 @@ priv fn State.create_task(mut s: State) -> Vec<Command> {
 /// Applies one message and returns what the desk thread must do about it.
 pub fn update(mut s: State, msg: Msg) -> Vec<Command> {
     match msg {
-        .Tick => []
+        .Tick => s.go_on()
         .Dismiss => { s.notice = ""; s.problem = ""; [] }
         .ShowLine => { s.screen = .Line; [] }
         .ShowNewTask => { s.screen = .NewTask; [] }
@@ -201,7 +203,10 @@ pub fn update(mut s: State, msg: Msg) -> Vec<Command> {
         }
         .SendMessage | .PauseTask | .ResumeTask | .TakeOver | .HandBack | .FinishBuild | .TryAgain | .AllowNetwork
         | .RefuseNetwork | .SetLocalNetwork { .. } | .Approve | .Reject | .SubmitSpec | .SubmitPlan => s.about_task(msg)
-        .AddProvider { .. } | .DraftProvider { .. } | .DropProvider { .. } | .DraftRole { .. } | .DraftTurns { .. } | .DraftTokens { .. }
+        .SaveYou | .PickApi { .. } | .DraftAddress { .. } | .DraftModel { .. } | .ConnectModel { .. } | .SkipStep | .ShowStep { .. } => s.setup(msg)
+        // `main.blood` has done these already.
+        .ChooseFolder | .ShowFile | .Quit => []
+        .AddProvider { .. } | .DraftName { .. } | .PickColor { .. } | .DraftProvider { .. } | .DropProvider { .. } | .DraftRole { .. } | .DraftTurns { .. } | .DraftTokens { .. }
         | .DraftMinutes { .. } | .DraftToolchains { .. } | .PasteKey { .. } | .ForgetKey { .. } | .CheckRole { .. } | .SaveSettings => s.change_settings(msg)
         _ => s.draft_task(msg)
     }
@@ -224,6 +229,22 @@ pub fn take_news(mut s: State, news: News) {
             s.settings = draft_of(config)
             s.saved = .Some(config.clone())
             s.keys = keys.clone()
+            s.checking = false
+        }
+        .Places { places } => {
+            s.places = places.clone()
+            // A half-typed task keeps its project, unless the person just chose another one for it.
+            if places.now() is .Some(p) && (s.screen is .NewTask || s.new_task.title.is_empty()) {
+                s.new_task = TaskDraft { repo: p.repo.clone(), branch: p.branch.clone(), ..s.new_task.clone() }
+            }
+        }
+        .Ready => s.ready = true
+        .Broken { why } => {
+            s.checking = false
+            if s.screen is .Splash {
+                s.stopped = Stopped { why: why.clone() }
+                s.screen = .Stopped
+            } else { s.problem = why.clone() }
         }
         .Keys { keys } => s.keys = keys.clone()
         .Created { task } => {
@@ -258,6 +279,7 @@ pub fn take_news(mut s: State, news: News) {
         .Problem { text } => {
             s.problem = text.clone()
             s.creating = false
+            s.checking = false
         }
     }
 }

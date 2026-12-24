@@ -1,0 +1,171 @@
+/// The splash, the order of the setup steps, and coming back to where the person left off.
+namespace hades.app
+
+priv const SOMEONE: str = "Ada"
+
+/// A window that has heard everything the desk says at the start.
+priv fn started(c: Config, keys: Vec<str>, places: Workspaces, tasks: Vec<hades.core.Task>) -> State {
+    let s = State { screen: .Splash, ..a_state() }
+    take_news(mut s, .Setup { config: c.clone(), keys: keys.clone() })
+    for t in tasks { take_news(mut s, .TaskChanged { task: t.clone(), added: [] }) }
+    take_news(mut s, .Places { places: places.clone() })
+    take_news(mut s, .Ready)
+    s
+}
+
+/// Lets `n` tenths of a second pass. Returns everything the window asked for.
+priv fn State.wait(mut s: State, n: u64) -> Vec<Command> {
+    let out: Vec<Command> = []
+    for _ in 0..n { for c in update(mut s, .Tick) { out.push(c.clone()) } }
+    out
+}
+
+priv fn named() -> Config { Config { name: SOMEONE, ..default_config("mac-1") } }
+priv fn modelled() -> Config { with_model(named(), Provider { id: "claude", api: .Claude, base_url: "https://api.anthropic.com" }, "m", []) }
+priv fn at_r() -> Workspaces { (Workspaces {}).visit("/r", "dev", "t1") }
+
+test "a new person is asked for a name, a model and a project, in that order" {
+    let s = started(default_config("mac-1"), [], Workspaces {}, [])
+    assert s.wait(8).len() == 0 && s.screen is .Setup && next_step(s) == .Some(.You)
+    let _ = update(mut s, .DraftName { text: "  Ada " })
+    let _ = update(mut s, .PickColor { at: 2 })
+    assert update(mut s, .SaveYou) == [.SetYou { name: SOMEONE, color: 2 }]
+    take_news(mut s, .Setup { config: named(), keys: [] })
+    assert next_step(s) == .Some(.Model)
+    take_news(mut s, .Setup { config: modelled(), keys: ["claude"] })
+    assert next_step(s) == .Some(.Project) && s.wait(1).len() == 0 && s.screen is .Setup
+    take_news(mut s, .Places { places: at_r() })
+    let _ = s.wait(1)
+    assert s.screen is .NewTask && s.new_task.repo == "/r" && s.new_task.branch == "dev"
+}
+
+test "setup that was left half done goes on at the first unfinished step" {
+    let s = started(modelled(), ["claude"], Workspaces {}, [])
+    let _ = s.wait(8)
+    assert s.screen is .Setup && next_step(s) == .Some(.Project)
+}
+
+test "an empty name goes nowhere" {
+    let s = started(default_config("mac-1"), [], Workspaces {}, [])
+    let _ = update(mut s, .DraftName { text: "   " })
+    assert update(mut s, .SaveYou).len() == 0 && s.problem.contains("1 to 40")
+}
+
+test "the splash waits for everything saved, and stays at least 0.8 seconds" {
+    let s = State { screen: .Splash, ..a_state() }
+    assert s.wait(30).len() == 0 && s.screen is .Splash
+    let quick = started(Config { skip_project: true, ..modelled() }, ["claude"], Workspaces {}, [])
+    let _ = quick.wait(7)
+    assert quick.screen is .Splash
+    let _ = quick.wait(1)
+    assert quick.screen is .Line
+}
+
+test "every later launch opens the last task, and asks for nothing" {
+    let s = started(modelled(), ["claude"], at_r(), [a_task("t0"), a_task("t1")])
+    assert s.wait(12) == [.Open { task: "t1" }]
+    assert s.screen is .Line && s.open == "t1"
+    let gone = started(modelled(), ["claude"], at_r(), [a_task("t0")])
+    assert gone.wait(12).len() == 0 && gone.screen is .Line && gone.open == ""
+}
+
+test "someone who used Hades before names existed is only asked for a name" {
+    let old = Config { name: "", ..modelled() }
+    let s = started(old, ["claude"], at_r(), [a_task("t1")])
+    let _ = s.wait(8)
+    assert next_step(s) == .Some(.You)
+    take_news(mut s, .Setup { config: modelled(), keys: ["claude"] })
+    assert s.wait(1) == [.Open { task: "t1" }] && s.screen is .Line
+}
+
+test "a step left for later is not asked again, but can be opened from the window" {
+    let s = started(named(), [], Workspaces {}, [])
+    let _ = s.wait(8)
+    assert update(mut s, .SkipStep) == [.SkipStep { step: .Model }]
+    take_news(mut s, .Setup { config: Config { skip_model: true, ..named() }, keys: [] })
+    assert update(mut s, .SkipStep) == [.SkipStep { step: .Project }]
+    take_news(mut s, .Setup { config: Config { skip_model: true, skip_project: true, ..named() }, keys: [] })
+    let _ = s.wait(1)
+    assert s.screen is .Line
+    let _ = update(mut s, .ShowStep { step: .Project })
+    let _ = s.wait(3)
+    assert s.screen is .Setup && next_step(s) == .Some(.Project)
+    take_news(mut s, .Places { places: at_r() })
+    let _ = s.wait(1)
+    assert s.screen is .Line
+}
+
+test "your name cannot be left for later" {
+    let s = started(default_config("mac-1"), [], Workspaces {}, [])
+    let _ = s.wait(8)
+    assert update(mut s, .SkipStep).len() == 0
+}
+
+test "a model is sent once, and a failed check keeps the step and what was typed" {
+    let s = started(named(), [], Workspaces {}, [])
+    let _ = s.wait(8)
+    let _ = update(mut s, .PickApi { api: .OpenAi })
+    assert update(mut s, .ConnectModel { with_key: false }).len() == 0 && s.problem.contains("model's name")
+    let _ = update(mut s, .DraftAddress { text: "http://localhost:1/v1" })
+    let _ = update(mut s, .DraftModel { text: " qwen " })
+    let p = Provider { id: "server", api: .OpenAi, base_url: "http://localhost:1/v1" }
+    assert update(mut s, .ConnectModel { with_key: false }) == [.ConnectModel { provider: p, model: "qwen", with_key: false }]
+    assert s.checking && update(mut s, .ConnectModel { with_key: false }).len() == 0 && update(mut s, .SkipStep).len() == 0
+    take_news(mut s, .Problem("The provider is not available"))
+    assert !s.checking && next_step(s) == .Some(.Model) && s.model_draft.url == "http://localhost:1/v1"
+}
+
+test "a server that is already saved keeps its name, and a new one never takes it" {
+    let known = Config { providers: [Provider { id: "claude", api: .Claude, base_url: "https://other.example" }], ..named() }
+    let s = started(known, [], Workspaces {}, [])
+    let _ = s.wait(8)
+    let sent = update(mut s, .ConnectModel { with_key: true })
+    assert sent.len() == 1 && sent[0] is .ConnectModel { provider, .. } && provider.id == "claude-2"
+    s.checking = false
+    let _ = update(mut s, .DraftAddress { text: "https://other.example" })
+    let again = update(mut s, .ConnectModel { with_key: true })
+    assert again[0] is .ConnectModel { provider: same, .. } && same.id == "claude"
+}
+
+test "a half-typed task keeps its project when another task is opened" {
+    let s = State { new_task: TaskDraft { repo: "/typed", title: "Add x" }, ..a_state() }
+    take_news(mut s, .Places { places: at_r() })
+    assert s.new_task.repo == "/typed"
+    s.screen = .NewTask
+    take_news(mut s, .Places { places: at_r() })
+    assert s.new_task.repo == "/r"
+}
+
+test "a log that breaks during the splash is explained, and later it is shown as a problem" {
+    let s = State { screen: .Splash, ..a_state() }
+    take_news(mut s, .Broken("The log cannot be used."))
+    assert s.wait(20).len() == 0 && s.screen is .Stopped && s.stopped.why.contains("log")
+    let later = a_state()
+    take_news(mut later, .Broken("The log cannot be used."))
+    assert later.screen is .Line && later.problem.contains("log")
+}
+
+test "a pasted key never takes the place of a key that is already saved" {
+    let known = Config { providers: [Provider { id: "claude", api: .Claude, base_url: "https://api.anthropic.com" }], ..named() }
+    let s = started(known, ["claude"], Workspaces {}, [])
+    let _ = s.wait(8)
+    assert update(mut s, .ConnectModel { with_key: true })[0] is .ConnectModel { provider, .. } && provider.id == "claude-2"
+    s.checking = false
+    assert update(mut s, .ConnectModel { with_key: false })[0] is .ConnectModel { provider: same, .. } && same.id == "claude"
+}
+
+test "choosing the kind that is already chosen keeps what was typed" {
+    let s = started(named(), [], Workspaces {}, [])
+    let _ = s.wait(8)
+    let _ = update(mut s, .PickApi { api: .OpenAi })
+    let _ = update(mut s, .DraftModel { text: "qwen" })
+    let _ = update(mut s, .PickApi { api: .OpenAi })
+    assert s.model_draft.model == "qwen"
+}
+
+test "a check ends when the threads end" {
+    let s = State { checking: true, ..started(named(), [], Workspaces {}, []) }
+    let _ = s.wait(8)
+    take_news(mut s, .Broken("The log cannot be used."))
+    assert !s.checking && s.problem.contains("log")
+}

@@ -267,6 +267,9 @@ Hades never force-updates a branch, discards the person's changes or pushes.
 
 ## 10. Desktop app
 
+`2026-12-24-hades-panels-design.md` replaces this section. Launch and setup already follow it. The three
+panes below stay until its workspaces and panels are built.
+
 One window with three panes:
 
 - **Left:** projects, and tasks grouped by station. Tasks waiting for the person are first.
@@ -277,7 +280,8 @@ One window with three panes:
   newest change is on screen.
 
 Above the centre and right panes, a track shows the six stations, who holds each one and
-where the task is. How the window looks and moves is in `2026-12-24-hades-look.md`.
+where the task is. How the window looks and moves is in
+section 8 of that design.
 
 Settings cover providers, keys, models per role, limits and toolchain folders. Every
 control works from the keyboard and has a screen reader label. Status is shown in
