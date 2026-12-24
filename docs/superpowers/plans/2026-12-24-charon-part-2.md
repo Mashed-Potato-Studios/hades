@@ -136,7 +136,7 @@ pub enum Refusal { NotAllowed, NotThere, DeadInvite, BadLink, BadName, Full, NoS
 
 @derive(Eq, Show)
 pub enum TeamAsk {
-    LoadDevices, LoadTeam, PickTeam { team: str }, MakeTeam { name: str }, Rename { name: str }
+    Clear, LoadDevices, LoadTeam, PickTeam { team: str }, MakeTeam { name: str }, Rename { name: str }
     Invite { role: charon.core.Role }, CopyLink, DropInvite { invite: str }, SetRole { person: str, role: charon.core.Role }
     HandOver { person: str }, Remove { person: str }, Leave, Delete, LookAtInvite { link: str }, Accept { link: str }, EndDevice { device: str }
 }
@@ -172,11 +172,11 @@ pub enum TeamMsg { Open { page: Page }, Close, Draft { text: str }, InviteAs { r
 
 What the window does with a `TeamMsg` (`Auth.team_wish(mut a, m: TeamMsg) -> Option<Ask>` in `pages.blood`, called from `wish`):
 
-- `Open`: sets `page`, empties `draft`, `sure`, `shown.refusal`, `shown.invitation`, `shown.link`, `shown.copied`, closes the menu. `Devices` sends `LoadDevices` and `Team` sends `LoadTeam`, both without setting `busy`. `NewTeam` and `Join` send nothing.
-- `Close`: `page = .Closed` and empties the same.
+- `Open`: sets `page`, empties `draft`, `sure`, `shown.refusal`, `shown.invitation`, `shown.link`, `shown.copied`, closes the menu. `Devices` sends `LoadDevices` and `Team` sends `LoadTeam`, both without setting `busy`. `NewTeam` and `Join` send `Clear`.
+- `Close`: `page = .Closed`, empties the same and sends `Clear`: the thread has its own copy of an invite link, and would bring it back.
 - `Do`: nothing while `shown.busy`, while `shown.waiting` is not empty, or while `shown.offline`. `HandOver`, `Remove`, `Leave` and `Delete` go into `sure`. All others set `shown.busy`, empty `shown.refusal`, and are sent.
 - `Yes` sends what is in `sure` the same way. `No` empties it.
-- `Draft` also empties `shown.invitation` and `shown.refusal`, because they were about the old text.
+- `Draft` also empties `shown.invitation` and `shown.refusal`, because they were about the old text. If there was an invitation it sends `Clear`.
 - `SignOut` closes the page.
 - `take_news`: when `arrived` rose and the page is `NewTeam` or `Join`, the page becomes `Team` and `draft` empty.
 
@@ -199,13 +199,19 @@ pub fn pages<Msg>(mut v: ui.View<Msg>, a: charon.client.Auth, w: Words, l: Look,
 
 ### Task 1: Contract
 
-- [ ] All types, constants and signatures above, exactly. `charon/core/teams.blood` with real code and tests: every role with every act, names, links.
-- [ ] `charon.server.Live` has an arm for each new call. Each calls a `priv fn` of the same purpose in the new `charon/server/teams.blood` or `devices.blood`, whose body is only `.Err(.Broken)` for now. `open_store` also runs `open_team_store()?` from the new `team_store.blood`, which is empty for now. Errors of the database go through `broken`, as in the arms that are there.
-- [ ] `join` is real already: the same page for every secret, and it uses nothing.
-- [ ] `charon/client/pages.blood` is complete, with tests for every rule in the list above. `Worker.team_ask(mut k: Worker, ask: TeamAsk)` in the new `team_worker.blood` only sets `busy = false` and `refusal = NoServer` for now, and `work` calls it. The loop in `listen.blood` ignores `.Team(_)`.
-- [ ] `charon/ui`: `account_menu` takes `lines`, `pages` draws nothing yet, `Words.refuse(r: Refusal) -> str` has a sentence for each refusal. Callers in `charon/example` and `pkg/app` are changed just enough to compile, and provide `MacClipboard` or a stand-in where `Working` is needed.
-- [ ] Every test of `charon/*` and `pkg/app` still passes.
-- [ ] Commit: `feat: add the shared types and calls for Charon's teams`
+- [x] All types, constants and signatures above, exactly. `charon/core/teams.blood` with real code and tests: every role with every act, names, links.
+- [x] `charon.server.Live` has an arm for each new call. Each calls a `priv fn` of the same purpose in the new `charon/server/teams.blood` or `devices.blood`, whose body is only `.Err(.Broken)` for now. `open_store` also runs `open_team_store()?` from the new `team_store.blood`, which is empty for now. Errors of the database go through `broken`, as in the arms that are there.
+- [x] `join` is real already: the same page for every secret, and it uses nothing.
+- [x] `charon/client/pages.blood` is complete, with tests for every rule in the list above. `Worker.team_ask(mut k: Worker, ask: TeamAsk)` in the new `team_worker.blood` only sets `busy = false` and `refusal = NoServer` for now, and `work` calls it. The loop in `listen.blood` ignores `.Team(_)`.
+- [x] `charon/ui`: `account_menu` takes `lines`, `pages` draws nothing yet, `Words.refuse(r: Refusal) -> str` has a sentence for each refusal. Callers in `charon/example` and `pkg/app` are changed just enough to compile, and provide `MacClipboard` or a stand-in where `Working` is needed.
+- [x] Every test of `charon/*` and `pkg/app` still passes.
+- [x] Commit: `feat: add the shared types and calls for Charon's teams`
+
+### What task 1 left for the others
+
+- The stubs in `teams.blood` and `devices.blood` call `open_team_store()?` only to keep lint quiet. Remove those calls: `open_store` does it once.
+- `Worker.team_ask` clears the page for `Clear` and the two loads already. `Worker.look_at_teams` may gain `needs { http.Call, ui.desktop.CredentialHost }` and nothing else, because `look` calls it. `Worker.api`, `session`, `save` and `forget` can be used from `team_worker.blood`.
+- `account_menu` takes `lines` and does not use it yet. `pages` draws nothing yet. `Words.refuse` is done.
 
 ### Task 2: Server
 
