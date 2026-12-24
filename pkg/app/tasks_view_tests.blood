@@ -1,0 +1,135 @@
+/// The tasks pane: groups, labels, selected task and the new task form.
+namespace hades.app
+
+priv fn task_button(group: u64, index: u64) -> ui.Id {
+    at(["panes", "tasks", "list"]).index(group).index(index).child("open")
+}
+
+priv fn group_ids(groups: Vec<TaskGroup>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for g in groups {
+        let ids: Vec<str> = []
+        for t in g.tasks { ids.push(t.id.clone()) }
+        out.push(ids)
+    }
+    out
+}
+
+test "task_groups puts what needs a person first, then each station, then finished" {
+    let waiting = hades.core.Task { status: .WaitingForPerson, ..a_task("w") }
+    let paused = hades.core.Task { status: .Paused, ..a_task("p") }
+    let asking = hades.core.Task { network_asked: "npm install", ..a_task("n") }
+    let mine = hades.core.Task {
+        station: .Build,
+        status: .Running,
+        owners: [hades.core.StationOwner { station: .Build, owner: hades.core.person("pat") }],
+        ..a_task("m")
+    }
+    let build1 = hades.core.Task { station: .Build, status: .Running, ..a_task("b1") }
+    let build2 = hades.core.Task { station: .Build, status: .Queued, ..a_task("b2") }
+    let at_test = hades.core.Task { station: .Test, status: .Running, ..a_task("te") }
+    let merged = hades.core.Task { status: .Merged, ..a_task("mg") }
+    let cancelled = hades.core.Task { status: .Cancelled, ..a_task("c") }
+    let groups = task_groups([waiting, paused, asking, mine, build1, build2, at_test, merged, cancelled])
+    let titles = [g.title.clone() for g in groups]
+    assert titles == ["Waiting for you", "Build", "Test", "Finished"]
+    let ids = group_ids(groups)
+    assert ids == [["w", "p", "n", "m"], ["b1", "b2"], ["te"], ["mg", "c"]]
+    let none: Vec<hades.core.Task> = []
+    assert task_groups(none).len() == 0
+}
+
+test "pressing a task opens that task, including one in a later group" {
+    let waiting = hades.core.Task { status: .WaitingForPerson, ..a_task("w") }
+    let build = hades.core.Task { station: .Build, status: .Running, ..a_task("b") }
+    let at_test = hades.core.Task { station: .Test, status: .Running, ..a_task("te") }
+    let s = State { tasks: [waiting, build, at_test], ..a_state() }
+    assert press(s, task_button(0, 0)) == [Msg.OpenTask { id: "w" }]
+    assert press(s, task_button(1, 0)) == [Msg.OpenTask { id: "b" }]
+    assert press(s, task_button(2, 0)) == [Msg.OpenTask { id: "te" }]
+}
+
+test "a screen reader hears a task's title, folder, station and status in words" {
+    let docs = hades.core.Task {
+        title: "Write docs",
+        repo: "/Users/me/projects/notes",
+        station: .Review,
+        status: .Running,
+        ..a_task("t1")
+    }
+    let paused = hades.core.Task { status: .Paused, ..a_task("t2") }
+    let s = State { tasks: [docs, paused], ..a_state() }
+    let spoken = says(s, task_button(1, 0))
+    assert spoken.contains("Write docs") && spoken.contains("notes")
+    assert spoken.contains("Review") && spoken.contains("Working")
+    assert says(s, task_button(0, 0)).contains("Paused")
+    assert says(s, task_button(0, 0)).contains("Task t2")
+}
+
+test "a long title is cut to 80 characters with an ellipsis, never mid character" {
+    let exact = hades.core.Task { title: "a".repeat(80), ..a_task("t1") }
+    let long = hades.core.Task { title: "a".repeat(90), ..a_task("t2") }
+    let wide = hades.core.Task { title: "${"a".repeat(78)}é${"b".repeat(10)}", ..a_task("t3") }
+    assert task_label(exact).contains("${"a".repeat(80)} — ")
+    assert task_label(long).contains("${"a".repeat(79)}… — ")
+    assert task_label(wide).contains("${"a".repeat(78)}é… — ")
+    let s = State { tasks: [exact, long, wide], ..a_state() }
+    let spoken = says(s, task_button(0, 0))
+    assert spoken.contains("${"a".repeat(80)} ??? ")
+    assert says(s, task_button(0, 1)).contains("${"a".repeat(79)}???")
+    assert says(s, task_button(0, 2)).contains("${"a".repeat(78)}?????")
+}
+
+test "the open task is the only one marked selected" {
+    let first = hades.core.Task { status: .WaitingForPerson, ..a_task("t1") }
+    let second = hades.core.Task { status: .Paused, ..a_task("t2") }
+    let s = State { tasks: [first, second], open: "t2", ..a_state() }
+    let x = Shown { s: s.clone() }
+    let w = ui.Scene.open<Msg>(4096, 1360.0, 860.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, show)
+    let .Some(a) = w.a11y.node(task_button(0, 0)) else { assert false; return }
+    let .Some(b) = w.a11y.node(task_button(0, 1)) else { assert false; return }
+    assert (a.flags & ui.SELECTABLE) != 0 && (a.flags & ui.SELECTED) == 0
+    assert (b.flags & ui.SELECTABLE) != 0 && (b.flags & ui.SELECTED) != 0
+}
+
+test "every button on the tasks pane sends its message" {
+    let s = State { tasks: [a_task("t1")], ..a_state() }
+    assert press(s, at(["panes", "tasks", "top", "new"])) == [Msg.ShowNewTask]
+    assert press(s, at(["panes", "tasks", "top", "settings"])) == [Msg.ShowSettings]
+    assert press(s, task_button(0, 0)) == [Msg.OpenTask { id: "t1" }]
+}
+
+test "new task fields send the typed text and the buttons send their messages" {
+    let d = TaskDraft { repo: "/r", title: "Add", branch: "main" }
+    let s = State { screen: .NewTask, new_task: d, ..a_state() }
+    assert type_in(s, at(["panes", "new", "repo"]), " docs") == [Msg.DraftRepo { text: "/r docs" }]
+    assert type_in(s, at(["panes", "new", "title"]), " docs") == [Msg.DraftTitle { text: "Add docs" }]
+    assert type_in(s, at(["panes", "new", "branch"]), " dev") == [Msg.DraftBranch { text: "main dev" }]
+    assert press(s, at(["panes", "new", "buttons", "create"])) == [Msg.CreateTask]
+    assert press(s, at(["panes", "new", "buttons", "back"])) == [Msg.ShowLine]
+}
+
+test "the network switch sends the flipped value and names what it reaches" {
+    let off = State { screen: .NewTask, ..a_state() }
+    let on = State { screen: .NewTask, new_task: TaskDraft { local_network: true }, ..a_state() }
+    let network = at(["panes", "new", "network", "action"])
+    assert press(off, network) == [Msg.DraftLocalNetwork { on: true }]
+    assert press(on, network) == [Msg.DraftLocalNetwork { on: false }]
+    assert says(off, network).contains("Commands may use servers on this Mac")
+    assert says(off, at(["panes", "new", "network_note"])).contains("every server on this Mac")
+    assert says(off, at(["panes", "new", "network_note"])).contains("databases")
+}
+
+test "the new task form says that git hooks do not run" {
+    let s = State { screen: .NewTask, ..a_state() }
+    let note = says(s, at(["panes", "new", "hooks_note"]))
+    assert note.contains("does not run git hooks") && note.contains("test command")
+}
+
+test "with no tasks the pane says so and points to New task" {
+    let s = a_state()
+    let hint = says(s, at(["panes", "tasks", "list", "empty"]))
+    assert hint.contains("No tasks") && hint.contains("New task")
+}
