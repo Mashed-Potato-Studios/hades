@@ -317,3 +317,25 @@ The first four are proved with small experiments before the features that rely o
   edits. It started from allow, not deny, so the stricter profile above is still unproven.
 - Git commits made by the engine's method work on a worktree whose `.git` entry is
   protected from the sandbox.
+
+### Proof results
+
+Measured on the development Mac on 2026-12-23 with Blood 0.0.21, while carrying out plan 1.
+
+| Risk | What ran | Result |
+|---|---|---|
+| Streaming while the UI stays responsive | A child process streamed 289,953 bytes into a window for 8 seconds | Passed: longest gap between UI ticks 38 ms, limit 100 ms |
+| Strict sandbox and real tools | C, Swift, Python, Make and Git, then 18 escape attempts, with the deny-by-default profile | Passed: the tools worked and every escape was blocked |
+| Blood's SQLite | 20 forced kills during writes, checked with the system `sqlite3` | Passed: 1,928 events, none lost, integrity check clean |
+| Large diffs and long sessions | A 50,000-line list scrolled beside the live stream | Passed for the list. A session view with long history is untested |
+
+What these results do not cover:
+
+- The window proof times the UI thread. Nobody has yet confirmed by eye that the window draws correctly.
+- The crash proof covers the app being killed, not a power cut.
+
+Known sandbox limits:
+
+- With no network, a test suite cannot open a server on `127.0.0.1`.
+- A command can read the names of the person's running background jobs through `launchctl`. It cannot create one, and stopping one is untested.
+- Tools that start their own `sandbox-exec`, such as `swift build`, need their own sandbox turned off.
