@@ -1,0 +1,110 @@
+/// Two calls at the same moment: real threads, each with its own connection to one database file, opened as
+/// the real server opens it. So it is SQLite's own locking that keeps them apart.
+namespace charon.testing
+
+/// A round lands in the few microseconds that a broken claim leaves open only now and then. With the claim
+/// split over two transactions, 20 rounds missed it in 3 runs of 10, and 60 rounds in none of 10.
+priv const ROUNDS: u64 = 60
+/// Far more than opening a connection takes, so that a side whose partner failed still ends.
+priv const MOST_SPINS: u64 = 2_000_000_000
+
+/// What one side does.
+priv enum Deed { Accept { secret: str }, HandOver { team: str, to: str } }
+
+/// One side of a race, on its own connection: it waits for the other side and only then calls. 0 means that
+/// the other side never came, so nothing overlapped.
+///
+/// `opened` holds the second side back until the first has its connection, because two that open at the
+/// same instant refuse each other. That is about opening only: the calls still start together.
+priv fn side(opened: std.sync.Latch, gate: std.sync.Latch, token: str, deed: Deed) -> u16 needs { http.Call } {
+    opened.count_down()
+    gate.count_down()
+    // Spinning, not sleeping: a side that has to be woken starts so late that the other is often done.
+    let spins: u64 = 0
+    while !gate.try_wait() {
+        spins += 1
+        if spins == MOST_SPINS { return 0 }
+    }
+    match deed {
+        .Accept { secret } => accept(token, secret)
+        .HandOver { team, to } => change(token, team, .HandOver { person: to.clone() })
+    }
+}
+
+test "attack: two people accept one invite at the same moment" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("charon-race")?
+        let path = "${tmp.path()}/accounts.db"
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { sql.sqlite.Open(path, .{}), Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+            charon.server.open_store()?
+            provide { charon.api.Accounts.App, http.Call.Loopback } {
+                let c = crew()?
+                for _ in 0..ROUNDS {
+                    let secret = invite_for(c.maya, c.team, .Member)?
+                    let opened = std.sync.Latch.new(1)
+                    let gate = std.sync.Latch.new(2)
+                    let (tomas, eve) = scope {
+                        let one = fork {
+                            provide { sql.sqlite.Open(path, .{}), Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+                                provide { charon.api.Accounts.App, http.Call.Loopback } { side(opened, gate, c.tomas, .Accept { secret: secret.clone() }) }
+                            }
+                        }
+                        let two = fork {
+                            let _ = opened.wait_timeout(std.time.millis(5_000))
+                            provide { sql.sqlite.Open(path, .{}), Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+                                provide { charon.api.Accounts.App, http.Call.Loopback } { side(opened, gate, c.eve, .Accept { secret: secret.clone() }) }
+                            }
+                        }
+                        (one.join(), two.join())
+                    }
+                    let got = (tomas?, eve?)
+                    assert got == (200, 410) || got == (410, 200)
+                    assert count("members")? == 2 && count("invites")? == 0 && owners(c.team)? == 1
+                    let _ = sql"DELETE FROM members WHERE role <> 'owner'".exec()?
+                }
+            }
+        }
+    }
+}
+
+test "attack: the owner hands the team to two members at the same moment" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("charon-race")?
+        let path = "${tmp.path()}/accounts.db"
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { sql.sqlite.Open(path, .{}), Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+            charon.server.open_store()?
+            provide { charon.api.Accounts.App, http.Call.Loopback } {
+                let c = crew()?
+                bring(c, c.tomas, .Member)?
+                bring(c, c.eve, .Member)?
+                for _ in 0..ROUNDS {
+                    let opened = std.sync.Latch.new(1)
+                    let gate = std.sync.Latch.new(2)
+                    let (tomas, eve) = scope {
+                        let one = fork {
+                            provide { sql.sqlite.Open(path, .{}), Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+                                provide { charon.api.Accounts.App, http.Call.Loopback } { side(opened, gate, c.maya, .HandOver { team: c.team.clone(), to: c.tomass.clone() }) }
+                            }
+                        }
+                        let two = fork {
+                            let _ = opened.wait_timeout(std.time.millis(5_000))
+                            provide { sql.sqlite.Open(path, .{}), Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+                                provide { charon.api.Accounts.App, http.Call.Loopback } { side(opened, gate, c.maya, .HandOver { team: c.team.clone(), to: c.eves.clone() }) }
+                            }
+                        }
+                        (one.join(), two.join())
+                    }
+                    // The one that came second finds that Maya is an admin by now.
+                    let got = (tomas?, eve?)
+                    assert got == (200, 403) || got == (403, 200)
+                    assert owners(c.team)? == 1 && count("members")? == 3
+                    // Back to Maya, the old owner first.
+                    let _ = sql"UPDATE members SET role = 'member' WHERE role = 'owner'".exec()?
+                    let _ = sql"UPDATE members SET role = 'owner' WHERE person_id = ${c.mayas}".exec()?
+                }
+            }
+        }
+    }
+}
