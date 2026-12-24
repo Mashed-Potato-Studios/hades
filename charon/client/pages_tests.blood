@@ -1,0 +1,114 @@
+/// What the window does on the pages for devices and teams.
+namespace charon.client
+
+/// A window in which every field a page must empty holds something.
+priv fn used(page: Page) -> Auth {
+    let shown = Shown {
+        refusal: .Some(.NotThere), invitation: .Some(charon.core.Invitation { team: "Tide", by: "Maya", role: .Member }), link: "l", copied: true
+    }
+    Auth { ready: true, menu_open: true, page, draft: "d", sure: .Some(.Leave), shown }
+}
+
+priv fn emptied(a: Auth) -> bool {
+    a.draft == "" && a.sure is .None && a.shown.refusal is .None && a.shown.invitation is .None && a.shown.link == "" && !a.shown.copied
+}
+
+test "opening a page empties what was on the last one, and asks for what it shows" {
+    let wishes: Vec<(Page, Option<Ask>)> = [
+        (.Devices, .Some(.Team(.LoadDevices))), (.Team, .Some(.Team(.LoadTeam))), (.NewTeam, .None), (.Join, .None)
+    ]
+    for (page, ask) in wishes {
+        let a = used(.Closed)
+        assert a.wish(.Team(.Open { page })) == ask
+        assert a.page == page && !a.menu_open && !a.shown.busy && emptied(a)
+    }
+}
+
+test "closing a page empties the same" {
+    let a = used(.Team)
+    assert a.wish(.Team(.Close)) is .None
+    assert a.page == .Closed && emptied(a)
+}
+
+test "a wish of a page is under way until the thread answers" {
+    let a = used(.Team)
+    assert a.wish(.Team(.Do { ask: .MakeTeam { name: "Tide" } })) == .Some(.Team(.MakeTeam { name: "Tide" }))
+    assert a.shown.busy && a.shown.refusal is .None
+    assert a.wish(.Team(.Do { ask: .CopyLink })) is .None
+}
+
+test "nothing is asked while busy, while the browser is waited for, or without a connection" {
+    let blocked = [Shown { busy: true }, Shown { waiting: "google" }, Shown { offline: true }]
+    for shown in blocked {
+        let a = Auth { page: .Team, shown: shown.clone() }
+        assert a.wish(.Team(.Do { ask: .CopyLink })) is .None
+        assert a.wish(.Team(.Do { ask: .Leave })) is .None && a.sure is .None
+        let asked = Auth { page: .Team, sure: .Some(.Leave), shown: shown.clone() }
+        assert asked.wish(.Team(.Yes)) is .None && asked.sure == .Some(.Leave)
+    }
+}
+
+test "handing over, removing, leaving and deleting wait for yes" {
+    let asks: Vec<TeamAsk> = [.HandOver { person: "p2" }, .Remove { person: "p2" }, .Leave, .Delete]
+    for ask in asks {
+        let a = Auth { page: .Team }
+        assert a.wish(.Team(.Do { ask: ask.clone() })) is .None
+        assert a.sure == .Some(ask.clone()) && !a.shown.busy
+        a.shown.refusal = .Some(.Full)
+        assert a.wish(.Team(.Yes)) == .Some(.Team(ask.clone()))
+        assert a.sure is .None && a.shown.busy && a.shown.refusal is .None
+    }
+}
+
+test "no drops the question, and yes without one does nothing" {
+    let a = Auth { page: .Team, sure: .Some(.Delete) }
+    assert a.wish(.Team(.No)) is .None && a.sure is .None
+    assert a.wish(.Team(.Yes)) is .None && !a.shown.busy
+}
+
+test "typing forgets what was said about the old text" {
+    let a = used(.Join)
+    assert a.wish(.Team(.Draft { text: "new" })) is .None
+    assert a.draft == "new" && a.shown.invitation is .None && a.shown.refusal is .None && a.shown.link == "l"
+}
+
+test "the role of the next invite is chosen" {
+    let a = Auth { page: .Team }
+    assert a.wish(.Team(.InviteAs { role: .Admin })) is .None && a.invite_as == .Admin
+}
+
+test "signing out closes the page" {
+    let a = used(.Devices)
+    assert a.wish(.SignOut) == .Some(.SignOut)
+    assert a.page == .Closed && emptied(a)
+}
+
+priv fn hear(page: Page, before: u64, after: u64) -> Auth {
+    let w = new_wires()
+    defer drop_wires(move w)
+    let _ = w.news.try_send(Shown { arrived: after })
+    let a = Auth { page, draft: "d", shown: Shown { arrived: before } }
+    assert a.take_news(w)
+    a
+}
+
+test "entering a team goes to it from the page that asked" {
+    for page in [Page.NewTeam, Page.Join] {
+        let a = hear(page, 1, 2)
+        assert a.page == .Team && a.draft == ""
+        assert hear(page, 2, 2).page == page
+    }
+    let other = hear(.Devices, 1, 2)
+    assert other.page == .Devices && other.draft == "d"
+}
+
+test "signing out forgets the teams and devices of the person" {
+    let team = charon.core.Mine { team: charon.core.Team { id: "t1", name: "Tide" }, role: .Owner }
+    let shown = Shown {
+        teams: [team], devices: [charon.core.Device { id: "d", name: "Mac", here: true, begun_ms: 1, used_ms: 2 }], link: "l", busy: true, arrived: 3, last_way: "google"
+    }
+    let k = Worker { set: Settings { app: "Fernway", server: "http://127.0.0.1:4400", device: "Test Mac" }, kept: Kept { token: "t", team: "t1", last_way: "google" }, shown }
+    provide { ui.desktop.CredentialHost.Memory } { k.forget() }
+    assert k.kept.team == "" && k.shown.teams.is_empty() && k.shown.devices.is_empty() && k.shown.link == "" && !k.shown.busy
+    assert k.shown.arrived == 3 && k.shown.last_way == "google"
+}
