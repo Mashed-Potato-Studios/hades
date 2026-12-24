@@ -9,6 +9,11 @@ work="${CHARON_CHECK:-${TMPDIR:-/tmp}/charon-check}"
 bin="$work/.bin"
 server=""
 trap 'if [ -n "$server" ]; then kill "$server" 2>/dev/null || true; fi' EXIT INT TERM
+# The example server needs both. curl ends with 7 only when nothing listens there.
+for port in 4400 4401; do
+    heard=0; curl -q -s -m 2 -o /dev/null "http://127.0.0.1:$port/" || heard=$?
+    if [ "$heard" != 7 ]; then echo "Port $port is taken, so stop whatever uses it and run this again."; exit 1; fi
+done
 mkdir -p "$bin"
 rsync -a --delete --exclude .blood --exclude .bin --exclude package.lock "$here/" "$work/"
 cd "$work"
