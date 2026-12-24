@@ -1,0 +1,106 @@
+/// Signing in with ChatGPT.
+namespace hades.connect
+
+/// One whole sign-in. `server` spoils the pretend OpenAI, `browser` the person's answer.
+priv fn go(server: str, browser: str, who: str, opened: std.sync.Channel<str>, log: std.sync.Channel<str>) -> std.Result<Plan, Trouble> needs { ui.desktop.CredentialHost, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let wishes = std.sync.Channel.unbounded<Wish>()
+    defer std.sync.Channel.release(move wishes)
+    provide { FakeBrowser(browser, who, opened), PretendOpenAI(server, log), http.Call.Loopback } {
+        try chatgpt_sign_in(places(), wishes)
+    }
+}
+
+priv fn client_kept() -> str needs { ui.desktop.CredentialHost } { if known_in(stored(KNOWN)) is .Some(k) { k.client_id.clone() } else { "" } }
+
+test "the first sign-in registers the app, keeps the tokens and says who it is" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory } {
+        let opened = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move opened)
+        defer std.sync.Channel.release(move log)
+        assert chatgpt_plan()? is .None
+        assert go("ok", "agree", "maya", opened, log) == .Ok(Plan { email: "maya@example.com" })
+        let url = next(opened)
+        assert url.starts_with("$OPENAI/api/accounts/authorize?")
+        assert in_url(url, "client_id") == FIRST_CLIENT && in_url(url, "agent_name_hint") == "Hades"
+        assert in_url(url, "scope") == SCOPES && in_url(url, "resource") == RESOURCE && in_url(url, "response_type") == "code"
+        assert in_url(url, "redirect_uri").starts_with("http://127.0.0.1:") && in_url(url, "redirect_uri").ends_with("/auth/callback")
+        let host = in_url(url, "ext_agent_host_id")
+        assert is_host_id(host) && stored(HOST) == host && client_kept() == "oaiapp_1"
+        let r = record_in(stored(RECORD))
+        assert r is .Some(k) && k.access_token == "access-1" && k.refresh_token == "refresh-1" && k.sub == "maya" && k.host_id == host && k.ends_s > now_s() + 3000
+        assert chatgpt_plan()? == .Some(Plan { email: "maya@example.com" })
+        // The next sign-in keeps the client ID and the host ID, and asks for no name.
+        assert go("ok", "agree", "maya", opened, log) is .Ok(_)
+        let again = next(opened)
+        assert in_url(again, "client_id") == "oaiapp_1" && in_url(again, "agent_name_hint") == "" && in_url(again, "ext_agent_host_id") == host
+        assert in_url(again, "state") != in_url(url, "state") && in_url(again, "nonce") != in_url(url, "nonce")
+    }
+}
+
+test "any doubt about the identity token is NotTrusted, and nothing is kept" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory } {
+        let opened = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move opened)
+        defer std.sync.Channel.release(move log)
+        for spoilt in ["wrong-signature", "wrong-nonce", "wrong-issuer", "wrong-audience", "expired", "wrong-kid", "wrong-alg", "bad-token"] {
+            assert go(spoilt, "agree", "maya", opened, log) == .Err(.NotTrusted)
+            assert stored(RECORD) == "" && stored(KNOWN) == ""
+        }
+    }
+}
+
+test "refusals: declined, a bad code, no answer, no plan, a full key storage" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory } {
+        let opened = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move opened)
+        defer std.sync.Channel.release(move log)
+        assert go("ok", "deny", "maya", opened, log) == .Err(.Refused)
+        assert go("ok", "wrong-state", "maya", opened, log) == .Err(.Refused)
+        assert go("ok", "no-client", "maya", opened, log) == .Err(.Refused)
+        assert go("bad-code", "agree", "maya", opened, log) == .Err(.Refused)
+        assert go("silent", "agree", "maya", opened, log) == .Err(.NoAnswer)
+        assert go("ok", "none", "maya", opened, log) == .Err(.NoBrowser)
+        assert go("no-plan", "agree", "maya", opened, log) == .Err(.PlanNotAllowed)
+        // The registration is good, so it is used again when the person allows the plan.
+        assert stored(RECORD) == "" && client_kept() == "oaiapp_1"
+        provide { ReadOnly } { assert go("ok", "agree", "maya", opened, log) == .Err(.NotKept) }
+        assert stored(RECORD) == ""
+    }
+}
+
+test "a changed client ID or another person replaces nothing, and then registers anew" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory } {
+        let opened = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move opened)
+        defer std.sync.Channel.release(move log)
+        for (browser, who) in [("other-client", "maya"), ("agree", "eve")] {
+            assert go("ok", "agree", "maya", opened, log) is .Ok(_)
+            let before = stored(RECORD)
+            assert go("ok", browser, who, opened, log) == .Err(.NotTrusted)
+            assert stored(RECORD) == before && stored(KNOWN) == ""
+            let _ = drain(opened)
+            assert go("ok", "agree", who, opened, log) == .Ok(Plan { email: "$who@example.com" })
+            assert in_url(next(opened), "client_id") == FIRST_CLIENT
+            forget(KNOWN)?
+        }
+    }
+}
+
+test "a used code keeps the client ID, a client that OpenAI no longer knows does not" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory } {
+        let opened = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move opened)
+        defer std.sync.Channel.release(move log)
+        assert go("ok", "agree", "maya", opened, log) is .Ok(_)
+        assert go("bad-code", "agree", "maya", opened, log) == .Err(.Refused)
+        assert go("ok", "deny", "maya", opened, log) == .Err(.Refused)
+        assert client_kept() == "oaiapp_1"
+        assert go("bad-client", "agree", "maya", opened, log) == .Err(.Refused)
+        assert client_kept() == ""
+    }
+}

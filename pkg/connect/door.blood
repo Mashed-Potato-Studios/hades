@@ -1,0 +1,95 @@
+/// Waits on this machine for the browser to come back from a sign-in.
+namespace hades.connect
+
+/// How one wait ended. It has no `Show`, because an answer holds the code.
+@derive(Eq)
+priv enum Came {
+    Answer { query: Vec<(str, str)> }
+    Cancelled
+    TooLate
+}
+
+/// Shared by the answer and the clock that ends the wait.
+priv struct Box { cell: std.sync.Shared<std.sync.Mutex<Option<Came>>> }
+
+priv fn new_box() -> Box { Box { cell: std.sync.Shared.new_mutex<Option<Came>>(.None) } }
+
+priv fn came(box: Box) -> Option<Came> { std.sync.Shared.with_mutex(box.cell, |mut c: Option<Came>| -> Option<Came> { c.clone() }) }
+
+/// Only the first answer counts.
+priv fn catch_it(box: Box, move what: Came) { std.sync.Shared.with_mutex(box.cell, |mut c: Option<Came>| -> () { if c is .None { c = .Some(what.clone()) } }) }
+
+priv fn drop_box(move box: Box) {
+    let Box { cell } = move box
+    std.sync.Shared.release_mutex(move cell)
+}
+
+/// The one address that is let in. `state` must come back with the answer if `state_needed`,
+/// and must be right whenever it comes back.
+priv struct Way { path: str, state: str, state_needed: bool }
+
+priv fn value_of(query: Vec<(str, str)>, name: str) -> Option<str> { http.Form.get_cloned(query, name) }
+
+/// Whether the visitor is the browser that was sent out. Any program or web page may knock on this port.
+priv fn is_ours(way: Way, path: str, query: Vec<(str, str)>) -> bool {
+    if !charon.core.same(path, way.path) { return false }
+    let state_right = match value_of(query, "state") {
+        .Some(said) => charon.core.same(said, way.state)
+        .None => !way.state_needed
+    }
+    state_right && (value_of(query, "code") is .Some(_) || value_of(query, "error") is .Some(_))
+}
+
+priv layer DoorLive(way: Way, box: Box): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_lossy(req.path())
+        let query = http.Form.parse(std.text.from_utf8_lossy(req.query()))
+        if !(req.method() is .Get) || !is_ours(way, path, query) { return http.Response.empty(404) }
+        catch_it(box, .Answer { query: query.clone() })
+        charon.api.page(200, "You can close this tab", "Go back to Hades to finish.")
+    }
+}
+
+/// Serves `listener` until the browser came back, the person changed their mind, or the clock passes `until`.
+/// `again` opens the browser once more.
+priv fn wait_at_door(listener: std.os.Fd, way: Way, until: u64, wishes: std.sync.Channel<Wish>, again: () -> ()) -> Came needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    let box = new_box()
+    defer drop_box(move box)
+    provide { DoorLive(way, box) } {
+        try { http.serve_on(listener, http.ServeOptions { tick_ms: .Some(100), drain_ms: 1_000, max_conns: 16 }, |_ms| -> http.TickAction {
+            while came(box) is .None && wishes.try_recv() is .Ok(wish) {
+                match wish { .Cancel => catch_it(box, .Cancelled), .OpenAgain => again() }
+            }
+            if std.sys.Clock.now() >= until { catch_it(box, .TooLate) }
+            if came(box) is .Some(_) { .Stop } else { .Continue }
+        })? } catch { _ => fail Trouble.NoPort }
+    }
+    came(box) ?? .Cancelled
+}
+
+/// How long the person has in the browser.
+priv const WAIT_NS: u64 = 600_000_000_000
+
+/// Opens the browser at `url` and returns what it brings back to `way`.
+priv fn through_browser(listener: std.os.Fd, way: Way, url: str, wishes: std.sync.Channel<Wish>) -> Vec<(str, str)> needs { charon.client.Browser, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    try { charon.client.Browser.open(url)? } catch { charon.client.BrowserError.Failed => fail Trouble.NoBrowser }
+    let until = std.sys.Clock.now() + WAIT_NS
+    // The first page may still be open, so the wait goes on also if the browser does not open this time.
+    let came = wait_at_door(listener, way, until, wishes, { => match try charon.client.Browser.open(url) { .Ok(_) | .Err(.Failed) => {} } })?
+    match came {
+        .Answer { query } => query.clone()
+        .Cancelled => fail Trouble.Cancelled
+        .TooLate => fail Trouble.TooLate
+    }
+}
+
+/// A free port of this machine's own address, and its number.
+priv fn open_door() -> (std.os.Fd, u16) needs { std.sys.Net } fails { Trouble } {
+    let listener = http.listen(0) catch { _ => fail Trouble.NoPort }
+    match try std.sys.Net.local_port(listener) {
+        .Ok(port) => (listener, port)
+        .Err(_) => { std.sys.Net.close(move listener) ?? (); fail .NoPort }
+    }
+}

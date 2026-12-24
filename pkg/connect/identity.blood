@@ -1,0 +1,61 @@
+/// Checks OpenAI's identity token: the signature against the published keys, and every claim that binds
+/// it to this app and this sign-in. Any doubt is `NotTrusted`.
+namespace hades.connect
+
+/// A machine's clock may be a little off.
+priv const LEEWAY_S: u64 = 60
+
+priv struct Person { sub: str, email: str }
+
+priv struct PublicKey { n: Vec<u8>, e: Vec<u8> }
+
+priv fn number_field(v: std.json.Value, name: str) -> Vec<u8> fails { Trouble } {
+    std.enc.base64_decode_vec(text_of(v, name), .UrlNoPad) catch { _ => fail Trouble.NotTrusted }
+}
+
+/// The published RSA signing key that the token names.
+priv fn key_named(set: std.json.Value, kid: str) -> PublicKey fails { Trouble } {
+    let keys = set.get("keys") ?? .Null
+    let .List { items } = keys else { fail .NotTrusted }
+    for i in 0..items.len() {
+        let one = items.get(i).clone()
+        let use_of = text_of(one, "use")
+        let alg = text_of(one, "alg")
+        if text_of(one, "kid") != kid || text_of(one, "kty") != "RSA" || !(use_of == "" || use_of == "sig") || !(alg == "" || alg == "RS256") { continue }
+        let key = PublicKey { n: number_field(one, "n")?, e: number_field(one, "e")? }
+        if !tls.rsa_key_ok(key.n, key.e) { fail .NotTrusted }
+        return key
+    }
+    fail .NotTrusted
+}
+
+priv fn signed_by(key: PublicKey, input: [u8], signature: [u8]) -> bool {
+    let digest: [u8; 32] = std.crypto.sha256(input)
+    try { tls.rsa_pkcs1_verify(key.n, key.e, .Sha256, digest, signature)?; true } catch { tls.BadSignature {} => false }
+}
+
+priv fn verified(token: str, key: PublicKey, issuer: str, client: str, now_s: i64) -> jwt.RawToken fails { Trouble } {
+    let rules = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.empty(), now: now_s, leeway: LEEWAY_S
+        issuer: .Some(issuer.clone()), audience: .Some(client.clone())
+    }
+    jwt.verify_with(token, ["RS256"], rules, 1024, |_header: jwt.RawHeader, input: [u8], signature: [u8]| -> bool { signed_by(key, input, signature) }) catch { _ => fail Trouble.NotTrusted }
+}
+
+/// Who the token says signed in, after everything about it has been checked.
+priv fn identity_of(p: Places, token: str, client: str, nonce: str) -> Person needs { http.Call, std.sys.Clock } fails { Trouble } {
+    let answer = fetch("${p.openai_auth}/.well-known/jwks.json")?
+    if answer.status != 200 { fail .NotTrusted }
+    let header = jwt.peek_raw_header_with(token) catch { _ => fail Trouble.NotTrusted }
+    let .Some(kid) = header.kid.clone() else { fail .NotTrusted }
+    let key = key_named(answer.body, kid)?
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let t = verified(token, key, p.openai_auth, client, now_s)?
+    let claims = parsed(t.payload_json)
+    let party = text_of(claims, "azp")
+    if !party.is_empty() && party != client { fail .NotTrusted }
+    if nonce.is_empty() || !charon.core.same(text_of(claims, "nonce"), nonce) { fail .NotTrusted }
+    let sub = t.claims.sub ?? ""
+    if !fits(sub) { fail .NotTrusted }
+    Person { sub, email: charon.core.one_line(text_of(claims, "email"), 200) }
+}

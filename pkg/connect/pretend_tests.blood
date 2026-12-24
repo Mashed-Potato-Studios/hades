@@ -1,0 +1,244 @@
+/// A pretend OpenAI, a pretend OpenRouter and a pretend browser. Nothing here reaches a real service,
+/// the real browser or the real key storage.
+namespace hades.connect
+
+priv const OPENAI: str = "http://127.0.0.1:4401"
+priv const ROUTER: str = "http://127.0.0.1:4402"
+
+priv fn places() -> Places { Places { openrouter: ROUTER, openai_auth: OPENAI } }
+
+/// An RSA key made for these tests. It protects nothing.
+priv const TEST_N: str = "b2ec72480595c4b1ef42793a3b9079bce90981b32744cc14637d669a4653a72b1a3e6abf85c2c901c12095051846b9d977f7791042e62c64f745de8b54c277d81ecca6b7462a58efe278b6fceaeb06e7335482ddecd26cd8e2656bdf423c2481285332f0d946c09c7c59adc667788b4348a615c02129a6f773861d43a84fde2b194bfd61b8bdefe92b2d61e26373c534266148337bcc4b6788d6d211ca4cb2d3d782fa5f965588bccd17477628163b408a849db6fc8661cad91596b0c76ff307b790ae0434481359c39bb19817d58e15017bec1b817cd396056a5d833a9e0b11516927148b43148d031e9ac11033bef5f385ef8227657d0478c0e6ded2696043"
+priv const TEST_D: str = "22bb878bb799d52efd55181757ccb9f513ffc66fb2a5c64006f826dcb7de314b4ab2e721faa34f45c9e9bb43dbec8ed34a587de5cc36c6536b34e2f88521a3060f24871078cc6bab55793d7c6755ec67212dbca1bc013523fcfed72be5bdab106f758723fde9a026407560286d9996df1ed12ed3b71c50cf245bda7e71c3df4a8725c0fcc44524d516529c3a130ecb2b48d4a53ce4f9270217e4073ae96f81ca04846e3e09eb9078addcac3f6459d94dbd4f34db41d5c85f08c5270a621d15f0f0863fa3466a92e672aa95dfc465bf2c0897b22ae60b76d0b75eb5c799421b83f1f7c16c14f43d08fda5e8e2c246bddcf714d36eb76938df3546429e86bc34a1"
+priv const TEST_N64: str = "suxySAWVxLHvQnk6O5B5vOkJgbMnRMwUY31mmkZTpysaPmq_hcLJAcEglQUYRrnZd_d5EELmLGT3Rd6LVMJ32B7MprdGKljv4ni2_OrrBuczVILd7NJs2OJla99CPCSBKFMy8NlGwJx8Wa3GZ3iLQ0imFcAhKab3c4YdQ6hP3isZS_1huL3v6SstYeJjc8U0JmFIM3vMS2eI1tIRykyy09eC-l-WVYi8zRdHdigWO0CKhJ22_IZhytkVlrDHb_MHt5CuBDRIE1nDm7GYF9WOFQF77BuBfNOWBWpdgzqeCxFRaScUi0MUjQMemsEQM77184XvgidlfQR4wObe0mlgQw"
+
+/// The signature of `input` with the test key: RSASSA-PKCS1-v1_5 over SHA-256, done by hand because
+/// Blood only verifies it.
+priv fn signature(input: str) -> Vec<u8> fails { std.Malformed, std.DivByZero } {
+    let padding = ""
+    for _ in 0u64..256 - 3 - 19 - 32 { padding.push("ff") }
+    let em = "0001${padding}003031300d060960864801650304020105000420${std.enc.hex_str(std.crypto.sha256(input))}"
+    let n = std.bigint.BigInt.parse_radix(TEST_N, 16)?
+    let d = std.bigint.BigInt.parse_radix(TEST_D, 16)?
+    let m = std.bigint.BigInt.parse_radix(em, 16)?
+    let out = std.bigint.BigInt.one()
+    let bits = d.bit_len()
+    for i in 0..bits {
+        out = std.bigint.BigInt.rem(std.bigint.BigInt.mul(out, out), n)?
+        let bit = std.bigint.BigInt.bit_and(std.bigint.BigInt.shr(d, bits - 1 - i), std.bigint.BigInt.one())
+        if !bit.is_zero() { out = std.bigint.BigInt.rem(std.bigint.BigInt.mul(out, m), n)? }
+    }
+    let hex = out.to_str_radix(16)
+    let full = ""
+    for _ in hex.len()..512u64 { full.push("0") }
+    full.push(hex)
+    std.enc.hex_decode_vec(full)?
+}
+
+priv fn sign(input: str) -> Vec<u8> {
+    signature(input) catch { std.Malformed { .. } => [], std.DivByZero { .. } => [] }
+}
+
+priv fn b64(text: str) -> str { std.enc.base64_str(text, .UrlNoPad) }
+
+priv fn token_of(header: str, claims: str) -> str {
+    let input = "${b64(header)}.${b64(claims)}"
+    "$input.${std.enc.base64_str(sign(input), .UrlNoPad)}"
+}
+
+/// What the pretend browser saw, and the pretend OpenAI needs back, travels inside the code.
+@derive(std.Json)
+priv struct Code { client: str, nonce: str, challenge: str, redirect: str, who: str }
+
+priv fn pack(c: Code) -> str { b64(std.json.encode(c)) }
+
+priv fn unpack(code: str) -> Option<Code> {
+    let bytes = std.enc.base64_decode_vec(code, .UrlNoPad) ?? []
+    try { .Some(std.json.decode<Code>(std.text.from_utf8_lossy(bytes))?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn pairs_of(url: str) -> Vec<(str, str)> {
+    let at = url.find("?") ?? url.len()
+    if at == url.len() { return [] }
+    http.Form.parse(url[at + 1..])
+}
+
+priv fn in_url(url: str, name: str) -> str { value_of(pairs_of(url), name) ?? "" }
+
+/// The identity token, spoilt the way `mode` says.
+priv fn id_token(mode: str, c: Code) -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let iss = if mode == "wrong-issuer" { "https://evil.example" } else { OPENAI }
+    let aud = if mode == "wrong-audience" { "oaiapp_other" } else { c.client.clone() }
+    let nonce = if mode == "wrong-nonce" { "another" } else { c.nonce.clone() }
+    let ends = if mode == "expired" { now - 600 } else { now + 600 }
+    let kid = if mode == "wrong-kid" { "k2" } else { "k1" }
+    let alg = if mode == "wrong-alg" { "HS256" } else { "RS256" }
+    let token = token_of("{\"alg\":\"$alg\",\"kid\":\"$kid\",\"typ\":\"JWT\"}", "{\"iss\":\"$iss\",\"aud\":\"$aud\",\"exp\":$ends,\"sub\":\"${c.who}\",\"email\":\"${c.who}@example.com\",\"nonce\":\"$nonce\"}")
+    if mode != "wrong-signature" { return token }
+    let parts = token.split(".")
+    // Everything the token says is right. Only the signature is for something else.
+    "${parts[0]}.${parts[1]}.${std.enc.base64_str(sign("another text"), .UrlNoPad)}"
+}
+
+priv fn json(status: u16, move text: str) -> http.Response { http.Response.text(status, move text).with_content_type("application/json") }
+
+priv fn failure(status: u16, code: str) -> http.Response { json(status, "{\"error\":\"$code\"}") }
+
+priv fn scopes(mode: str) -> str { if mode == "no-plan" { "openid email profile offline_access" } else { SCOPES.clone() } }
+
+priv fn sent(form: Vec<(str, str)>, name: str) -> str { value_of(form, name) ?? "" }
+
+priv fn first_token(mode: str, form: Vec<(str, str)>) -> http.Response needs { std.sys.Clock } {
+    let .Some(c) = unpack(sent(form, "code")) else { return failure(400, "invalid_grant") }
+    let fine = charon.core.challenge(sent(form, "code_verifier")) == c.challenge && sent(form, "client_id") == c.client && sent(form, "redirect_uri") == c.redirect && sent(form, "resource") == RESOURCE
+    if !fine || mode == "bad-code" { return failure(400, "invalid_grant") }
+    if mode == "bad-client" { return failure(401, "invalid_client") }
+    if mode == "bad-token" { return json(200, "{\"access_token\":\"has a space\",\"refresh_token\":\"r1\",\"expires_in\":3600}") }
+    json(200, "{\"access_token\":\"access-1\",\"refresh_token\":\"refresh-1\",\"id_token\":\"${id_token(mode, c)}\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"${scopes(mode)}\"}")
+}
+
+priv fn renewed(mode: str, form: Vec<(str, str)>) -> http.Response {
+    if mode == "down" { return failure(503, "server_error") }
+    if mode.starts_with("dead-") { return failure(400, "invalid_grant") }
+    if mode == "slow" { return failure(408, "timeout") }
+    if mode == "busy" { return failure(429, "rate_limit_exceeded") }
+    if mode == "bad-client" { return failure(401, "invalid_client") }
+    // Both shapes OpenAI uses.
+    if mode == "nested" { return json(400, "{\"error\":{\"code\":\"refresh_token_reused\"}}") }
+    if (DEAD.any { d => d == mode }) { return failure(400, mode) }
+    if value_of(form, "refresh_token") != .Some("refresh-1") || value_of(form, "resource") != .Some(RESOURCE.clone()) { return failure(400, "invalid_grant") }
+    let scope = if mode == "no-plan" { ",\"scope\":\"openid\"" } else { "" }
+    json(200, "{\"access_token\":\"access-2\",\"refresh_token\":\"refresh-2\",\"token_type\":\"Bearer\",\"expires_in\":3600$scope}")
+}
+
+/// What the person, or another thread, does to the key storage while OpenAI answers.
+priv fn meanwhile(mode: str) needs { ui.desktop.CredentialHost, std.sys.Clock } {
+    match mode {
+        "signed-out" => { let _ = try ui.desktop.CredentialHost.delete(SHELF, RECORD) }
+        "replaced" | "dead-replaced" => put_other(3000)
+        "replaced-ending" | "dead-replaced-ending" => put_other(10)
+        _ => {}
+    }
+}
+
+/// Writes every request into `log`, as `path body`.
+priv layer PretendOpenAI(mode: str, log: std.sync.Channel<str>): http.App needs { ui.desktop.CredentialHost, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_lossy(req.path())
+        let body = std.text.from_utf8_lossy(req.body_bytes())
+        let _ = log.try_send("$path $body")
+        if mode == "silent" { return failure(503, "server_error") }
+        if path == "/.well-known/jwks.json" { return json(200, "{\"keys\":[{\"kty\":\"RSA\",\"use\":\"sig\",\"alg\":\"RS256\",\"kid\":\"k1\",\"n\":\"$TEST_N64\",\"e\":\"AQAB\"}]}") }
+        if path == "/.well-known/openid-configuration" {
+            let host = if mode == "evil-revoke" { "https://evil.example" } else { OPENAI }
+            return json(200, "{\"revocation_endpoint\":\"$host/oauth/revoke\"}")
+        }
+        if path == "/oauth/revoke" { return if mode == "no-revoke" { failure(503, "server_error") } else { http.Response.empty(200) } }
+        if path != "/api/accounts/oauth/token" { return http.Response.empty(404) }
+        let form = http.Form.parse(body)
+        meanwhile(mode)
+        if value_of(form, "grant_type") == .Some("authorization_code") { first_token(mode, form) } else { renewed(mode, form) }
+    }
+}
+
+/// OpenRouter's code exchange.
+priv layer PretendOpenRouter(mode: str): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if std.text.from_utf8_lossy(req.path()) != "/api/v1/auth/keys" { return http.Response.empty(404) }
+        if mode == "down" { return failure(500, "server_error") }
+        let v = parsed(std.text.from_utf8_lossy(req.body_bytes()))
+        let fine = unpack(text_of(v, "code")) is .Some(c) && charon.core.challenge(text_of(v, "code_verifier")) == c.challenge && text_of(v, "code_challenge_method") == "S256"
+        if !fine { return failure(403, "invalid_code") }
+        let key = if mode == "odd-key" { "sk-other-1" } else { "sk-or-v1-abc" }
+        json(200, "{\"key\":\"$key\"}")
+    }
+}
+
+/// Knocks on the door, one address after another, without waiting for the answers.
+priv fn knock(urls: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "for u in \"$$@\"; do /usr/bin/curl -q -g -s -m 5 --noproxy '*' -o /dev/null \"$$u\"; done >/dev/null 2>&1 &", "sh"] { std.sys.arg(mut cmd, a) }
+    for u in urls { std.sys.arg(mut cmd, u) }
+    let _ = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } => return, std.sys.Nonzero { .. } => return }
+}
+
+/// Where the browser would go back to, for one address it was sent to. `mode` says what the person,
+/// or a stranger, does.
+priv fn callbacks(mode: str, url: str, who: str) -> Vec<str> {
+    let router = !in_url(url, "callback_url").is_empty()
+    let back = if router { in_url(url, "callback_url") } else { in_url(url, "redirect_uri") }
+    let asked = in_url(url, "client_id")
+    let client = if mode == "other-client" { "oaiapp_other" } else if asked == FIRST_CLIENT { "oaiapp_1" } else { asked }
+    let code = pack(Code { client: client.clone(), nonce: in_url(url, "nonce"), challenge: in_url(url, "code_challenge"), redirect: back.clone(), who: who.clone() })
+    let state = if mode == "no-state" { "" } else { "&state=${in_url(url, "state")}" }
+    let named = if router || mode == "no-client" || (mode == "agree" && asked != FIRST_CLIENT) { "" } else { "&client_id=$client" }
+    let good = "$back?code=$code$state$named"
+    let stem = back[0..back.len() - 1]
+    match mode {
+        "deny" => ["$back?error=access_denied$state"]
+        "wrong-state" => ["$back?code=$code&state=wrong$named", "$back?error=access_denied$state"]
+        "wrong-path" => ["${stem}x?code=$code$state$named", "$back?error=access_denied$state"]
+        "twice" => [good.clone(), "$back?error=access_denied$state"]
+        _ => [good.clone()]
+    }
+}
+
+/// A browser in which `who` does what `mode` says. Every address it is asked to open goes into `opened`.
+priv layer FakeBrowser(mode: str, who: str, opened: std.sync.Channel<str>): charon.client.Browser needs { std.sys.Process } {
+    fn open(url: str) fails { charon.client.BrowserError } {
+        let _ = opened.try_send(url.clone())
+        if mode == "none" { fail .Failed }
+        if mode != "away" { knock(callbacks(mode, url, who)) }
+    }
+}
+
+/// The next thing a channel holds, or "none".
+priv fn next(c: std.sync.Channel<str>) -> str { if c.try_recv() is .Ok(s) { s.clone() } else { "none" } }
+
+priv fn drain(c: std.sync.Channel<str>) -> Vec<str> {
+    let all: Vec<str> = []
+    while c.try_recv() is .Ok(s) { all.push(s.clone()) }
+    all
+}
+
+/// Key storage that can be read and not written.
+priv layer ReadOnly: ui.desktop.CredentialHost needs { ui.desktop.CredentialHost } {
+    fn get(service_name: str, account: str) -> Vec<u8> fails { ui.desktop.CredentialError } { ui.desktop.CredentialHost.get(service_name, account)? }
+    fn set(_service_name: str, _account: str, _secret: [u8]) fails { ui.desktop.CredentialError } { fail .AccessDenied }
+    fn delete(_service_name: str, _account: str) fails { ui.desktop.CredentialError } { fail .AccessDenied }
+}
+
+/// Key storage that locks after the first read.
+priv layer LocksLater: ui.desktop.CredentialHost needs { ui.desktop.CredentialHost } {
+    let reads: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+
+    fn get(service_name: str, account: str) -> Vec<u8> fails { ui.desktop.CredentialError } {
+        let nth = std.sync.Mutex.with(reads, |mut n: u64| -> u64 { n += 1; n })
+        if nth > 1 { fail .AccessDenied }
+        ui.desktop.CredentialHost.get(service_name, account)?
+    }
+    fn set(service_name: str, account: str, secret: [u8]) fails { ui.desktop.CredentialError } { ui.desktop.CredentialHost.set(service_name, account, secret)? }
+    fn delete(service_name: str, account: str) fails { ui.desktop.CredentialError } { ui.desktop.CredentialHost.delete(service_name, account)? }
+}
+
+/// What the key storage holds under `account`, or "".
+priv fn stored(account: str) -> str needs { ui.desktop.CredentialHost } {
+    match try entry(account) { .Ok(text) => text ?? "", .Err(_) => "" }
+}
+
+/// The record of a sign-in that happened since.
+priv fn put_other(in_s: u64) needs { ui.desktop.CredentialHost, std.sys.Clock } {
+    let r = Record { client_id: "oaiapp_2", sub: "eve", email: "eve@example.com", host_id: "urn:uuid:x", id_token: "id-9", access_token: "access-9", refresh_token: "refresh-9", ends_s: now_s() + in_s }
+    let _ = try ui.desktop.CredentialHost.set(SHELF, RECORD, std.json.encode(r))
+}
+
+/// A record as a sign-in would have left it, ending `in_s` seconds from now.
+priv fn put_record(in_s: u64) needs { ui.desktop.CredentialHost, std.sys.Clock } {
+    let r = Record { client_id: "oaiapp_1", sub: "maya", email: "maya@example.com", host_id: "urn:uuid:x", id_token: "id-1", access_token: "access-1", refresh_token: "refresh-1", ends_s: now_s() + in_s }
+    let _ = try ui.desktop.CredentialHost.set(SHELF, RECORD, std.json.encode(r))
+}
