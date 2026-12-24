@@ -105,10 +105,6 @@ priv fn Desk.setup(d: Desk, w: Wires) needs { ui.desktop.CredentialHost } fails 
     tell(w, .PlanEmail { email: plan_email()? })
 }
 
-priv fn Desk.keys_changed(d: Desk, w: Wires) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
-    tell(w, .Keys { keys: keys_held(d.config)? })
-}
-
 priv fn Desk.open_task(mut d: Desk, w: Wires, id: str) needs { sql.Db } fails { sql.Error, hades.engine.StoreError } {
     d.open = id.clone()
     d.shown = ""
@@ -207,24 +203,10 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
         .SetLocalNetwork { task, allowed } => d.note(task, .LocalNetworkChanged(allowed))?
         .TryAgain { task } => give(w, .Drive { task: task.clone() })
         .SaveConfig { config } => {
-            check_config(config)?
-            // Keys go first: if saving then fails, a key is missing, never sent to the wrong server.
-            let lost = forget_lost_keys(d.config, config)?
-            save_config(d.dir, config)?
-            d.config = config.clone()
-            d.setup(w)?
-            let more = if lost.is_empty() { "" } else { " Keys deleted because the provider is gone or has a new address: ${std.text.join(lost, ", ")}." }
-            tell(w, .Notice("Settings saved.$more"))
-        }
-        .SaveKey { provider, key } => {
-            let .Some(saved) = d.config.providers.find { p => p.id == provider } else { fail BadConfig.Field("Save the provider $provider before pasting its key.") }
-            keep_key(saved, key.text)?
-            d.keys_changed(w)?
-            tell(w, .Notice("The key for $provider is saved."))
-        }
-        .ForgetKey { provider } => {
-            forget_key(provider)?
-            d.keys_changed(w)?
+            let next = keep_saved_models(d.config, config)
+            check_config(next)?
+            d.adopt(w, next)?
+            tell(w, .Notice("Settings saved."))
         }
         .CheckRole { role } => give(w, .Check { role })
         .SetYou { name, color } => d.adopt(w, Config { name: name.clone(), color, ..d.config.clone() })?
@@ -234,15 +216,6 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
             .Model => d.adopt(w, Config { skip_model: true, ..d.config.clone() })?
             .Project => d.adopt(w, Config { skip_project: true, ..d.config.clone() })?
         }
-        .ConnectModel { provider, model, key } => {
-            // Everything typed is checked before the key is stored under the provider's name.
-            check_config(with_model(d.config, provider, model, []))?
-            // A key left under a name that was never saved may be meant for another server.
-            if !(d.config.providers.any { p => p.id == provider.id }) { forget_key(provider.id)? }
-            if !key.text.is_empty() { keep_key(provider, key.text)? }
-            give(w, .Connect { provider: provider.clone(), model: model.clone() })
-        }
-        .KeepModel { provider, model } => d.adopt(w, with_model(d.config, provider, model, keys_held(d.config)?))?
         .OpenProject { path } => {
             let (repo, branch) = open_project(path)?
             d.visit(w, repo, branch, "")?

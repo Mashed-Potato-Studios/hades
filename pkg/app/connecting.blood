@@ -1,0 +1,240 @@
+/// What the messages about services, models and the agents' menus do to the state. No system access.
+namespace hades.app
+
+/// The ChatGPT sentence that is said when the plan is first used.
+pub const PLAN_NOTICE: str = "You're using your ChatGPT plan. Your agents' work counts toward its limits."
+
+pub fn State.connect_form(s: State) -> Connecting { match s.connecting { .Some(c) => c.clone(), .None => Connecting {} } }
+
+/// The step setup is on. An open model browser or a waiting sign-in keeps it at the model.
+pub fn setup_step(s: State) -> Option<Step> {
+    if s.screen is .Setup && (s.browsing is .Some(_) || !(s.connect_form().busy is .No)) { return .Some(.Model) }
+    next_step(s)
+}
+
+/// Closes the form and the browser. A sign-in that is waiting for the browser is cancelled.
+pub fn State.leave_connect(mut s: State) -> Vec<Command> {
+    let waiting = s.connect_form().busy is .Browser
+    s.connecting = .None
+    s.browsing = .None
+    s.menu = .None
+    if waiting { [.Wish(.Cancel)] } else { [] }
+}
+
+priv fn State.pick_service(mut s: State, service: hades.connect.Service) -> Vec<Command> {
+    let form = s.connect_form()
+    if form.busy is .Asking { return [] }
+    s.connecting = .Some(Connecting { service })
+    s.problem = ""
+    if form.busy is .Browser { [.Wish(.Cancel)] } else { [] }
+}
+
+priv fn State.connect_key(mut s: State) -> Vec<Command> {
+    let form = s.connect_form()
+    if !(form.busy is .No) { return [] }
+    let key = form.key.text.trim().clone()
+    let own = form.service is .Own
+    s.problem = if own && form.address.trim().is_empty() { "Type the server's address first." }
+        else if !own && key.is_empty() { "Paste your key first." }
+        else { "" }
+    if !s.problem.is_empty() { return [] }
+    let provider = service_provider(form.service, form.address, s.saved ?? s.settings.config)
+    s.connecting = .Some(Connecting { busy: .Asking, key: Secret {}, ..form })
+    [.Ask(.Connect { provider, key: Secret { text: key } })]
+}
+
+priv fn State.connect_browser(mut s: State, service: hades.connect.Service) -> Vec<Command> {
+    if !(s.connect_form().busy is .No) { return [] }
+    s.connecting = .Some(Connecting { service, busy: .Browser })
+    s.problem = ""
+    [.Ask(if service is .ChatGpt { Ask.ChatGptInBrowser } else { Ask.OpenRouterInBrowser })]
+}
+
+priv fn State.connect_msg(mut s: State, msg: Msg) -> Vec<Command> {
+    match msg {
+        .PickService { service } => return s.pick_service(service)
+        .DraftAddress { text } => s.connecting = .Some(Connecting { address: text.clone(), key: Secret {}, ..s.connect_form() })
+        .DraftKey { key } => s.connecting = .Some(Connecting { key: key.clone(), ..s.connect_form() })
+        .ConnectKey => return s.connect_key()
+        .ConnectBrowser { service } => return s.connect_browser(service)
+        .OpenAgain => return [.Wish(.OpenAgain)]
+        .CancelConnect => {
+            s.connecting = .Some(Connecting { busy: .No, ..s.connect_form() })
+            return [.Wish(.Cancel)]
+        }
+        .OpenConnect { service, address } => {
+            let out = s.leave_connect()
+            s.connecting = .Some(Connecting { service, address: address.clone() })
+            s.problem = ""
+            return out
+        }
+        .CloseConnect => { s.problem = ""; return s.leave_connect() }
+        _ => {}
+    }
+    []
+}
+
+/// Opens the browser on `provider`. A list that failed is asked for again.
+pub fn State.browse(mut s: State, provider: str) {
+    s.connecting = .None
+    s.menu = .None
+    s.problem = ""
+    s.lists = [l.clone() for l in s.lists if l.provider != provider || l.why.is_empty()]
+    s.browsing = .Some(Browsing { provider: provider.clone() })
+}
+
+/// Whether no model of the ChatGPT plan is chosen yet.
+priv fn first_plan_model(c: Config, m: PickedModel) -> bool { m.provider == CHATGPT_ID && !(c.models.any { x => x.provider == CHATGPT_ID }) }
+
+priv fn State.add_picked(mut s: State, m: PickedModel) -> Vec<Command> {
+    let saved = s.saved ?? s.settings.config
+    if first_plan_model(saved, m) { s.notice = PLAN_NOTICE }
+    let out: Vec<Command> = [.AddModel { model: m.clone() }]
+    // In setup, a model added after a failed check takes the place of the one that failed.
+    if s.screen is .Setup && s.failed_check is .Some(failed) {
+        for r in ROLES {
+            let now = saved.role(r)
+            if now.provider == failed.provider && now.model == failed.model { out.push(.UseModel { role: r, model: m.clone() }) }
+        }
+        s.failed_check = .None
+    }
+    s.problem = ""
+    out
+}
+
+priv fn State.browse_msg(mut s: State, msg: Msg) -> Vec<Command> {
+    match msg {
+        .Browse { provider } => s.browse(provider)
+        .CloseBrowser => { s.browsing = .None; s.problem = "" }
+        .DraftSearch { text } => if s.browsing is .Some(b) { s.browsing = .Some(Browsing { words: text.clone(), ..b.clone() }) }
+        .PickMaker { maker } => if s.browsing is .Some(b) { s.browsing = .Some(Browsing { maker: maker.clone(), ..b.clone() }) }
+        .DraftTyped { text } => if s.browsing is .Some(b) { s.browsing = .Some(Browsing { typed: text.clone(), ..b.clone() }) }
+        .ListAgain => if s.browsing is .Some(b) { s.lists = [l.clone() for l in s.lists if l.provider != b.provider] }
+        .AddModel { model } => return s.add_picked(model)
+        .RemoveModel { model } => return [.RemoveModel { model: model.clone() }]
+        .ContinueSetup => if !s.checking && s.saved is .Some(c) && role_works(c, .Planner, s.keys) {
+            s.checking = true
+            s.problem = ""
+            return [.CheckRole { role: .Planner }]
+        }
+        _ => {}
+    }
+    []
+}
+
+/// Where the agent's model is in the list, or the first row.
+priv fn chosen_at(c: Config, r: Role) -> u64 {
+    let now = c.role(r)
+    for i in 0..c.models.len() { if c.models[i].provider == now.provider && c.models[i].id == now.model { return i } }
+    0
+}
+
+/// Takes a service away: by signing out for the ChatGPT plan, otherwise by deleting it.
+priv fn State.drop_service(mut s: State, id: str) -> Vec<Command> {
+    s.ask_disconnect = ""
+    let plan = id == CHATGPT_ID && (s.saved is .Some(c) && (c.providers.any { p => p.id == id && service_of(p) is .ChatGpt }))
+    if plan { [.Ask(.SignOut)] } else { [.DropService { provider: id.clone() }] }
+}
+
+priv fn State.menu_msg(mut s: State, msg: Msg) -> Vec<Command> {
+    let c = s.saved ?? s.settings.config
+    match msg {
+        .OpenMenu { role } => {
+            s.menu = .Some(role)
+            s.menu_at = chosen_at(c, role)
+        }
+        .CloseMenu => s.menu = .None
+        .MenuStep { down } => if c.models.len() > 0 {
+            let n = c.models.len()
+            s.menu_at = if down { (s.menu_at + 1) % n } else { (s.menu_at + n - 1) % n }
+        }
+        .UseModel { role, model } => {
+            s.menu = .None
+            return [.UseModel { role, model: model.clone() }]
+        }
+        .AskDisconnect { provider } => {
+            if users_of_service(c, provider).len() == 0 { return s.drop_service(provider) }
+            s.ask_disconnect = provider.clone()
+        }
+        .KeepConnected => s.ask_disconnect = ""
+        .Disconnect => if !s.ask_disconnect.is_empty() { return s.drop_service(s.ask_disconnect.clone()) }
+        _ => {}
+    }
+    []
+}
+
+/// Applies one message about services, models or menus.
+pub fn State.models(mut s: State, msg: Msg) -> Vec<Command> {
+    match msg {
+        .PickService { .. } | .DraftAddress { .. } | .DraftKey { .. } | .ConnectKey | .ConnectBrowser { .. } | .OpenAgain | .CancelConnect
+        | .OpenConnect { .. } | .CloseConnect => s.connect_msg(msg)
+        .Browse { .. } | .CloseBrowser | .DraftSearch { .. } | .PickMaker { .. } | .DraftTyped { .. } | .ListAgain | .AddModel { .. }
+        | .RemoveModel { .. } | .ContinueSetup => s.browse_msg(msg)
+        _ => s.menu_msg(msg)
+    }
+}
+
+/// The providers whose lists are on show: the browser's, and in Settings those with chosen models.
+priv fn State.lists_on_show(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.browsing is .Some(b) { out.push(b.provider.clone()) }
+    if s.screen is .Settings && s.saved is .Some(c) {
+        for m in c.models { if !(out.any { id => id == m.provider }) { out.push(m.provider.clone()) } }
+    }
+    out
+}
+
+/// Asks for every list that is on show and not yet known.
+pub fn State.want_lists(mut s: State) -> Vec<Command> {
+    let out: Vec<Command> = []
+    let .Some(c) = s.saved else { return out }
+    for id in s.lists_on_show() {
+        if (s.lists.any { l => l.provider == id }) { continue }
+        for p in c.providers {
+            if p.id != id { continue }
+            s.lists.push(ModelList { provider: id.clone(), loading: true })
+            out.push(.Ask(.List { provider: p.clone() }))
+        }
+    }
+    out
+}
+
+/// Takes in the news about services, models and lists.
+pub fn State.models_news(mut s: State, news: News) {
+    match news {
+        .Models { config, keys } => {
+            // What else is typed in Settings stays.
+            let typed = s.settings.config.clone()
+            let roles: Vec<RoleModel> = [RoleModel { instructions: typed.role(r).instructions.clone(), ..config.role(r) } for r in ROLES]
+            s.settings.config = Config { providers: config.providers.clone(), models: config.models.clone(), planner: roles[0].clone(), builder: roles[1].clone(), reviewer: roles[2].clone(), ..typed }
+            s.saved = .Some(config.clone())
+            s.keys = keys.clone()
+            // The list of a service that is gone is forgotten with it.
+            s.lists = [l.clone() for l in s.lists if config.providers.any { p => p.id == l.provider }]
+        }
+        .PlanEmail { email } => s.plan_email = email.clone()
+        .Connected { provider } => {
+            s.lists = [l.clone() for l in s.lists if l.provider != provider]
+            if s.connecting is .Some(_) { s.browse(provider) }
+        }
+        .NotConnected { why } => {
+            s.connecting = .Some(Connecting { busy: .No, ..s.connect_form() })
+            s.problem = why.clone()
+        }
+        .Listed { provider, models, why } => {
+            let got = ModelList { provider: provider.clone(), models: models.clone(), why: why.clone() }
+            s.lists = [l.clone() for l in s.lists if l.provider != provider]
+            s.lists.push(move got)
+        }
+        .Checked { role, why } => {
+            if s.screen is .Setup && s.checking {
+                s.checking = false
+                if why.is_empty() { s.browsing = .None }
+                else if s.saved is .Some(c) { s.failed_check = .Some(c.role(role)) }
+                s.problem = why.clone()
+            } else if why.is_empty() { s.notice = "The ${role_name(role)}'s model works." }
+            else { s.problem = why.clone() }
+        }
+        _ => {}
+    }
+}

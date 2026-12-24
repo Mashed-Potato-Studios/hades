@@ -1,0 +1,152 @@
+/// The model browser: its words, its states, and every control.
+namespace hades.app
+
+priv fn bv_provider() -> Provider { service_provider(.OpenRouter, "", default_config("mac-1")) }
+
+priv fn bv_listed(id: str, maker: str) -> hades.connect.Listed {
+    hades.connect.Listed { id: "$maker/$id", name: id.clone(), maker: maker.clone(), context: 1_000_000, price_in: .Some(4.0), price_out: .Some(20.0) }
+}
+
+/// Settings with the browser open on OpenRouter and `list` as its answer.
+priv fn bv_state(list: ModelList) -> State {
+    let c = add_service(default_config("mac-1"), bv_provider())
+    State { screen: .Settings, saved: .Some(c), keys: ["openrouter"], browsing: .Some(Browsing { provider: "openrouter" }), lists: [list.clone()], ..a_state() }
+}
+
+priv fn bv_full(n: u64) -> State {
+    let models: Vec<hades.connect.Listed> = []
+    for i in 0..n { models.push(bv_listed("m$i", if i % 3 == 0 { "Acme" } else { "Bolt" })) }
+    bv_state(ModelList { provider: "openrouter", models: move models })
+}
+
+priv fn bv(path: Vec<str>) -> ui.Id {
+    let id = at(["main", "settings", "models", "browser"])
+    for k in path { id = id.child(k) }
+    id
+}
+
+priv fn bv_row(i: u64, key: str) -> ui.Id { bv(["list"]).index(i).child("act").child(key) }
+priv fn bv_picked(i: u64, name: str) -> PickedModel { PickedModel { provider: "openrouter", id: "Bolt/$name", name: name.clone() } }
+
+test "memory and prices are short, and an unknown price says nothing" {
+    assert memory_words(1_000_000) == "1M" && memory_words(1_048_576) == "1M" && memory_words(262_144) == "262K"
+    assert memory_words(1_500_000) == "1.5M" && memory_words(0) == ""
+    let l = bv_listed("m", "Acme")
+    assert price_words(.OpenRouter, l) == "$$4 in, $$20 out"
+    assert price_words(.OpenRouter, hades.connect.Listed { price_in: .Some(0.25), price_out: .Some(1.5), ..l.clone() }) == "$$0.25 in, $$1.50 out"
+    assert price_words(.OpenRouter, hades.connect.Listed { price_in: .Some(0.004), price_out: .Some(0.0), ..l.clone() }) == "$$0.004 in, $$0 out"
+    assert price_words(.OpenRouter, hades.connect.Listed { price_in: .Some(0.0), price_out: .Some(0.0), ..l.clone() }) == "Free"
+    assert price_words(.OpenRouter, hades.connect.Listed { price_in: .None, ..l.clone() }) == ""
+    assert price_words(.ChatGpt, l) == "In your plan" && price_words(.OpenCodeGo, l) == "In your plan"
+}
+
+test "the makers on buttons are the eight with most models, the biggest first" {
+    let models: Vec<hades.connect.Listed> = []
+    for i in 0..10u64 { for j in 0..=i { models.push(bv_listed("m$i-$j", "maker$i")) } }
+    let top = top_makers(models)
+    assert top.len() == 8 && top[0] == "maker9" && top[7] == "maker2"
+}
+
+test "rows show name, maker, memory and price, and Add and Added send their messages" {
+    let s = bv_full(3)
+    assert says(s, bv(["list"]).index(1).child("model").child("name")).contains("m1")
+    assert says(s, bv(["list"]).index(1).child("model").child("maker")).contains("Bolt")
+    assert says(s, bv(["list"]).index(1).child("memory")).contains("1M")
+    assert says(s, bv(["list"]).index(1).child("price")).contains("$4 in, $20 out")
+    assert press(s, bv_row(1, "add")) == [Msg.AddModel { model: bv_picked(1, "m1") }]
+    assert says(s, bv_row(1, "add")).contains("m1")
+    let added = State { saved: .Some(add_model(s.saved ?? s.settings.config, bv_picked(1, "m1"), ["openrouter"])), ..s.clone() }
+    // The first model goes to every agent, so it cannot be taken off again.
+    assert says(added, bv_row(1, "added")).contains("used by Planner, Builder and Reviewer")
+    assert press(added, bv_row(1, "added")) == [Msg.CloseMenu]
+    let second = State { saved: .Some(add_model(added.saved ?? s.settings.config, bv_picked(2, "m2"), ["openrouter"])), ..s.clone() }
+    assert press(second, bv_row(2, "added")) == [Msg.RemoveModel { model: bv_picked(2, "m2") }]
+    assert says(second, bv(["prices"])).contains("2 models added. Prices are US dollars")
+}
+
+test "search and maker buttons narrow the list, at most 60 rows, and no match says so" {
+    let s = bv_full(100)
+    assert type_in(s, bv(["search", "box", "input"]), "m9") == [Msg.DraftSearch { text: "m9" }]
+    assert press(s, bv(["makers"]).index(0).child("maker-1")) == [Msg.PickMaker { maker: "Bolt" }]
+    assert press(s, bv(["makers"]).index(0).child("maker-0")) == [Msg.PickMaker { maker: "" }]
+    assert says(s, bv(["more"])).contains("60 of 100 shown. Search to see more.")
+    assert says(s, bv_row(59, "add")) != "" && says(s, bv_row(60, "add")) == ""
+    let found = State { browsing: .Some(Browsing { provider: "openrouter", words: "m99" }), ..s.clone() }
+    assert says(found, bv_row(0, "add")).contains("m99") && says(found, bv_row(1, "add")) == ""
+    let nothing = State { browsing: .Some(Browsing { provider: "openrouter", words: "zzzz" }), ..s.clone() }
+    assert says(nothing, bv(["nothing"])).contains("No model matches. Try a shorter word.")
+}
+
+test "a list that is loading, refused or missing says so and offers the way on" {
+    let loading = bv_state(ModelList { provider: "openrouter", loading: true })
+    assert says(loading, bv(["loading"])).contains("Asking OpenRouter for its models")
+    let failed = bv_state(ModelList { provider: "openrouter", why: "OpenRouter did not answer." })
+    assert says(failed, bv(["no_answer"])).contains("did not answer")
+    assert press(failed, bv(["retry", "again"])) == [Msg.ListAgain]
+    let asked = update(mut failed, .ListAgain)
+    assert asked == [.Ask(.List { provider: bv_provider() })]
+    let none = bv_state(ModelList { provider: "openrouter" })
+    assert type_in(none, bv(["typed", "name", "box", "input"]), "q") == [Msg.DraftTyped { text: "q" }]
+    let typed = State { browsing: .Some(Browsing { provider: "openrouter", typed: " qwen " }), ..none.clone() }
+    assert press(typed, bv(["typed", "add"])) == [Msg.AddModel { model: PickedModel { provider: "openrouter", id: "qwen", name: "qwen" } }]
+}
+
+test "a list is asked for once, and news of it fills the browser" {
+    let s = bv_state(ModelList { provider: "other" })
+    s.lists = []
+    assert update(mut s, .Tick) == [.Ask(.List { provider: bv_provider() })] && update(mut s, .Tick).len() == 0
+    take_news(mut s, .Listed { provider: "openrouter", models: [bv_listed("m", "Acme")], why: "" })
+    assert says(s, bv_row(0, "add")).contains("m")
+    let _ = update(mut s, .CloseBrowser)
+    let _ = update(mut s, .Browse { provider: "openrouter" })
+    assert update(mut s, .Tick).len() == 0
+}
+
+test "other connected services can be browsed from Settings" {
+    let s = bv_full(1)
+    s.saved = .Some(add_service(s.saved ?? s.settings.config, service_provider(.Claude, "", default_config("mac-1"))))
+    assert press(s, bv(["sources"]).index(0).child("source-1")) == [Msg.Browse { provider: "claude" }]
+    assert says(s, bv(["sources"]).index(0).child("source-0")).contains("selected")
+}
+
+test "the first model of the ChatGPT plan says once that the plan is used" {
+    let p = service_provider(.ChatGpt, "", default_config("mac-1"))
+    let s = State { screen: .Settings, saved: .Some(add_service(default_config("mac-1"), p)), ..a_state() }
+    let m = PickedModel { provider: "chatgpt", id: "gpt", name: "GPT" }
+    let _ = update(mut s, .AddModel { model: m.clone() })
+    assert s.notice == PLAN_NOTICE
+    s.notice = ""
+    s.saved = .Some(add_model(s.saved ?? s.settings.config, m, []))
+    let _ = update(mut s, .AddModel { model: PickedModel { id: "gpt-2", ..m.clone() } })
+    assert s.notice == ""
+}
+
+test "in setup the browser has Back, Continue and Skip, with Continue only once the Planner has a model" {
+    let c = add_service(Config { name: "Ada", ..past_sign_in() }, bv_provider())
+    let s = State { screen: .Setup, saved: .Some(c.clone()), keys: ["openrouter"], browsing: .Some(Browsing { provider: "openrouter" }), lists: [ModelList { provider: "openrouter", models: [bv_listed("m", "Acme")] }], ..a_state() }
+    let end = at(["setup", "models", "end"])
+    assert press(s, end.child("back")) == [Msg.CloseBrowser] && press(s, end.child("skip")) == [Msg.SkipStep]
+    assert says(s, end.child("continue")) == ""
+    let ready = State { saved: .Some(with_one(c, bv_provider(), "m")), ..s.clone() }
+    assert press(ready, end.child("continue")) == [Msg.ContinueSetup] && says(ready, end.child("back")) == ""
+    assert says(ready, at(["setup", "models", "cost"])).contains("costs a few tokens")
+    let busy = State { checking: true, ..ready.clone() }
+    assert says(busy, end.child("continue")) == "" && says(busy, at(["setup", "models", "checking"])).contains("Checking the model")
+}
+
+priv fn bv_fits(s: State, width: f32, height: f32, ids: Vec<ui.Id>) {
+    let w = sv_scene(s, width, height)
+    for id in ids {
+        let b = sv_bounds(w, id)
+        assert b.w > 0.0 && b.x >= 0.0 && b.y >= 0.0 && b.x + b.w <= width + 0.5 && b.y + b.h <= height + 0.5
+    }
+}
+
+test "long names stay whole and the controls stay on screen at both window sizes" {
+    let long = std.text.repeat("very long model name ", 12)
+    let s = bv_state(ModelList { provider: "openrouter", models: [bv_listed(long, "Acme"), bv_listed("b", "Bolt")] })
+    for i in 0..2u64 {
+        let (w, h) = sv_size(i)
+        bv_fits(s, w, h, [bv_row(0, "add"), bv_row(1, "add"), bv(["prices"]), at(["main", "settings", "end", "back"])])
+    }
+}

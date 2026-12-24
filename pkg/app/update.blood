@@ -111,42 +111,15 @@ priv fn State.draft_task(mut s: State, msg: Msg) -> Vec<Command> {
     []
 }
 
-/// Whether what is typed for `role`, and for the provider it uses, is what is in use.
+/// Whether what is typed for `role` is what is in use.
 priv fn State.role_is_saved(s: State, role: Role) -> bool {
     let .Some(saved) = s.saved else { return false }
     let typed = s.settings.config.role(role)
-    let now = s.settings.config.providers.find { p => p.id == typed.provider }
-    let then = saved.providers.find { p => p.id == typed.provider }
-    typed == saved.role(role) && now == then
-}
-
-/// Sends the key typed for `provider` and forgets it.
-priv fn State.save_key(mut s: State, provider: str) -> Vec<Command> {
-    let key = if s.key_draft.provider == provider { s.key_draft.key.text.trim().clone() } else { "" }
-    if key.is_empty() {
-        s.problem = "Paste your key first."
-        return []
-    }
-    s.key_draft = KeyDraft {}
-    [.SaveKey { provider: provider.clone(), key: Secret { text: key } }]
+    typed == saved.role(role)
 }
 
 priv fn State.change_settings(mut s: State, msg: Msg) -> Vec<Command> {
     match msg {
-        .AddProvider { maker } => {
-            s.key_draft = KeyDraft {}
-            let n: u64 = 1
-            while (s.settings.config.providers.any { p => p.id == "provider-$n" }) { n += 1 }
-            s.settings.config.providers.push(Provider { id: "provider-$n", api: maker_api(maker), base_url: maker_address(maker) })
-        }
-        .DraftProvider { at, provider } => if at < s.settings.config.providers.len() {
-            s.key_draft = KeyDraft {}
-            s.settings.config.providers[at] = provider.clone()
-        }
-        .DropProvider { at } => {
-            s.key_draft = KeyDraft {}
-            s.settings.config.providers = without(s.settings.config.providers, at)
-        }
         .DraftRole { role, model } => match role {
             .Planner => s.settings.config.planner = model.clone()
             .Builder => s.settings.config.builder = model.clone()
@@ -158,9 +131,6 @@ priv fn State.change_settings(mut s: State, msg: Msg) -> Vec<Command> {
         .DraftTokens { text } => s.settings.tokens = text.clone()
         .DraftMinutes { text } => s.settings.command_minutes = text.clone()
         .DraftToolchains { text } => s.settings.toolchains = text.clone()
-        .DraftKey { provider, key } => s.key_draft = KeyDraft { provider: provider.clone(), key: key.clone() }
-        .SaveKey { provider } => return s.save_key(provider)
-        .ForgetKey { provider } => return [.ForgetKey { provider: provider.clone() }]
         .CheckRole { role } => {
             if !s.role_is_saved(role) {
                 s.problem = "Save the settings first. Only saved settings can be checked."
@@ -199,8 +169,12 @@ priv fn State.create_task(mut s: State) -> Vec<Command> {
 /// Applies one message and returns what the desk thread must do about it.
 pub fn update(mut s: State, msg: Msg) -> Vec<Command> {
     let commands = s.apply(msg)
-    // A key typed in Settings does not outlive the screen, however it was left.
-    if !(s.screen is .Settings) { s.key_draft = KeyDraft {} }
+    // A key, a sign-in or a menu does not outlive its screen, however it was left.
+    if !(s.screen is .Settings | .Setup) {
+        for c in s.leave_connect() { commands.push(c.clone()) }
+        s.ask_disconnect = ""
+    }
+    for c in s.want_lists() { commands.push(c.clone()) }
     commands
 }
 
@@ -233,11 +207,15 @@ priv fn State.apply(mut s: State, msg: Msg) -> Vec<Command> {
         }
         .SendMessage | .PauseTask | .ResumeTask | .TakeOver | .HandBack | .FinishBuild | .TryAgain | .AllowNetwork
         | .RefuseNetwork | .SetLocalNetwork { .. } | .Approve | .Reject | .SubmitSpec | .SubmitPlan => s.about_task(msg)
-        .SaveYou | .PickMaker { .. } | .DraftAddress { .. } | .DraftModel { .. } | .DraftModelKey { .. } | .ConnectModel | .SkipStep | .ShowStep { .. } => s.setup(msg)
+        .SaveYou | .SkipStep | .ShowStep { .. } => s.setup(msg)
+        .PickService { .. } | .DraftAddress { .. } | .DraftKey { .. } | .ConnectKey | .ConnectBrowser { .. } | .OpenAgain | .CancelConnect
+        | .OpenConnect { .. } | .CloseConnect | .Browse { .. } | .CloseBrowser | .DraftSearch { .. } | .PickMaker { .. } | .DraftTyped { .. } | .ListAgain
+        | .AddModel { .. } | .RemoveModel { .. } | .ContinueSetup | .OpenMenu { .. } | .CloseMenu | .MenuStep { .. } | .UseModel { .. }
+        | .AskDisconnect { .. } | .KeepConnected | .Disconnect => s.models(msg)
         // `main.blood` has done these already.
-        .ChooseFolder | .ShowFile | .Quit | .Auth(_) => []
-        .AddProvider { .. } | .DraftName { .. } | .PickColor { .. } | .DraftProvider { .. } | .DropProvider { .. } | .DraftRole { .. } | .DraftTurns { .. } | .DraftTokens { .. }
-        | .DraftMinutes { .. } | .DraftToolchains { .. } | .DraftKey { .. } | .SaveKey { .. } | .ForgetKey { .. } | .CheckRole { .. } | .SaveSettings => s.change_settings(msg)
+        .ChooseFolder | .ShowFile | .ManageUsage | .Quit | .Auth(_) => []
+        .DraftName { .. } | .PickColor { .. } | .DraftRole { .. } | .DraftTurns { .. } | .DraftTokens { .. }
+        | .DraftMinutes { .. } | .DraftToolchains { .. } | .CheckRole { .. } | .SaveSettings => s.change_settings(msg)
         _ => s.draft_task(msg)
     }
 }
@@ -257,7 +235,6 @@ pub fn take_news(mut s: State, news: News) {
     match news {
         .Setup { config, keys } => {
             s.settings = draft_of(config)
-            s.key_draft = KeyDraft {}
             s.saved = .Some(config.clone())
             s.keys = keys.clone()
             s.checking = false
@@ -280,8 +257,7 @@ pub fn take_news(mut s: State, news: News) {
             } else { s.problem = why.clone() }
         }
         .Keys { keys } => s.keys = keys.clone()
-        .Models { .. } | .PlanEmail { .. } | .Connected { .. } | .NotConnected { .. } | .Listed { .. } => {}
-        .Checked { role, why } => if why.is_empty() { s.notice = "The ${role_name(role)}'s model works." } else { s.problem = why.clone() }
+        .Models { .. } | .PlanEmail { .. } | .Connected { .. } | .NotConnected { .. } | .Listed { .. } | .Checked { .. } => s.models_news(news)
         .Created { task } => {
             s.creating = false
             s.new_task = TaskDraft { title: "", ..s.new_task.clone() }

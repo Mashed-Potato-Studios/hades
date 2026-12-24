@@ -1,0 +1,227 @@
+/// The three parts of Settings about models: the chosen ones, which agent uses which, and the services.
+namespace hades.app
+
+priv const MENU_W: f32 = 250.0
+
+priv fn role_does(role: Role) -> str {
+    match role { .Planner => "writes the spec and the plan", .Builder => "writes the code", .Reviewer => "checks the change" }
+}
+
+// A part of Settings is its name on the left and its controls in a column of their own.
+priv fn part_box() -> ui.Box { ui.Box { gap: GUTTER, align: .Start, w: .Fill, h: .Hug } }
+priv fn body_box() -> ui.Box { ui.Box { w: .Fill, max_w: BODY_MAX_W, gap: 10.0, h: .Hug } }
+
+priv fn row_box(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { border_w: 1.0, border: .Some(edge()), radius: 9.0, pad: ui.Insets.xy(14.0, 8.0) })
+}
+
+/// What the list of the model's service says about it, if it has arrived.
+priv fn listed_as(s: State, m: PickedModel) -> Option<hades.connect.Listed> {
+    let .Some(got) = s.lists.find { l => l.provider == m.provider } else { return .None }
+    got.models.find { x => x.id == m.id }
+}
+
+priv fn draw_mine(s: State, i: u64, c: Config, m: PickedModel, mut v: ui.View<Msg>) {
+    let provider = c.providers.find { p => p.id == m.provider }
+    let service = if provider is .Some(p) { service_name(p) } else { "" }
+    let name = ink(mut v, text(), 13.0, ui.FACE_SEMIBOLD)
+    let quiet = quiet_ink(mut v)
+    let right = v.style(ui.Style { color: .Some(muted()), font: ui.Font.sized(12.0, ui.FACE_REGULAR), text_align: .Some(.Right) })
+    let line = row_box(mut v)
+    v.row_ix(i, ui.Box { gap: 12.0, align: .Center, h: .Hug, style: line }) { mut v =>
+        v.col("model", ui.Box { gap: 2.0, h: .Hug }) { mut v =>
+            v.text_box("name", m.name.clone(), .Fill, .Hug, name)
+            v.text_box("service", service, .Fill, .Hug, quiet)
+        }
+        let found = listed_as(s, m)
+        let memory = if found is .Some(l) { memory_words(l.context) } else { "" }
+        let price = if found is .Some(l) && provider is .Some(p) { price_words(service_of(p), l) } else { "" }
+        v.text_box("memory", memory, .Fixed { pt: 40.0 }, .Hug, right)
+        v.text_box("price", price, .Fixed { pt: 126.0 }, .Hug, right)
+        v.col("act", ui.Box { w: .Fixed { pt: 78.0 }, h: .Hug, align: .Center }) { mut v =>
+            let used = users_of(c, m)
+            if used.len() == 0 {
+                action(mut v, "remove", "Remove", .Quiet, .RemoveModel { model: m.clone() }, .Fill)
+                v.describe(0u8, m.name)
+            } else {
+                v.text("used", "In use", quiet)
+                v.describe(0u8, "by ${role_words(used)}")
+            }
+        }
+    }
+}
+
+priv fn draw_my_models(s: State, c: Config, mut v: ui.View<Msg>) {
+    v.row("mine", part_box()) { mut v =>
+        section_head(mut v, "My models", "Agents can only use these.")
+        v.col("body", body_box()) { mut v =>
+            let quiet = quiet_ink(mut v)
+            if c.models.len() == 0 { v.text("none", "No models yet.", quiet) }
+            v.col("list", ui.Box { gap: 6.0, h: .Hug }) { mut v =>
+                for i in 0..c.models.len() { draw_mine(s, i, c, c.models[i].clone(), mut v) }
+            }
+            let first = c.providers.find { p => (s.keys.any { k => k == p.id }) || p.base_url.starts_with("http://") }
+            let msg: Msg = if first is .Some(p) { Msg.Browse { provider: p.id.clone() } } else { Msg.OpenConnect { service: .OpenRouter, address: "" } }
+            v.row("add", ui.Box {}) { mut v => action(mut v, "models", "Add models", .Plain, msg) }
+        }
+    }
+}
+
+/// The menu of an agent: the chosen models, the service small beside each.
+priv fn draw_menu(s: State, c: Config, role: Role, mut v: ui.View<Msg>) {
+    v.col("menu", ui.Box { gap: 4.0, h: .Hug, style: row_box(mut v) }) { mut v =>
+        if c.models.len() == 0 {
+            let quiet = quiet_ink(mut v)
+            v.text_box("none", "Add a model first.", .Fill, .Hug, quiet)
+        }
+        for i in 0..c.models.len() {
+            let m = c.models[i].clone()
+            let found = c.providers.find { p => p.id == m.provider }
+            let from = if found is .Some(p) { service_name(p) } else { "" }
+            let on = i == s.menu_at
+            let st = v.style(ui.Style {
+                color: .Some(text()), font: ui.Font.sized(13.0, ui.FACE_REGULAR), bg: .Some(if on { raised() } else { side() })
+                hover_bg: .Some(raised()), radius: 7.0, pad: ui.Insets.xy(10.0, 6.0)
+            })
+            let quiet = quiet_ink(mut v)
+            v.row_ix(i, ui.Box { gap: 8.0, align: .Center, h: .Hug }) { mut v =>
+                v.button_box("pick", m.name.clone(), .Fill, .Fixed { pt: 30.0 }, st, .UseModel { role, model: m.clone() })
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, from)
+                v.text("service", from, quiet)
+                v.decorative()
+            }
+        }
+    }
+}
+
+/// Arrow keys, Return and Escape, while the focus is on the agent's button or in its menu.
+priv fn menu_keys(s: State, c: Config, role: Role, mut v: ui.View<Msg>) {
+    v.key(.Escape, ui.Mods {}, .CloseMenu)
+    v.key(.Down, ui.Mods {}, .MenuStep { down: true })
+    v.key(.Up, ui.Mods {}, .MenuStep { down: false })
+    if s.menu_at < c.models.len() { v.key(.Enter, ui.Mods {}, .UseModel { role, model: c.models[s.menu_at].clone() }) }
+}
+
+priv fn draw_agent(s: State, c: Config, i: u64, role: Role, mut v: ui.View<Msg>) {
+    let now = c.role(role)
+    let open = s.menu is .Some(m) && m == role
+    let chosen = c.models.find { m => m.provider == now.provider && m.id == now.model }
+    let label = match chosen { .Some(m) => m.name.clone(), .None => if now.model.is_empty() { "Choose a model" } else { now.model.clone() } }
+    let name = ink(mut v, text(), 13.0, ui.FACE_SEMIBOLD)
+    let quiet = quiet_ink(mut v)
+    let typed = s.settings.config.role(role)
+    v.col_ix(i, ui.Box { gap: 8.0, h: .Hug }) { mut v =>
+        v.row("top", ui.Box { gap: 6.0, align: .Center, h: .Hug }) { mut v =>
+            v.text("role_name", role_name(role), name)
+            v.text("role_does", role_does(role), quiet)
+        }
+        v.col("pick", ui.Box { gap: 4.0, h: .Hug, w: .Fixed { pt: MENU_W } }) { mut v =>
+            if open { menu_keys(s, c, role, mut v) }
+            action(mut v, "model", label, .Plain, if open { Msg.CloseMenu } else { Msg.OpenMenu { role } }, .Fill)
+            v.describe(0u8, "model of the ${role_name(role)}")
+            if open { draw_menu(s, c, role, mut v) }
+        }
+        if (c.providers.any { p => p.id == now.provider && service_of(p) is .ChatGpt }) { v.text("plan", "Using ChatGPT plan", quiet) }
+        v.row("more", ui.Box { gap: 12.0, align: .End, h: .Hug }) { mut v =>
+            entry(mut v, "notes", "Extra instructions", "Look hard at error handling.", typed.instructions.clone(), |move text| .DraftRole { role, model: RoleModel { instructions: text, ..typed.clone() } })
+            action(mut v, "check", "Check model", .Quiet, .CheckRole { role })
+        }
+    }
+}
+
+priv fn draw_advice(b: RoleModel, r: RoleModel, mut v: ui.View<Msg>) {
+    let same = !b.provider.is_empty() && !b.model.is_empty() && b.provider == r.provider && b.model == r.model
+    if !same { return }
+    let quiet = quiet_ink(mut v)
+    v.row("advice", ui.Box { gap: 6.0, align: .Center, h: .Hug }) { mut v =>
+        v.system_symbol("icon", "lightbulb", 15.0, 12.0, 1u8, .Color { color: muted() })
+        v.decorative()
+        v.text_box("same", "Consider a different model for Review than the one Builder uses.", .Fill, .Hug, quiet)
+    }
+}
+
+priv fn draw_agents(s: State, c: Config, mut v: ui.View<Msg>) {
+    v.row("agents", part_box()) { mut v =>
+        section_head(mut v, "Agents", "Who works at which station.")
+        v.col("body", body_box()) { mut v =>
+            v.col("list", ui.Box { gap: 24.0, h: .Hug }) { mut v =>
+                for i in 0..3u64 { draw_agent(s, c, i, ROLES[i], mut v) }
+            }
+            draw_advice(c.builder.clone(), c.reviewer.clone(), mut v)
+        }
+    }
+}
+
+priv fn service_state(s: State, p: Provider) -> str {
+    if service_of(p) is .ChatGpt { return if s.plan_email.is_empty() { "Not signed in" } else { "Signed in as ${s.plan_email}" } }
+    if (s.keys.any { k => k == p.id }) || p.base_url.starts_with("http://") { "Connected" } else { "No key" }
+}
+
+/// A saved service and what can be done with it.
+priv fn draw_card(s: State, i: u64, p: Provider, mut v: ui.View<Msg>) {
+    let service = service_of(p)
+    let name = ink(mut v, text(), 13.0, ui.FACE_SEMIBOLD)
+    let quiet = quiet_ink(mut v)
+    let line = row_box(mut v)
+    v.col_ix(i, ui.Box { gap: 6.0, h: .Hug, style: line }) { mut v =>
+        v.text_box("name", service_name(p), .Fill, .Hug, name)
+        v.text_box("state", service_state(s, p), .Fill, .Hug, quiet)
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            if service is .ChatGpt {
+                if s.plan_email.is_empty() { action(mut v, "sign_in", "Continue with ChatGPT", .White, .ConnectBrowser { service: .ChatGpt }) }
+                action(mut v, "usage", "Manage usage", .Plain, .ManageUsage)
+                action(mut v, "out", "Sign out", .Quiet, .AskDisconnect { provider: p.id.clone() })
+            } else {
+                action(mut v, "key", "Use another key", .Plain, .OpenConnect { service, address: if service is .Own { p.base_url.clone() } else { "" } })
+                v.describe(0u8, service_name(p))
+                action(mut v, "drop", "Disconnect", .Quiet, .AskDisconnect { provider: p.id.clone() })
+                v.describe(0u8, service_name(p))
+            }
+        }
+    }
+}
+
+/// A service that is not connected yet, or one more server of one's own.
+priv fn draw_offer(i: u64, service: hades.connect.Service, mut v: ui.View<Msg>) {
+    let name = body_ink(mut v)
+    let quiet = quiet_ink(mut v)
+    let title = service_title(service)
+    v.row_ix(i, ui.Box { gap: 12.0, align: .Center, h: .Hug }) { mut v =>
+        v.col("words", ui.Box { gap: 2.0, h: .Hug }) { mut v =>
+            v.text("name", title, name)
+            if !(service is .Own) { v.text("state", "Not connected", quiet) }
+        }
+        if service is .ChatGpt {
+            action(mut v, "connect", "Continue with ChatGPT", .White, .ConnectBrowser { service })
+        } else {
+            action(mut v, "connect", "Connect", .Plain, .OpenConnect { service, address: "" })
+            v.describe(0u8, title)
+        }
+    }
+}
+
+priv fn draw_services_part(s: State, c: Config, mut v: ui.View<Msg>) {
+    v.row("services", part_box()) { mut v =>
+        section_head(mut v, "Services", "Where your models come from, and who pays.")
+        v.col("body", body_box()) { mut v =>
+            v.col("cards", ui.Box { gap: 6.0, h: .Hug }) { mut v =>
+                for i in 0..c.providers.len() { draw_card(s, i, c.providers[i].clone(), mut v) }
+            }
+            let all: [hades.connect.Service; 6] = [.OpenRouter, .ChatGpt, .OpenCodeGo, .OpenCode, .Claude, .Own]
+            v.col("offers", ui.Box { gap: 8.0, h: .Hug }) { mut v =>
+                for i in 0..6u64 {
+                    let service = all[i]
+                    if !(service is .Own) && (c.providers.any { p => service_of(p) == service }) { continue }
+                    draw_offer(i, service, mut v)
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_model_sections(s: State, mut v: ui.View<Msg>) {
+    let c = s.saved ?? s.settings.config
+    draw_my_models(s, c, mut v)
+    draw_agents(s, c, mut v)
+    draw_services_part(s, c, mut v)
+}

@@ -1,0 +1,85 @@
+/// The connect form: every service, every control, and the wait for the browser.
+namespace hades.app
+
+priv fn cv_setup(service: hades.connect.Service) -> State {
+    State { screen: .Setup, saved: .Some(Config { name: "Ada", ..past_sign_in() }), connecting: .Some(Connecting { service }), ..a_state() }
+}
+
+priv fn cv(path: Vec<str>) -> ui.Id {
+    let id = at(["setup", "A model", "connect"])
+    for k in path { id = id.child(k) }
+    id
+}
+
+priv fn cv_key() -> ui.Id { cv(["key", "box", "input"]) }
+
+priv fn cv_picks(s: State, key: str, service: hades.connect.Service) {
+    assert press(s, cv(["services", key.clone()])) == [Msg.PickService { service }]
+    assert says(cv_setup(service), cv(["services", key.clone()])).contains("selected")
+}
+
+test "the five services can each be picked, and the chosen one is told to a screen reader" {
+    let s = cv_setup(.OpenRouter)
+    cv_picks(s, "openrouter", .OpenRouter)
+    cv_picks(s, "chatgpt", .ChatGpt)
+    cv_picks(s, "opencode", .OpenCodeGo)
+    cv_picks(s, "claude", .Claude)
+    cv_picks(s, "own", .Own)
+    assert !says(s, cv(["services", "claude"])).contains("selected")
+}
+
+test "each service shows its own fields and nothing of the others" {
+    let router = cv_setup(.OpenRouter)
+    assert press(router, cv(["sign_in", "browser"])) == [Msg.ConnectBrowser { service: .OpenRouter }]
+    assert press(router, cv(["send", "connect"])) == [Msg.ConnectKey]
+    assert says(router, cv_key()).contains("API key")
+    assert type_in(router, cv_key(), "sk") == [Msg.DraftKey { key: Secret { text: "sk" } }]
+    let plan = cv_setup(.ChatGpt)
+    assert press(plan, cv(["sign_in", "browser"])) == [Msg.ConnectBrowser { service: .ChatGpt }]
+    assert says(plan, cv_key()) == "" && says(plan, cv(["send", "connect"])) == ""
+    let go = cv_setup(.OpenCodeGo)
+    assert press(go, cv(["plan", "paid"])) == [Msg.PickService { service: .OpenCode }]
+    assert press(cv_setup(.OpenCode), cv(["plan", "go"])) == [Msg.PickService { service: .OpenCodeGo }]
+    assert says(go, cv(["plan", "go"])).contains("selected") && says(go, cv(["sign_in", "browser"])) == ""
+    let claude = cv_setup(.Claude)
+    assert says(claude, cv(["about"])).contains("cannot be used here") && says(claude, cv(["plan", "go"])) == ""
+    assert press(claude, cv(["send", "connect"])) == [Msg.ConnectKey]
+    let own = cv_setup(.Own)
+    assert says(own, cv(["address", "box", "input"])).contains("Address") && says(own, cv_key()).contains("if it needs one")
+    assert type_in(own, cv(["address", "box", "input"]), "http://x") == [Msg.DraftAddress { text: "http://x" }]
+}
+
+test "while the browser is open there are only two ways on, and while asking there is nothing to press" {
+    let waiting = State { connecting: .Some(Connecting { service: .ChatGpt, busy: .Browser }), ..cv_setup(.ChatGpt) }
+    assert says(waiting, cv(["waiting"])).contains("Finish in your browser. Hades is waiting.")
+    assert press(waiting, cv(["wait", "again"])) == [Msg.OpenAgain]
+    assert press(waiting, cv(["wait", "cancel"])) == [Msg.CancelConnect]
+    assert says(waiting, cv(["sign_in", "browser"])) == ""
+    let asking = State { connecting: .Some(Connecting { busy: .Asking }), ..cv_setup(.OpenRouter) }
+    assert says(asking, cv(["asking"])).contains("Asking OpenRouter")
+    assert says(asking, cv(["services", "claude"])) == "" && says(asking, cv(["send", "connect"])) == ""
+}
+
+test "a service that is connected already offers its models" {
+    let p = service_provider(.OpenRouter, "", default_config("mac-1"))
+    let s = State { keys: ["openrouter"], saved: .Some(add_service(Config { name: "Ada", ..past_sign_in() }, p)), ..cv_setup(.OpenRouter) }
+    assert press(s, cv(["have", "models"])) == [Msg.Browse { provider: "openrouter" }]
+    assert says(State { keys: [], ..s.clone() }, cv(["have", "models"])) == ""
+}
+
+test "the messages of the form ask the services thread, and a second press does nothing" {
+    let s = cv_setup(.Own)
+    assert update(mut s, .ConnectKey).len() == 0 && s.problem.contains("address")
+    let _ = update(mut s, .DraftAddress { text: "http://localhost:1/v1" })
+    let p = Provider { id: "server", api: .OpenAi, base_url: "http://localhost:1/v1" }
+    assert update(mut s, .ConnectKey) == [.Ask(.Connect { provider: p, key: Secret {} })]
+    assert update(mut s, .ConnectKey).len() == 0 && update(mut s, .PickService { service: .Claude }).len() == 0
+    assert s.connect_form().service is .Own
+    let b = cv_setup(.OpenRouter)
+    assert update(mut b, .ConnectBrowser { service: .OpenRouter }) == [.Ask(.OpenRouterInBrowser)]
+    assert update(mut b, .ConnectBrowser { service: .OpenRouter }).len() == 0
+    assert update(mut b, .OpenAgain) == [.Wish(.OpenAgain)]
+    assert update(mut b, .PickService { service: .Claude }) == [.Wish(.Cancel)]
+    let _ = update(mut b, .ConnectBrowser { service: .ChatGpt })
+    assert update(mut b, .CancelConnect) == [.Wish(.Cancel)] && b.connect_form().busy is .No
+}

@@ -6,18 +6,6 @@ priv const SPLASH_TICKS: u64 = 8
 /// How long it waits for the key storage to say who is signed in.
 priv const WHO_TICKS: u64 = 50
 
-/// How a maker's servers are spoken to. OpenRouter takes the same requests as OpenAI.
-pub fn maker_api(m: Maker) -> hades.engine.Api { match m { .Claude => .Claude, _ => .OpenAi } }
-
-pub fn maker_address(m: Maker) -> str {
-    match m { .OpenRouter => "https://openrouter.ai/api/v1", .Claude => "https://api.anthropic.com", .Other => "https://api.openai.com/v1" }
-}
-
-/// The model filled in at first. A server someone else runs could have any.
-priv fn maker_model(m: Maker) -> str {
-    match m { .OpenRouter => "anthropic/claude-opus-5.6", .Claude => "claude-opus-5-6", .Other => "" }
-}
-
 /// The first step that is neither done nor left for later.
 pub fn next_step(s: State) -> Option<Step> {
     let .Some(c) = s.saved else { return .None }
@@ -77,49 +65,13 @@ pub fn State.go_on(mut s: State) -> Vec<Command> {
         s.say_trouble()
         return s.reopen()
     }
-    if !(s.screen is .Setup) || next_step(s) is .Some(_) { return [] }
+    if !(s.screen is .Setup) || setup_step(s) is .Some(_) { return [] }
     let .Some(c) = s.saved else { return [] }
     let can_start = s.tasks.is_empty() && !s.places.list.is_empty() && has_model(c, s.keys)
     s.screen = if can_start { .NewTask } else { .Line }
     // Said with the sign-in itself, whose screen was gone at once.
     if s.auth.shown.trouble is .Some(.NotKept) { s.say_trouble() }
     if can_start { [] } else { s.reopen() }
-}
-
-/// The provider to save for what was typed. The same server keeps its name, a new one gets a free name.
-/// So does a pasted key when the same server already has one, because a check that fails deletes its key.
-priv fn State.typed_provider(s: State, with_key: bool) -> Provider {
-    let d = s.model_draft.clone()
-    let url = d.url.trim().clone()
-    let known: Vec<Provider> = if s.saved is .Some(c) { c.providers.clone() } else { [] }
-    for p in known {
-        if p.api == maker_api(d.maker) && p.base_url == url && !(with_key && s.keys.any { k => k == p.id }) { return p.clone() }
-    }
-    let base = match d.maker { .OpenRouter => "openrouter", .Claude => "claude", .Other => "server" }
-    let id = base.clone()
-    let n: u64 = 2
-    while (known.any { p => p.id == id }) { id = "$base-$n"; n += 1 }
-    Provider { id, api: maker_api(d.maker), base_url: url }
-}
-
-priv fn State.connect(mut s: State) -> Vec<Command> {
-    if s.checking { return [] }
-    let model = s.model_draft.model.trim().clone()
-    if model.is_empty() || s.model_draft.url.trim().is_empty() {
-        s.problem = "Type the server's address and the model's name first."
-        return []
-    }
-    let key = s.model_draft.key.text.trim().clone()
-    // Only a server on this computer may need none.
-    if key.is_empty() && !s.model_draft.url.trim().starts_with("http://") {
-        s.problem = "Paste your key first."
-        return []
-    }
-    s.checking = true
-    s.problem = ""
-    let provider = s.typed_provider(!key.is_empty())
-    s.model_draft.key = Secret {}
-    [.ConnectModel { provider, model, key: Secret { text: key } }]
 }
 
 priv fn State.save_you(mut s: State) -> Vec<Command> {
@@ -147,20 +99,17 @@ priv fn State.show_step(mut s: State, step: Step) {
 pub fn State.setup(mut s: State, msg: Msg) -> Vec<Command> {
     match msg {
         .SaveYou => return s.save_you()
-        .PickMaker { maker } => if maker != s.model_draft.maker { s.model_draft = ModelDraft { maker, url: maker_address(maker), model: maker_model(maker) } }
-        .DraftAddress { text } => {
-            s.model_draft.url = text.clone()
-            s.model_draft.key = Secret {}
-        }
-        .DraftModel { text } => s.model_draft.model = text.clone()
-        .DraftModelKey { key } => s.model_draft.key = key.clone()
-        .ConnectModel => return s.connect()
-        .SkipStep => if !s.checking && next_step(s) is .Some(step) && step != .You {
+        .SkipStep => if !s.checking && setup_step(s) is .Some(step) && step != .You {
             s.problem = ""
-            s.model_draft.key = Secret {}
-            return [.SkipStep { step }]
+            let out = s.leave_connect()
+            out.push(.SkipStep { step })
+            return out
         }
-        .ShowStep { step } => s.show_step(step)
+        .ShowStep { step } => {
+            let out = s.leave_connect()
+            s.show_step(step)
+            return out
+        }
         _ => {}
     }
     []

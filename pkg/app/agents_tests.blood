@@ -64,20 +64,19 @@ priv fn ag_line(dir: str, w: Wires) -> bool needs { Parts } fails { sql.Error, h
 /// One thing the person does, or waits to see.
 priv enum AgStep { Does { m: Msg }, Sees { place: str } }
 
-/// Starts both threads on an empty project, saves the settings as the person would, creates a
+/// Starts both threads on an empty project with a connected server, creates a
 /// task and follows `steps`. Then closes the window. Returns what the window knew at the end.
 priv fn ag_play(root: str, model: str, steps: Vec<AgStep>) -> State needs { std.r#test.Asserts, Parts, sql.sqlite.Sqlite, std.tasks.Tasks } fails { std.sys.IoError, sql.Error, BadConfig } {
     let repo = make_repo(root)?
     let dir = "$root/data"
     std.sys.Fs.make_dir_all(dir)?
-    save_config(dir, default_config("mac-1"))?
+    save_config(dir, ag_config(model))?
     hades.engine.open_store()?
     let w = new_wires()
     let s = State { settings: draft_of(ag_config(model)), new_task: TaskDraft { repo: repo.clone(), title: "Add ok.txt" } }
     scope {
         let desk = fork { desk_part(dir, w) ?? false }
         let line = fork { ag_line(dir, w) ?? false }
-        s.does(w, .SaveSettings)
         s.does(w, .CreateTask)
         for step in steps {
             match step {
@@ -191,8 +190,6 @@ priv fn ag_empty(root: str, name: str) -> str needs { std.sys.Fs } fails { std.s
     dir
 }
 
-priv fn ag_typing(model: str) -> State { State { model_draft: ModelDraft { maker: .Other, url: "http://localhost:1/v1", model: model.clone() }, ..a_state() } }
-
 test "setup saves a name, a model that answers and a project, and they are there next time" {
     provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("hades-setup")?
@@ -200,17 +197,33 @@ test "setup saves a name, a model that answers and a project, and they are there
         let repo = make_repo(tmp.path())?
         let dir = ag_empty(tmp.path(), "data")?
         hades.engine.open_store()?
-        let s = ag_typing("worker")
+        let s = a_state()
         ag_threads(dir, mut s, [.SkipStep], "no account")
         ag_threads(dir, mut s, [.DraftName { text: "Ada" }, .SaveYou], "a name")
-        ag_threads(dir, mut s, [.ConnectModel], "a model")
+        ag_models(dir, mut s, "worker")
         s.does_open(dir, repo)
         let again = State { screen: .Splash, ..a_state() }
         ag_threads(dir, mut again, [], "a project")
         assert next_step(again) == .None
-        assert again.saved is .Some(c) && c.name == "Ada" && c.reviewer.model == "worker"
+        assert again.saved is .Some(c) && c.name == "Ada" && c.reviewer.model == "worker" && c.models.len() == 1
         assert again.places.now() is .Some(p) && p.repo.ends_with("/repo") && p.branch == "main"
     }
+}
+
+/// Connects the pretend server and adds its model, as the services thread and the browser would.
+priv fn ag_models(dir: str, mut s: State, model: str) needs { std.r#test.Asserts, Parts, sql.sqlite.Sqlite, std.tasks.Tasks } {
+    let w = new_wires()
+    scope {
+        let desk = fork { desk_part(dir, w) ?? false }
+        let _ = w.commands.try_send(.KeepService { provider: ag_server(), key: Secret {} })
+        let _ = w.commands.try_send(.AddModel { model: PickedModel { provider: "server", id: model.clone(), name: model.clone() } })
+        let end = std.sys.Clock.now() + 8_000_000_000
+        while !(s.saved is .Some(c) && c.models.len() == 1) && std.sys.Clock.now() < end { if w.news.recv_timeout(50_000_000) is .Ok(n) { take_news(mut s, n) } }
+        let _ = w.commands.try_send(.Quit)
+        w.news.close()
+        assert desk.join_ok()
+    }
+    drop_wires(move w)
 }
 
 priv fn State.does_open(mut s: State, dir: str, path: str) needs { std.r#test.Asserts, Parts, sql.sqlite.Sqlite, std.tasks.Tasks } {
@@ -229,41 +242,7 @@ priv fn State.does_open(mut s: State, dir: str, path: str) needs { std.r#test.As
     drop_wires(move w)
 }
 
-test "a model that fails is not saved, its key is deleted, and the key is never repeated" {
-    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("hades-no-model")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = ag_empty(tmp.path(), "data")?
-        hades.engine.open_store()?
-        store_key("server", "sk-secret-0123456789")?
-        let w = new_wires()
-        // Straight to the line: the window would not send this key to a server on this computer by itself.
-        provide { Acted } { connect_model(dir, w, ag_server(), "echo") }
-        assert w.news.recv_timeout(1_000_000) is .Ok(.Problem(said)) && said.contains("refused") && !said.contains("sk-secret")
-        drop_wires(move w)
-        assert load_config(dir)? == default_config("mac-1")
-        assert !ag_has_key("server")?
-    }
-}
-
 priv fn ag_server() -> Provider { Provider { id: "server", api: .OpenAi, base_url: "http://localhost:1/v1" } }
-
-priv fn ag_has_key(id: str) -> bool needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
-    try { let _ = ui.desktop.CredentialHost.get("hades", id)?; true } catch { ui.desktop.CredentialError.NotFound => false, _ => ? }
-}
-
-test "a key left over from a try that never ended is not sent to the next server" {
-    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("hades-left-key")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = ag_empty(tmp.path(), "data")?
-        hades.engine.open_store()?
-        store_key("server", "sk-secret-0123456789")?
-        let s = ag_typing("worker")
-        ag_threads(dir, mut s, [.ConnectModel], "a model")
-        assert has_model(load_config(dir)?, []) && !ag_has_key("server")?
-    }
-}
 
 test "a model that never answers ends the check by itself" {
     provide { Rig, Acted } {
