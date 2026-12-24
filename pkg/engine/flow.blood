@@ -1,0 +1,84 @@
+/// Moves tasks through the stations the engine owns. Every step is checked by the rules, then stored.
+namespace hades.engine
+
+/// Checks `body` against the rules and stores it. Nothing is stored if a rule is broken.
+pub fn record(device: str, t: hades.core.Task, by: hades.core.Actor, body: hades.core.Body) -> hades.core.Task needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.core.RuleError } {
+    let e = hades.core.Event {
+        event_id: "", task_id: t.id.clone(), actor: by.clone(), at_ms: 0, version: hades.core.EVENT_VERSION, body: body.clone()
+    }
+    let next = hades.core.apply(.Some(t.clone()), e)?
+    let _ = append(device, t.id, by, body)?
+    next
+}
+
+pub struct Advanced {
+    pub task: hades.core.Task
+    /// Set when the task cannot move until the person does something outside Hades.
+    pub waiting: str = ""
+}
+
+priv fn pause(device: str, t: hades.core.Task, reason: str) -> Advanced needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.core.RuleError } {
+    Advanced { task: record(device, t, hades.core.engine(), .Paused(reason.clone()))? }
+}
+
+priv fn advance_test(device: str, w: Workspace, t: hades.core.Task, toolchains: Vec<str>) -> Advanced needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, hades.core.RuleError } {
+    let running = record(device, t, hades.core.engine(), .StationStarted(.Test))?
+    match run_tests(w, running, toolchains) {
+        .Stuck(reason) => pause(device, running, reason)?
+        .Finished { exit_code, output } => Advanced {
+            task: record(device, running, hades.core.engine(), .TestFinished { commit: t.head.clone(), exit_code, output: output.clone() })?
+        }
+    }
+}
+
+priv enum MergeStep { Sync(Synced), Land(Landed), Stuck { reason: str } }
+
+/// Git work only, so that a git failure pauses the task and a store failure does not get here.
+priv fn merge_step(w: Workspace, t: hades.core.Task) -> MergeStep needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    try {
+        if mismatch(w, t.head)? is .Some(reason) { return .Stuck(reason.clone()) }
+        let synced = sync_base(w, t.base_branch)?
+        if synced != .UpToDate || t.merge_commit.is_empty() { return .Sync(synced) }
+        .Land(land(t.repo, t.base_branch, t.merge_commit)?)
+    } catch {
+        GitError.Failed { command, detail } => .Stuck("The merge could not finish: git $command: $detail")
+        std.sys.IoError { kind, path } => .Stuck("The merge could not finish: $path: $kind")
+    }
+}
+
+priv fn advance_merge(device: str, w: Workspace, t: hades.core.Task) -> Advanced needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, hades.core.RuleError } {
+    let me = hades.core.engine()
+    match merge_step(w, t) {
+        .Stuck(reason) => pause(device, t, reason)?
+        .Sync(.UpToDate) => Advanced { task: t.clone() }
+        .Sync(.Merged(c)) => Advanced { task: record(device, t, me, .Committed(c.clone()))? }
+        .Sync(.Conflict(files)) => Advanced {
+            task: record(device, t, me, .Rejected { station: .Merge, reason: "${t.base_branch} conflicts with this task in: ${std.text.join(files, ", ")}" })?
+        }
+        .Land(.Done) => Advanced { task: record(device, t, me, .Merged(t.merge_commit.clone()))? }
+        .Land(.Waiting(reason)) => Advanced { task: t.clone(), waiting: reason.clone() }
+        // The branch moved between the two checks. The next call merges it in.
+        .Land(.BaseMoved) => Advanced { task: t.clone(), waiting: "${t.base_branch} just moved. Trying again." }
+    }
+}
+
+/// Does the engine's next piece of work on a task, if there is any. Call it after every event.
+pub fn advance(device: str, w: Workspace, t: hades.core.Task, toolchains: Vec<str>) -> Advanced needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, hades.core.RuleError } {
+    if t.status is .Queued && t.station is .Test { return advance_test(device, w, t, toolchains)? }
+    if t.status is .Queued | .WaitingForPerson && t.station is .Merge { return advance_merge(device, w, t)? }
+    Advanced { task: t.clone() }
+}
+
+pub struct Networked { pub task: hades.core.Task, pub end: RunEnd }
+
+/// Runs the one command a person allowed to use the network. The approval is spent first, so a
+/// crash cannot make it count twice.
+pub fn run_networked(
+    device: str, w: Workspace, t: hades.core.Task, toolchains: Vec<str>, on_output: [u8] -> bool,
+) -> Networked needs { sql.Db, std.sys.Process, std.sys.Clock } fails { sql.Error, hades.core.RuleError, std.sys.IoError, SandboxError } {
+    let command = t.network_allowed.clone()
+    let used = record(device, t, hades.core.engine(), .NetworkUsed(command.clone()))?
+    let policy = SandboxPolicy { network: .Full, ..policy_of(w, t, toolchains) }
+    let end = run_sandboxed(policy, command, COMMAND_TIMEOUT_NS, on_output)?
+    Networked { task: used, end }
+}

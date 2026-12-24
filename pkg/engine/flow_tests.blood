@@ -1,0 +1,135 @@
+/// The engine's stations, on real repositories with a real log.
+namespace hades.engine
+
+priv struct Rig { lab: Lab, w: Workspace, t: hades.core.Task }
+
+/// A task at Build whose tests pass while `ok.txt` exists.
+priv fn make_rig(root: str, test_command: str) -> Rig needs { std.r#test.Asserts, sql.Db, sql.sqlite.Sqlite, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, GitError, sql.Error, hades.core.RuleError } {
+    open_store()?
+    let l = make_lab(root)?
+    let base = head_of(l, "main")?
+    let pat = hades.core.person("pat")
+    let created: hades.core.Body = .TaskCreated { title: "Try it", repo: l.repo.clone(), base_branch: "main", base_commit: base, local_network: false }
+    let first = append("dev", "t1", pat, created)?
+    let t0 = hades.core.apply(.None, first)?
+    let w = open_workspace(l.data, t0)?
+    let planner = hades.core.agent("planner")
+    let t1 = record("dev", t0, planner, .SpecSubmitted { goal: "g", criteria: ["c"], test_command: test_command.clone() })?
+    let t2 = record("dev", t1, pat, .Approved { station: .Spec, commit: "" })?
+    let steps: Vec<hades.core.PlanStep> = [hades.core.PlanStep { text: "s", files: [], meets: [0] }]
+    let t = record("dev", t2, planner, .PlanSubmitted(steps))?
+    Rig { lab: l, w, t }
+}
+
+/// The builder writes a file and the engine commits and records it.
+priv fn build(r: Rig, t: hades.core.Task, name: str, text: str) -> hades.core.Task needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, GitError, sql.Error, hades.core.RuleError } {
+    std.sys.write_text("${r.w.worktree}/$name", text)?
+    let since = if t.head.is_empty() { t.base_commit.clone() } else { t.head.clone() }
+    let c = commit_work(r.w, since, "Work on $name", builder())? ?? ""
+    record("dev", t, builder(), .Committed(c))?
+}
+
+/// Runs the tests, then has the reviewer approve.
+priv fn test_and_review(r: Rig, t: hades.core.Task) -> hades.core.Task needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, hades.core.RuleError } {
+    let tested = advance("dev", r.w, t, [])?.task
+    record("dev", tested, hades.core.agent("reviewer"), .Approved { station: .Review, commit: tested.head.clone() })?
+}
+
+priv fn approve_merge(t: hades.core.Task) -> hades.core.Task needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.core.RuleError } {
+    record("dev", t, hades.core.person("pat"), .Approved { station: .Merge, commit: t.head.clone() })?
+}
+
+bundle Flow = { LabHost, std.sys.SystemEnv, sql.sqlite.Memory }
+
+test "a change goes from build to the base branch" {
+    provide { Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "test -f ok.txt && echo fine")?
+        let failed = advance("dev", r.w, build(r, r.t, "b.txt", "b\n")?, [])?.task
+        assert failed.station == .Build && failed.rounds == 1
+        let t = test_and_review(r, build(r, failed, "ok.txt", "ok\n")?)?
+        assert t.station == .Merge && t.status == .WaitingForPerson
+        assert advance("dev", r.w, t, [])?.task == t
+        r.lab.run("echo mine >> a.txt")?
+        let held = advance("dev", r.w, approve_merge(t)?, [])?
+        assert held.waiting.contains("uncommitted changes") && held.task.status == .Queued
+        r.lab.run("git checkout -q a.txt")?
+        let done = advance("dev", r.w, held.task, [])?.task
+        assert done.status == .Merged && head_of(r.lab, "main")? == done.head
+        assert hades.core.replay(load("t1")?)? == done
+    }
+}
+
+test "tests cannot change the commit and nothing they write is lost" {
+    provide { Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "echo changed > a.txt; echo new > junk.txt; exit 0")?
+        let t = advance("dev", r.w, build(r, r.t, "b.txt", "b\n")?, [])?.task
+        assert t.station == .Review && r.w.is_clean()?
+        assert std.sys.Fs.read_text("${r.w.worktree}/a.txt")? == "one\ntwo\n"
+        let refs = git_read(r.w.place(), ["for-each-ref", "--format=%(refname)", "refs/hades/leftovers/t1"])?.trim()
+        assert git_read(r.w.place(), ["show", "$refs:junk.txt"])? == "new\n"
+    }
+}
+
+test "a dirty worktree pauses instead of testing something else" {
+    provide { Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let t = build(r, r.t, "b.txt", "b\n")?
+        std.sys.write_text("${r.w.worktree}/b.txt", "edited\n")?
+        let paused = advance("dev", r.w, t, [])?.task
+        assert paused.status == .Paused && paused.last_reason.contains("uncommitted changes")
+        assert std.sys.Fs.read_text("${r.w.worktree}/b.txt")? == "edited\n"
+    }
+}
+
+test "a moved base branch means testing and reviewing again" {
+    provide { Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let t = approve_merge(test_and_review(r, build(r, r.t, "b.txt", "b\n")?)?)?
+        r.lab.run("echo c > c.txt; git add .; git commit -qm c")?
+        let again = advance("dev", r.w, t, [])?.task
+        assert again.station == .Test && again.merge_commit.is_empty() && again.head != t.head
+        let done = advance("dev", r.w, approve_merge(test_and_review(r, again)?)?, [])?.task
+        assert done.status == .Merged
+    }
+}
+
+test "a conflict goes back to the builder, whose next commit finishes the merge" {
+    provide { Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let t = test_and_review(r, build(r, r.t, "a.txt", "ONE\ntwo\n")?)?
+        r.lab.run("printf 'uno\\ntwo\\n' > a.txt; git commit -qam uno")?
+        let back = advance("dev", r.w, t, [])?.task
+        assert back.station == .Build && back.last_reason.contains("a.txt")
+        let done = advance("dev", r.w, approve_merge(test_and_review(r, build(r, back, "a.txt", "UNO\ntwo\n")?)?)?, [])?.task
+        assert done.status == .Merged
+    }
+}
+
+test "an approval lets one command use the network once" {
+    provide { Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let running = record("dev", r.t, builder(), .StationStarted(.Build))?
+        let asked = record("dev", running, builder(), .NetworkRequested("echo ran"))?
+        let ok = record("dev", asked, hades.core.person("pat"), .NetworkApproved("echo ran"))?
+        let out = new_clip()
+        let ran = run_networked("dev", r.w, ok, []) { b =>
+            out.push(b)
+            true
+        }?
+        assert ran.end == .Exited(0) && out.text() == "ran\n"
+        let twice = try { let _ = run_networked("dev", r.w, ran.task, []) { _ => true }?; true } catch { hades.core.RuleError.NotApproved => false, _ => ? }
+        assert !twice
+    }
+}
