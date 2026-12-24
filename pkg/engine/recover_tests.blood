@@ -1,0 +1,52 @@
+/// Startup recovery: every gap between a git change and its event.
+namespace hades.engine
+
+test "recovery records a commit that was made just before a crash" {
+    provide { Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        std.sys.write_text("${r.w.worktree}/b.txt", "b\n")?
+        let c = commit_work(r.w, r.t.base_commit, "Work", builder())? ?? ""
+        let t = recover("dev", r.w, r.t)?
+        assert t.station == .Test && t.head == c && t.authors == [builder()]
+        assert recover("dev", r.w, t)? == t
+    }
+}
+
+test "recovery records a merge that landed just before a crash" {
+    provide { Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let t = approve_merge(test_and_review(r, build(r, r.t, "b.txt", "b\n")?)?)?
+        assert recover("dev", r.w, t)? == t
+        assert land(t.repo, "main", t.merge_commit)? == .Done
+        assert recover("dev", r.w, t)?.status == .Merged
+    }
+}
+
+test "recovery pauses interrupted work and cleans up a cut-off test run" {
+    provide { Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let t = record("dev", build(r, r.t, "b.txt", "b\n")?, hades.core.engine(), .StationStarted(.Test))?
+        std.sys.write_text("${r.w.worktree}/half.txt", "half\n")?
+        let paused = recover("dev", r.w, t)?
+        assert paused.status == .Paused && r.w.is_clean()?
+        let resumed = record("dev", paused, hades.core.person("pat"), .Resumed(""))?
+        assert advance("dev", r.w, resumed, [])?.task.station == .Review
+    }
+}
+
+test "recovery pauses on a commit nobody recorded" {
+    provide { Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        r.lab.run("cd '${r.w.worktree}'; echo x > x.txt; git add .; git commit -qm stray")?
+        let t = recover("dev", r.w, r.t)?
+        assert t.status == .Paused && t.last_reason.contains("the log says")
+    }
+}

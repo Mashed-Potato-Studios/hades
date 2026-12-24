@@ -1,0 +1,59 @@
+/// Startup check: compares git with the log and never repeats a command.
+namespace hades.engine
+
+priv enum Found {
+    Same
+    /// A commit by this actor was made but never recorded.
+    Unrecorded { commit: str, by: hades.core.Actor }
+    /// The approved merge reached the base branch but was never recorded.
+    Landed
+    Odd { reason: str }
+}
+
+/// Looks at git, and clears away what an interrupted test run or merge left in the worktree.
+priv fn inspect(w: Workspace, t: hades.core.Task) -> Found needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let p = w.place()
+    if !t.merge_commit.is_empty() && git_asks(p, ["merge-base", "--is-ancestor", t.merge_commit.clone(), "refs/heads/${t.base_branch}"])? { return .Landed }
+    let known = if t.head.is_empty() { t.base_commit.clone() } else { t.head.clone() }
+    let actual = commit_id(p, "HEAD")?
+    if actual == known {
+        let testing = t.station is .Test && t.status is .Running
+        if testing || (t.station is .Merge && is_merging(p)?) { let _ = set_aside(w)? }
+        return .Same
+    }
+    let by = recorded_actor(w, actual)?
+    if by is .Some(a) { return .Unrecorded { commit: actual, by: a.clone() } }
+    // A person building in the worktree may commit by hand; it is recorded when they submit.
+    if t.station is .Build && t.owner_of(.Build).kind is .Person { return .Same }
+    .Odd("The task branch is at $actual, but the log says $known.")
+}
+
+/// Whether a command the engine started was cut off. A person's own work is not.
+priv fn was_interrupted(t: hades.core.Task) -> bool {
+    let asking = !t.network_asked.is_empty() || !t.network_allowed.is_empty()
+    asking || (t.status is .Running && !(t.owner_of(t.station).kind is .Person))
+}
+
+/// Brings one task's log up to date with git. Call once at startup, before `advance`.
+pub fn recover(device: str, w: Workspace, t: hades.core.Task) -> hades.core.Task needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, hades.core.RuleError } {
+    if t.is_finished() || t.status is .Paused { return t.clone() }
+    let me = hades.core.engine()
+    let found = try { inspect(w, t)? } catch {
+        GitError.Failed { command, detail } => .Odd("The worktree could not be checked: git $command: $detail")
+        std.sys.IoError { kind, path } => .Odd("The worktree could not be checked: $path: $kind")
+    }
+    match found {
+        .Landed => record(device, t, me, .Merged(t.merge_commit.clone()))?
+        .Odd(reason) => record(device, t, me, .Paused(reason.clone()))?
+        .Unrecorded { commit, by } => {
+            let body: hades.core.Body = .Committed(commit.clone())
+            try { record(device, t, by, body)? } catch {
+                hades.core.RuleError.WrongStation | hades.core.RuleError.WrongActor | hades.core.RuleError.NotReady => {
+                    record(device, t, me, .Paused("The task branch has a commit the log does not expect: $commit."))?
+                }
+                _ => ?
+            }
+        }
+        .Same => if was_interrupted(t) { record(device, t, me, .Paused("Interrupted when Hades stopped."))? } else { t.clone() }
+    }
+}
