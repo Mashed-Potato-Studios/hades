@@ -1,0 +1,281 @@
+/// The centre pane: what the log says, live work, and every control that steers the task.
+namespace hades.app
+
+priv fn sv_ev(actor: hades.core.Actor, body: hades.core.Body) -> hades.core.Event {
+    hades.core.Event { event_id: "e1", task_id: "t1", actor: actor.clone(), at_ms: 0, version: hades.core.EVENT_VERSION, body: body.clone() }
+}
+
+priv fn sv_mine(t: hades.core.Task, station: hades.core.Station) -> hades.core.Task {
+    hades.core.Task { owners: [hades.core.StationOwner { station, owner: hades.core.person("me") }], ..t.clone() }
+}
+
+priv fn sv_actions(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    if !says(s, at(["panes", "session", "actions", "stop"])).is_empty() { out.push("stop") }
+    if !says(s, at(["panes", "session", "actions", "resume"])).is_empty() { out.push("resume") }
+    if !says(s, at(["panes", "session", "actions", "take"])).is_empty() { out.push("take") }
+    if !says(s, at(["panes", "session", "actions", "give"])).is_empty() { out.push("give") }
+    if !says(s, at(["panes", "session", "actions", "done"])).is_empty() { out.push("done") }
+    if !says(s, at(["panes", "session", "actions", "cancel"])).is_empty() { out.push("cancel") }
+    out
+}
+
+test "session lines read messages and tools, and skip tokens" {
+    let es: Vec<hades.core.Event> = [
+        sv_ev(hades.core.person("me"), .MessageSent { text: "hello" }),
+        sv_ev(hades.core.agent("builder"), .ToolCalled { call_id: "1", name: "read_file", input: "a.txt" }),
+        sv_ev(hades.core.agent("builder"), .ToolFinished { call_id: "1", output: "done", failed: false }),
+        sv_ev(hades.core.agent("builder"), .ToolFinished { call_id: "2", output: "bad", failed: true }),
+        sv_ev(hades.core.agent("builder"), .TokensUsed { input: 5, output: 2 }),
+    ]
+    let ls = session_lines(es)
+    assert ls.len() == 3
+    assert ls[0].who == "You" && ls[0].text == "hello"
+    assert ls[1].who == "builder" && ls[1].text == "used read_file: a.txt"
+    assert ls[2].who == "builder" && ls[2].text == "tool failed: bad"
+}
+
+test "session lines cut tool text at character boundaries" {
+    let a = std.text.repeat("a", 199u64)
+    let full_in = "${a}東"
+    let over_in = "${a}東x"
+    let b = std.text.repeat("b", 399u64)
+    let over_out = "${b}東y"
+    let es: Vec<hades.core.Event> = [
+        sv_ev(hades.core.agent("builder"), .ToolCalled { call_id: "1", name: "run", input: full_in.clone() }),
+        sv_ev(hades.core.agent("builder"), .ToolCalled { call_id: "2", name: "run", input: over_in.clone() }),
+        sv_ev(hades.core.agent("builder"), .ToolFinished { call_id: "2", output: over_out.clone(), failed: true }),
+    ]
+    let ls = session_lines(es)
+    assert ls[0].text == "used run: ${a}東"
+    assert ls[1].text == "used run: ${a}東…"
+    assert ls[2].text == "tool failed: ${b}東…"
+}
+
+test "session lines keep network commands whole and reasons with their event" {
+    let cmd = std.text.repeat("c", 500u64)
+    let es: Vec<hades.core.Event> = [
+        sv_ev(hades.core.agent("builder"), .NetworkRequested { command: cmd.clone() }),
+        sv_ev(hades.core.person("me"), .NetworkApproved { command: cmd.clone() }),
+        sv_ev(hades.core.person("me"), .NetworkRefused { command: cmd.clone(), reason: "not here" }),
+        sv_ev(hades.core.agent("builder"), .NetworkUsed { command: cmd.clone() }),
+        sv_ev(hades.core.agent("reviewer"), .Rejected { station: .Review, reason: "no docs" }),
+        sv_ev(hades.core.engine(), .Paused { reason: "too many turns" }),
+        sv_ev(hades.core.person("me"), .Cancelled { reason: "done for now" }),
+    ]
+    let ls = session_lines(es)
+    assert ls.len() == 7
+    assert ls[0].text == "asked to use the network for: $cmd"
+    assert ls[1].text == "allowed the network once for: $cmd"
+    assert ls[2].text == "refused the network for: $cmd. Reason: not here"
+    assert ls[3].text == "used the network for: $cmd"
+    assert ls[4].text == "rejected Review: no docs" && ls[4].who == "reviewer"
+    assert ls[5].text == "paused: too many turns" && ls[5].who == "Hades"
+    assert ls[6].text == "cancelled: done for now" && ls[6].who == "You"
+}
+
+test "session lines state every other event in one short sentence" {
+    let commit = "1234567890abcdef"
+    let es: Vec<hades.core.Event> = [
+        sv_ev(hades.core.person("me"), .TaskCreated { title: "Add flag", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false }),
+        sv_ev(hades.core.person("me"), .OwnerChanged { station: .Build, owner: hades.core.agent("builder") }),
+        sv_ev(hades.core.agent("builder"), .StationStarted { station: .Build }),
+        sv_ev(hades.core.agent("planner"), .SpecSubmitted { goal: "flag", criteria: ["parses"], test_command: "test" }),
+        sv_ev(hades.core.agent("planner"), .PlanSubmitted { steps: [] }),
+        sv_ev(hades.core.agent("builder"), .Committed { commit: commit.clone() }),
+        sv_ev(hades.core.engine(), .TestFinished { commit: commit.clone(), exit_code: 0, output: "" }),
+        sv_ev(hades.core.engine(), .TestFinished { commit: commit.clone(), exit_code: 2, output: "boom" }),
+        sv_ev(hades.core.person("me"), .Approved { station: .Spec, commit: "" }),
+        sv_ev(hades.core.person("me"), .Approved { station: .Review, commit: commit.clone() }),
+        sv_ev(hades.core.engine(), .Merged { commit: commit.clone() }),
+        sv_ev(hades.core.person("me"), .Resumed { note: "go on" }),
+        sv_ev(hades.core.agent("builder"), .Resumed { note: "" }),
+        sv_ev(hades.core.person("me"), .LocalNetworkChanged { allowed: true }),
+        sv_ev(hades.core.person("me"), .LocalNetworkChanged { allowed: false }),
+    ]
+    let ls = session_lines(es)
+    assert ls.len() == 15
+    assert ls[0].text == "created the task: Add flag"
+    assert ls[1].text == "gave Build to builder"
+    assert ls[2].text == "started Build"
+    assert ls[3].text == "submitted the spec"
+    assert ls[4].text == "submitted a plan"
+    assert ls[5].text == "committed 1234567890ab"
+    assert ls[6].text == "tests passed"
+    assert ls[7].text == "tests failed with exit code 2"
+    assert ls[8].text == "approved Spec"
+    assert ls[9].text == "approved Review 1234567890ab"
+    assert ls[10].text == "merged 1234567890ab"
+    assert ls[11].text == "resumed: go on"
+    assert ls[12].text == "resumed"
+    assert ls[13].text == "allowed servers on this Mac"
+    assert ls[14].text == "blocked servers on this Mac"
+}
+
+test "session lines keep the newest 200 and say how many are only in History" {
+    let es: Vec<hades.core.Event> = []
+    for i in 0..250u64 {
+        es.push(sv_ev(hades.core.person("me"), .MessageSent { text: "m${i}" }))
+    }
+    let ls = session_lines(es)
+    assert ls.len() == 201
+    assert ls[0].who == "Hades"
+    assert ls[0].text.contains("50") && ls[0].text.contains("History")
+    assert ls[1].text == "m50" && ls[200].text == "m249"
+}
+
+test "session actions for a working or waiting task" {
+    let running = State { tasks: [hades.core.Task { station: .Build, status: .Running, ..a_task("t1") }], open: "t1", ..a_state() }
+    assert sv_actions(running) == ["stop", "take", "cancel"]
+    let paused = State { tasks: [hades.core.Task { station: .Build, status: .Paused, ..a_task("t1") }], open: "t1", ..a_state() }
+    assert sv_actions(paused) == ["resume", "take", "cancel"]
+    let asking = State { tasks: [hades.core.Task { station: .Build, status: .WaitingForPerson, network_asked: "npm ci", ..a_task("t1") }], open: "t1", ..a_state() }
+    assert sv_actions(asking) == ["stop", "take", "cancel"]
+    let testing = State { tasks: [hades.core.Task { station: .Test, status: .Running, ..a_task("t1") }], open: "t1", ..a_state() }
+    assert sv_actions(testing) == ["stop", "cancel"]
+    let review = State { tasks: [hades.core.Task { station: .Review, status: .WaitingForPerson, ..a_task("t1") }], open: "t1", ..a_state() }
+    assert sv_actions(review) == ["take", "cancel"]
+    let merge = State { tasks: [hades.core.Task { station: .Merge, status: .WaitingForPerson, ..a_task("t1") }], open: "t1", ..a_state() }
+    assert sv_actions(merge) == ["cancel"]
+    let merged = State { tasks: [hades.core.Task { station: .Merge, status: .Merged, ..a_task("t1") }], open: "t1", ..a_state() }
+    assert sv_actions(merged) == []
+}
+
+test "session actions when the person owns the station" {
+    let spec = State { tasks: [sv_mine(hades.core.Task { station: .Spec, status: .Queued, ..a_task("t1") }, .Spec)], open: "t1", ..a_state() }
+    assert sv_actions(spec) == ["give", "cancel"]
+    let plan = State { tasks: [sv_mine(hades.core.Task { station: .Plan, status: .Queued, ..a_task("t1") }, .Plan)], open: "t1", ..a_state() }
+    assert sv_actions(plan) == ["give", "cancel"]
+    let build = State { tasks: [sv_mine(hades.core.Task { station: .Build, status: .Queued, ..a_task("t1") }, .Build)], open: "t1", ..a_state() }
+    assert sv_actions(build) == ["give", "done", "cancel"]
+    let held = State { tasks: [sv_mine(hades.core.Task { station: .Build, status: .Paused, ..a_task("t1") }, .Build)], open: "t1", ..a_state() }
+    assert sv_actions(held) == ["resume", "give", "cancel"]
+}
+
+test "session head shows station, status words, rounds, tokens and reason" {
+    let t = hades.core.Task { station: .Build, status: .Paused, rounds: 2, tokens: 1234, last_reason: "Tests failed", ..a_task("t1") }
+    let s = State { tasks: [t], open: "t1", ..a_state() }
+    let st = says(s, at(["panes", "session", "status"]))
+    assert st.contains("Build") && st.contains("Paused") && st.contains("2") && st.contains("1234")
+    assert says(s, at(["panes", "session", "reason"])).contains("Tests failed")
+    let quiet = State { tasks: [hades.core.Task { station: .Build, status: .Running, ..a_task("t1") }], open: "t1", ..a_state() }
+    assert says(quiet, at(["panes", "session", "reason"])) == ""
+}
+
+test "where sentence points to the worktree while the person builds" {
+    let mine = State { tasks: [sv_mine(hades.core.Task { station: .Build, status: .Queued, ..a_task("t1") }, .Build)], open: "t1", ..a_state() }
+    let where = says(mine, at(["panes", "session", "where"]))
+    assert where.contains("worktrees/t1") && where.contains("Hades data folder") && where.contains("Done")
+    let not_mine = State { tasks: [hades.core.Task { station: .Build, status: .Running, ..a_task("t1") }], open: "t1", ..a_state() }
+    assert says(not_mine, at(["panes", "session", "where"])) == ""
+}
+
+test "session message, hold and action controls send their messages" {
+    let running = State { tasks: [hades.core.Task { station: .Build, status: .Running, ..a_task("t1") }], open: "t1", ..a_state() }
+    assert press(running, at(["panes", "session", "actions", "stop"])) == [Msg.PauseTask]
+    assert press(running, at(["panes", "session", "actions", "take"])) == [Msg.TakeOver]
+    assert press(running, at(["panes", "session", "actions", "cancel"])) == [Msg.AskCancel]
+    let paused = State { tasks: [hades.core.Task { station: .Build, status: .Paused, ..a_task("t1") }], open: "t1", ..a_state() }
+    assert press(paused, at(["panes", "session", "actions", "resume"])) == [Msg.ResumeTask]
+    let mine = State { tasks: [sv_mine(hades.core.Task { station: .Build, status: .Queued, ..a_task("t1") }, .Build)], open: "t1", ..a_state() }
+    assert press(mine, at(["panes", "session", "actions", "give"])) == [Msg.HandBack]
+    assert press(mine, at(["panes", "session", "actions", "done"])) == [Msg.FinishBuild]
+    let with_hold = State { holds: [Hold { task: "t1", text: "The command failed." }], ..running.clone() }
+    assert says(with_hold, at(["panes", "session", "hold"])).contains("The command failed.")
+    assert press(with_hold, at(["panes", "session", "again"])) == [Msg.TryAgain]
+    let msg = State { drafts: Drafts { message: "hel" }, ..running.clone() }
+    assert type_in(msg, at(["panes", "session", "message", "text"]), "lo") == [Msg.DraftMessage { text: "hello" }]
+    assert press(msg, at(["panes", "session", "message", "send"])) == [Msg.SendMessage]
+}
+
+test "spec form fields and buttons send their messages" {
+    let t = sv_mine(hades.core.Task { station: .Spec, status: .Queued, ..a_task("t1") }, .Spec)
+    let s = State {
+        tasks: [t], open: "t1",
+        drafts: Drafts { goal: "Ship it", test_command: "make test", criteria: ["Parses", "Runs"] },
+        ..a_state()
+    }
+    let spec = at(["panes", "session", "spec"])
+    assert type_in(s, spec.child("goal"), " today") == [Msg.DraftGoal { text: "Ship it today" }]
+    assert type_in(s, spec.child("tests"), " again") == [Msg.DraftTestCommand { text: "make test again" }]
+    let criteria = spec.child("criteria")
+    assert type_in(s, criteria.index(0).child("text"), "!") == [Msg.DraftCriterion { at: 0, text: "Parses!" }]
+    assert type_in(s, criteria.index(1).child("text"), "!") == [Msg.DraftCriterion { at: 1, text: "Runs!" }]
+    assert press(s, criteria.index(1).child("drop")) == [Msg.DropCriterion { at: 1 }]
+    assert press(s, spec.child("buttons").child("add")) == [Msg.AddCriterion]
+    assert press(s, spec.child("buttons").child("submit")) == [Msg.SubmitSpec]
+    let has = State { tasks: [sv_mine(hades.core.Task { station: .Spec, status: .WaitingForPerson, criteria: ["Parses"], ..a_task("t1") }, .Spec)], open: "t1", ..a_state() }
+    assert says(has, spec.child("goal")) == ""
+    let not_mine = State { tasks: [hades.core.Task { station: .Spec, status: .Queued, ..a_task("t1") }], open: "t1", ..a_state() }
+    assert says(not_mine, spec.child("goal")) == ""
+}
+
+test "plan form fields and buttons send their messages" {
+    let t = sv_mine(hades.core.Task { station: .Plan, status: .Queued, criteria: ["Parses", "Runs"], ..a_task("t1") }, .Plan)
+    let s = State {
+        tasks: [t], open: "t1",
+        drafts: Drafts { steps: [
+            StepDraft { text: "Write", files: "a.blood", meets: "1" },
+            StepDraft { text: "Test", files: "b.blood", meets: "2" },
+        ] },
+        ..a_state()
+    }
+    let plan = at(["panes", "session", "plan"])
+    let numbered = says(s, plan.child("criteria"))
+    assert numbered.contains("1. Parses") && numbered.contains("2. Runs")
+    let steps = plan.child("steps")
+    assert type_in(s, steps.index(0).child("text"), " it") == [Msg.DraftStep { at: 0, step: StepDraft { text: "Write it", files: "a.blood", meets: "1" } }]
+    assert type_in(s, steps.index(0).child("files"), ", c") == [Msg.DraftStep { at: 0, step: StepDraft { text: "Write", files: "a.blood, c", meets: "1" } }]
+    assert type_in(s, steps.index(1).child("meets"), ", 1") == [Msg.DraftStep { at: 1, step: StepDraft { text: "Test", files: "b.blood", meets: "2, 1" } }]
+    assert press(s, steps.index(1).child("drop")) == [Msg.DropStep { at: 1 }]
+    assert press(s, plan.child("buttons").child("add")) == [Msg.AddStep]
+    assert press(s, plan.child("buttons").child("submit")) == [Msg.SubmitPlan]
+}
+
+test "network box shows the whole command and offers allow and refuse once" {
+    let cmd = std.text.repeat("x", 500u64)
+    let t = hades.core.Task { station: .Build, status: .WaitingForPerson, network_asked: cmd.clone(), ..a_task("t1") }
+    let s = State { tasks: [t], open: "t1", ..a_state() }
+    assert says(s, at(["panes", "session", "ask", "command"])).contains(cmd)
+    assert !says(s, at(["panes", "session", "ask", "command"])).contains("…")
+    let sentence = says(s, at(["panes", "session", "ask", "sentence"]))
+    assert sentence.contains("files") && sentence.contains("once")
+    assert press(s, at(["panes", "session", "ask", "buttons", "allow"])) == [Msg.AllowNetwork]
+    assert press(s, at(["panes", "session", "ask", "buttons", "refuse"])) == [Msg.RefuseNetwork]
+    let none = State { tasks: [a_task("t1")], open: "t1", ..a_state() }
+    assert says(none, at(["panes", "session", "ask", "command"])) == ""
+}
+
+test "cancel and remove dialogs show only when asked and send their answers" {
+    let base = State { tasks: [a_task("t1")], open: "t1", ..a_state() }
+    let cancel_yes = at(["panes", "session", "cancel_ask", "center", "middle", "panel", "buttons", "yes"])
+    let cancel_no = at(["panes", "session", "cancel_ask", "center", "middle", "panel", "buttons", "no"])
+    let cancel_msg = at(["panes", "session", "cancel_ask", "center", "middle", "panel", "message"])
+    let remove_yes = at(["panes", "session", "remove_ask", "center", "middle", "panel", "buttons", "yes"])
+    let remove_no = at(["panes", "session", "remove_ask", "center", "middle", "panel", "buttons", "no"])
+    let remove_msg = at(["panes", "session", "remove_ask", "center", "middle", "panel", "message"])
+    assert says(base, cancel_yes) == "" && says(base, remove_yes) == ""
+    let asking_cancel = State { ask_cancel: "t1", ..base.clone() }
+    assert says(asking_cancel, cancel_msg).contains("log is kept")
+    assert says(asking_cancel, remove_yes) == ""
+    assert press(asking_cancel, cancel_yes) == [Msg.ConfirmCancel]
+    assert press(asking_cancel, cancel_no) == [Msg.KeepTask]
+    let asking_remove = State { ask_remove: "t1", ..base.clone() }
+    assert says(asking_remove, remove_msg).contains("not in any commit")
+    assert says(asking_remove, remove_msg).contains("lost")
+    assert says(asking_remove, cancel_yes) == ""
+    assert press(asking_remove, remove_yes) == [Msg.RemoveWorktree]
+    assert press(asking_remove, remove_no) == [Msg.KeepWorktree]
+}
+
+test "session shows a hint without an open task, its lines, and live text while it arrives" {
+    assert says(a_state(), at(["panes", "session", "hint"])).contains("Open a task")
+    let t = hades.core.Task { station: .Build, status: .Running, ..a_task("t1") }
+    let quiet = State { tasks: [t.clone()], open: "t1", live: "", ..a_state() }
+    assert says(quiet, at(["panes", "session", "session", "live"])) == ""
+    let talking = State { tasks: [t], open: "t1", live: "Thinking", ..a_state() }
+    assert says(talking, at(["panes", "session", "session", "live"])).contains("Thinking")
+    assert says(talking, at(["panes", "session", "title"])).contains("Task t1")
+    let logged = State { tasks: [a_task("t1")], open: "t1", log: [sv_ev(hades.core.person("me"), .MessageSent { text: "hi" })], ..a_state() }
+    assert says(logged, at(["panes", "session", "session"]).index(0).child("line")).contains("You: hi")
+}
