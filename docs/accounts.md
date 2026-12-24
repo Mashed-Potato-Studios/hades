@@ -1,8 +1,12 @@
 # Signing in to Hades
 
 Hades uses [Charon](../charon/README.md) for accounts. For now the accounts server runs inside Hades on your
-own Mac, so signing in works for you alone. Teammates come with the next parts. You can always choose
-**Work without an account**.
+own computer, so signing in works for you alone. You can always choose **Work without an account**.
+
+Once you are signed in, the account button at the top right also opens **Devices**, where you sign out other
+sessions, and your team, where you make teams, invite people with a link that works once, and give them roles.
+A teammate on another computer cannot reach your accounts server yet. That comes with part 3, which puts the
+server on the internet.
 
 Google and GitHub only let registered apps sign people in, and only you can register one. You need at least
 one of the two. GitHub is the quicker one.

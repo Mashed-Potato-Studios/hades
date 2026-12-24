@@ -1,0 +1,97 @@
+/// The door and OpenRouter's sign-in.
+namespace hades.connect
+
+/// What the door itself answers, without a socket.
+priv fn knocked(url: str) -> u16 needs { http.Call } {
+    match try http.Call.execute(http.ClientRequest.get(url)) { .Ok(r) => r.status, .Err(_) => 0 }
+}
+
+test "only the right path and state are let in, and the first real answer counts" {
+    let box = new_box()
+    defer drop_box(move box)
+    provide { DoorLive(Way { path: "/auth/callback", state: "right", state_needed: true }, box), http.Call.Loopback } {
+        let base = "http://127.0.0.1:4400"
+        for bad in ["/", "/auth/callbackx?code=a&state=right", "/auth/callback", "/auth/callback?code=a", "/auth/callback?code=a&state=wrong", "/auth/callback?state=right"] {
+            assert knocked("$base$bad") == 404
+        }
+        assert came(box) is .None
+        assert knocked("$base/auth/callback?code=first&state=right") == 200
+        assert knocked("$base/auth/callback?code=second&state=right") == 200
+        assert came(box) is .Some(.Answer { query }) && value_of(query, "code") == .Some("first")
+    }
+}
+
+test "a path that holds the secret lets an answer without state in, but never a wrong one" {
+    let box = new_box()
+    defer drop_box(move box)
+    provide { DoorLive(Way { path: "/s3cret", state: "right", state_needed: false }, box), http.Call.Loopback } {
+        assert knocked("http://127.0.0.1:4400/s3cret?code=a&state=wrong") == 404
+        assert knocked("http://127.0.0.1:4400/other?code=a") == 404
+        assert came(box) is .None
+        assert knocked("http://127.0.0.1:4400/s3cret?code=a") == 200
+    }
+}
+
+test "the door gives up when the time is over" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live } {
+        let wishes = std.sync.Channel.unbounded<Wish>()
+        defer std.sync.Channel.release(move wishes)
+        let (listener, _) = open_door()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let came = wait_at_door(listener, Way { path: "/x", state: "s", state_needed: true }, std.sys.Clock.now(), wishes, { => () })?
+        assert came is .TooLate
+    }
+}
+
+/// One whole sign-in against the pretend OpenRouter.
+priv fn sign_in_as(mode: str, wish: Option<Wish>, opened: std.sync.Channel<str>, provider: str) -> std.Result<str, Trouble> needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let wishes = std.sync.Channel.unbounded<Wish>()
+    defer std.sync.Channel.release(move wishes)
+    if wish is .Some(w) { let _ = wishes.try_send(w) }
+    provide { FakeBrowser(mode, "maya", opened), PretendOpenRouter(provider), http.Call.Loopback } {
+        try openrouter_sign_in(places(), wishes)
+    }
+}
+
+test "OpenRouter gives a key of the person's own account" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess } {
+        let opened = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move opened)
+        assert sign_in_as("agree", .None, opened, "ok") == .Ok("sk-or-v1-abc")
+        let url = next(opened)
+        assert url.starts_with("$ROUTER/auth?") && in_url(url, "key_label") == "Hades" && in_url(url, "code_challenge_method") == "S256"
+        assert in_url(url, "callback_url").starts_with("http://localhost:") && charon.core.is_secret(in_url(url, "state"))
+        assert charon.core.is_secret(in_url(url, "callback_url").split("/")[3])
+        assert sign_in_as("no-state", .None, opened, "ok") == .Ok("sk-or-v1-abc")
+    }
+}
+
+test "OpenRouter's sign-in refuses what it should" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess } {
+        let opened = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move opened)
+        assert sign_in_as("deny", .None, opened, "ok") == .Err(.Refused)
+        assert sign_in_as("wrong-state", .None, opened, "ok") == .Err(.Refused)
+        assert sign_in_as("wrong-path", .None, opened, "ok") == .Err(.Refused)
+        assert sign_in_as("agree", .None, opened, "odd-key") == .Err(.Refused)
+        assert sign_in_as("agree", .None, opened, "down") == .Err(.NoAnswer)
+        assert sign_in_as("none", .None, opened, "ok") == .Err(.NoBrowser)
+        assert sign_in_as("away", .Some(.Cancel), opened, "ok") == .Err(.Cancelled)
+    }
+}
+
+test "the browser opens again when asked" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess } {
+        let opened = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move opened)
+        let wishes = std.sync.Channel.unbounded<Wish>()
+        defer std.sync.Channel.release(move wishes)
+        let _ = wishes.try_send(.OpenAgain)
+        let _ = wishes.try_send(.Cancel)
+        provide { FakeBrowser("away", "maya", opened), PretendOpenRouter("ok"), http.Call.Loopback } {
+            assert (try openrouter_sign_in(places(), wishes)) == .Err(.Cancelled)
+        }
+        let first = next(opened)
+        assert first.starts_with(ROUTER) && next(opened) == first && next(opened) == "none"
+    }
+}

@@ -1,0 +1,395 @@
+/// Reads the model lists of every service into one shape.
+namespace hades.connect
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Service { OpenRouter, ChatGpt, OpenCodeGo, OpenCode, Claude, Own }
+
+/// One model as a service describes it. Prices are US dollars for a million tokens, `None` if the service names none.
+@derive(Eq, Show)
+pub struct Listed { pub id: str, pub name: str, pub maker: str, pub context: u64 = 0, pub price_in: Option<f64> = .None, pub price_out: Option<f64> = .None, pub made: u64 = 0 }
+
+@derive(Eq, Show)
+pub enum ListError { NoAnswer { detail: str }, Refused { status: u64, detail: str }, Unreadable }
+
+/// No list request has a retry, and none may hold a caller longer than this.
+priv const LIST_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 30_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000 }
+
+/// Answers longer than 8 MB are not read.
+priv const BODY_LIMIT: u64 = 8 * 1024 * 1024
+priv const ID_LONGEST: u64 = 200
+priv const NAME_LONGEST: u64 = 80
+priv const DETAIL_LONGEST: u64 = 200
+priv const SOON_S: u64 = 30 * 24 * 60 * 60
+
+@derive(std.Json)
+priv struct OrArchitecture { output_modalities: Option<Vec<str>> }
+@derive(std.Json)
+priv struct OrPricing { prompt: Option<std.json.Value>, completion: Option<std.json.Value> }
+@derive(std.Json)
+priv struct OrModel {
+    id: Option<str>, name: Option<str>, created: Option<u64>, context_length: Option<u64>,
+    architecture: Option<OrArchitecture>, pricing: Option<OrPricing>,
+    supported_parameters: Option<Vec<str>>, expiration_date: Option<str>
+}
+@derive(std.Json)
+priv struct ChatModel { slug: Option<str>, display_name: Option<str>, visibility: Option<str> }
+@derive(std.Json)
+priv struct ClaudeModel { id: Option<str>, display_name: Option<str>, created_at: Option<str> }
+@derive(std.Json)
+priv struct OwnModel { id: Option<str> }
+
+@derive(Copy, std.Json)
+priv struct OcTools { supported: Option<bool> }
+@derive(Copy, std.Json)
+priv struct OcCaps { tools: Option<OcTools> }
+@derive(Copy, std.Json)
+priv struct OcLimit { context: Option<u64> }
+@derive(Copy, std.Json)
+priv struct OcPrice { price: Option<f64> }
+@derive(Copy, std.Json)
+priv struct OcTextCost { input: Option<OcPrice>, output: Option<OcPrice> }
+@derive(Copy, std.Json)
+priv struct OcCost { text: Option<OcTextCost> }
+@derive(std.Json)
+priv struct OcModel {
+    id: Option<str>, name: Option<str>, canonical_id: Option<str>,
+    @std.Json(rename: "type") kind: Option<str>,
+    capabilities: Option<OcCaps>, limit: Option<OcLimit>, cost: Option<OcCost>,
+    created: Option<u64>, release_date: Option<str>
+}
+
+/// The address of the list. `base_url` is only used for `.Own`.
+pub fn list_url(s: Service, base_url: str) -> str {
+    match s {
+        .OpenRouter => "https://openrouter.ai/api/v1/models",
+        .ChatGpt => "https://api.openai.com/v1/models",
+        .OpenCodeGo => "https://opencode.ai/inference/go/v1/models",
+        .OpenCode => "https://opencode.ai/inference/v1/models",
+        .Claude => "https://api.anthropic.com/v1/models?limit=1000",
+        .Own => if base_url.ends_with("/") { "${base_url[0..base_url.len() - 1]}/models" } else { "$base_url/models" }
+    }
+}
+
+/// A model ID is a short token with no space, quote, backslash or control character.
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > ID_LONGEST { return false }
+    for c in std.text.chars(id) {
+        let n: u32 = c
+        if n <= 32 || n == 127 || (n >= 128 && n < 160) || n == '"' || n == '\\' { return false }
+    }
+    true
+}
+
+/// A displayed name is one safe line, with `fallback` when nothing usable is left.
+priv fn cleaned_name(raw: str, fallback: str) -> str {
+    let source = if raw.trim().is_empty() { fallback } else { raw }
+    let out = charon.core.one_line(source, NAME_LONGEST)
+    if out.is_empty() { charon.core.one_line(fallback, NAME_LONGEST) } else { out }
+}
+
+/// "Maker: Name" splits at the first ": "; a name without one has no maker.
+priv fn split_label(label: str, id: str) -> (str, str) {
+    if label.contains(": ") {
+        let at = label.find(": ") ?? 0
+        let maker = charon.core.one_line(label[0..at].trim(), NAME_LONGEST)
+        return (maker, cleaned_name(label[at + 2..], id))
+    }
+    ("", cleaned_name(label, id))
+}
+
+/// A YYYY-MM-DD date (or longer timestamp starting with one) in Unix seconds.
+priv fn date_s(text: str) -> Option<u64> {
+    if text.len() < 10 { return .None }
+    let date = try { std.time.parse_date(text[0..10])? } catch { std.Malformed { .. } => return .None }
+    let days = std.time.days_from_civil(date)
+    if days < 0 { return .None }
+    .Some((days * 86_400).to_u64())
+}
+
+/// OpenRouter's text price is dollars per token; a negative or unreadable price is not a price.
+priv fn text_price(v: Option<std.json.Value>) -> Option<f64> {
+    let .Some(x) = v else { return .None }
+    let .Some(text) = x.as_str() else { return .None }
+    let p = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => return .None }
+    if !(std.f64.is_finite(p)) || p < 0.0 { return .None }
+    .Some(p * 1_000_000.0)
+}
+
+/// OpenCode's number price is already for a million tokens.
+priv fn number_price(p: Option<OcPrice>) -> Option<f64> {
+    let .Some(x) = p else { return .None }
+    let .Some(value) = x.price else { return .None }
+    if !(std.f64.is_finite(value)) || value < 0.0 { return .None }
+    .Some(value)
+}
+
+priv fn expires_soon(when: Option<str>, now_s: u64) -> bool {
+    let .Some(text) = when else { return false }
+    let .Some(at) = date_s(text) else { return false }
+    if at <= now_s { return true }
+    at - now_s <= SOON_S
+}
+
+priv fn parse_as<T: std.Json>(c: std.json.Cursor) -> Option<T> {
+    try { .Some(c.decode<T>()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Reads each model separately, so one broken model cannot lose the others.
+priv fn collect(body: str, field: str, read: |std.json.Cursor| -> Option<Listed>) -> Vec<Listed> fails { ListError } {
+    let out: Vec<Listed> = []
+    try {
+        let check = std.json.Cursor.new(body)
+        check.skip_value()?
+        if !(check.at_end()) { fail ListError.Unreadable }
+        let root = std.json.Cursor.new(body)
+        let array = root.field(field)?
+        if !(array.kind()? is .Array) { fail ListError.Unreadable }
+        let more = array
+        loop {
+            match more.next_elem()? {
+                .None => break,
+                .Some(item) => {
+                    if read(item) is .Some(x) { out.push(x) }
+                    continue
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail .Unreadable
+        _ => ?
+    }
+    out
+}
+
+priv fn no_prices() -> (Option<f64>, Option<f64>) {
+    let none: Option<f64> = .None
+    (none, none)
+}
+
+priv fn newest(move items: Vec<Listed>) -> Vec<Listed> {
+    let out = items
+    out.sort_by(|a: Listed, b: Listed| -> std.Ordering { b.made.cmp(a.made) })
+    out
+}
+
+priv fn openrouter_listed(m: OrModel, now_s: u64) -> Option<Listed> {
+    let id = m.id.clone() ?? ""
+    if !valid_id(id) || id.starts_with("~") || id.contains(":") { return .None }
+    let .Some(arch) = m.architecture.clone() else { return .None }
+    let outputs = arch.output_modalities.clone() ?? []
+    if !(outputs.any { o => o == "text" }) { return .None }
+    let params = m.supported_parameters.clone() ?? []
+    if !(params.any { p => p == "tools" }) { return .None }
+    if expires_soon(m.expiration_date, now_s) { return .None }
+    let (maker, name) = split_label(m.name.clone() ?? "", id)
+    let (price_in, price_out) = match m.pricing.clone() {
+        .Some(p) => (text_price(p.prompt), text_price(p.completion)),
+        .None => no_prices()
+    }
+    .Some(Listed { id: id.clone(), name, maker, context: m.context_length ?? 0, price_in, price_out, made: m.created ?? 0 })
+}
+
+priv fn claude_listed(m: ClaudeModel) -> Option<Listed> {
+    let id = m.id.clone() ?? ""
+    if !valid_id(id) { return .None }
+    let name = cleaned_name(m.display_name.clone() ?? "", id)
+    let made = match m.created_at.clone() {
+        .Some(text) => date_s(text) ?? 0,
+        .None => 0
+    }
+    .Some(Listed { id: id.clone(), name, maker: "Anthropic", made })
+}
+
+priv fn chatgpt_listed(m: ChatModel) -> Option<Listed> {
+    let id = m.slug.clone() ?? ""
+    if !valid_id(id) || (m.visibility.clone() ?? "") != "list" { return .None }
+    let name = cleaned_name(m.display_name.clone() ?? "", id)
+    .Some(Listed { id: id.clone(), name, maker: "OpenAI" })
+}
+
+priv fn own_listed(m: OwnModel) -> Option<Listed> {
+    let id = m.id.clone() ?? ""
+    if !valid_id(id) { return .None }
+    .Some(Listed { id: id.clone(), name: charon.core.one_line(id, NAME_LONGEST), maker: "" })
+}
+
+/// A capital on the maker's first letter, as the model list shows it.
+priv fn capitalised(s: str) -> str {
+    if s.is_empty() { return "" }
+    let bs: [u8] = s
+    if bs[0] >= 97 && bs[0] <= 122 {
+        let out = ""
+        out.push(std.text.ascii_upper_str(s[0..1].clone()))
+        out.push(s[1..].clone())
+        out
+    } else { s.clone() }
+}
+
+priv fn oc_maker(canonical: Option<str>) -> str {
+    let .Some(text) = canonical else { return "" }
+    if !text.contains("/") { return "" }
+    let at = text.find("/") ?? 0
+    if at == 0 { return "" }
+    charon.core.one_line(capitalised(text[0..at].clone()), NAME_LONGEST)
+}
+
+priv fn opencode_listed(m: OcModel) -> Option<Listed> {
+    let id = m.id.clone() ?? ""
+    if !valid_id(id) || id.ends_with("-free") { return .None }
+    if (m.kind.clone() ?? "") != "chat" { return .None }
+    let tools = match m.capabilities {
+        .Some(caps) => match caps.tools { .Some(t) => t.supported ?? false, .None => false },
+        .None => false
+    }
+    if !tools { return .None }
+    let name = cleaned_name(m.name.clone() ?? "", id)
+    let maker = oc_maker(m.canonical_id)
+    let context = match m.limit { .Some(limit) => limit.context ?? 0, .None => 0 }
+    let (price_in, price_out) = match m.cost {
+        .Some(cost) => match cost.text {
+            .Some(text) => (number_price(text.input), number_price(text.output)),
+            .None => no_prices()
+        },
+        .None => no_prices()
+    }
+    let made = match m.release_date.clone() {
+        .Some(when) => date_s(when) ?? (m.created ?? 0),
+        .None => m.created ?? 0
+    }
+    .Some(Listed { id: id.clone(), name, maker, context, price_in, price_out, made })
+}
+
+/// Reads a list, keeps the models an agent can work with, and puts the newest first. `now_s` is the time in Unix seconds.
+pub fn read_list(s: Service, body: str, now_s: u64) -> Vec<Listed> fails { ListError } {
+    if body.len() > BODY_LIMIT { fail .Unreadable }
+    let items = match s {
+        .OpenRouter => collect(body, "data", { c => match parse_as<OrModel>(c) { .Some(m) => openrouter_listed(m, now_s), .None => .None } })?,
+        .ChatGpt => collect(body, "models", { c => match parse_as<ChatModel>(c) { .Some(m) => chatgpt_listed(m), .None => .None } })?,
+        .OpenCodeGo | .OpenCode => collect(body, "data", { c => match parse_as<OcModel>(c) { .Some(m) => opencode_listed(m), .None => .None } })?,
+        .Claude => collect(body, "data", { c => match parse_as<ClaudeModel>(c) { .Some(m) => claude_listed(m), .None => .None } })?,
+        .Own => collect(body, "data", { c => match parse_as<OwnModel>(c) { .Some(m) => own_listed(m), .None => .None } })?
+    }
+    newest(move items)
+}
+
+priv fn base_request(url: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    http.ClientRequest.get(url)
+        .with_timeout(LIST_TIMEOUT)
+        .with_max_response_bytes(BODY_LIMIT)
+        .with_header("Accept", "application/json")?
+        .with_header("User-Agent", "hades/1.0")?
+}
+
+priv fn build_request(s: Service, base_url: str, key: str) -> http.ClientRequest fails { ListError } {
+    try {
+        let r = base_request(list_url(s, base_url))?
+        match s {
+            .OpenRouter => r,
+            .Claude => r.with_header("x-api-key", key)?.with_header("anthropic-version", "2023-06-01")?,
+            _ => if key.is_empty() { r } else { r.with_bearer(key)? }
+        }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail .NoAnswer { detail: "The request cannot be sent." }
+    }
+}
+
+priv fn key_request(key: str) -> http.ClientRequest fails { ListError } {
+    try {
+        base_request("https://openrouter.ai/api/v1/key")?.with_bearer(key)?
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail .NoAnswer { detail: "The request cannot be sent." }
+    }
+}
+
+priv fn reason_of(kind: http.RequestError) -> str {
+    match kind {
+        .Timeout { .. } => "The service did not answer within 30 seconds.",
+        .Dns { .. } => "The service's address could not be found.",
+        .Connect { .. } => "The service could not be reached.",
+        .Tls { .. } => "The service's certificate could not be verified.",
+        .InvalidUrl { .. } => "The address is not allowed.",
+        .InvalidHeader { .. } => "The request cannot be sent.",
+        .Insecure | .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } | .Cancelled | .Transport { .. } | .BodyRead { .. } => "The service could not be reached."
+    }
+}
+
+priv fn response_error(kind: http.ResponseError) -> ListError {
+    match kind {
+        .BodyTooLarge { .. } => .Unreadable,
+        .Status | .Decode { .. } | .Malformed { .. } => .NoAnswer { detail: "The answer could not be read." }
+    }
+}
+
+priv fn send(req: http.ClientRequest) -> http.ClientResponse needs { http.Call } fails { ListError } {
+    try { http.Call.execute(req)? } catch {
+        http.ClientError.Request { kind, .. } => fail .NoAnswer { detail: reason_of(kind) }
+        http.ClientError.Response { kind, .. } => fail response_error(kind)
+    }
+}
+
+/// The service's own error message, one line, at most 200 characters and with the key removed.
+priv fn error_message(v: std.json.Value) -> str {
+    if v.get_view("error") is .Some(e) {
+        if e.get_view("message") is .Some(m) {
+            if m.as_str() is .Some(s) { if !s.is_empty() { return s } }
+        }
+        if e.as_str() is .Some(s) { if !s.is_empty() { return s } }
+    }
+    for name in ["detail", "message"] {
+        if v.get_view(name) is .Some(x) {
+            if x.as_str() is .Some(s) { if !s.is_empty() { return s } }
+        }
+    }
+    ""
+}
+
+priv fn refusal_detail(body: str, key: str) -> str {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { std.json.Bad { .. } => .None }
+    let message = match parsed {
+        .Some(v) => {
+            let found = error_message(v)
+            if found.is_empty() { body.clone() } else { found }
+        },
+        .None => body.clone()
+    }
+    let safe = if !key.is_empty() && message.contains(key) { message.replace(key, "[key removed]") } else { message }
+    let clean = charon.core.one_line(safe, DETAIL_LONGEST)
+    if clean.is_empty() { "The service refused the request." } else { clean }
+}
+
+pub fn fetch_list(s: Service, base_url: str, key: str) -> Vec<Listed> needs { http.Call, std.sys.Clock } fails { ListError } {
+    let req = build_request(s, base_url, key)?
+    let answer = send(req)?
+    if answer.status != 200 {
+        let detail = refusal_detail(std.text.from_utf8_lossy(answer.body.view_of()), key)
+        fail .Refused { status: answer.status.to_u64(), detail }
+    }
+    if answer.body.len() > BODY_LIMIT { fail .Unreadable }
+    let body = try { std.text.from_utf8_slice(answer.body.view_of())? } catch { std.Malformed { .. } => fail .Unreadable }
+    let now_ns = std.sys.Clock.wall().ns
+    let now_s: u64 = if now_ns > 0 { (now_ns / 1_000_000_000).to_u64() } else { 0 }
+    read_list(s, body, now_s)?
+}
+
+/// Whether OpenRouter knows this key.
+pub fn openrouter_key_works(key: str) -> bool needs { http.Call } fails { ListError } {
+    let answer = send(key_request(key)?)?
+    if answer.status == 200 { return true }
+    if answer.status == 401 || answer.status == 403 { return false }
+    let detail = refusal_detail(std.text.from_utf8_lossy(answer.body.view_of()), key)
+    fail .Refused { status: answer.status.to_u64(), detail }
+}
+
+/// Models whose name, maker or ID holds every word of `words`, in any case.
+pub fn search(all: Vec<Listed>, maker: str, words: str) -> Vec<Listed> {
+    let found: Vec<Listed> = []
+    let wanted = std.text.split_whitespace(std.text.lower(words))
+    let maker_low = std.text.lower(maker)
+    for l in all {
+        if !maker_low.is_empty() && std.text.lower(l.maker) != maker_low { continue }
+        let hay = std.text.lower("${l.name} ${l.maker} ${l.id}")
+        let good = for w in wanted { if !hay.contains(w) { break false } } else { true }
+        if good { found.push(l.clone()) }
+    }
+    found
+}

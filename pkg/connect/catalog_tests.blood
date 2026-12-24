@@ -1,0 +1,337 @@
+/// The model lists: what each service sends, and what Hades keeps from it.
+namespace hades.connect
+
+/// Midnight UTC on 24 December 2026.
+priv const NOW: u64 = 1_798_070_400
+
+/// Four real OpenRouter models: kept, batch, without tools and about to end.
+priv const OR_FIXTURE: str = r#"{"data":[
+{"id":"anthropic/claude-opus-5.6","name":"Anthropic: Claude Opus 5.6","created":1797877359,"context_length":1000000,"architecture":{"output_modalities":["text"]},"pricing":{"prompt":"0.000004","completion":"0.00002"},"supported_parameters":["include_reasoning","max_completion_tokens","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"],"expiration_date":null},
+{"id":"anthropic/claude-opus-5.6:batch","name":"Anthropic: Claude Opus 5.6 (batch)","created":1797877359,"context_length":1000000,"architecture":{"output_modalities":["text"]},"pricing":{"prompt":"0.000002","completion":"0.00001"},"supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"],"expiration_date":null},
+{"id":"openai/gpt-6.2-cyber","name":"OpenAI: GPT-6.2 Cyber","created":1797888342,"context_length":1050000,"architecture":{"output_modalities":["text"]},"pricing":{"prompt":"0.00004","completion":"0.0002"},"supported_parameters":["include_reasoning","max_tokens","reasoning","response_format","seed","structured_outputs"],"expiration_date":null},
+{"id":"google/gemini-3.1-flash-lite-preview","name":"Google: Gemini 3.1 Flash Lite Preview","created":1772512673,"context_length":1048576,"architecture":{"output_modalities":["text"]},"pricing":{"prompt":"0.00000025","completion":"0.0000015"},"supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","seed","structured_outputs","temperature","tool_choice","tools","top_p"],"expiration_date":"2026-12-28"}
+]}"#
+
+/// Four real OpenCode Go models: two kept, one at zero price and one free variant.
+priv const GO_FIXTURE: str = r#"{"object":"list","data":[
+{"id":"deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash 1214","canonical_id":"deepseek/deepseek-v4.1-flash-1214","type":"chat","capabilities":{"tools":{"supported":true}},"limit":{"context":1000000},"cost":{"text":{"input":{"price":0.15,"cache":{"read":0.003}},"output":{"price":0.6}}},"created":1798134652,"release_date":"2026-12-14"},
+{"id":"glm-5.3","name":"GLM-5.3","canonical_id":"zhipuai/glm-5.3","type":"chat","capabilities":{"tools":{"supported":true}},"limit":{"context":1000000},"cost":{"text":{"input":{"price":1.4,"cache":{"read":0.26}},"output":{"price":4.4}}},"created":1798134652,"release_date":"2026-08-14"},
+{"id":"beam-contributor","name":"Beam Contributor","canonical_id":"reflection/beam-1.0-501b-a23b","type":"chat","capabilities":{"tools":{"supported":true}},"limit":{"context":1048576},"cost":{"text":{"input":{"price":0,"cache":{"read":0}},"output":{"price":0}}},"created":1798134652,"release_date":"2026-12-01"},
+{"id":"iceman-contributor-free","name":"Iceman Contributor Free","canonical_id":null,"type":"chat","capabilities":{"tools":{"supported":true}},"limit":{"context":1048576},"cost":{"text":{"input":{"price":0,"cache":{"read":0}},"output":{"price":0}}},"created":1798134652,"release_date":"2026-10-24"}
+]}"#
+
+/// Four real OpenCode Zen models: a free variant, an embedding model, and two kept ones.
+priv const ZEN_FIXTURE: str = r#"{"object":"list","data":[
+{"id":"big-pickle","name":"Big Pickle","canonical_id":null,"type":"chat","capabilities":{"tools":{"supported":true}},"limit":{"context":200000},"cost":{"text":{"input":{"price":0,"cache":{"read":0,"write":0}},"output":{"price":0}}},"created":1798134652,"release_date":"2025-10-17"},
+{"id":"claude-fable-5","name":"Claude Fable 5","canonical_id":"anthropic/claude-fable-5","type":"chat","capabilities":{"tools":{"supported":true}},"limit":{"context":1000000},"cost":{"text":{"input":{"price":10,"cache":{"read":1,"write":12.5}},"output":{"price":50}}},"created":1798134652,"release_date":"2026-06-09"},
+{"id":"mimo-v2.6-flash-free","name":"MiMo-V2.6-Flash Free","canonical_id":"xiaomi/mimo-v2.6-flash","type":"chat","capabilities":{"tools":{"supported":true}},"limit":{"context":200000},"cost":{"text":{"input":{"price":0,"cache":{"read":0}},"output":{"price":0}}},"created":1798134652,"release_date":"2026-09-22"},
+{"id":"text-embedding-3-small","name":"text-embedding-3-small","canonical_id":"openai/text-embedding-3-small","type":"embedding","capabilities":{"tools":{"supported":false}},"limit":{"context":8192},"cost":{"text":{"input":{"price":0.02},"output":{"price":0}}},"created":1798134652,"release_date":"2024-01-25"}
+]}"#
+
+priv fn list_error(s: Service, body: str) -> str {
+    try {
+        let _ = read_list(s, body, NOW)?
+        "ok"
+    } catch {
+        ListError.Unreadable => "unreadable"
+        ListError.Refused { status, .. } => "refused $status"
+        ListError.NoAnswer { detail } => "no answer $detail"
+    }
+}
+
+priv fn fetch_error(s: Service, base: str, key: str) -> str needs { http.Call, std.sys.Clock } {
+    try {
+        let _ = fetch_list(s, base, key)?
+        "ok"
+    } catch {
+        ListError.Unreadable => "unreadable"
+        ListError.Refused { status, detail } => "refused $status $detail"
+        ListError.NoAnswer { detail } => "no answer $detail"
+    }
+}
+
+priv fn fetch_ok(s: Service, base: str, key: str) -> Option<Vec<Listed>> needs { http.Call, std.sys.Clock } {
+    try { .Some(fetch_list(s, base, key)?) } catch {
+        ListError.Unreadable => .None
+        ListError.Refused { .. } => .None
+        ListError.NoAnswer { .. } => .None
+    }
+}
+
+priv fn key_verdict(key: str) -> str needs { http.Call } {
+    try { if openrouter_key_works(key)? { "true" } else { "false" } } catch {
+        ListError.Unreadable => "unreadable"
+        ListError.Refused { status, detail } => "refused $status $detail"
+        ListError.NoAnswer { detail } => "no answer $detail"
+    }
+}
+
+priv fn heard(c: std.sync.Channel<str>) -> str {
+    if c.try_recv() is .Ok(text) { text } else { "" }
+}
+
+/// A stand-in that answers every request with one status and body, and writes down what was sent.
+priv layer Answered(status: u16, body: str, called: std.sync.Channel<str>): http.Call {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let seen = "url: ${req.url}\nlimit ${req.timeout.total_ms} ${req.max_response_bytes}"
+        for h in req.headers.entries() { seen.push("\n${h.name}: ${std.text.from_utf8_lossy(h.value)}") }
+        let _ = called.try_send(seen)
+        let headers = http.ClientHeaders.new()
+        http.OpenedResponse.new(status, move headers, http.BodyHandle.mint(cap, 0, 1))
+    }
+    fn read_body(mut handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let bs: [u8] = body
+        http.ClientBodyChunk { data: [b for b in bs], done: true }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { let _ = http.BodyHandle.unpack(cap, move handle) }
+}
+
+/// A stand-in that cannot connect, writing each attempt down.
+priv layer Down(called: std.sync.Channel<str>): http.Call {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let _ = called.try_send(req.url.clone())
+        fail .Request { method: req.method, url: req.url.clone(), kind: .Connect { detail: "down" } }
+    }
+    fn read_body(mut handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        fail http.invalid_body_handle_error(.Get, "", "down")
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { let _ = http.BodyHandle.unpack(http.next_client_issuer(), move handle) }
+}
+
+test "each service has one list address" {
+    assert list_url(.OpenRouter, "") == "https://openrouter.ai/api/v1/models"
+    assert list_url(.ChatGpt, "") == "https://api.openai.com/v1/models"
+    assert list_url(.OpenCodeGo, "") == "https://opencode.ai/inference/go/v1/models"
+    assert list_url(.OpenCode, "") == "https://opencode.ai/inference/v1/models"
+    assert list_url(.Claude, "") == "https://api.anthropic.com/v1/models?limit=1000"
+    assert list_url(.Own, "http://127.0.0.1:9/v1") == "http://127.0.0.1:9/v1/models"
+    assert list_url(.Own, "http://127.0.0.1:9/v1/") == "http://127.0.0.1:9/v1/models"
+}
+
+test "OpenRouter keeps tool and text models, drops batch, no-tool and expiring ones" {
+    let got = read_list(.OpenRouter, OR_FIXTURE, NOW)?
+    let want = Listed { id: "anthropic/claude-opus-5.6", name: "Claude Opus 5.6", maker: "Anthropic", context: 1000000, price_in: .Some(4.0), price_out: .Some(20.0), made: 1797877359 }
+    assert got == [want]
+}
+
+test "OpenRouter prices are per million, lowest are None, and the newest is first" {
+    let body = r#"{"data":[
+    {"id":"old/m","name":"Old: First: Model","created":10,"context_length":5,"architecture":{"output_modalities":["text"]},"pricing":{"prompt":"-1","completion":"oops"},"supported_parameters":["tools"]},
+    {"id":"new/m","name":"New: Fast","created":20,"architecture":{"output_modalities":["text"]},"pricing":{"prompt":"0","completion":"0.000002"},"supported_parameters":["tools"]},
+    {"id":"plain/m","name":"Plain Model","created":15,"architecture":{"output_modalities":["text"]},"pricing":{"prompt":5,"completion":"0"},"supported_parameters":["tools"]},
+    {"id":"~hidden/m","name":"Hidden: X","created":30,"architecture":{"output_modalities":["text"]},"pricing":{"prompt":"0","completion":"0"},"supported_parameters":["tools"]},
+    {"id":"expiring/m","name":"Ending: Soon","created":50,"architecture":{"output_modalities":["text"]},"pricing":{"prompt":"0","completion":"0"},"supported_parameters":["tools"],"expiration_date":"2026-12-31"}
+    ]}"#
+    let got = read_list(.OpenRouter, body, NOW)?
+    assert got == [
+        Listed { id: "new/m", name: "Fast", maker: "New", price_in: .Some(0.0), price_out: .Some(2.0), made: 20 }
+        Listed { id: "plain/m", name: "Plain Model", maker: "", price_in: .None, price_out: .Some(0.0), made: 15 }
+        Listed { id: "old/m", name: "First: Model", maker: "Old", context: 5, made: 10 }
+    ]
+}
+
+test "ChatGPT keeps visible models in order, says OpenAI, and cleans names" {
+    let body = r#"{"models":[
+    {"slug":"gpt-5","display_name":"GPT-5","visibility":"list"},
+    {"slug":"hidden","display_name":"Hidden","visibility":"hidden"},
+    {"slug":"gpt-6","display_name":"GPT-6\n  Flash","visibility":"list"},
+    {"display_name":"Missing","visibility":"list"},
+    {"slug":"bad id","display_name":"Bad","visibility":"list"}
+    ]}"#
+    let got = read_list(.ChatGpt, body, NOW)?
+    assert got == [
+        Listed { id: "gpt-5", name: "GPT-5", maker: "OpenAI" }
+        Listed { id: "gpt-6", name: "GPT-6 Flash", maker: "OpenAI" }
+    ]
+}
+
+test "Claude says Anthropic, reads created_at, and puts the newest first" {
+    let body = r#"{"data":[
+    {"id":"claude-old","display_name":"Claude Old","created_at":"2026-01-02T00:03:04Z"},
+    {"id":"claude-new","display_name":"Claude New","created_at":"2026-12-01T00:00:00Z"},
+    {"display_name":"No ID","created_at":"2026-12-30T00:00:00Z"}
+    ]}"#
+    let got = read_list(.Claude, body, NOW)?
+    assert got == [
+        Listed { id: "claude-new", name: "Claude New", maker: "Anthropic", made: 1796083200 }
+        Listed { id: "claude-old", name: "Claude Old", maker: "Anthropic", made: 1767312000 }
+    ]
+}
+
+test "Own models use their ID as name, skip bad IDs, and cut names at 80" {
+    let bad_long = std.text.repeat("a", 201)
+    let good_long = std.text.repeat("b", 100)
+    let body = "{\"data\":[{\"id\":\"local-1\"},{\"id\":\"has space\"},{\"id\":\"has\\\"quote\"},{\"id\":\"has\\\\slash\"},{\"id\":\"has\\nline\"},{\"id\":\"$bad_long\"},{\"id\":\"$good_long\"},{\"id\":7},{}]}"
+    let got = read_list(.Own, body, NOW)?
+    assert got.len() == 2 && got[0] == Listed { id: "local-1", name: "local-1", maker: "" }
+    assert got[1].id == good_long && got[1].name.len() == 80 && got[1].name == std.text.repeat("b", 80)
+    assert got[1].context == 0 && got[1].price_in is .None && got[1].made == 0
+}
+
+test "OpenCode Go keeps chat models with tools, zero prices included, newest first" {
+    let got = read_list(.OpenCodeGo, GO_FIXTURE, NOW)?
+    assert got == [
+        Listed { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash 1214", maker: "Deepseek", context: 1000000, price_in: .Some(0.15), price_out: .Some(0.6), made: 1797206400 }
+        Listed { id: "beam-contributor", name: "Beam Contributor", maker: "Reflection", context: 1048576, price_in: .Some(0.0), price_out: .Some(0.0), made: 1796083200 }
+        Listed { id: "glm-5.3", name: "GLM-5.3", maker: "Zhipuai", context: 1000000, price_in: .Some(1.4), price_out: .Some(4.4), made: 1786665600 }
+    ]
+}
+
+test "OpenCode Zen reads makers and prices, and leaves out free and non-chat models" {
+    let got = read_list(.OpenCode, ZEN_FIXTURE, NOW)?
+    assert got == [
+        Listed { id: "claude-fable-5", name: "Claude Fable 5", maker: "Anthropic", context: 1000000, price_in: .Some(10.0), price_out: .Some(50.0), made: 1780963200 }
+        Listed { id: "big-pickle", name: "Big Pickle", maker: "", context: 200000, price_in: .Some(0.0), price_out: .Some(0.0), made: 1760659200 }
+    ]
+}
+
+test "OpenCode skips broken models and fills defaults for missing fields" {
+    let body = r#"{"data":[
+    {"id":"no-tools","name":"No Tools","type":"chat","capabilities":{"tools":{"supported":false}},"limit":{"context":9},"cost":{"text":{"input":{"price":1},"output":{"price":2}}},"release_date":"2026-12-01"},
+    {"id":"missing-tools","name":"Missing Tools","type":"chat","capabilities":{},"limit":{"context":9},"cost":{"text":{"input":{"price":1},"output":{"price":2}}},"release_date":"2026-12-01"},
+    {"id":"bare","name":"Bare","type":"chat","capabilities":{"tools":{"supported":true}},"release_date":"2026-12-01"},
+    {"name":"No ID","type":"chat","capabilities":{"tools":{"supported":true}}},
+    {"id":"bad id","name":"Bad ID","type":"chat","capabilities":{"tools":{"supported":true}}}
+    ]}"#
+    assert read_list(.OpenCodeGo, body, NOW)? == [Listed { id: "bare", name: "Bare", maker: "", made: 1796083200 }]
+    // An empty list is a good answer. Broken JSON and a missing list are not.
+    assert read_list(.OpenCodeGo, "{\"data\":[]}", NOW)? == []
+    assert read_list(.ChatGpt, "{\"models\":[]}", NOW)? == []
+    assert list_error(.Own, "{\"data\":[]") == "unreadable"
+    assert list_error(.Own, "{\"other\":[]}") == "unreadable"
+    assert list_error(.Own, "{\"data\":{}}") == "unreadable"
+    assert list_error(.Own, std.text.repeat(" ", 8 * 1024 * 1024 + 1)) == "unreadable"
+}
+
+test "search keeps every word in name, maker or ID, in any case, and one maker" {
+    let all: Vec<Listed> = [
+        Listed { id: "openai/gpt-5", name: "GPT-5", maker: "OpenAI" }
+        Listed { id: "anthropic/claude-opus", name: "Claude Opus", maker: "Anthropic" }
+        Listed { id: "openai/o3-mini", name: "o3 Mini", maker: "OpenAI" }
+    ]
+    assert search(all, "", "OPEN GPT") == [all[0].clone()]
+    assert search(all, "", "claude anthropic") == [all[1].clone()]
+    assert search(all, "", "opus") == [all[1].clone()]
+    assert search(all, "OpenAI", "") == [all[0].clone(), all[2].clone()]
+    assert search(all, "OpenAI", "MINI") == [all[2].clone()]
+    assert search(all, "Anthropic", "gpt") == []
+    assert search(all, "", "   ") == [all[0].clone(), all[1].clone(), all[2].clone()]
+}
+
+test "each list request carries its own headers and a 30 second limit" {
+    let called = std.sync.Channel.unbounded<str>()
+    provide { Answered(200, "{\"data\":[]}", called), std.sys.Clock.Fixed } {
+        assert fetch_ok(.Claude, "", "sk-ant-1") == .Some([])
+        let claude = heard(called)
+        assert claude.contains("x-api-key: sk-ant-1") && claude.contains("anthropic-version: 2023-06-01")
+        assert !claude.contains("Authorization") && claude.contains("User-Agent: hades/1.0")
+        assert claude.contains("limit 30000 8388608")
+        assert fetch_ok(.OpenRouter, "", "sk-or-hidden") == .Some([])
+        let router = heard(called)
+        assert !router.contains("Authorization") && !router.contains("sk-or-hidden")
+        assert fetch_ok(.OpenCode, "", "sk-oc-1") == .Some([])
+        assert heard(called).contains("Authorization: Bearer sk-oc-1")
+        assert fetch_ok(.Own, "http://127.0.0.1:9/v1", "") == .Some([])
+        assert !heard(called).contains("Authorization")
+        assert fetch_ok(.Own, "http://127.0.0.1:9/v1", "sk-own-1") == .Some([])
+        assert heard(called).contains("Authorization: Bearer sk-own-1")
+    }
+    std.sync.Channel.release(move called)
+}
+
+test "a refusal is one safe line, and OpenRouter's key check tells yes and no" {
+    let c1 = std.sync.Channel.unbounded<str>()
+    provide { Answered(401, "{\"error\":{\"message\":\"bad key sk-or-secret\\nsecond line\"}}", c1), std.sys.Clock.Fixed } {
+        assert fetch_error(.OpenRouter, "", "sk-or-secret") == "refused 401 bad key [key removed] second line"
+    }
+    std.sync.Channel.release(move c1)
+    let c2 = std.sync.Channel.unbounded<str>()
+    provide { Answered(200, "{\"data\":{\"label\":\"x\"}}", c2) } { assert key_verdict("sk-or-yes") == "true" }
+    std.sync.Channel.release(move c2)
+    let c3 = std.sync.Channel.unbounded<str>()
+    provide { Answered(401, "{\"error\":{\"message\":\"bad key sk-or-no\"}}", c3) } {
+        assert key_verdict("sk-or-no") == "false"
+        let seen = heard(c3)
+        assert seen.contains("url: https://openrouter.ai/api/v1/key") && seen.contains("Authorization: Bearer sk-or-no")
+    }
+    std.sync.Channel.release(move c3)
+    let c4 = std.sync.Channel.unbounded<str>()
+    provide { Answered(429, "{\"error\":{\"message\":\"slow down sk-or-busy\"}}", c4) } {
+        assert key_verdict("sk-or-busy") == "refused 429 slow down [key removed]"
+    }
+    std.sync.Channel.release(move c4)
+}
+
+test "a list that cannot connect says so once and is not tried again" {
+    let called = std.sync.Channel.unbounded<str>()
+    provide { Down(called), std.sys.Clock.Fixed } {
+        assert fetch_error(.Own, "http://127.0.0.1:9/v1", "") == "no answer The service could not be reached."
+        assert !heard(called).is_empty() && heard(called).is_empty()
+    }
+    std.sync.Channel.release(move called)
+}
+
+/// A small server on this Mac that answers a good and a bad list for `.Own`.
+priv const SERVER: str = r#"
+import http.server, json, os, sys, time
+d = sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def out(self, code, body):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        auth = self.headers.get("Authorization", "")
+        with open(d + "/last", "w") as f: f.write(self.path + "\n" + auth)
+        if self.path == "/good/models":
+            self.out(200, b'{"data":[{"id":"local-1"}]}')
+        elif self.path == "/bad/models":
+            key = auth.split(" ", 1)[1] if " " in auth else ""
+            self.out(401, json.dumps({"error":{"message":"bad key " + key + "\nsecond line"}}).encode())
+        else:
+            self.out(404, b'{}')
+class S(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    timeout = 1
+s = S(("127.0.0.1", 0), H)
+with open(d + "/port.tmp", "w") as f: f.write(str(s.server_port))
+os.rename(d + "/port.tmp", d + "/port")
+end = time.time() + 60
+while os.path.exists(d) and time.time() < end: s.handle_request()
+"#
+
+/// Starts the server in its own session, because a command's own group ends with it.
+priv const DETACH: str = r#"exec /usr/bin/python3 -I -c 'import subprocess, sys
+q = subprocess.DEVNULL
+subprocess.Popen(sys.argv[1:], start_new_session=True, stdin=q, stdout=q, stderr=q)' "$@""#
+
+bundle LabHost = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live }
+
+priv fn start_server(dir: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.write_text("$dir/server.py", SERVER)?
+    let spec = hades.engine.RunSpec { program: "/bin/sh", args: ["-c", DETACH, "sh", "/usr/bin/python3", "-I", "$dir/server.py", dir.clone()], env: ["PATH=/usr/bin:/bin"] }
+    let _ = hades.engine.run_streaming(spec) { _ => true }?
+    for _ in 0..200 {
+        if std.sys.Fs.exists("$dir/port")? { return "http://127.0.0.1:${std.sys.Fs.read_text("$dir/port")?}" }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: "$dir/port" }
+}
+
+test "an own server receives the bearer key, and its 401 names its message without the key" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-catalog")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.resolve(tmp.path())?
+        let base = start_server(dir)?
+        provide { charon.curl.Curl } {
+            assert fetch_list(.Own, "$base/good", "sk-own-secret-1")? == [Listed { id: "local-1", name: "local-1", maker: "" }]
+            assert std.sys.Fs.read_text("$dir/last")? == "/good/models\nBearer sk-own-secret-1"
+            assert fetch_error(.Own, "$base/bad", "sk-own-secret-2") == "refused 401 bad key [key removed] second line"
+            assert std.sys.Fs.read_text("$dir/last")? == "/bad/models\nBearer sk-own-secret-2"
+        }
+    }
+}
