@@ -15,6 +15,7 @@ a person wants to see, inside a tab for each project. People and agents are visi
 Each part ends with something that works and gets its own plan.
 
 1. **Launch and setup.** Splash, first-run setup, and a window that explains why Hades cannot start.
+   Then **sign-in**, with its own design in `2026-12-24-charon-login-design.md`.
 2. **One real task.** A person takes a small task from Spec to Merge with a real model. What breaks is fixed
    before more is built on top. This spends the person's API credit, so the person starts it.
 3. **Workspaces and panels.** Project tabs, the panel layout, the new colours, and avatars for the person
@@ -36,8 +37,8 @@ Mobile stays after these.
 - The splash shows the name and six bars that fill, one for each station. It stays while the log and
   settings load, for at least 0.8 seconds so that it does not flash. With Reduce Motion the bars are
   simply full.
-- There is no account and no sign-in on one Mac. Keys stay in the Keychain and settings in the data
-  folder, so nothing is asked twice.
+- Signing in is offered first and can be skipped, because tasks on one Mac need no server. The session and the
+  keys stay in the Keychain and settings in the data folder, so nothing is asked twice.
 - Today a broken settings file or a second running copy only prints to the terminal, and no window opens.
   Both must show a window. It offers **Quit**, and **Show the file** when a file is the cause. Hades never
   deletes or resets a broken file by itself.
@@ -46,7 +47,8 @@ Mobile stays after these.
 
 | Step | Asks for | Finished when | Can be skipped |
 |---|---|---|---|
-| You | Name and avatar colour | The name is 1 to 40 characters after trimming, with no control characters | No |
+| Sign in | Google or GitHub, in the browser | The accounts server knows the person | Yes |
+| You | Name and avatar colour, filled in from the account | The name is 1 to 40 characters after trimming, with no control characters | No |
 | A model | OpenRouter, Claude or an OpenAI-compatible server, its address, a model name, and a key | A short test request succeeds | Yes |
 | A project | A folder, from the Mac's own folder picker | The folder is the top of a Git project with at least one commit | Yes |
 | Your team | An invite link | Joined | Yes |

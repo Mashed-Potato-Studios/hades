@@ -1,9 +1,8 @@
 # Charon: a login kit for Blood
 
-Date: 2026-12-24. Status: waiting for approval.
+Date: 2026-12-24. Status: approved, being built (part 1).
 
-"Charon" is a working name, after the ferryman who decides who may cross into Hades. It can change until the
-first public version.
+Named after the ferryman who decides who may cross into Hades.
 
 ## 1. Purpose
 
@@ -34,6 +33,7 @@ Each package has one job and can be used without the ones below it in this table
 | Package | Job | May touch |
 |---|---|---|
 | `charon.core` | People, identities, devices, teams, roles, invites and their rules | Nothing: no files, network or clock |
+| `charon.curl` | Sends requests through the system's `curl`. The server and the client both use it | Starting `curl` |
 | `charon.api` | The server's calls, declared once. Blood makes the routes and a typed client from it | Nothing itself |
 | `charon.server` | Sign-in with providers, sessions, storage, limits | Network, database, clock, random |
 | `charon.client` | Opens the browser, catches the answer, keeps the token, knows who is signed in | Browser, Keychain, network |
@@ -88,26 +88,29 @@ if s.auth.user() is .Some(user) {
 | Screens | `sign_in`, `waiting`, `account_button`, `account_menu`, `devices`, `team_switcher`, `members`, `invite` | Use some, or none, and draw from `Auth` |
 | Providers | Google, GitHub, later Apple | A provider is plain data: its addresses, scopes and where the name and email are. A new one needs no change in Charon |
 | Database | SQLite | Provide another `sql.Db` layer, such as PostgreSQL, which Blood has |
-| Token storage | macOS Keychain | Provide another `Vault` layer |
+| Token storage | macOS Keychain | Provide another `ui.desktop.CredentialHost` layer, Blood's own interface for this |
 | Email, for invites and sign-in links | None at first | Provide a `Mailer` layer |
 | Who may join | Everyone the providers accept | Provide a `Gate` layer: it sees a new person before they are saved and says yes, or no with a reason |
 | What happens after sign-in, sign-out or joining | Nothing | Provide a `Listener` layer |
 
-The database needs no interface of our own, because Blood's `sql.Db` already is one.
+The database and the token storage need no interface of our own, because Blood's `sql.Db` and
+`ui.desktop.CredentialHost` already are one. `Mailer`, `Listener` and the devices screen come with part 2.
 
 ## 5. How signing in works
 
-1. The app makes a random secret and its fingerprint (PKCE), starts listening on a free port that only this
-   Mac can reach, and opens the browser at the accounts server with the fingerprint.
-2. The server remembers the attempt for 10 minutes, ties it to this browser with a cookie, and sends the
-   browser to the provider with a second secret of its own.
+1. The app makes a random secret and its fingerprint (PKCE) and starts listening on a free port that only this
+   Mac can reach. It sends the server the fingerprint and the port, and gets back an address to open. If the
+   server is down, the app says so and no browser opens.
+2. The server remembers the attempt for 10 minutes. When the browser arrives, the server ties the attempt to it
+   with a cookie and sends it to the provider with a second secret of its own.
 3. The person signs in on the provider's page. The provider sends the browser back to the server.
 4. The server exchanges the provider's code directly with the provider and learns who it is. It throws the
-   provider's token away.
+   provider's token away. It saves nothing about the person yet.
 5. The server sends the browser to the app's port on this Mac with a code that works once, for 60 seconds.
-   The browser shows "You are signed in. You can close this tab."
+   The browser says that this tab can be closed.
 6. The app exchanges that code, together with its secret from step 1, for a session token, and puts the token
-   in the Keychain. The code alone is useless to anyone who sees it.
+   in the Keychain. Only now is a new person saved, or a second provider connected. The code alone is useless
+   to anyone who sees it, and so is a link someone else sent.
 
 One flow serves every provider. Apple refuses to answer to `localhost`, so it needs the server at a real web
 address; steps 1, 5 and 6 stay the same.
@@ -144,7 +147,8 @@ address; steps 1, 5 and 6 stay the same.
   signature. It still checks who issued it, for whom, until when, and that it belongs to this attempt.
 - Apple needs a signed secret. The server makes it with the system's `openssl`.
 - After sign-in the browser is only ever sent to `127.0.0.1`. The caller chooses the port, never the address.
-- Codes and attempts work once. Attempts are limited for each address and in total.
+- Codes and attempts work once. Attempts are limited in total, and from part 3 also for each address: on one Mac
+  every request has the same one.
 - Provider secrets come from the environment or a file only the server can read. They are never in the code,
   the database, a message or the event list.
 - **An outside security review is required before strangers use it.** The readme says so until it has happened.
@@ -172,8 +176,7 @@ provider's rules.
 - Signing in says who a person is. It does not pay for models: the OpenRouter or Claude key stays separate.
 - The live team server of part 4 asks Charon who a person is and which team they are in.
 
-When this is approved, the panels design changes in two places: section 2, "there is no account", and the order
-of work in section 1.
+The panels design was changed to match, in section 1 (order of work) and section 2 (the account).
 
 ## 10. Order of work
 
