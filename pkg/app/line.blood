@@ -1,0 +1,99 @@
+/// The line thread: moves one task at a time as far as it can go without the person.
+namespace hades.app
+
+bundle Lining = { Desking, hades.engine.Model }
+
+priv fn show_live(w: Wires, id: str, x: hades.engine.LiveText) {
+    match x {
+        .Text(text) => tell(w, .Live { task: id.clone(), text: text.clone() })
+        .Restarted => tell(w, .LiveRestarted { task: id.clone() })
+    }
+}
+
+/// Goes as far as possible. A base branch that just moved is worth one more try.
+priv fn drive_in(dir: str, w: Wires, t: hades.core.Task) needs { Lining } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, hades.engine.GitError, std.sys.IoError, BadConfig, ui.desktop.CredentialError } {
+    let config = load_config(dir)?
+    let settings = engine_settings(config)?
+    let place = hades.engine.open_workspace(dir, t)?
+    let a = hades.engine.drive(config.device, place, t, settings, { x => show_live(w, t.id, x) })?
+    if !a.waiting.is_empty() { a = hades.engine.drive(config.device, place, a.task, settings, { x => show_live(w, t.id, x) })? }
+    tell(w, .Waiting { task: t.id.clone(), text: a.waiting.clone() })
+}
+
+/// A task that cannot be worked on is paused with the reason, so it never just stands still.
+priv fn drive_task(dir: str, w: Wires, id: str) needs { Lining } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    let t = hades.core.replay(hades.engine.load(id)?)?
+    if t.is_finished() || t.status is .Paused { return }
+    let why = try {
+        drive_in(dir, w, t)?
+        ""
+    } catch {
+        hades.engine.GitError.Failed { command, detail } => "The worktree could not be opened: git $command: $detail"
+        std.sys.IoError { kind, path } => "$path: $kind"
+        BadConfig.Field(reason) => "The settings cannot be used: $reason"
+        ui.desktop.CredentialError.NotFound | ui.desktop.CredentialError.AccessDenied | ui.desktop.CredentialError.InvalidKey
+        | ui.desktop.CredentialError.InvalidSecret | ui.desktop.CredentialError.Unsupported | ui.desktop.CredentialError.Failed => "The Keychain did not give Hades a key."
+        _ => ?
+    }
+    if why.is_empty() { return }
+    try { let _ = hades.engine.record("engine", t, hades.core.engine(), .Paused(why))? } catch {
+        hades.core.RuleError.TaskPaused | hades.core.RuleError.Finished => return
+        _ => ?
+    }
+}
+
+/// Removes a cancelled task's worktree. Its branch stays, so commits are never lost.
+priv fn clean_task(dir: str, w: Wires, id: str, force: bool) needs { Lining } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    let t = hades.core.replay(hades.engine.load(id)?)?
+    if !(t.status is .Cancelled) { return }
+    try {
+        // Opening a worktree makes one, so look first.
+        if !std.sys.Fs.exists("$dir/worktrees/$id")? { return }
+        let place = hades.engine.open_workspace(dir, t)?
+        if !force && !place.is_clean()? {
+            tell(w, .AskRemove { task: id.clone() })
+            return
+        }
+        place.remove(t.repo, force)?
+        tell(w, .Notice("The task's worktree is removed. Its branch ${place.branch} is still there."))
+    } catch {
+        hades.engine.GitError.Failed { command, detail } => tell(w, .Problem("The worktree could not be removed: git $command: $detail"))
+        std.sys.IoError { kind, path } => tell(w, .Problem("The worktree could not be removed: $path: $kind"))
+    }
+}
+
+/// Asks the role's model to use a tool once, so a model that cannot is found now, not mid-task.
+priv fn check_role(dir: str, w: Wires, r: Role) needs { Lining } {
+    let who = role_name(r)
+    let said: std.Result<str, str> = try {
+        let settings = engine_settings(load_config(dir)?)?
+        let found = settings.agents.find { a => a.id == role_id(r) }
+        match found {
+            .None => .Err("Choose a provider, a key and a model for the $who, and save.")
+            .Some(a) => if hades.engine.can_use_tools(a.model)? { .Ok("The $who's model works.") } else { .Err("The $who's model did not use a tool when told to, so Hades cannot use it.") }
+        }
+    } catch {
+        hades.engine.ModelError.Rejected { detail, .. } => .Err("The provider refused: $detail")
+        hades.engine.ModelError.Unavailable(detail) => .Err("The provider is not available: $detail")
+        hades.engine.ModelError.BadSetup(detail) => .Err(detail.clone())
+        hades.engine.ModelError.Stopped => .Err("The check was stopped.")
+        std.sys.IoError { kind, path } => .Err("$path: $kind")
+        BadConfig.Field(reason) => .Err(reason.clone())
+        e => .Err("The Keychain said: $e")
+    }
+    match said { .Ok(text) => tell(w, .Notice(text.clone())), .Err(text) => tell(w, .Problem(text.clone())) }
+}
+
+/// Runs until the job channel closes.
+pub fn run_line(dir: str, w: Wires) needs { Lining } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    loop {
+        let job = try { w.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        // Jobs left over when the window closes wait for the next start.
+        if w.jobs.is_closed() { return }
+        match job {
+            .Drive { task } => drive_task(dir, w, task)?
+            .Clean { task, force } => clean_task(dir, w, task, force)?
+            .Check { role } => check_role(dir, w, role)
+        }
+    }
+}

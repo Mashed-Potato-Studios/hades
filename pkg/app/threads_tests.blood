@@ -1,0 +1,105 @@
+/// Both background threads with a real log and a real repository. The person does every station,
+/// so no model is needed.
+namespace hades.app
+
+priv const LONGEST_WAIT_NS: u64 = 8_000_000_000
+
+priv fn sh(script: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let spec = hades.engine.RunSpec { program: "/bin/sh", args: ["-ec", script.clone()], env: ["PATH=/usr/bin:/bin", "HOME=/var/empty"] }
+    assert hades.engine.run_streaming(spec, { _ => true })? == .Exited(0)
+}
+
+priv fn make_repo(root: str) -> str needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    sh("mkdir -p '$root/repo' && cd '$root/repo' && git init -q -b main && git -c user.name=t -c user.email=t@t.invalid commit -q --allow-empty -m start && git config user.name t && git config user.email t@t.invalid")?
+    "$root/repo"
+}
+
+/// The window's side of the wires, without a window.
+priv fn State.does(mut s: State, w: Wires, m: Msg) { for c in update(mut s, m) { let _ = w.commands.try_send(c.clone()) } }
+
+priv fn State.where(s: State) -> str {
+    match s.task() { .Some(t) => "${station_name(t.station)}: ${status_words(t)}", .None => "nowhere" }
+}
+
+priv fn State.now(s: State) -> hades.core.Task { s.task() ?? a_task("none") }
+
+/// Takes in news until the open task is at `place`.
+priv fn State.reaches(mut s: State, w: Wires, place: str) needs { std.r#test.Asserts, std.sys.Clock } {
+    let end = std.sys.Clock.now() + LONGEST_WAIT_NS
+    while s.where() != place && std.sys.Clock.now() < end {
+        if w.news.recv_timeout(50_000_000) is .Ok(n) { take_news(mut s, n) }
+        if s.open.is_empty() && s.tasks.len() > 0 { s.does(w, .OpenTask { id: s.tasks[0].id.clone() }) }
+    }
+    if s.where() != place { std.r#test.fail_msg("expected $place, got ${s.where()} ${s.problem}") }
+}
+
+bundle Rig = { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Snapshot, std.sys.SystemFs, ui.desktop.CredentialHost.Memory, sql.sqlite.Memory }
+
+bundle Parts = { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost }
+
+priv fn desk_part(dir: str, w: Wires) -> bool needs { Parts } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, ui.desktop.CredentialError } {
+    run_desk(dir, default_config("mac-1"), w)?
+    true
+}
+
+priv fn line_part(dir: str, w: Wires) -> bool needs { Parts } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    defer w.news.close()
+    provide { hades.engine.Model.Curl("$dir/requests") } { run_line(dir, w)? }
+    true
+}
+
+test "a person can take a task from Spec to Merge through the two threads" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = make_repo(tmp.path())?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        save_config(dir, default_config("mac-1"))?
+        hades.engine.open_store()?
+        let w = new_wires()
+        scope {
+            let desk = fork { desk_part(dir, w) ?? false }
+            let line = fork { line_part(dir, w) ?? false }
+            let s = State { settings: draft_of(default_config("mac-1")), new_task: TaskDraft { repo: repo.clone(), title: "Add ok.txt" } }
+            s.does(w, .CreateTask)
+            s.reaches(w, "Spec: Paused")
+            assert s.now().last_reason.contains("No model is set up")
+            s.does(w, .TakeOver)
+            s.does(w, .ResumeTask)
+            s.reaches(w, "Spec: Yours to do")
+            s.does(w, .DraftGoal { text: "A file" })
+            s.does(w, .DraftTestCommand { text: "test -f ok.txt" })
+            s.does(w, .DraftCriterion { at: 0, text: "ok.txt exists" })
+            s.does(w, .SubmitSpec)
+            s.does(w, .Approve)
+            s.reaches(w, "Plan: Paused")
+            s.does(w, .TakeOver)
+            s.does(w, .ResumeTask)
+            s.reaches(w, "Plan: Yours to do")
+            s.does(w, .DraftStep { at: 0, step: StepDraft { text: "Write it", files: "ok.txt", meets: "1" } })
+            s.does(w, .SubmitPlan)
+            s.reaches(w, "Build: Paused")
+            s.does(w, .TakeOver)
+            s.does(w, .ResumeTask)
+            s.reaches(w, "Build: Yours to do")
+            assert (try std.sys.write_text("$dir/worktrees/${s.open}/ok.txt", "ok\n")) is .Ok(_)
+            s.does(w, .FinishBuild)
+            s.reaches(w, "Review: Paused")
+            s.does(w, .TakeOver)
+            s.does(w, .ResumeTask)
+            s.reaches(w, "Review: Yours to do")
+            s.does(w, .Approve)
+            s.reaches(w, "Merge: Waiting for you")
+            s.does(w, .Approve)
+            s.reaches(w, "Merge: Merged")
+            assert s.log.len() == s.now().events
+            assert s.diff.contains("+++ b/ok.txt")
+            let _ = w.commands.try_send(.Quit)
+            assert desk.join_ok()
+            assert line.join_ok()
+        }
+        drop_wires(move w)
+        assert std.sys.Fs.exists("$repo/ok.txt")?
+    }
+}

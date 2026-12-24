@@ -1,0 +1,50 @@
+/// The macOS Keychain, usable from the desk and line threads. Blood's own `CredentialHost.Live`
+/// only works on the main thread. The C functions behind it keep no state between calls and use
+/// Apple's `SecItem` calls, which any thread may use, so binding them as `shareable` is sound.
+namespace hades.app
+
+priv const KEY_ROOM: u64 = 65_536
+
+@target(os: "macos")
+priv shareable extern service KeychainCalls {
+    fn cred_get(svc: [u8], acct: [u8], mut out: [u8], mut out_len: u64) -> i32 = "blood_ui_desktop_cred_get"
+    fn cred_set(svc: [u8], acct: [u8], secret: [u8]) -> i32 = "blood_ui_desktop_cred_set"
+    fn cred_delete(svc: [u8], acct: [u8]) -> i32 = "blood_ui_desktop_cred_delete"
+}
+
+/// The codes are those of `keychain_darwin.h`.
+priv fn check(code: i32) fails { ui.desktop.CredentialError } {
+    if code == 0 { return }
+    if code == -1 { fail .NotFound }
+    if code == -2 { fail .AccessDenied }
+    if code == -3 { fail .InvalidKey }
+    if code == -4 { fail .InvalidSecret }
+    fail .Failed
+}
+
+pub layer Keychain: ui.desktop.CredentialHost needs { KeychainCalls } {
+    fn get(service_name: str, account: str) -> Vec<u8> fails { ui.desktop.CredentialError } {
+        ui.desktop.validate_credential_key(service_name, account)?
+        provide { std.mem.Arena } {
+            let room: [u8] = std.slice.new<u8>(KEY_ROOM, 0u8)
+            defer std.mem.volatile_zero(mut room)
+            let len: u64 = 0
+            check(KeychainCalls.cred_get(service_name, account, mut room, mut len))?
+            if len == 0 || len > KEY_ROOM { fail .Failed }
+            let out: Vec<u8> = Vec.with_capacity_u8(len)
+            out.push_bytes(room[0..len])
+            out
+        }
+    }
+
+    fn set(service_name: str, account: str, secret: [u8]) fails { ui.desktop.CredentialError } {
+        ui.desktop.validate_credential_key(service_name, account)?
+        ui.desktop.validate_credential_secret(secret)?
+        check(KeychainCalls.cred_set(service_name, account, secret))?
+    }
+
+    fn delete(service_name: str, account: str) fails { ui.desktop.CredentialError } {
+        ui.desktop.validate_credential_key(service_name, account)?
+        check(KeychainCalls.cred_delete(service_name, account))?
+    }
+}

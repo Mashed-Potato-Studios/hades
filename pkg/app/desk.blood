@@ -1,0 +1,256 @@
+/// The desk thread: records what the person decides, and passes on everything new in the log.
+/// It does no slow work, so Stop always gets through while the line thread is busy.
+namespace hades.app
+
+priv const LOOK_EVERY_NS: u64 = 250_000_000
+
+bundle Desking = { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost }
+
+priv struct Desk {
+    dir: str
+    config: Config
+    tasks: Vec<hades.core.Task>
+    open: str
+    /// The commit and status the shown diff belongs to.
+    shown: str
+}
+
+pub struct Wires {
+    pub commands: std.sync.Channel<Command>
+    pub jobs: std.sync.Channel<Job>
+    pub news: std.sync.Channel<News>
+}
+
+pub fn new_wires() -> Wires {
+    Wires { commands: std.sync.Channel.unbounded<Command>(), jobs: std.sync.Channel.unbounded<Job>(), news: std.sync.Channel.unbounded<News>() }
+}
+
+pub fn drop_wires(move w: Wires) {
+    let Wires { commands, jobs, news } = move w
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move news)
+}
+
+priv fn tell(w: Wires, n: News) { let _ = w.news.try_send(n.clone()) }
+priv fn give(w: Wires, j: Job) { let _ = w.jobs.try_send(j.clone()) }
+
+priv fn Desk.find(d: Desk, id: str) -> hades.core.Task fails { hades.core.RuleError } {
+    for t in d.tasks { if t.id == id { return t.clone() } }
+    fail .NotCreated
+}
+
+priv fn Desk.me(d: Desk) -> hades.core.Actor { hades.core.person(d.config.device) }
+
+priv fn Desk.note(d: Desk, id: str, body: hades.core.Body) needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    let _ = hades.engine.record(d.config.device, d.find(id)?, d.me(), body)?
+}
+
+/// Records what the person decided, then lets the line go on with the task.
+priv fn Desk.decide(d: Desk, w: Wires, id: str, body: hades.core.Body) needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    d.note(id, body)?
+    give(w, .Drive { task: id.clone() })
+}
+
+priv fn Desk.create(d: Desk, w: Wires, repo: str, title: str, branch: str, local_network: bool) needs { Desking } fails { sql.Error, std.sys.IoError, hades.engine.GitError } {
+    let real = hades.engine.find_repo(repo)?
+    let base = hades.engine.commit_id(hades.engine.repo_place(real), "refs/heads/$branch")?
+    let id = "t${std.sys.Clock.wall().ns / 1_000_000}"
+    let _ = hades.engine.append(d.config.device, id, d.me(), .TaskCreated { title: title.clone(), repo: real, base_branch: branch.clone(), base_commit: base, local_network })?
+    give(w, .Drive { task: id })
+}
+
+priv fn Desk.finish_build(d: Desk, w: Wires, id: str) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, std.sys.IoError, hades.engine.GitError } {
+    let t = d.find(id)?
+    hades.core.require(t.station is .Build && is_mine(t), .WrongActor)?
+    let place = hades.engine.open_workspace(d.dir, t)?
+    let since = if t.head.is_empty() { t.base_commit.clone() } else { t.head.clone() }
+    match hades.engine.commit_work(place, since, t.title, d.me())? {
+        .Some(c) => d.decide(w, id, .Committed(c.clone()))?
+        .None => tell(w, .Problem("Nothing in the worktree has changed yet: ${place.worktree}"))
+    }
+}
+
+priv fn agent_for(s: hades.core.Station) -> hades.core.Actor {
+    hades.core.agent(match s { .Spec | .Plan => "planner", .Review => "reviewer", _ => "builder" })
+}
+
+/// Reads the clipboard. The key goes from there to the Keychain and nowhere else.
+priv fn paste_key(provider: str) needs { std.sys.Process, std.sys.Clock, ui.desktop.CredentialHost } fails { std.sys.IoError, ui.desktop.CredentialError, BadConfig } {
+    let raw = std.bytes.Bytes.new()
+    let spec = hades.engine.RunSpec { program: "/usr/bin/pbpaste", args: [], timeout_ns: 5_000_000_000 }
+    let _ = hades.engine.run_streaming(spec, { out => raw.push_bytes(out); raw.len() < 100_000 })?
+    store_key(provider, std.text.from_utf8_lossy(raw.view_of()).trim())?
+}
+
+priv fn Desk.setup(d: Desk, w: Wires) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    tell(w, .Setup { config: d.config.clone(), keys: keys_held(d.config)? })
+}
+
+priv fn Desk.open_task(mut d: Desk, w: Wires, id: str) needs { sql.Db } fails { sql.Error, hades.engine.StoreError } {
+    d.open = id.clone()
+    d.shown = ""
+    tell(w, .Log { task: id.clone(), events: hades.engine.load(id)? })
+}
+
+priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, std.sys.IoError, hades.engine.GitError, ui.desktop.CredentialError, BadConfig } {
+    match c {
+        .Open { task } => d.open_task(w, task)?
+        .Create { repo, title, branch, local_network } => d.create(w, repo, title, branch, local_network)?
+        .Approve { task, station, commit } => d.decide(w, task, .Approved { station, commit: commit.clone() })?
+        .Reject { task, station, reason } => d.decide(w, task, .Rejected { station, reason: reason.clone() })?
+        .Say { task, text } => d.note(task, .MessageSent(text.clone()))?
+        .Pause { task } => d.note(task, .Paused("Stopped by you."))?
+        .Resume { task } => d.decide(w, task, .Resumed(""))?
+        .Cancel { task } => {
+            d.note(task, .Cancelled("Cancelled by you."))?
+            give(w, .Clean { task: task.clone(), force: false })
+        }
+        .RemoveWorktree { task } => give(w, .Clean { task: task.clone(), force: true })
+        .TakeOver { task } => d.note(task, .OwnerChanged { station: d.find(task)?.station, owner: d.me() })?
+        .HandBack { task } => {
+            let s = d.find(task)?.station
+            d.decide(w, task, .OwnerChanged { station: s, owner: agent_for(s) })?
+        }
+        .FinishBuild { task } => d.finish_build(w, task)?
+        .SubmitSpec { task, goal, criteria, test_command } =>
+            d.decide(w, task, .SpecSubmitted { goal: goal.clone(), criteria: criteria.clone(), test_command: test_command.clone() })?
+        .SubmitPlan { task, steps } => d.decide(w, task, .PlanSubmitted(steps.clone()))?
+        // The waiting session sees the answer in the log, so the line needs no new job.
+        .AllowNetwork { task, command } => d.note(task, .NetworkApproved(command.clone()))?
+        .RefuseNetwork { task, command } => d.note(task, .NetworkRefused { command: command.clone(), reason: "The person said no." })?
+        .SetLocalNetwork { task, allowed } => d.note(task, .LocalNetworkChanged(allowed))?
+        .TryAgain { task } => give(w, .Drive { task: task.clone() })
+        .SaveConfig { config } => {
+            save_config(d.dir, config)?
+            d.config = config.clone()
+            d.setup(w)?
+            tell(w, .Notice("Settings saved."))
+        }
+        .PasteKey { provider } => {
+            paste_key(provider)?
+            d.setup(w)?
+            tell(w, .Notice("The key for $provider is in your Keychain."))
+        }
+        .ForgetKey { provider } => {
+            forget_key(provider)?
+            d.setup(w)?
+        }
+        .CheckRole { role } => give(w, .Check { role })
+        .Quit => {}
+    }
+}
+
+/// Passes on everything recorded since the last look, by either thread.
+priv fn Desk.look(mut d: Desk, w: Wires) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    for id in hades.engine.task_ids()? {
+        let known: Option<hades.core.Task> = .None
+        for t in d.tasks { if t.id == id { known = .Some(t.clone()) } }
+        if known is .Some(k) && k.is_finished() { continue }
+        let since: u64 = if known is .Some(k) { k.events } else { 0 }
+        let added = hades.engine.load_after(id, since)?
+        if added.len() == 0 { continue }
+        for e in added { known = .Some(hades.core.apply(known, e)?) }
+        if known is .Some(t) {
+            d.keep(t)
+            tell(w, .TaskChanged { task: t.clone(), added })
+        }
+    }
+}
+
+priv fn Desk.keep(mut d: Desk, t: hades.core.Task) {
+    for i in 0..d.tasks.len() {
+        if d.tasks[i].id == t.id {
+            d.tasks[i] = t.clone()
+            return
+        }
+    }
+    d.tasks.push(t.clone())
+}
+
+/// Sends the open task's change when it has a new commit. A git failure is shown, not hidden.
+priv fn Desk.show_change(mut d: Desk, w: Wires) needs { Desking } {
+    for t in d.tasks {
+        if t.id != d.open || t.head.is_empty() || d.shown == t.head || t.is_finished() { continue }
+        d.shown = t.head.clone()
+        try {
+            let place = hades.engine.open_workspace(d.dir, t)?
+            let tests: Vec<str> = [c.path.clone() for c in hades.engine.weakened_tests(hades.engine.changes(place, t.base_branch)?)]
+            tell(w, .Diff { task: t.id.clone(), text: hades.engine.diff_text(place, t.base_branch)?, tests })
+        } catch {
+            hades.engine.GitError.Failed { command, detail } => tell(w, .Problem("The change could not be shown: git $command: $detail"))
+            std.sys.IoError { kind, path } => tell(w, .Problem("The change could not be shown: $path: $kind"))
+        }
+    }
+}
+
+/// Says what went wrong outside the log. A broken rule or an unusable log goes on up.
+priv fn Desk.explain(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    try { d.act(w, c)? } catch {
+        std.sys.IoError { kind, path } => tell(w, .Problem("$path: $kind"))
+        hades.engine.GitError.Failed { command, detail } => tell(w, .Problem("git $command: $detail"))
+        BadConfig.Field(why) => tell(w, .Problem(why.clone()))
+        ui.desktop.CredentialError.NotFound => tell(w, .Problem("There is no such key in the Keychain."))
+        ui.desktop.CredentialError.AccessDenied => tell(w, .Problem("macOS did not allow Hades to use the Keychain."))
+        ui.desktop.CredentialError.InvalidKey | ui.desktop.CredentialError.InvalidSecret => tell(w, .Problem("That name or key cannot be stored."))
+        ui.desktop.CredentialError.Unsupported | ui.desktop.CredentialError.Failed => tell(w, .Problem("The Keychain did not work."))
+        _ => ?
+    }
+}
+
+/// One command. Only a log that cannot be used ends the thread.
+priv fn Desk.try_act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    let why = try {
+        d.explain(w, c)?
+        ""
+    } catch {
+        hades.core.RuleError.Finished => "This task is already finished."
+        hades.core.RuleError.TaskPaused => "This task is paused. Resume it first."
+        hades.core.RuleError.StaleCommit => "The change moved on since you looked. Look at the newest one."
+        hades.core.RuleError.NoCriteria => "Name at least one thing that must be true when the task is done."
+        hades.core.RuleError.UncoveredCriterion => "Every criterion needs a step that meets it, and every number must be a real criterion."
+        hades.core.RuleError.EmptyValue => "Something is still empty."
+        hades.core.RuleError.WrongActor => "This station is not yours. Take it over first."
+        hades.core.RuleError.NotApproved => "That question was already answered."
+        hades.core.RuleError.WrongStation | hades.core.RuleError.NotReady => "The task has moved on. Look again."
+        _ => ?
+    }
+    if !why.is_empty() { tell(w, .Problem(why)) }
+}
+
+/// Stops the working agents, so nothing goes on unseen once the window is gone.
+priv fn Desk.pause_all(d: Desk) needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    for t in d.tasks {
+        if t.status is .Running || !t.network_asked.is_empty() {
+            try { d.note(t.id, .Paused("Hades was closed."))? } catch {
+                // It stopped or finished by itself just now.
+                hades.core.RuleError.TaskPaused | hades.core.RuleError.Finished => continue
+                _ => ?
+            }
+        }
+    }
+}
+
+/// Runs until `Quit`, or until the log cannot be used.
+pub fn run_desk(dir: str, config: Config, w: Wires) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, ui.desktop.CredentialError } {
+    let d = Desk { dir: dir.clone(), config: config.clone(), tasks: [], open: "", shown: "" }
+    d.setup(w)?
+    d.look(w)?
+    for t in d.tasks { if !t.is_finished() { give(w, .Drive { task: t.id.clone() }) } }
+    loop {
+        match w.commands.recv_timeout(LOOK_EVERY_NS) {
+            .Ok(.Quit) | .Err(.Closed) => break
+            .Ok(c) => d.try_act(w, c)?
+            .Err(.Timeout) => {}
+        }
+        d.look(w)?
+        d.show_change(w)
+    }
+    // The line thread closes `news` when it has ended. Until then a task may still be starting.
+    w.jobs.close()
+    while !w.news.is_closed() {
+        d.look(w)?
+        d.pause_all()?
+        let _ = w.commands.recv_timeout(LOOK_EVERY_NS / 5)
+    }
+}

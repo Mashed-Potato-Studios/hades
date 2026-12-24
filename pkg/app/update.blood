@@ -1,0 +1,226 @@
+/// What each message from the window, and each piece of news, does to the state. No system access.
+namespace hades.app
+
+priv fn State.clear_task(mut s: State, id: str) {
+    s.open = id.clone()
+    s.log = []
+    s.diff = ""
+    s.changed_tests = []
+    s.live = ""
+    s.drafts = Drafts {}
+}
+
+/// Commands that need the open task. Nothing happens if there is none.
+priv fn State.about_task(mut s: State, msg: Msg) -> Vec<Command> {
+    let .Some(t) = s.task() else { return [] }
+    let task = t.id.clone()
+    match msg {
+        .SendMessage => {
+            let text = s.drafts.message.trim().clone()
+            if text.is_empty() { return [] }
+            s.drafts.message = ""
+            [.Say { task, text }]
+        }
+        .PauseTask => [.Pause { task }]
+        .ResumeTask => [.Resume { task }]
+        .TakeOver => [.TakeOver { task }]
+        .HandBack => [.HandBack { task }]
+        .FinishBuild => [.FinishBuild { task }]
+        .TryAgain => [.TryAgain { task }]
+        .AllowNetwork => [.AllowNetwork { task, command: t.network_asked.clone() }]
+        .RefuseNetwork => [.RefuseNetwork { task, command: t.network_asked.clone() }]
+        .SetLocalNetwork { on } => [.SetLocalNetwork { task, allowed: on }]
+        .Approve => [.Approve { task, station: t.station, commit: t.head.clone() }]
+        .Reject => {
+            let reason = s.drafts.reason.trim().clone()
+            if reason.is_empty() {
+                s.problem = "Say why, so the agent knows what to change."
+                return []
+            }
+            s.drafts.reason = ""
+            [.Reject { task, station: t.station, reason }]
+        }
+        .SubmitSpec => {
+            let criteria: Vec<str> = [c.trim().clone() for c in s.drafts.criteria if !c.trim().is_empty()]
+            [.SubmitSpec { task, goal: s.drafts.goal.trim().clone(), criteria, test_command: s.drafts.test_command.trim().clone() }]
+        }
+        .SubmitPlan => {
+            let made = plan_steps(s.drafts.steps)
+            match made {
+                .Ok(steps) => [.SubmitPlan { task, steps: steps.clone() }]
+                .Err(why) => {
+                    s.problem = why.clone()
+                    []
+                }
+            }
+        }
+        _ => []
+    }
+}
+
+/// Turns typed steps into a plan. Criteria are typed from 1 and stored from 0.
+pub fn plan_steps(drafts: Vec<StepDraft>) -> std.Result<Vec<hades.core.PlanStep>, str> {
+    let out: Vec<hades.core.PlanStep> = []
+    for d in drafts {
+        if d.text.trim().is_empty() { continue }
+        let meets: Vec<u64> = []
+        for m in split_list(d.meets) {
+            let n = std.text.parse_u64(m) ?? 0
+            if n == 0 { return .Err("\"$m\" is not the number of a criterion.") }
+            meets.push(n - 1)
+        }
+        out.push(hades.core.PlanStep { text: d.text.trim().clone(), files: split_list(d.files), meets: move meets })
+    }
+    if out.len() == 0 { return .Err("Write at least one step.") }
+    .Ok(move out)
+}
+
+/// `items` without the one at `at`, or unchanged if there is none there.
+priv fn without<T: std.Clone>(items: Vec<T>, at: u64) -> Vec<T> {
+    let out: Vec<T> = []
+    for i in 0..items.len() { if i != at { out.push(items[i].clone()) } }
+    out
+}
+
+priv fn State.draft_task(mut s: State, msg: Msg) -> Vec<Command> {
+    match msg {
+        .DraftMessage { text } => s.drafts.message = text.clone()
+        .DraftReason { text } => s.drafts.reason = text.clone()
+        .DraftGoal { text } => s.drafts.goal = text.clone()
+        .DraftTestCommand { text } => s.drafts.test_command = text.clone()
+        .DraftCriterion { at, text } => if at < s.drafts.criteria.len() { s.drafts.criteria[at] = text.clone() }
+        .AddCriterion => s.drafts.criteria.push("")
+        .DropCriterion { at } => s.drafts.criteria = without(s.drafts.criteria, at)
+        .DraftStep { at, step } => if at < s.drafts.steps.len() { s.drafts.steps[at] = step.clone() }
+        .AddStep => s.drafts.steps.push(StepDraft {})
+        .DropStep { at } => s.drafts.steps = without(s.drafts.steps, at)
+        .DraftRepo { text } => s.new_task.repo = text.clone()
+        .DraftTitle { text } => s.new_task.title = text.clone()
+        .DraftBranch { text } => s.new_task.branch = text.clone()
+        .DraftLocalNetwork { on } => s.new_task.local_network = on
+        _ => {}
+    }
+    []
+}
+
+priv fn State.change_settings(mut s: State, msg: Msg) -> Vec<Command> {
+    match msg {
+        .AddProvider { api } => {
+            let base_url = match api { .Claude => "https://api.anthropic.com", .OpenAi => "https://api.openai.com/v1" }
+            s.settings.config.providers.push(Provider { id: "provider-${s.settings.config.providers.len() + 1}", api, base_url })
+        }
+        .DraftProvider { at, provider } => if at < s.settings.config.providers.len() { s.settings.config.providers[at] = provider.clone() }
+        .DropProvider { at } => s.settings.config.providers = without(s.settings.config.providers, at)
+        .DraftRole { role, model } => match role {
+            .Planner => s.settings.config.planner = model.clone()
+            .Builder => s.settings.config.builder = model.clone()
+            .Reviewer => s.settings.config.reviewer = model.clone()
+        }
+        .DraftTurns { text } => s.settings.turns = text.clone()
+        .DraftTokens { text } => s.settings.tokens = text.clone()
+        .DraftMinutes { text } => s.settings.command_minutes = text.clone()
+        .DraftToolchains { text } => s.settings.toolchains = text.clone()
+        .PasteKey { provider } => return [.PasteKey { provider: provider.clone() }]
+        .ForgetKey { provider } => return [.ForgetKey { provider: provider.clone() }]
+        .CheckRole { role } => return [.CheckRole { role }]
+        .SaveSettings => {
+            let made: std.Result<Config, str> = try { .Ok(config_from(s.settings)?) } catch { BadConfig.Field(why) => .Err(why.clone()) }
+            match made {
+                .Ok(config) => return [.SaveConfig { config: config.clone() }]
+                .Err(why) => s.problem = why.clone()
+            }
+        }
+        _ => {}
+    }
+    []
+}
+
+priv fn State.create_task(mut s: State) -> Vec<Command> {
+    let d = s.new_task.clone()
+    if d.repo.trim().is_empty() || d.title.trim().is_empty() || d.branch.trim().is_empty() {
+        s.problem = "A task needs a project folder, a description and a base branch."
+        return []
+    }
+    s.new_task = TaskDraft { title: "", ..d.clone() }
+    s.screen = .Line
+    [.Create { repo: d.repo.trim().clone(), title: d.title.trim().clone(), branch: d.branch.trim().clone(), local_network: d.local_network }]
+}
+
+/// Applies one message and returns what the desk thread must do about it.
+pub fn update(mut s: State, msg: Msg) -> Vec<Command> {
+    match msg {
+        .Tick => []
+        .Dismiss => { s.notice = ""; s.problem = ""; [] }
+        .ShowLine => { s.screen = .Line; [] }
+        .ShowNewTask => { s.screen = .NewTask; [] }
+        .ShowSettings => { s.screen = .Settings; [] }
+        .PickTab { tab } => { s.tab = tab; [] }
+        .OpenTask { id } => {
+            s.screen = .Line
+            s.clear_task(id)
+            [.Open { task: id.clone() }]
+        }
+        .CreateTask => s.create_task()
+        .AskCancel => { s.ask_cancel = s.open.clone(); [] }
+        .KeepTask => { s.ask_cancel = ""; [] }
+        .ConfirmCancel => {
+            let task = s.ask_cancel.clone()
+            s.ask_cancel = ""
+            if task.is_empty() { [] } else { [.Cancel { task }] }
+        }
+        .KeepWorktree => { s.ask_remove = ""; [] }
+        .RemoveWorktree => {
+            let task = s.ask_remove.clone()
+            s.ask_remove = ""
+            if task.is_empty() { [] } else { [.RemoveWorktree { task }] }
+        }
+        .SendMessage | .PauseTask | .ResumeTask | .TakeOver | .HandBack | .FinishBuild | .TryAgain | .AllowNetwork
+        | .RefuseNetwork | .SetLocalNetwork { .. } | .Approve | .Reject | .SubmitSpec | .SubmitPlan => s.about_task(msg)
+        .AddProvider { .. } | .DraftProvider { .. } | .DropProvider { .. } | .DraftRole { .. } | .DraftTurns { .. } | .DraftTokens { .. }
+        | .DraftMinutes { .. } | .DraftToolchains { .. } | .PasteKey { .. } | .ForgetKey { .. } | .CheckRole { .. } | .SaveSettings => s.change_settings(msg)
+        _ => s.draft_task(msg)
+    }
+}
+
+priv fn State.put_task(mut s: State, t: hades.core.Task) {
+    for i in 0..s.tasks.len() {
+        if s.tasks[i].id == t.id {
+            s.tasks[i] = t.clone()
+            return
+        }
+    }
+    s.tasks.push(t.clone())
+}
+
+/// Takes in what another thread reported.
+pub fn take_news(mut s: State, news: News) {
+    match news {
+        .Setup { config, keys } => {
+            s.settings = draft_of(config)
+            s.keys = keys.clone()
+        }
+        .TaskChanged { task, added } => {
+            s.put_task(task)
+            if task.id == s.open {
+                for e in added { s.log.push(e.clone()) }
+                // The finished message is in the log now.
+                let spoke = added.any { e => e.actor.kind is .Agent }
+                if spoke || !(task.status is .Running) { s.live = "" }
+            }
+        }
+        .Log { task, events } => if task == s.open { s.log = events.clone() }
+        .Diff { task, text, tests } => if task == s.open {
+            s.diff = text.clone()
+            s.changed_tests = tests.clone()
+        }
+        .Live { task, text } => if task == s.open { s.live.push(text) }
+        .LiveRestarted { task } => if task == s.open { s.live = "" }
+        .Waiting { task, text } => {
+            s.holds = s.holds.filter { h => h.task != task }
+            if !text.is_empty() { s.holds.push(Hold { task: task.clone(), text: text.clone() }) }
+        }
+        .AskRemove { task } => s.ask_remove = task.clone()
+        .Notice { text } => s.notice = text.clone()
+        .Problem { text } => s.problem = text.clone()
+    }
+}
