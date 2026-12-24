@@ -94,7 +94,8 @@ if s.auth.user() is .Some(user) {
 | What happens after sign-in, sign-out or joining | Nothing | Provide a `Listener` layer |
 
 The database and the token storage need no interface of our own, because Blood's `sql.Db` and
-`ui.desktop.CredentialHost` already are one. `Mailer`, `Listener` and the devices screen come with part 2.
+`ui.desktop.CredentialHost` already are one. The devices screen comes with
+part 2, `Mailer` and `Listener` with part 3.
 
 ## 5. How signing in works
 
