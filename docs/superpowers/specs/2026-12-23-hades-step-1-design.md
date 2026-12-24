@@ -348,7 +348,13 @@ What these results do not cover:
 Known sandbox limits:
 
 - A test suite can open a server on `127.0.0.1` only if the person allows it for the task.
-- A sandboxed command cannot read the repository's git folder or create a repository
-  inside the worktree.
+- A sandboxed command cannot read the repository's git folder, or create a `.git` folder
+  anywhere. A planted repository could otherwise make the engine's git run its programs
+  outside the sandbox. Test suites that create ordinary git repositories therefore fail;
+  bare ones work.
+- When a command ends, its whole process group is stopped. A program that deliberately
+  starts its own session survives, still inside the sandbox. If the person had allowed
+  that command to use the network, it keeps that access until it exits.
+- A cancel that arrives in the instant the base branch is being moved comes too late.
 - A command can read the names of the person's running background jobs through `launchctl`. It cannot create one, and stopping one is untested.
 - Tools that start their own `sandbox-exec`, such as `swift build`, need their own sandbox turned off.
