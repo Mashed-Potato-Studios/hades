@@ -150,6 +150,9 @@ These defaults are settings: 60 turns per session, 1,000,000 tokens per task and
 minutes per command. Reaching one pauses the task and tells the person which limit
 it was. A command that times out is killed with every process it started.
 
+Tokens a provider reread from its cache are not counted. Resuming a task gives it a
+fresh allowance of rounds and tokens.
+
 ### Steering
 
 A message sent during a session is delivered before the next model request.
@@ -183,6 +186,10 @@ Requests run through `/usr/bin/curl`, reading its streamed output.
 Rate limits, overload and connection failures are retried up to 4 times with
 increasing delays, honouring `Retry-After`. A reply that breaks off is discarded, and
 none of its tool calls run. Authentication and invalid-request errors are not retried.
+
+If a provider asks for a wait of more than 5 minutes, the task pauses instead.
+Each Claude turn is sent back exactly as it was received, because current models check
+that the earlier conversation was not changed.
 
 ### Keys
 
