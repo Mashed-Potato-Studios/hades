@@ -1,0 +1,183 @@
+/// The panels as they are drawn: today's rectangles, dragging, pressing, the keyboard and the names.
+namespace hades.app
+
+priv fn pv_state() -> State {
+    let t = hades.core.Task { station: .Build, status: .Running, ..a_task("t1") }
+    State { tasks: [t], open: "t1", diff: "", ..a_state() }
+}
+
+priv const CHAR_J: u32 = 106
+priv const CHAR_X: u32 = 120
+
+/// A window that keeps what it is told, as the app does.
+priv struct Win { s: State, sent: Vec<Msg> = [] }
+
+priv fn pv_show(x: Win, mut v: ui.View<Msg>) { draw(x.s, mut v) }
+
+priv fn pv_take(mut x: Win, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    x.sent.push(m.clone())
+    let _ = update(mut x.s, m)
+    cmds
+}
+
+priv fn pv_open(s: State, w: f32 = 1360.0, h: f32 = 860.0) -> (Win, ui.Scene<Msg>) {
+    let x = Win { s: s.clone() }
+    let scene = ui.Scene.open<Msg>(16384, w, h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(x, mut sh, ui.OutlineText {}, pv_show)
+    (x, move scene)
+}
+
+priv fn pv_rect(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect { w.rect_of(id) ?? ui.Rect.zero() }
+priv fn pv_near(r: ui.Rect, x: f32, y: f32, w: f32, h: f32) -> bool {
+    (r.x - x).abs() < 1.0 && (r.y - y).abs() < 1.0 && (r.w - w).abs() < 1.0 && (r.h - h).abs() < 1.0
+}
+
+priv fn pv_handle(i: u64) -> ui.Id { at(["layer", "window"]).child("handle").index(i).child("grab").child("action") }
+priv fn pv_grip(i: u64) -> ui.Id { at(["layer", "window"]).child("grip").index(i).child("gap").child("action") }
+priv fn pv_item(key: str) -> ui.Id { at(["layer", "window", "menu", "place", "panel"]).child(key).child("action") }
+
+priv fn pv_pointer(mut x: Win, mut w: ui.Scene<Msg>, from: (f32, f32), to: (f32, f32)) {
+    w.input_with(mut x, .Down { x: from.0, y: from.1 }, pv_show, pv_take)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pv_show)
+    w.input_with(mut x, .Move { x: (from.0 + to.0) * 0.5, y: (from.1 + to.1) * 0.5 }, pv_show, pv_take)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pv_show)
+    w.input_with(mut x, .Move { x: to.0, y: to.1 }, pv_show, pv_take)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pv_show)
+    w.input_with(mut x, .Up { x: to.0, y: to.1 }, pv_show, pv_take)
+}
+
+test "the standard layout has the rectangles the window had before panels" {
+    let sizes: Vec<(f32, f32)> = [(1360.0, 860.0), (1080.0, 700.0), (2560.0, 1400.0)]
+    for (vw, vh) in sizes {
+        let (_, w) = pv_open(pv_state(), vw, vh)
+        let half = (vw - 268.0) * 0.5
+        let session = pv_rect(w, at(["main", "body", "session"]))
+        assert pv_near(pv_rect(w, at(["tasks"])), 0.0, 0.0, 268.0, vh)
+        assert pv_near(pv_rect(w, at(["main"])), 268.0, 0.0, vw - 268.0, vh)
+        assert pv_near(session, 268.0, session.y, half, vh - session.y)
+        assert pv_near(pv_rect(w, at(["main", "body", "change"])), 268.0 + half, session.y, half, vh - session.y)
+        assert pv_near(pv_rect(w, at(["main", "body"])), 268.0, session.y, vw - 268.0, vh - session.y)
+    }
+}
+
+test "a panel's handle and each gap are named for a screen reader" {
+    let s = pv_state()
+    assert says(s, pv_handle(0)).contains("Tasks panel, move it or open its menu")
+    assert says(s, pv_handle(1)).contains("Builder panel")
+    assert says(s, pv_handle(2)).contains("Change panel")
+    assert says(s, pv_grip(0)).contains("Resize between Tasks and Builder")
+    assert says(s, pv_grip(1)).contains("Resize between Builder and Change")
+}
+
+test "pressing a handle opens its menu, and the menu says and does what it can" {
+    let s = pv_state()
+    assert press(s, pv_handle(2)) == [Msg.Panel(.OpenMenu { kind: .Change })]
+    let open = State { window: Panes { menu: .Panel { kind: .Change } }, ..s.clone() }
+    assert says(open, pv_item("fill")).contains("Fill the window")
+    assert says(open, pv_item("left")).contains("Move left")
+    assert says(open, pv_item("right")) == "" && says(open, pv_item("up")) == ""
+    assert press(open, pv_item("fill")) == [Msg.Panel(.Fill { kind: .Change })]
+    assert press(open, pv_item("fold")) == [Msg.Panel(.Fold { kind: .Change })]
+    assert press(open, pv_item("close")) == [Msg.Panel(.Close { kind: .Change })]
+    let (x, w) = pv_open(open)
+    w.input_with(mut x, .Key { key: .Escape }, pv_show, pv_take)
+    assert x.s.window.menu == .Closed
+}
+
+test "the panels button lists the panels, ticks the open ones and goes back to the standard layout" {
+    let s = pv_state()
+    assert press(s, at(["tasks", "top", "panels", "action"])) == [Msg.Panel(.OpenPanels)]
+    let open = State { window: Panes { menu: .Panels }, ..s.clone() }
+    assert says(open, pv_item("Change")).contains("Change, open") && !says(open, pv_item("Tests")).contains("open")
+    assert press(open, pv_item("Tests")) == [Msg.Panel(.Show { kind: .Tests })]
+    assert press(open, pv_item("Change")) == [Msg.Panel(.Close { kind: .Change })]
+    assert press(open, pv_item("rows")) == [Msg.Panel(.Turn)]
+    assert press(open, pv_item("project")) == [Msg.ChooseFolder]
+    assert press(open, pv_item("standard")) == [Msg.Panel(.Standard)]
+}
+
+test "a handle dragged to the other side moves its panel there" {
+    let (x, w) = pv_open(pv_state())
+    let from = pv_rect(w, pv_handle(2))
+    pv_pointer(mut x, mut w, (from.x + 18.0, from.y + 6.0), (290.0, 500.0))
+    let l = x.s.layout()
+    assert l.columns[1].panels[0].kind == .Change && x.s.window.drag is .None && x.s.window.menu == .Closed
+}
+
+test "a press on a handle that does not move opens the menu" {
+    let (x, w) = pv_open(pv_state())
+    let r = pv_rect(w, pv_handle(1))
+    pv_pointer(mut x, mut w, (r.x + 18.0, r.y + 6.0), (r.x + 19.0, r.y + 6.0))
+    assert x.s.window.menu == .Panel { kind: .Builder } && x.s.layout() == hades.panels.standard()
+}
+
+test "a gap dragged to the right makes the panel before it wider" {
+    let (x, w) = pv_open(pv_state())
+    let before = pv_rect(w, at(["main", "body", "session"])).w
+    let g = pv_rect(w, pv_grip(1))
+    pv_pointer(mut x, mut w, (g.x + 4.0, g.y + 200.0), (g.x + 104.0, g.y + 200.0))
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pv_show)
+    assert (pv_rect(w, at(["main", "body", "session"])).w - before - 100.0).abs() < 1.0
+    assert !x.s.window.resizing
+}
+
+test "the keyboard moves, fills, folds, closes and resizes the panel in use and the one it is on" {
+    let chord = chord()
+    let (x, w) = pv_open(pv_state())
+    w.input_with(mut x, .Key { key: .Char { ch: CHAR_J }, mods: chord }, pv_show, pv_take)
+    assert x.sent == [Msg.Panel(.Step { kind: .Builder, way: .Left })]
+    let (x, w) = pv_open(pv_state())
+    w.input_with(mut x, .Key { key: .Enter, mods: chord }, pv_show, pv_take)
+    assert x.s.layout().full == .Some(.Builder)
+    let (x, w) = pv_open(pv_state())
+    w.input_with(mut x, .Focus { id: pv_handle(2) }, pv_show, pv_take)
+    w.input_with(mut x, .Key { key: .Char { ch: CHAR_X }, mods: chord }, pv_show, pv_take)
+    assert !x.s.layout().has(.Change)
+    let (x, w) = pv_open(pv_state())
+    w.input_with(mut x, .Focus { id: pv_grip(1) }, pv_show, pv_take)
+    let before = hades.panels.arrange(x.s.layout(), 1360.0, 670.0)
+    w.input_with(mut x, .Key { key: .Right }, pv_show, pv_take)
+    let after = hades.panels.arrange(x.s.layout(), 1360.0, 670.0)
+    assert (after.panels[1].rect.w - before.panels[1].rect.w - 40.0).abs() < 1.0
+}
+
+test "a folded panel and a filled window are drawn, and a press brings the panel back" {
+    let folded = State { window: Panes { loose: .Some(hades.panels.fold(hades.panels.standard(), .Change)) }, ..pv_state() }
+    let closed = at(["main", "body", "closed_Change", "action"])
+    assert says(folded, closed).contains("Open Change")
+    assert press(folded, closed) == [Msg.Panel(.Show { kind: .Change })]
+    let full = State { window: Panes { loose: .Some(hades.panels.fill(hades.panels.standard(), .Change)) }, ..pv_state() }
+    let (_, w) = pv_open(full)
+    assert pv_rect(w, at(["main", "body", "change"])).w > 1359.0 && w.rect_of(at(["tasks"])) is .None
+    assert says(full, at(["main", "head", "top", "tools", "panels", "action"])).contains("Panels")
+}
+
+priv fn pv_started(st: hades.core.Station, id: str) -> hades.core.Event {
+    hades.core.Event { event_id: id.clone(), task_id: "t1", actor: hades.core.agent("planner"), at_ms: 1, version: hades.core.EVENT_VERSION, body: .StationStarted(st) }
+}
+
+test "two agent panels each tell their own part, and the box is with the station's agent" {
+    let log: Vec<hades.core.Event> = [pv_started(.Spec, "a"), pv_started(.Build, "b")]
+    assert entries_of(log, .Planner).len() == 1 && entries_of(log, .Builder).len() == 1 && entries_of(log, .Reviewer).len() == 0
+    let two = hades.panels.show(hades.panels.standard(), .Planner)
+    let s = State { log, window: Panes { loose: .Some(two) }, ..pv_state() }
+    assert !says(s, at(["main", "body", "session", "message", "text"])).is_empty()
+    assert says(s, at(["main", "body", "planner", "agent"])).contains("Planner")
+    assert says(s, at(["main", "body", "planner", "message", "text"])) == ""
+}
+
+test "rows and a column of two draw every panel inside the window" {
+    let stacked = hades.panels.put(hades.panels.show(hades.panels.standard(), .Tests), .Tests, .Below { kind: .Change })
+    for l in [stacked.clone(), hades.panels.turn(stacked)] {
+        let s = State { window: Panes { loose: .Some(l.clone()) }, ..pv_state() }
+        let (x, w) = pv_open(s)
+        for i in 0..4 {
+            let r = pv_rect(w, pv_handle(i))
+            assert r.w > 0.0 && r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= 1360.0 && r.y + r.h <= 860.0
+        }
+        let _ = x
+    }
+}

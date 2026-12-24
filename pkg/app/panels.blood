@@ -1,0 +1,289 @@
+/// What messages do to the panel layout, and to the projects whose layouts they are.
+namespace hades.app
+
+/// Ticks of a tenth of a second between the last change of a layout and saving it.
+priv const KEEP_AFTER: u64 = 5
+/// How far one press of the keyboard moves a gap.
+pub const KEY_STEP: f32 = 40.0
+
+/// Everything the person can do to panels and project tabs. `w` and `h` are the size the panels share.
+@derive(Eq, Show)
+pub enum PanelMsg {
+    Show { kind: hades.panels.Kind }
+    Close { kind: hades.panels.Kind }
+    Fold { kind: hades.panels.Kind }
+    Fill { kind: hades.panels.Kind }
+    Step { kind: hades.panels.Kind, way: hades.panels.Way }
+    Resize { gap: hades.panels.Gap, to: f32, w: f32, h: f32 }
+    Grow { kind: hades.panels.Kind, by: f32, w: f32, h: f32 }
+    /// Moves a gap from the keyboard: `to` is where its middle goes.
+    Nudge { gap: hades.panels.Gap, to: f32, w: f32, h: f32 }
+    ResizeDone
+    Turn
+    Standard
+    OpenMenu { kind: hades.panels.Kind }
+    OpenPanels
+    CloseMenu
+    Drag { kind: hades.panels.Kind, x: f32, y: f32 }
+    Drop { w: f32, h: f32 }
+    DropNowhere
+    ShowProject { repo: str }
+    CloseProject { repo: str }
+    ConfirmClose
+    KeepOpen
+    SideTabs { on: bool }
+    ScrollTabs { by: i64 }
+}
+
+/// The menu that is open over the window.
+@derive(Copy, Eq, Show)
+pub enum PanelMenu { Closed, Panels, Panel { kind: hades.panels.Kind } }
+
+/// A panel being dragged, and where the pointer is among the panels.
+@derive(Copy, Eq, Show)
+pub struct Dragged { pub kind: hades.panels.Kind, pub x: f32, pub y: f32 }
+
+@derive(Eq, Show)
+pub struct Panes {
+    /// The layout while no project is open.
+    pub loose: Option<hades.panels.Layout> = .None
+    pub menu: PanelMenu = .Closed
+    pub drag: Option<Dragged> = .None
+    pub resizing: bool = false
+    /// Ticks until the changed layout of `keep_repo` is saved.
+    pub keep_in: u64 = 0
+    pub keep_repo: str = ""
+    /// A task to open, asked for by news of another project.
+    pub load: str = ""
+    /// The project whose closing has to be confirmed.
+    pub ask_close: str = ""
+    /// The first tab on show when they do not all fit.
+    pub first_tab: u64 = 0
+    /// Where the panels were last laid out: how far down, and how high. 0 before the first frame.
+    pub top: f32 = 0.0
+    pub tall: f32 = 0.0
+    /// The control that has the keyboard.
+    pub focus: ui.Id = ui.Id.none()
+}
+
+/// The layout on show: the project's, or the window's own while none is open.
+pub fn State.layout(s: State) -> hades.panels.Layout {
+    match s.places.now() {
+        .Some(p) => hades.panels.repaired(p.layout)
+        .None => hades.panels.repaired(s.window.loose ?? hades.panels.standard())
+    }
+}
+
+priv fn State.set_layout(mut s: State, l: hades.panels.Layout) {
+    if l == s.layout() { return }
+    if s.places.now() is .None {
+        s.window.loose = .Some(l.clone())
+        return
+    }
+    s.places = s.places.keep_layout(s.places.open, l)
+    s.window.keep_repo = s.places.open.clone()
+    s.window.keep_in = KEEP_AFTER
+}
+
+/// The command that saves a layout not saved yet, if there is one.
+pub fn flush_layout(mut s: State) -> Vec<Command> {
+    let repo = s.window.keep_repo.clone()
+    s.window.keep_repo = ""
+    s.window.keep_in = 0
+    for p in s.places.list {
+        if p.repo == repo { return [.KeepLayout { repo: repo.clone(), layout: p.layout.clone() }] }
+    }
+    []
+}
+
+/// Ten times a second.
+pub fn State.tick(mut s: State) -> Vec<Command> {
+    let out = s.go_on()
+    if !s.window.load.is_empty() {
+        out.push(.Open { task: s.window.load.clone() })
+        s.window.load = ""
+    }
+    if s.window.keep_in > 0 {
+        s.window.keep_in -= 1
+        if s.window.keep_in == 0 { for c in flush_layout(mut s) { out.push(c.clone()) } }
+    }
+    out
+}
+
+/// The tasks of the project on show.
+pub fn State.shown_tasks(s: State) -> Vec<hades.core.Task> {
+    if s.places.now() is .None { return s.tasks.clone() }
+    [t.clone() for t in s.tasks if t.repo == s.places.open]
+}
+
+/// The panel of the agent who works at a station. Hades tests and the person merges.
+pub fn agent_of(station: hades.core.Station) -> Option<hades.panels.Kind> {
+    match station { .Spec | .Plan => .Some(.Planner), .Build => .Some(.Builder), .Review => .Some(.Reviewer), .Test | .Merge => .None }
+}
+
+pub fn State.follow_station(mut s: State) {
+    let .Some(t) = s.task() else { return }
+    if agent_of(t.station) is .Some(agent) { s.set_layout(hades.panels.follow(s.layout(), agent)) }
+}
+
+/// Takes the desk's project list. Only the window changes layouts after they first load.
+pub fn State.take_places(mut s: State, places: Workspaces) {
+    let prior = s.places.open.clone()
+    let list: Vec<Workspace> = []
+    for p in places.list {
+        let layout = match (s.places.list.find { before => before.repo == p.repo }) {
+            .Some(before) => before.layout
+            .None => p.layout.clone()
+        }
+        list.push(Workspace { layout, ..p.clone() })
+    }
+    s.places = Workspaces { list, ..places.clone() }
+    let .Some(now) = s.places.now() else { return }
+    if prior == now.repo || s.open == now.task { return }
+    // A task of another project must not stay open under this one's tab.
+    let last = if s.screen is .Line && (s.tasks.any { t => t.id == now.task && t.repo == now.repo }) { now.task.clone() } else { "" }
+    s.clear_task(last)
+    s.window.load = last
+    s.window.first_tab = 0
+}
+
+/// Puts another project on show, with its layout and its last task.
+priv fn State.show_project(mut s: State, repo: str) -> Vec<Command> {
+    let .Some(place) = s.places.list.find { p => p.repo == repo && !p.hidden } else { return [] }
+    s.screen = .Line
+    s.window.menu = .Closed
+    if s.places.open == repo { return [] }
+    let out = flush_layout(mut s)
+    s.places = Workspaces { open: repo.clone(), ..s.places.clone() }
+    let task = if (s.tasks.any { t => t.id == place.task && t.repo == repo }) { place.task.clone() } else { "" }
+    s.clear_task(task)
+    s.new_task = TaskDraft { repo: repo.clone(), branch: place.branch.clone(), ..s.new_task.clone() }
+    out.push(.ShowProject { repo: repo.clone() })
+    if !task.is_empty() { out.push(.Open { task: task.clone() }) }
+    out
+}
+
+pub fn State.running_in(s: State, repo: str) -> u64 {
+    let n: u64 = 0
+    for t in s.tasks { if t.repo == repo && t.status is .Running { n += 1 } }
+    n
+}
+
+priv fn State.can_hide_project(s: State, repo: str) -> bool {
+    let shown = s.places.visible()
+    shown.len() > 1 && (shown.any { p => p.repo == repo })
+}
+
+/// Hides a project. The last one stays.
+priv fn State.close_project(mut s: State, repo: str) -> Vec<Command> {
+    s.window.ask_close = ""
+    if !s.can_hide_project(repo) { return [] }
+    let others = [p.clone() for p in s.places.visible() if p.repo != repo]
+    s.window.first_tab = 0
+    let out = if s.places.open == repo { s.show_project(others[0].repo) } else { [] }
+    s.places = s.places.hide(repo)
+    out.push(.HideProject { repo: repo.clone() })
+    out
+}
+
+/// Changes the layout for one of the panel messages.
+priv fn State.arrange_panels(mut s: State, m: PanelMsg) {
+    let l = s.layout()
+    let next = match m {
+        .Show { kind } => hades.panels.show(l, kind)
+        .Close { kind } => hades.panels.close(l, kind)
+        .Fold { kind } => hades.panels.fold(l, kind)
+        .Fill { kind } => hades.panels.fill(l, kind)
+        .Step { kind, way } => hades.panels.step(l, kind, way)
+        .Grow { kind, by, w, h } => hades.panels.grow(l, w, h, kind, by)
+        .Resize { gap, to, w, h } | .Nudge { gap, to, w, h } => hades.panels.resize(l, w, h, gap, to)
+        .Drop { w, h } => dropped(l, s.window.drag, w, h)
+        .Turn => hades.panels.turn(l)
+        .Standard => hades.panels.standard()
+        _ => l
+    }
+    s.set_layout(next)
+}
+
+priv fn dropped(l: hades.panels.Layout, drag: Option<Dragged>, w: f32, h: f32) -> hades.panels.Layout {
+    let .Some(d) = drag else { return l.clone() }
+    match hades.panels.spot_at(l, w, h, d.x, d.y, d.kind) {
+        .Some(spot) => hades.panels.put(l, d.kind, spot)
+        .None => l.clone()
+    }
+}
+
+pub fn State.panel(mut s: State, m: PanelMsg) -> Vec<Command> {
+    match m {
+        .ShowProject { repo } => return s.show_project(repo)
+        .CloseProject { repo } => {
+            if !s.can_hide_project(repo) { return [] }
+            if s.running_in(repo) == 0 { return s.close_project(repo) }
+            s.window.ask_close = repo.clone()
+        }
+        .ConfirmClose => return s.close_project(s.window.ask_close.clone())
+        .KeepOpen => s.window.ask_close = ""
+        .SideTabs { on } => {
+            s.places = Workspaces { side_tabs: on, ..s.places.clone() }
+            s.window.first_tab = 0
+            s.window.menu = .Closed
+            return [.SideTabs { on }]
+        }
+        .ScrollTabs { by } => {
+            let at = s.window.first_tab.to_i64() + by
+            s.window.first_tab = if at < 0 { 0 } else { at.to_u64() }
+        }
+        .OpenMenu { kind } => s.window.menu = .Panel { kind }
+        .OpenPanels => s.window.menu = .Panels
+        .CloseMenu => s.window.menu = .Closed
+        .Drag { kind, x, y } => {
+            s.window.menu = .Closed
+            s.window.drag = .Some(Dragged { kind, x, y })
+        }
+        .DropNowhere => s.window.drag = .None
+        .ResizeDone => s.window.resizing = false
+        _ => {
+            if m is .Resize { .. } { s.window.resizing = true }
+            s.arrange_panels(m)
+            s.window.drag = .None
+            s.window.menu = .Closed
+            // Showing a panel from the panels menu leaves the settings or the new task form.
+            if m is .Show { .. } | .Standard { s.screen = .Line }
+        }
+    }
+    []
+}
+
+/// Notes where the panels were laid out. Says whether that changed.
+pub fn State.measure(mut s: State, w: ui.Scene<Msg>) -> bool {
+    let focus = w.focused()
+    let top_tall = match w.rect_of(ui.key("root").child("main").child("body")) {
+        .Some(r) => (r.y, r.h)
+        .None => (s.window.top, s.window.tall)
+    }
+    let changed = focus != s.window.focus || top_tall != (s.window.top, s.window.tall)
+    s.window.focus = focus
+    s.window.top = top_tall.0
+    s.window.tall = top_tall.1
+    changed
+}
+
+/// The stations an agent's panel tells about.
+priv fn stations_of(agent: hades.panels.Kind, at: hades.core.Station) -> bool {
+    match agent {
+        .Planner => at is .Spec | .Plan
+        .Reviewer => at is .Review | .Merge
+        _ => at is .Build | .Test
+    }
+}
+
+/// The part of the log written while the task was at one of the agent's stations, the person's words too.
+pub fn entries_of(log: Vec<hades.core.Event>, agent: hades.panels.Kind) -> Vec<hades.core.Event> {
+    let at: hades.core.Station = .Spec
+    let out: Vec<hades.core.Event> = []
+    for e in log {
+        if e.body is .StationStarted(st) { at = st }
+        if stations_of(agent, at) { out.push(e.clone()) }
+    }
+    out
+}

@@ -1,0 +1,285 @@
+/// The panels of the open task, each in the rectangle `hades.panels` gives it.
+///
+/// A panel is drawn from the end of its neighbour, so the gap between two panels lies inside the padding
+/// of the second one. With the standard layout that is exactly the window as it was before panels.
+namespace hades.app
+
+/// What the panels share, worked out once for the panels and for what lies over them.
+pub struct Surface {
+    pub layout: hades.panels.Layout
+    pub arranged: hades.panels.Arranged
+    pub w: f32
+    pub h: f32
+    /// How far down the window the panels begin.
+    pub top: f32
+    /// The width of the task list where it stands beside the head at full height, or 0.
+    pub beside: f32
+}
+
+/// A guess at the head's height, for the one frame before it was measured.
+priv const HEAD_GUESS: f32 = 190.0
+
+/// Below this height a log may shrink to nothing.
+priv const SHORT_PANEL: f32 = 260.0
+
+/// A first column that holds only the tasks stands beside the head, as before panels.
+priv fn tasks_stand_beside(l: hades.panels.Layout) -> bool {
+    l.full is .None && !l.rows && l.columns[0].panels.len() == 1 && l.columns[0].panels[0].kind is .Tasks
+}
+
+pub fn surface_of(s: State, vw: f32, vh: f32) -> Surface {
+    let layout = s.layout()
+    let top = if s.window.tall > 0.0 { s.window.top } else { HEAD_GUESS }
+    let h = if s.window.tall > 0.0 { s.window.tall } else { vh - HEAD_GUESS }
+    let arranged = hades.panels.arrange(layout, vw, h)
+    let beside = if !tasks_stand_beside(layout) { 0.0 }
+        else if placed(arranged, .Tasks) is .Some(p) { p.rect.x + p.rect.w } else { 0.0 }
+    Surface { layout, arranged, w: vw, h, top, beside }
+}
+
+pub fn placed(a: hades.panels.Arranged, k: hades.panels.Kind) -> Option<hades.panels.Placed> {
+    for p in a.panels { if p.kind == k { return .Some(p) } }
+    .None
+}
+
+pub fn panel_name(k: hades.panels.Kind) -> str {
+    match k {
+        .Tasks => "Tasks", .Planner => "Planner", .Builder => "Builder", .Reviewer => "Reviewer", .Change => "Change"
+        .Tests => "Tests", .History => "History", .Files => "Files", .Terminal => "Terminal", .Plan => "Spec and plan"
+    }
+}
+
+pub fn panel_icon(k: hades.panels.Kind) -> str {
+    match k {
+        .Tasks => "list.bullet", .Planner => "map", .Builder => "hammer", .Reviewer => "eye", .Change => "plusminus"
+        .Tests => "checkmark.circle", .History => "clock", .Files => "folder", .Terminal => "terminal", .Plan => "doc.text"
+    }
+}
+
+pub fn is_agent(k: hades.panels.Kind) -> bool { k is .Planner | .Builder | .Reviewer }
+
+priv fn agent_panels(l: hades.panels.Layout) -> u64 {
+    let n: u64 = 0
+    for k in l.used { if is_agent(k) { n += 1 } }
+    n
+}
+
+/// The agent panel that holds the message box: the one of the station's agent, else the one used last.
+pub fn box_panel(l: hades.panels.Layout, station: hades.core.Station) -> Option<hades.panels.Kind> {
+    if agent_of(station) is .Some(k) && l.has(k) { return .Some(k) }
+    let newest: Option<hades.panels.Kind> = .None
+    for k in l.used { if is_agent(k) { newest = .Some(k) } }
+    newest
+}
+
+/// The key of a panel. The agent panel with the message box is always `session`, as it was before panels.
+priv fn panel_key(l: hades.panels.Layout, station: hades.core.Station, k: hades.panels.Kind) -> str {
+    if is_agent(k) && box_panel(l, station) == .Some(k) { return "session" }
+    match k {
+        .Tasks => "tasks", .Planner => "planner", .Builder => "builder", .Reviewer => "reviewer", .Change => "change"
+        .Tests => "tests_panel", .History => "history_panel", .Files => "files", .Terminal => "terminal", .Plan => "plan"
+    }
+}
+
+/// Where the log of the panel with the message box is, to keep its newest line in view.
+pub fn session_log_id(s: State) -> ui.Id {
+    let body = ui.key("root").child("main").child("body")
+    let l = s.layout()
+    if s.task() is .Some(t) && box_panel(l, t.station) is .Some(k) && l.full is .None {
+        for i in 0..l.columns.len() {
+            if l.columns[i].panels.len() > 1 && (l.columns[i].panels.any { p => p.kind == k }) {
+                return body.child("stack").index(i).child("session").child("session")
+            }
+        }
+    }
+    body.child("session").child("session")
+}
+
+/// The look of an agent's panel.
+priv fn session_style(mut v: ui.View<Msg>, top: f32, moves: bool, clip: bool) -> ui.StyleId {
+    v.style(ui.Style { pad: ui.Insets { left: PAGE_PAD, top, right: 20.0, bottom: 20.0 }, animate: moves, clip_children: clip })
+}
+
+/// The look of the change, with its line and round corner.
+priv fn change_style(mut v: ui.View<Msg>, moves: bool, clip: bool) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(pane()), border_w: 1.0, border: .Some(edge()), radii: .Some(ui.CornerRadii { tl: 16.0, tr: 0.0, br: 0.0, bl: 0.0 }), pad: ui.Insets { left: 22.0, top: 14.0, right: 22.0, bottom: 20.0 }, animate: moves, clip_children: clip })
+}
+
+/// The task list's own look. Beside the head it starts below the window's buttons.
+priv fn list_style(mut v: ui.View<Msg>, beside: bool, moves: bool) -> ui.StyleId {
+    let top = if beside { TOP_H } else { 14.0 }
+    v.style(ui.Style { bg: .Some(side()), border_w: 1.0, border: .Some(edge()), pad: ui.Insets { left: 14.0, top, right: 14.0, bottom: 14.0 }, animate: moves })
+}
+
+/// Panels glide only just after their layout changed, so a resized window does not trail behind.
+priv fn glides(s: State) -> bool {
+    s.window.keep_in > 0 && !s.still && !s.window.resizing && s.window.drag is .None
+}
+
+/// A folded column, or a panel with room for its title only. A press opens it.
+priv fn draw_closed(k: hades.panels.Kind, strip: bool, b: ui.Box, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(side()), hover_bg: .Some(raised()), border_w: 1.0, border: .Some(edge()), radius: 7.0, font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero() })
+    let over = v.style(ui.Style { blocks_input: false, pad: ui.Insets.xy(9.0, 9.0) })
+    let words = ink(mut v, muted(), 12.0, ui.FACE_MEDIUM)
+    let name = panel_name(k)
+    v.stack("closed_${panel_name(k)}", b) { mut v =>
+        v.button_box("action", "Open $name", .Fill, .Fill, st, .Panel(.Show { kind: k }))
+        v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 8.0, justify: if strip { .Center } else { .Start }, style: over }) { mut v =>
+            v.decorative()
+            v.system_symbol("icon", panel_icon(k), 16.0, 13.0, 1u8, .Color { color: muted() })
+            if !strip { v.text("name", name, words) }
+        }
+    }
+}
+
+priv fn draw_named(s: State, k: hades.panels.Kind, mut v: ui.View<Msg>) {
+    v.text("name", panel_name(k), title_ink(mut v, 15.0))
+    match k {
+        .Tests => draw_tests(s, mut v)
+        .History => draw_history(s, mut v)
+        _ => v.text_box("later", "This panel is not built yet.", .Fill, .Hug, quiet_ink(mut v))
+    }
+}
+
+/// How wide a task's row is in a list `w` wide. In a very wide panel it stops growing.
+pub fn row_width(w: f32) -> f32 {
+    let inner = w - 28.0
+    if inner > 420.0 { 420.0 } else { inner }
+}
+
+/// The task list beside the head, folded to its strip.
+pub fn draw_tasks_strip(w: f32, mut v: ui.View<Msg>) {
+    let pad = ui.Insets { left: 0.0, top: TOP_H, right: 0.0, bottom: 0.0 }
+    v.col("strip", ui.Box { w: .Fixed { pt: w }, h: .Fill, style: v.style(ui.Style { pad }) }) { mut v => draw_closed(.Tasks, true, ui.Box { h: .Fill }, mut v) }
+}
+
+/// One panel in a box of the size `b`.
+priv fn draw_panel(s: State, su: Surface, p: hades.panels.Placed, b: ui.Box, clip: bool, mut v: ui.View<Msg>) {
+    let k = p.kind
+    if !(p.shown is .Open) {
+        draw_closed(k, p.shown is .Strip, b, mut v)
+        return
+    }
+    let .Some(t) = s.task() else { return }
+    let key = panel_key(su.layout, t.station, k)
+    let moves = glides(s)
+    match k {
+        .Tasks => {
+            let st = list_style(mut v, false, moves)
+            v.col(key, ui.Box { gap: 14.0, style: st, ..b }) { mut v => draw_tasks(s, mut v, row_width(p.rect.w)) }
+        }
+        .Planner | .Builder | .Reviewer => {
+            let many = agent_panels(su.layout) > 1
+            let st = session_style(mut v, if many { 14.0 } else { 4.0 }, moves, clip)
+            let part: Option<hades.panels.Kind> = if many { .Some(k) } else { .None }
+            let boxed = !many || key == "session"
+            v.col(key, ui.Box { gap: 12.0, style: st, ..b }) { mut v => draw_session(s, mut v, part, boxed, p.rect.h < SHORT_PANEL) }
+        }
+        .Change => {
+            let st = change_style(mut v, moves, clip)
+            v.col(key, ui.Box { gap: 12.0, style: st, ..b }) { mut v => draw_change(s, mut v) }
+        }
+        .Tests | .History | .Files | .Terminal | .Plan => {
+            let st = change_style(mut v, moves, clip)
+            v.col(key, ui.Box { gap: 12.0, style: st, ..b }) { mut v => draw_named(s, k, mut v) }
+        }
+    }
+    if moves { v.shared("panel-${panel_name(k)}") }
+}
+
+/// The box of one panel inside its column: `along` points wide in columns, high in rows, or the rest.
+priv fn sized(rows: bool, along: Option<f32>, across: Option<f32>) -> ui.Box {
+    let a: ui.Sizing = if along is .Some(pt) { .Fixed { pt } } else { .Fill }
+    let c: ui.Sizing = if across is .Some(pt) { .Fixed { pt } } else { .Fill }
+    if rows { ui.Box { w: c, h: a } } else { ui.Box { w: a, h: c } }
+}
+
+/// A panel with its own line round it. Two of these side by side keep the gap between their lines.
+priv fn boxed(k: hades.panels.Kind) -> bool { !is_agent(k) }
+
+priv fn keep_apart(rows: bool, at: u64, mut v: ui.View<Msg>) {
+    let (w, h): (f32, f32) = if rows { (0.0, hades.panels.GAP) } else { (hades.panels.GAP, 0.0) }
+    v.row_at("apart", at, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut _v => }
+}
+
+/// The panels of a column that holds several, one under the other.
+priv fn draw_stacked(s: State, su: Surface, c: hades.panels.Column, mut v: ui.View<Msg>) {
+    let rows = su.layout.rows
+    let from: f32 = 0.0
+    for j in 0..c.panels.len() {
+        let .Some(p) = placed(su.arranged, c.panels[j].kind) else { continue }
+        let end = if rows { p.rect.x + p.rect.w } else { p.rect.y + p.rect.h }
+        let apart = j > 0 && boxed(p.kind) && boxed(c.panels[j - 1].kind)
+        if apart { keep_apart(!rows, j, mut v) }
+        let lead: f32 = if apart { hades.panels.GAP } else { 0.0 }
+        let across: Option<f32> = if j + 1 == c.panels.len() { .None } else { .Some(end - from - lead) }
+        let b = if rows { sized(false, across, .None) } else { sized(true, across, .None) }
+        draw_panel(s, su, p, b, true, mut v)
+        from = end
+    }
+}
+
+/// The panels of one column, or of one row when the layout is turned.
+priv fn draw_column(s: State, su: Surface, i: u64, along: Option<f32>, mut v: ui.View<Msg>) {
+    let rows = su.layout.rows
+    let c = su.layout.columns[i].clone()
+    if c.panels.len() == 1 {
+        if placed(su.arranged, c.panels[0].kind) is .Some(p) { draw_panel(s, su, p, sized(rows, along, .None), rows, mut v) }
+        return
+    }
+    let group = sized(rows, along, .None)
+    if rows { v.row_at("stack", i, group) { mut v => draw_stacked(s, su, c, mut v) } }
+    else { v.col_at("stack", i, group) { mut v => draw_stacked(s, su, c, mut v) } }
+}
+
+priv fn draw_columns(s: State, su: Surface, mut v: ui.View<Msg>) {
+    let rows = su.layout.rows
+    if su.layout.full is .Some(k) {
+        if placed(su.arranged, k) is .Some(p) { draw_panel(s, su, p, ui.Box { h: .Fill }, false, mut v) }
+        return
+    }
+    let first: u64 = if su.beside > 0.0 { 1 } else { 0 }
+    let from: f32 = su.beside
+    for i in first..su.layout.columns.len() {
+        let .Some(p) = placed(su.arranged, su.layout.columns[i].panels[0].kind) else { continue }
+        let end = if rows { p.rect.y + p.rect.h } else { p.rect.x + p.rect.w }
+        let apart = i > 0 && boxed(p.kind) && boxed(su.layout.columns[i - 1].panels[0].kind)
+        if apart { keep_apart(rows, i, mut v) }
+        let lead: f32 = if apart { hades.panels.GAP } else { 0.0 }
+        let along: Option<f32> = if i + 1 == su.layout.columns.len() { .None } else { .Some(end - from - lead) }
+        draw_column(s, su, i, along, mut v)
+        from = end
+    }
+}
+
+/// The panels under the head. The task list is left out where it stands beside the head.
+pub fn draw_surface(s: State, su: Surface, mut v: ui.View<Msg>) {
+    if su.layout.rows && su.layout.full is .None { v.col("body", ui.Box { h: .Fill }) { mut v => draw_columns(s, su, mut v) } }
+    else { v.row("body", ui.Box { h: .Fill }) { mut v => draw_columns(s, su, mut v) } }
+}
+
+priv fn draw_open(s: State, t: hades.core.Task, part: Option<hades.panels.Kind>, boxed: bool, short: bool, mut v: ui.View<Msg>) {
+    // In a short panel the log gives way, so that the message box stays inside it.
+    let min_h: f32 = if short { 0.0 } else { LOG_MIN_H }
+    let log = if part is .Some(k) {
+        v.text("agent", panel_name(k), title_ink(mut v, 15.0))
+        entries_of(s.log, k)
+    } else { s.log.clone() }
+    if !boxed {
+        draw_log(s, t, log, "", min_h, mut v)
+        return
+    }
+    draw_ask(t, mut v)
+    draw_log(s, t, log, s.live, min_h, mut v)
+    if is_mine(t) && t.station is .Build { draw_where(t, mut v) }
+    if is_mine(t) && t.station is .Spec && t.criteria.is_empty() { draw_spec(s, mut v) }
+    if is_mine(t) && t.station is .Plan { draw_plan(s, t, mut v) }
+    // Nobody reads a message on a finished task, and sending one would only lose it.
+    if !t.is_finished() { draw_message(s, mut v) }
+}
+
+/// Draws the session pane: the open task's log, live text, and the controls to steer it.
+/// With `part`, one agent's share of it. Only the `boxed` panel has the live words and the controls.
+priv fn draw_session(s: State, mut v: ui.View<Msg>, part: Option<hades.panels.Kind> = .None, boxed: bool = true, short: bool = false) {
+    if s.task() is .Some(t) { draw_open(s, t, part, boxed, short, mut v) }
+}
