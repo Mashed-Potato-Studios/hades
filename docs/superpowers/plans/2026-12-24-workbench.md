@@ -195,21 +195,74 @@ test "a command can pass several lines with a here document" {
 
 ### Task 5: The change view
 
-**Files:** `change_view`, `diff_view`, new `diff_files_view`, `diff_code`. After 1 and 2. Design section 5, Change: the file list, folding, colours from `syntax`, sideways scrolling, only visible lines drawn, "Not committed yet", `WatchWork` while it is visible.
+**Files:** `pkg/app/change_view.blood`, `pkg/app/diff_view.blood`; new `pkg/app/diff_files_view.blood`, `pkg/app/diff_code.blood`, their `_tests`; `pkg/app/package.blood` (one line: `Dep { name: "syntax", source: .Blood }`); one scene each in `gallery`. After 1 and 2.
+
+**Consumes:** `State.work`, `State.work_files`, `State.diff`, `Command.WatchWork`, `Msg.OpenFile`, today's `diff_files`, `DiffFile`, `DiffLine`; Blood's `syntax.start(language)` and `syntax.lex_line(mut lexer, line, mut out: Vec<syntax.Span>)`. **Produces:** `pub fn tone_runs(language: str, lines: Vec<str>) -> Vec<Vec<syntax.Span>>` in `diff_code`, which Task 6 uses too.
+
+- [ ] **Which change.** At Build the live work, with "Not committed yet" above it. From Test on the committed change. A test for each station. No button that decides ever stands under live work.
+- [ ] **`WatchWork`** goes out when the shown task, its station or the visibility of Change alters, and only then: the task's id while it is at Build and Change can be seen, else an empty string. Tests: opening another tool, closing the dock, changing the task and leaving Build each send exactly one.
+- [ ] **File list** on top: path, added and removed lines, "new", "deleted", "renamed from". A press scrolls to the file. It takes at most a third of the height and scrolls by itself. A press on the path in a file's head sends `OpenFile`. A small button folds and unfolds the file, with its state in its name for screen readers. What is folded belongs to the task and survives a refresh.
+- [ ] **Rows as plain data.** Turn files, folds and hunks into one flat `Vec<DiffRow>` with a fixed height for each kind. Draw it with `View.list`, so that only visible rows are declared. Work the rows out once for each new text or fold, in `update`, never in the drawing. `MAX_DIFF_LINES` and its message go. Test: 20,000 lines give 20,000 rows, and a scene of it declares fewer than 200 text nodes.
+- [ ] **Colours** from `syntax`, by the file's ending. Lines of a hunk are read in order; removed and added lines each with a lexer of their own, so that a comment opened in one does not colour the other. Tones map to colours of `look.blood`; add at most four there, readable on the green and red ground (contrast 4.5 or more, with a test).
+- [ ] **Long lines** scroll sideways together with the whole list, the line numbers stay. A tab counts as four spaces.
+- [ ] **Speed.** Build a text of 53 files and 7,876 lines in a test. Turning it into coloured rows takes under 100 ms, one frame with a scroll step under 16 ms. Write both measured numbers into the report.
+- [ ] Scenes `change-live`, `change-committed`, `change-folded`, `change-empty`. Commit `feat: show the change with files, folds and colours`.
 
 ### Task 6: Files
 
-**Files:** new `files_*` in `pkg/app` and `pkg/engine`. After 1. Design section 5, Files.
+**Files:** new `pkg/engine/files.blood`, `pkg/app/files_*.blood` beside the file Task 1 made, their `_tests`; in `types`, `update` and the thread that Task 2 added for reading Git only the lines that join them. After 1 and 2.
+
+**Produces** in `hades.engine`, each taking the folder as `root`:
+
+```blood
+pub enum FileText { Text { text: str }, TooLarge { bytes: u64 }, Binary { bytes: u64 } }
+pub enum FileError { Outside, Gone, Changed { now: str }, Io { why: str } }
+pub fn list_files(root: str) -> Vec<str>
+pub fn read_file(root: str, path: str) -> FileText
+pub fn save_file(root: str, path: str, before: str, after: str)
+```
+
+- [ ] **Safe paths, first of all.** Every path is relative to `root`. Refuse an empty path, an absolute one, `..`, a zero byte, and any part that equals `.git` without regard to case. Then resolve the file, or for a file about to be written its folder, with `std.sys.Fs.resolve`, and refuse it if it is not under the resolved `root` plus `/`. Only regular files are opened. Tests: `../x`, `/etc/passwd`, `.git/config`, `.GIT/config`, `a/../../x`, a link to a file outside, a link to a folder outside, a link inside to a file inside (allowed to read), a named pipe (must not hang), and a folder whose name only begins like the root's.
+- [ ] **List** with `git ls-files -z --cached --others --exclude-standard` through today's `git_read`, without files that no longer exist. At most 50,000; above that say so.
+- [ ] **Read:** over 2 MB `TooLarge`, a zero byte or text that is not UTF-8 `Binary`. Ask for the size before reading.
+- [ ] **Save:** read the file again; if it is not `before`, fail with `Changed` and write nothing. Else write a new file in the same folder with the same permissions and rename it over the old one. If anything fails, the old file stays whole and the new one is removed. Through a link nothing is saved.
+- [ ] **Engine decides, not the button.** The command to save names the task. The engine looks up the task and its station itself and refuses unless it is at Build. A test sends the command at Test, Review, Merge, for a finished task and for a project without a task.
+- [ ] **Tree** from the flat list as plain data: folders first, then names, sorted without regard to case; open folders are remembered for each task; drawn with `View.list`. Changed files carry a mark from the change of the task. The search field finds by parts of the path, the file name first, at most 200. Arrow keys, Return and Escape work in it.
+- [ ] **View:** colours with `tone_runs`, line numbers, `View.list`. The tree stands left of the file from 560 points on; below that, one of the two shows, with a button "All files".
+- [ ] **Edit** with `View.editor_in` and `ui.SharedDocument`. Buttons "Save" (also Command-S) and "Stop editing". With unsaved text, another file, another task and Quit ask first: "Save", "Do not save", "Cancel". Off outside Build, with the sentence "Files can be changed while the task is at Build." or, without a task, "Open a task to change files."
+- [ ] **Changed meanwhile:** an open file is read again when a tool step ends and when the window gets the focus. Without unsaved text the new version shows. With unsaved text the row "The agent changed this file." offers "Load the new version" and "Keep mine"; "Keep mine" makes the version on disk the new `before`.
+- [ ] Scenes `files-tree`, `files-narrow`, `files-edit`, `files-conflict`, `files-locked`. Commit `feat: read and edit files in the dock`.
 
 ### Task 7: Terminal
 
-**Files:** new `terminal_*` in `pkg/app`. After 1. Design section 5, Terminal.
+**Files:** new `pkg/app/terminal_*.blood` beside the file Task 1 made, their `_tests`; `pkg/app/package.blood`, `pkg/app/main.blood`; in `types` and `update` only the lines that join them. After 1.
+
+**Consumes** from Blood, and nothing written anew that these do: `ui.terminal.LocalSession` (`spawn_with_env`, `poll_read`, `send`, `flush_tx`, `resize`, `try_wait`, `wait_handle`, `kill_and_close`), `ui.terminal.PaneState` (`with_scrollback`, `feed`, `handle_input`, `tick`, `set_metrics`), `ui.terminal.view_pane`, `ui.terminal.PaneAction`, `View.on_input`, `ui.app.Shell.fd` and `Shell.at`. `apps/bterm/main.blood` shows how they fit together. Its windows, tabs, settings and worker threads are not wanted.
+
+- [ ] **Numbers first.** Add the dependencies and draw one empty pane. Measure `blood check pkg/app`, the build and the size of the program before and after. If the build takes more than twice as long, write the numbers down and go on.
+- [ ] **Shells live beside the window loop,** like `avatars` in `main.blood`, never in the log and never in a command to the engine. `terminal_shells.blood` keeps one for each key: the task's id, or the project's path without a task. It starts when Terminal is opened for the first time for that key, not before.
+- [ ] **Start:** the program in `SHELL` if it is an absolute path to an existing file, else `/bin/sh`, as a login shell, in the task's folder or the project's. If that folder is missing: "This task's folder is gone." If the start fails: the reason and a button "Try again".
+- [ ] **Loop:** `Shell.fd` wakes the window when the shell has output. Read at most 256 KB in one turn and declare another wake if there is more, so that `yes` never stops the window; test this with a fake session. Shells of tasks that are not on screen are read too, into their own state, and cause no drawing. While nothing happens, nothing wakes.
+- [ ] **Input:** `View.on_input` on the pane's box, translated into `ui.terminal.PaneInput`. Text, IME, named keys, Control and Option chords, selection, copy, wheel, and paste with Blood's own question for risky text. Option-Command-1 to 7, Option-Command-B and Command-Q stay with Hades. Escape goes to the shell; in a filled window Hades keeps only Shift-Escape. The window's size sets rows and columns, at most once for each frame.
+- [ ] **What the shell may not do.** Text from the shell never sets the clipboard, never opens an address by itself, and never becomes a title elsewhere in Hades. `PaneAction.CopyText` counts only as the answer to the person's own copy; one that comes from shell output is dropped. Test it with OSC 52.
+- [ ] **Links:** a press with Command on `http` or `https` with the host `localhost`, `127.0.0.1` or `[::1]` sends `OpenAddress`; another `http` or `https` address opens in the person's browser; a path under the shell's folder sends `OpenFile` with the relative path; everything else does nothing.
+- [ ] **End:** "The shell has ended." with a button "Start again". "Close the shell" in the head. When the task's folder goes, its shell ends first. If something other than the shell itself is in the foreground, closing it or quitting Hades asks: "A command is still running in the terminal. Stop it?" At the end every shell is ended with its whole process group. Test with a real `sleep` that no process is left.
+- [ ] **Notice** the first time, one line above the shell, with a button "Got it", kept in the window's settings: "This is your own shell. Commands run with your rights, also code an agent wrote."
+- [ ] Scenes `terminal-shell` (a pane fed with fixed text, no process), `terminal-ended`, `terminal-notice`. Commit `feat: a real terminal for each task`.
 
 ### Task 8: Browser
 
-**Files:** new `browser_pane_*` in `pkg/app`, `mac/webview.m`. After 1. Design section 5, Browser. Begins with the proof of section 12.
+**Files:** new `pkg/app/browser_pane_*.blood` beside the file Task 1 made, `pkg/app/mac/webview.m`, their `_tests`; `pkg/app/package.blood`, `pkg/app/main.blood`, `scripts/run-app.sh` if the app's plist needs a line; in `types` and `update` only the lines that join them. After 1.
 
-The steps of tasks 5 to 8 are written when task 1 is merged, against the code it leaves.
+**Consumes:** `View.surface(key, slot, w, h)`; `ui.Scene.surface(slot) -> Option<SurfacePlacement>` (rectangle in window points, `visible`), reached with `Runner.with_window` after `Runner.next`; `mac/titlebar.m` as the example for a C function that Hades calls.
+
+- [ ] **Proof first, in its own commit.** `webview.m` puts one `WKWebView` over the slot's rectangle in the window's content view. Show that it (1) loads a page from a local server started by the test script, (2) follows the dock's border, (3) hides under a menu, (4) takes the keyboard after a press and gives it back after a press on Hades, and (5) lets Option-Command-1 to 7, Option-Command-B, Command-L, Command-R and Command-Q through to Hades while it has the keyboard. Write what you saw. If one of the five cannot be done, stop there and report.
+- [ ] **A service** `WebPane` with `place`, `load`, `back`, `forward`, `reload`, `stop`, `state` and `close`, like `TitleBar`, and a fake for tests. On other systems every call does nothing and `works()` is false; the pane then shows "Open in your browser" only.
+- [ ] **Addresses** in Blood, `pub fn clean_address(typed: str) -> Option<str>`: `localhost:3000`, `127.0.0.1:8080/x` and `[::1]:5173` get `http://`, another host gets `https://`, a full `http` or `https` address stays. Everything else is refused with "Only web addresses that begin with http or https can be opened.": `file:`, `javascript:`, `data:`, `about:`, other schemes, an address with a user name or password in it, spaces, control characters, and more than 2,048 bytes. A test for each.
+- [ ] **The page is a stranger.** In `webview.m`: a navigation policy that allows only `http` and `https` (frames inside a page also `about:blank`, `about:srcdoc`, `blob:` and `data:`), and never hands another scheme to the system; no downloads; a new window opens in the same pane if its address is allowed; camera, microphone and motion refused; no file chooser; no script message handler and no user script, so that a page has no way into Hades; a bad certificate is an error, never a question; no inspector unless Hades is built for development. Cookies in a store of Hades's own. A rule list that blocks the address of Hades's accounts server, for pages and for everything they load.
+- [ ] **Bar:** back, forward, reload or stop, the address field, "Open in your browser". Command-L goes to the field, Return loads. The field shows the real address of the page at all times, but never while the person types in it. Errors in plain words: "Nothing answers at localhost:3000. Is the server running?" Text and titles from a page are cut to 200 characters and shown as text only.
+- [ ] **When it hides:** whenever Browser is not on screen, a menu, dialog, tooltip or dragged tab lies over the dock, or the window changes to another screen of Hades. Work it out in one function of `State` with a test for each case. A page of another project is never shown: each project keeps its own last address in `workspaces.json`, and changing the project loads it.
+- [ ] Scenes `browser-empty`, `browser-error`, `browser-elsewhere`. Commit `feat: a browser in the dock`.
 
 ### Task 9: Reviews
 
