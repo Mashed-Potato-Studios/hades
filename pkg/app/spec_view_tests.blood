@@ -1,0 +1,130 @@
+/// The live spec's criteria only finish when the review approved that commit, or the task merged.
+namespace hades.app
+
+priv fn sp_event(body: hades.core.Body) -> hades.core.Event {
+    hades.core.Event { event_id: "e1", task_id: "t1", actor: hades.core.person("mac-1"), at_ms: 0, version: hades.core.EVENT_VERSION, body: body.clone() }
+}
+
+priv fn sp_task(station: hades.core.Station, status: hades.core.Status, head: str) -> hades.core.Task {
+    hades.core.Task {
+        id: "t1", title: "Task t1", repo: "/r", base_branch: "main", base_commit: "b0",
+        station, status, head: head.clone(), goal: "Goal", criteria: ["One", "Two", "Three"], test_command: "true",
+    }
+}
+
+priv fn sp_pass(commit: str) -> hades.core.Event {
+    sp_event(.TestFinished { commit: commit.clone(), exit_code: 0, output: "ok" })
+}
+
+priv fn sp_approved(commit: str) -> hades.core.Event {
+    sp_event(.Approved { station: .Review, commit: commit.clone() })
+}
+
+priv fn sp_show(x: Shown, mut v: ui.View<Msg>) {
+    let .Some(t) = x.s.task() else { return }
+    v.row("root", ui.Box { h: .Fill }) { mut v =>
+        v.col("main", ui.Box { h: .Fill }) { mut v =>
+            draw_spec_summary(x.s, t, mut v)
+        }
+    }
+}
+
+priv fn sp_text(s: State, keys: Vec<str>) -> str {
+    let x = Shown { s: s.clone() }
+    let w = ui.Scene.open<Msg>(4096, 1360.0, 860.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, sp_show)
+    let id = at(keys)
+    if w.a11y.node(id) is .None { return "" }
+    w.a11y.speak(id).clone()
+}
+
+priv fn sp_state(t: hades.core.Task, log: Vec<hades.core.Event>) -> State {
+    State { tasks: [t.clone()], open: "t1", log: log.clone(), ..a_state() }
+}
+
+test "spec criteria are done only after review approval or merge" {
+    let spec = sp_task(.Spec, .WaitingForPerson, "")
+    let spec_items_now = spec_items(spec, [], "")
+    assert spec_items_now[0].state is .Pending && spec_done(spec_items_now) == 0
+    let plan_items = spec_items(sp_task(.Plan, .Running, ""), [], "")
+    assert plan_items[0].state is .Active && plan_items[0].status == "Planning" && spec_done(plan_items) == 0
+    let build_items = spec_items(sp_task(.Build, .Running, "c1"), [], "")
+    assert build_items[0].state is .Pending && spec_done(build_items) == 0
+    let test_log: Vec<hades.core.Event> = [sp_pass("c1")]
+    let test_items = spec_items(sp_task(.Test, .Running, "c1"), test_log, "")
+    assert test_items[0].state is .Active && test_items[0].status == "Testing" && spec_done(test_items) == 0
+    let review = sp_task(.Review, .Running, "c1")
+    let review_items = spec_items(review, test_log, "")
+    assert review_items[0].state is .Active && review_items[0].status == "Tests passed, in review"
+    assert spec_done(review_items) == 0
+    let merge = sp_task(.Merge, .WaitingForPerson, "c1")
+    let waiting = spec_items(merge, test_log, "")
+    assert waiting[0].state is .Active && spec_done(waiting) == 0
+    let approved_log: Vec<hades.core.Event> = [sp_pass("c1"), sp_approved("c1")]
+    let approved = spec_items(merge, approved_log, "")
+    assert approved[0].state is .Done && spec_done(approved) == 3
+    let merged = sp_items_merged()
+    assert merged[0].state is .Done && merged[0].status == "Merged" && spec_done(merged) == 3
+}
+
+priv fn sp_items_merged() -> Vec<SpecItem> {
+    let t = sp_task(.Merge, .Merged, "c1")
+    spec_items(t, [], "")
+}
+
+test "a new commit needs its own approval and the newest approval counts" {
+    let log: Vec<hades.core.Event> = [sp_pass("c1"), sp_approved("c1"), sp_event(.Committed { commit: "c2" }), sp_pass("c2")]
+    let review = sp_task(.Review, .Running, "c2")
+    let still_review = spec_items(review, log, "")
+    assert still_review[0].state is .Active && still_review[0].status == "Tests passed, in review"
+    assert spec_done(still_review) == 0
+    let merge = sp_task(.Merge, .WaitingForPerson, "c2")
+    let unapproved = spec_items(merge, log, "")
+    assert unapproved[0].state is .Active && spec_done(unapproved) == 0
+    log.push(sp_approved("c2"))
+    let approved = spec_items(merge, log, "")
+    assert approved[0].state is .Done && spec_done(approved) == 3
+    log.push(sp_approved("c1"))
+    let old_again = spec_items(sp_task(.Merge, .WaitingForPerson, "c1"), log, "")
+    assert old_again[0].state is .Done && spec_done(old_again) == 3
+    let newest_other: Vec<hades.core.Event> = [sp_pass("c1"), sp_approved("c1"), sp_approved("c2")]
+    let stale = spec_items(sp_task(.Merge, .WaitingForPerson, "c1"), newest_other, "")
+    assert stale[0].state is .Active && spec_done(stale) == 0
+}
+
+test "a review that sent it back leaves every criterion open" {
+    let log: Vec<hades.core.Event> = [
+        sp_event(.Committed { commit: "c1" }), sp_pass("c1"),
+        sp_event(.Rejected { station: .Review, reason: "needs docs" }),
+    ]
+    let back = sp_task(.Build, .Running, "c1")
+    let sent_back = spec_items(back, log, "")
+    assert sent_back[0].state is .NeedsWork && sent_back[0].status == "Review asked for changes"
+    assert spec_done(sent_back) == 0
+    log.push(sp_approved("c1"))
+    let approved = spec_items(sp_task(.Merge, .WaitingForPerson, "c1"), log, "")
+    assert approved[0].state is .Done && spec_done(approved) == 3
+    log.push(sp_event(.Rejected { station: .Review, reason: "changed mind" }))
+    let undone = spec_items(back, log, "")
+    assert undone[0].state is .NeedsWork && spec_done(undone) == 0
+}
+
+test "the spec count tells the truth at review and merge" {
+    let progress: Vec<str> = ["main", "spec", "artifact_head", "progress", "word"]
+    let review_log: Vec<hades.core.Event> = [sp_pass("c1")]
+    let review = sp_state(sp_task(.Review, .Running, "c1"), review_log)
+    assert sp_text(review, progress).starts_with("Tests pass, review is running")
+    let building = sp_state(sp_task(.Build, .Running, "c1"), [])
+    assert sp_text(building, progress).starts_with("0 of 3 criteria complete")
+    let merge = sp_task(.Merge, .WaitingForPerson, "c1")
+    let unapproved = sp_state(merge, review_log)
+    assert sp_text(unapproved, progress).starts_with("0 of 3 criteria complete")
+    let approved_log: Vec<hades.core.Event> = [sp_pass("c1"), sp_approved("c1")]
+    let approved = sp_state(merge, approved_log)
+    assert sp_text(approved, progress).starts_with("All 3 criteria complete")
+    let merged = sp_state(sp_task(.Merge, .Merged, "c1"), [])
+    assert sp_text(merged, progress).starts_with("All 3 criteria complete")
+    let review_failed = sp_state(sp_task(.Review, .Running, "c1"), [sp_event(.TestFinished { commit: "c1", exit_code: 1, output: "boom" })])
+    assert sp_text(review_failed, progress).starts_with("0 of 3 criteria complete")
+}

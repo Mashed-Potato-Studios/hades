@@ -17,12 +17,66 @@ priv fn make_box(root: str) -> Box needs { std.sys.Fs } fails { std.sys.IoError 
 priv struct Ran { ok: bool, text: str }
 
 priv fn run_in(p: SandboxPolicy, script: str) -> Ran needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, SandboxError } {
+    run_args(p, script, [])?
+}
+
+priv fn run_args(p: SandboxPolicy, script: str, args: Vec<str>) -> Ran needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, SandboxError } {
     let out = std.bytes.Bytes.new()
-    let end = run_sandboxed(p, script, 60_000_000_000, { b =>
+    let end = run_job(p, SandboxJob { script: script.clone(), args: args.clone(), timeout_ns: 60_000_000_000 }, { b =>
         out.push_bytes(b)
         true
     })?
     Ran { ok: end == .Exited(0), text: std.text.from_utf8_lossy(out.view_of()) }
+}
+
+test "a command can pass several lines with a here document" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("hades-sbx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = make_box(t.path())?
+        assert run_in(b.policy, "cat <<EOF\none\ntwo\nEOF")?.ok
+    }
+}
+
+test "commands that worked before behave the same in the sandbox shell" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("hades-sbx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = make_box(t.path())?
+        let split = run_in(b.policy, r#"x='a  b'; set -- $x; printf '%s|%s|%s' "$#" "$1" "$2""#)?
+        assert split.ok && split.text == "2|a|b"
+        let glob = run_in(b.policy, "printf '%s' no-such-file-*.xyz")?
+        assert glob.ok && glob.text == "no-such-file-*.xyz"
+        let arg = run_args(b.policy, "printf '%s|%s' \"$$0\" \"$$1\"", ["one"])?
+        assert arg.ok && arg.text == "sh|one"
+        let echo = run_in(b.policy, r#"echo 'a\b'"#)?
+        assert echo.ok && echo.text == "a\\b\n"
+        let end = run_sandboxed(b.policy, "exit 7", 60_000_000_000, { _ => true })?
+        assert end == .Exited { code: 7 }
+        let pipe = run_in(b.policy, r#"printf 'b\na\n' | sort"#)?
+        assert pipe.ok && pipe.text == "a\nb\n"
+        let fail_pipe = run_sandboxed(b.policy, "true | false", 60_000_000_000, { _ => true })?
+        assert fail_pipe == .Exited { code: 1 }
+        let pass_pipe = run_sandboxed(b.policy, "false | true", 60_000_000_000, { _ => true })?
+        assert pass_pipe == .Exited { code: 0 }
+        let cd = run_in(b.policy, "mkdir -p sub && cd sub && pwd")?
+        assert cd.ok && cd.text == "${b.dir}/wt/sub\n"
+        let and = run_in(b.policy, "false && echo no; true && echo yes")?
+        assert and.ok && and.text == "yes\n"
+    }
+}
+
+test "the agent is told where temporary files go and that git is not available" {
+    assert COMMON.contains("$$TMPDIR") && COMMON.contains("/tmp cannot be written") && COMMON.contains("Git cannot be used here")
+    let tools = worktree_tools(true)
+    let found = false
+    for t in tools {
+        if t.name == "run_command" {
+            found = true
+            assert t.description.contains("$$TMPDIR") && t.description.contains("/tmp cannot be written") && t.description.contains("Git cannot be used here")
+        }
+    }
+    assert found
 }
 
 test "ordinary tools work" {
