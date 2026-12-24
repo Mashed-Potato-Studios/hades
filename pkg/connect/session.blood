@@ -22,6 +22,14 @@ priv fn signed_in() -> Record needs { ui.desktop.CredentialHost } fails { Troubl
     r
 }
 
+/// The record changed while OpenAI answered: someone signed out or in. The new pair belongs to nobody
+/// here, so it is ended as well as that can be, and nothing is written.
+priv fn drop_pair(p: Places, sent: Record, refresh: str, now: Option<Record>) -> str needs { http.Call, std.sys.Clock } fails { Trouble } {
+    match try revoke(p, Record { refresh_token: refresh.clone(), ..sent.clone() }) { .Ok(_) | .Err(_) => {} }
+    if now is .Some(n) && fits(n.access_token) && n.ends_s > now_s() + RENEW_EARLY_S { return n.access_token.clone() }
+    fail .SignInAgain
+}
+
 /// The new pair is kept before anyone uses it: the old renewal token is spent.
 priv fn renew(p: Places, r: Record) -> str needs { http.Call, ui.desktop.CredentialHost, std.sys.Clock } fails { Trouble } {
     let answer = post("${p.openai_auth}/api/accounts/oauth/token", FORM, form([
@@ -35,6 +43,11 @@ priv fn renew(p: Places, r: Record) -> str needs { http.Call, ui.desktop.Credent
         fail .SignInAgain
     }
     let .Some(tokens) = tokens_in(answer.body, now_s()) else { fail .NotTrusted }
+    // A sign-out or sign-in may have happened meanwhile. A gap of a few milliseconds remains between
+    // this read and the write below.
+    let text = entry(RECORD) catch { _ => fail Trouble.NotKept }
+    let now: Option<Record> = if text is .Some(t) { record_in(t) } else { .None }
+    if !(now is .Some(n) && charon.core.same(n.refresh_token, r.refresh_token)) { return drop_pair(p, r, tokens.refresh, now)? }
     keep(RECORD, std.json.encode(Record { access_token: tokens.access.clone(), refresh_token: tokens.refresh.clone(), ends_s: tokens.ends_s, ..r.clone() }))?
     // A grant can be taken back. An answer without a scope keeps the one it had.
     if !tokens.scope.is_empty() && !may_use_plan(tokens.scope) { fail .PlanNotAllowed }

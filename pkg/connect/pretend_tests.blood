@@ -100,6 +100,8 @@ priv fn first_token(mode: str, form: Vec<(str, str)>) -> http.Response needs { s
 
 priv fn renewed(mode: str, form: Vec<(str, str)>) -> http.Response {
     if mode == "down" { return failure(503, "server_error") }
+    if mode == "slow" { return failure(408, "timeout") }
+    if mode == "busy" { return failure(429, "rate_limit_exceeded") }
     if mode == "bad-client" { return failure(401, "invalid_client") }
     // Both shapes OpenAI uses.
     if mode == "nested" { return json(400, "{\"error\":{\"code\":\"refresh_token_reused\"}}") }
@@ -109,8 +111,18 @@ priv fn renewed(mode: str, form: Vec<(str, str)>) -> http.Response {
     json(200, "{\"access_token\":\"access-2\",\"refresh_token\":\"refresh-2\",\"token_type\":\"Bearer\",\"expires_in\":3600$scope}")
 }
 
+/// What the person, or another thread, does to the key storage while OpenAI answers.
+priv fn meanwhile(mode: str) needs { ui.desktop.CredentialHost, std.sys.Clock } {
+    match mode {
+        "signed-out" => { let _ = try ui.desktop.CredentialHost.delete(SHELF, RECORD) }
+        "replaced" => put_other(3000)
+        "replaced-ending" => put_other(10)
+        _ => {}
+    }
+}
+
 /// Writes every request into `log`, as `path body`.
-priv layer PretendOpenAI(mode: str, log: std.sync.Channel<str>): http.App needs { std.sys.Clock } {
+priv layer PretendOpenAI(mode: str, log: std.sync.Channel<str>): http.App needs { ui.desktop.CredentialHost, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -126,6 +138,7 @@ priv layer PretendOpenAI(mode: str, log: std.sync.Channel<str>): http.App needs 
         if path == "/oauth/revoke" { return if mode == "no-revoke" { failure(503, "server_error") } else { http.Response.empty(200) } }
         if path != "/api/accounts/oauth/token" { return http.Response.empty(404) }
         let form = http.Form.parse(body)
+        meanwhile(mode)
         if value_of(form, "grant_type") == .Some("authorization_code") { first_token(mode, form) } else { renewed(mode, form) }
     }
 }
@@ -199,9 +212,28 @@ priv layer ReadOnly: ui.desktop.CredentialHost needs { ui.desktop.CredentialHost
     fn delete(_service_name: str, _account: str) fails { ui.desktop.CredentialError } { fail .AccessDenied }
 }
 
+/// Key storage that locks after the first read.
+priv layer LocksLater: ui.desktop.CredentialHost needs { ui.desktop.CredentialHost } {
+    let reads: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+
+    fn get(service_name: str, account: str) -> Vec<u8> fails { ui.desktop.CredentialError } {
+        let nth = std.sync.Mutex.with(reads, |mut n: u64| -> u64 { n += 1; n })
+        if nth > 1 { fail .AccessDenied }
+        ui.desktop.CredentialHost.get(service_name, account)?
+    }
+    fn set(service_name: str, account: str, secret: [u8]) fails { ui.desktop.CredentialError } { ui.desktop.CredentialHost.set(service_name, account, secret)? }
+    fn delete(service_name: str, account: str) fails { ui.desktop.CredentialError } { ui.desktop.CredentialHost.delete(service_name, account)? }
+}
+
 /// What the key storage holds under `account`, or "".
 priv fn stored(account: str) -> str needs { ui.desktop.CredentialHost } {
     match try entry(account) { .Ok(text) => text ?? "", .Err(_) => "" }
+}
+
+/// The record of a sign-in that happened since.
+priv fn put_other(in_s: u64) needs { ui.desktop.CredentialHost, std.sys.Clock } {
+    let r = Record { client_id: "oaiapp_2", sub: "eve", email: "eve@example.com", host_id: "urn:uuid:x", id_token: "id-9", access_token: "access-9", refresh_token: "refresh-9", ends_s: now_s() + in_s }
+    let _ = try ui.desktop.CredentialHost.set(SHELF, RECORD, std.json.encode(r))
 }
 
 /// A record as a sign-in would have left it, ending `in_s` seconds from now.
