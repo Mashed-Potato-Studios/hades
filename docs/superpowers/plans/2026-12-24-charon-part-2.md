@@ -215,14 +215,14 @@ pub fn pages<Msg>(mut v: ui.View<Msg>, a: charon.client.Auth, w: Words, l: Look,
 
 ### Task 2: Server
 
-- [ ] `team_store.blood`: tables `teams(id, name, made_ms)`, `members(team_id, person_id, role, since_ms)` with one row for each person and team and a unique index that allows one owner for each team, `invites(id, print, team_id, role, by_person, made_ms)`. Only `CREATE ... IF NOT EXISTS`: a database from part 1 must open unchanged.
-- [ ] `teams.blood` and `devices.blood` do sections 2 to 6 of the design. Each call finds the session's person first, then the role, then asks `may`. A call that reads and then writes does both inside one `sql.tx_write`.
-- [ ] An invite is claimed with one `DELETE ... RETURNING` inside the transaction that adds the member. If its maker may no longer make it, the invite is gone and the answer is 410. Someone already in the team uses nothing up.
-- [ ] A device's ID is the first 22 characters of `fingerprint("device " + print)`. It needs no new column.
-- [ ] Old invites are removed in `forget_old`'s manner when an invite is made or used.
-- [ ] Every event in section 5 goes through `note`, with the team's ID in the place of `way`.
-- [ ] `charon/testing/team_tests.blood`: every line of section 8 that is about the server, through the real API as `server_tests.blood` does it, with Maya, Tomás and Eve.
-- [ ] Commit: `feat: add teams, invites and devices to Charon's server`
+- [x] `team_store.blood`: tables `teams(id, name, made_ms)`, `members(team_id, person_id, role, since_ms)` with one row for each person and team and a unique index that allows one owner for each team, `invites(id, print, team_id, role, by_person, made_ms)`. Only `CREATE ... IF NOT EXISTS`: a database from part 1 must open unchanged.
+- [x] `teams.blood` and `devices.blood` do sections 2 to 6 of the design. Each call finds the session's person first, then the role, then asks `may`. A call that reads and then writes does both inside one `sql.tx_write`.
+- [x] An invite is claimed with one `DELETE ... RETURNING` inside the transaction that adds the member. If its maker may no longer make it, the invite is gone and the answer is 410. Someone already in the team uses nothing up.
+- [x] A device's ID is the first 22 characters of `fingerprint("device " + print)`. It needs no new column.
+- [x] Old invites are removed in `forget_old`'s manner when an invite is made or used.
+- [x] Every event in section 5 goes through `note`, with the team's ID in the place of `way`.
+- [x] `charon/testing/team_tests.blood`: every line of section 8 that is about the server, through the real API as `server_tests.blood` does it, with Maya, Tomás and Eve.
+- [x] Commit: `feat: add teams, invites and devices to Charon's server`
 
 ### Task 3: Client
 
@@ -254,5 +254,6 @@ pub fn pages<Msg>(mut v: ui.View<Msg>, a: charon.client.Auth, w: Words, l: Look,
 
 ### Task 6: Reviews
 
+- [ ] Two people who accept one invite at the same moment, on two real connections to one database file, leave one new member. Task 2 only tested one after the other.
 - [ ] A security review and a code review, then fixes with a test for each fault, then every test without cache, lint, `charon/check.sh`, the pictures and the start cases.
 - [ ] Tick this plan, write what was not verified, and merge into `main` if the user agrees.
