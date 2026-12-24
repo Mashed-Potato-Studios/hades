@@ -1,7 +1,7 @@
 # Hades step 1: agent engine and factory line
 
 - **Date:** 2026-12-23
-- **Status:** design approved in conversation; this written spec awaits review
+- **Status:** approved, and built; section 13 says what was measured
 - **Name:** "Hades" is a working name taken from the repository
 
 ## 1. Purpose
@@ -272,8 +272,12 @@ One window with three panes:
 - **Left:** projects, and tasks grouped by station. Tasks waiting for the person are first.
 - **Centre:** the selected task's live session, with a message box, **Stop** and
   **Take over**.
-- **Right:** tabs for diff, test output and history, with **Approve** and **Reject**.
-  Rejecting requires a reason.
+- **Right:** tabs for the change, test output and history, with **Approve** and
+  **Send back**. Sending back requires a reason. Approving is possible only while the
+  newest change is on screen.
+
+Above the centre and right panes, a track shows the six stations, who holds each one and
+where the task is. How the window looks and moves is in `2026-12-24-hades-look.md`.
 
 Settings cover providers, keys, models per role, limits and toolchain folders. Every
 control works from the keyboard and has a screen reader label. Status is shown in
@@ -361,20 +365,28 @@ Known sandbox limits:
 
 ### Desktop app results
 
-Measured on 2026-12-24, after carrying out plan 4. All 168 tests pass, twice in a row without
-cached results, and lint finds nothing.
+Measured on 2026-12-24, after the redesign and the fixes from two independent reviews. All 190
+tests pass without cached results. Lint gives three style suggestions and no warnings.
 
 - A scripted model takes a task from Spec to Merge through both threads, with one failed test
   and one rejected review. Stop ends a request in progress, a network question waits for the
   person, and closing the window pauses the working agent.
-- Every pane is measured with long content in windows of 1360x860 and 1024x700: the buttons a
+- Every pane is measured with long content in windows of 1360x860 and 1080x700: the buttons a
   person needs to decide stay on screen, and long text scrolls.
+- Every scene in `scripts/shots.sh` was drawn to a picture and looked at. Pictures taken at
+  different moments differ, so the track and the task list do move.
 - `scripts/run-app.sh` builds and opens the app.
+
+The reviews found 18 real faults. The two worst let an API key reach the event log or the window
+when a command or a provider repeated it. Every stored key is now removed first.
 
 What these results do not cover:
 
 - No real model has run a task. `scripts/live-check.sh` does that and uses API credit.
-- Nobody has yet confirmed by eye that the window looks right.
+- The finished window was checked in pictures drawn without a screen, not in the real window.
+- The still version of the window, for people who turn on Reduce Motion, has not been seen with
+  that setting on.
+- Stopping, cancelling or taking over in the instant between two steps of the line has no test.
 - Test coverage is not measured.
 
 Known app limits:
@@ -386,3 +398,5 @@ Known app limits:
 - Keys are pasted from the clipboard, because the window library has no password field. The key
   stays on the clipboard until something else is copied.
 - The line works on one task at a time.
+- Preparing a very large change for display can delay Stop, because both use the same thread.
+- History shows times in UTC.
