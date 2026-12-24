@@ -33,6 +33,14 @@ priv fn drive_task(dir: str, w: Wires, id: str) needs { Lining } fails { sql.Err
         BadConfig.Field(reason) => "The settings cannot be used: $reason"
         ui.desktop.CredentialError.NotFound | ui.desktop.CredentialError.AccessDenied | ui.desktop.CredentialError.InvalidKey
         | ui.desktop.CredentialError.InvalidSecret | ui.desktop.CredentialError.Unsupported | ui.desktop.CredentialError.Failed => "The Keychain did not give Hades a key."
+        hades.core.RuleError.NotCreated | hades.core.RuleError.AlreadyCreated | hades.core.RuleError.Finished | hades.core.RuleError.TaskPaused | hades.core.RuleError.WrongStation
+        | hades.core.RuleError.WrongActor | hades.core.RuleError.SelfApproval | hades.core.RuleError.StaleCommit | hades.core.RuleError.NoCriteria | hades.core.RuleError.UncoveredCriterion
+        | hades.core.RuleError.EmptyValue | hades.core.RuleError.NotApproved | hades.core.RuleError.UnknownVersion | hades.core.RuleError.NotReady => {
+            // The person may stop, cancel or take over between any two steps, and then the next step no longer fits.
+            let now = hades.core.replay(hades.engine.load(id)?)?
+            if !(now.status is .Running) || is_mine(now) { return }
+            "The task changed while it was being worked on. Resume it to go on."
+        }
         _ => ?
     }
     if why.is_empty() { return }
@@ -62,24 +70,38 @@ priv fn clean_task(dir: str, w: Wires, id: str, force: bool) needs { Lining } fa
     }
 }
 
-/// Asks the role's model to use a tool once, so a model that cannot is found now, not mid-task.
-priv fn check_role(dir: str, w: Wires, r: Role) needs { Lining } {
-    let who = role_name(r)
-    let said: std.Result<str, str> = try {
-        let settings = engine_settings(load_config(dir)?)?
-        let found = settings.agents.find { a => a.id == role_id(r) }
-        match found {
-            .None => .Err("Choose a provider, a key and a model for the $who, and save.")
-            .Some(a) => if hades.engine.can_use_tools(a.model)? { .Ok("The $who's model works.") } else { .Err("The $who's model did not use a tool when told to, so Hades cannot use it.") }
-        }
-    } catch {
-        hades.engine.ModelError.Rejected { detail, .. } => .Err("The provider refused: $detail")
-        hades.engine.ModelError.Unavailable(detail) => .Err("The provider is not available: $detail")
-        hades.engine.ModelError.BadSetup(detail) => .Err(detail.clone())
-        hades.engine.ModelError.Stopped => .Err("The check was stopped.")
+/// The engine's settings with keys, or a sentence that says why there are none.
+priv fn usable_settings(dir: str) -> std.Result<hades.engine.Settings, str> needs { Lining } {
+    try { .Ok(engine_settings(load_config(dir)?)?) } catch {
         std.sys.IoError { kind, path } => .Err("$path: $kind")
         BadConfig.Field(reason) => .Err(reason.clone())
         e => .Err("The Keychain said: $e")
+    }
+}
+
+/// What a provider says can repeat the key it was sent, so every key is taken out before it is shown.
+priv fn ask_role(settings: hades.engine.Settings, who: str, m: hades.engine.ModelRef, keep_going: () -> bool) -> std.Result<str, str> needs { Lining } {
+    try {
+        if hades.engine.can_use_tools(m, keep_going)? { .Ok("The $who's model works.") } else { .Err("The $who's model did not use a tool when told to, so Hades cannot use it.") }
+    } catch {
+        hades.engine.ModelError.Rejected { detail, .. } => .Err(hades.engine.without_keys(settings, "The provider refused: $detail"))
+        hades.engine.ModelError.Unavailable(detail) => .Err(hades.engine.without_keys(settings, "The provider is not available: $detail"))
+        hades.engine.ModelError.BadSetup(detail) => .Err(hades.engine.without_keys(settings, detail))
+        hades.engine.ModelError.Stopped => .Err("The check was stopped.")
+        std.sys.IoError { kind, path } => .Err("$path: $kind")
+    }
+}
+
+/// Asks the role's model to use a tool once, so a model that cannot is found now, not mid-task.
+priv fn check_role(dir: str, w: Wires, r: Role) needs { Lining } {
+    let who = role_name(r)
+    let made = usable_settings(dir)
+    let said: std.Result<str, str> = match made {
+        .Err(why) => .Err(why.clone())
+        .Ok(settings) => match (settings.agents.find { a => a.id == role_id(r) }) {
+            .None => .Err("Choose a provider, a key and a model for the $who, and save.")
+            .Some(a) => ask_role(settings, who, a.model, { => !w.jobs.is_closed() })
+        }
     }
     match said { .Ok(text) => tell(w, .Notice(text.clone())), .Err(text) => tell(w, .Problem(text.clone())) }
 }

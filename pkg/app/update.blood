@@ -5,6 +5,7 @@ priv fn State.clear_task(mut s: State, id: str) {
     s.open = id.clone()
     s.log = []
     s.diff = ""
+    s.diff_head = ""
     s.changed_tests = []
     s.live = ""
     s.drafts = Drafts {}
@@ -30,7 +31,13 @@ priv fn State.about_task(mut s: State, msg: Msg) -> Vec<Command> {
         .AllowNetwork => [.AllowNetwork { task, command: t.network_asked.clone() }]
         .RefuseNetwork => [.RefuseNetwork { task, command: t.network_asked.clone() }]
         .SetLocalNetwork { on } => [.SetLocalNetwork { task, allowed: on }]
-        .Approve => [.Approve { task, station: t.station, commit: t.head.clone() }]
+        .Approve => {
+            if !shows_change(s, t) {
+                s.problem = "The newest change is still loading. Look at it before you approve it."
+                return []
+            }
+            [.Approve { task, station: t.station, commit: t.head.clone() }]
+        }
         .Reject => {
             let reason = s.drafts.reason.trim().clone()
             if reason.is_empty() {
@@ -103,6 +110,15 @@ priv fn State.draft_task(mut s: State, msg: Msg) -> Vec<Command> {
     []
 }
 
+/// Whether what is typed for `role`, and for the provider it uses, is what is in use.
+priv fn State.role_is_saved(s: State, role: Role) -> bool {
+    let .Some(saved) = s.saved else { return false }
+    let typed = s.settings.config.role(role)
+    let now = s.settings.config.providers.find { p => p.id == typed.provider }
+    let then = saved.providers.find { p => p.id == typed.provider }
+    typed == saved.role(role) && now == then
+}
+
 priv fn State.change_settings(mut s: State, msg: Msg) -> Vec<Command> {
     match msg {
         .AddProvider { api } => {
@@ -124,7 +140,13 @@ priv fn State.change_settings(mut s: State, msg: Msg) -> Vec<Command> {
         .DraftToolchains { text } => s.settings.toolchains = text.clone()
         .PasteKey { provider } => return [.PasteKey { provider: provider.clone() }]
         .ForgetKey { provider } => return [.ForgetKey { provider: provider.clone() }]
-        .CheckRole { role } => return [.CheckRole { role }]
+        .CheckRole { role } => {
+            if !s.role_is_saved(role) {
+                s.problem = "Save the settings first. Only saved settings can be checked."
+                return []
+            }
+            return [.CheckRole { role }]
+        }
         .SaveSettings => {
             let made: std.Result<Config, str> = try { .Ok(config_from(s.settings)?) } catch { BadConfig.Field(why) => .Err(why.clone()) }
             match made {
@@ -143,8 +165,9 @@ priv fn State.create_task(mut s: State) -> Vec<Command> {
         s.problem = "A task needs a project folder, a description and a base branch."
         return []
     }
-    s.new_task = TaskDraft { title: "", ..d.clone() }
-    s.screen = .Line
+    if s.creating { return [] }
+    // The form stays as it is until the task exists, so nothing typed is lost if it cannot be made.
+    s.creating = true
     [.Create { repo: d.repo.trim().clone(), title: d.title.trim().clone(), branch: d.branch.trim().clone(), local_network: d.local_network }]
 }
 
@@ -199,7 +222,15 @@ pub fn take_news(mut s: State, news: News) {
     match news {
         .Setup { config, keys } => {
             s.settings = draft_of(config)
+            s.saved = .Some(config.clone())
             s.keys = keys.clone()
+        }
+        .Keys { keys } => s.keys = keys.clone()
+        .Created { task } => {
+            s.creating = false
+            s.new_task = TaskDraft { title: "", ..s.new_task.clone() }
+            s.screen = .Line
+            s.clear_task(task)
         }
         .TaskChanged { task, added } => {
             s.put_task(task)
@@ -211,8 +242,9 @@ pub fn take_news(mut s: State, news: News) {
             }
         }
         .Log { task, events } => if task == s.open { s.log = events.clone() }
-        .Diff { task, text, tests } => if task == s.open {
+        .Diff { task, head, text, tests } => if task == s.open {
             s.diff = text.clone()
+            s.diff_head = head.clone()
             s.changed_tests = tests.clone()
         }
         .Live { task, text } => if task == s.open { s.live.push(text) }
@@ -223,6 +255,9 @@ pub fn take_news(mut s: State, news: News) {
         }
         .AskRemove { task } => s.ask_remove = task.clone()
         .Notice { text } => s.notice = text.clone()
-        .Problem { text } => s.problem = text.clone()
+        .Problem { text } => {
+            s.problem = text.clone()
+            s.creating = false
+        }
     }
 }

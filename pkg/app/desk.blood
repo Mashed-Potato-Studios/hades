@@ -1,5 +1,6 @@
 /// The desk thread: records what the person decides, and passes on everything new in the log.
-/// It does no slow work, so Stop always gets through while the line thread is busy.
+/// Its slowest work is a git diff of the open task, so Stop gets through while the line thread is busy.
+// ponytail: a huge diff can hold up Stop for as long as git needs. A third thread for diffs would end that.
 namespace hades.app
 
 priv const LOOK_EVERY_NS: u64 = 250_000_000
@@ -52,11 +53,14 @@ priv fn Desk.decide(d: Desk, w: Wires, id: str, body: hades.core.Body) needs { s
     give(w, .Drive { task: id.clone() })
 }
 
-priv fn Desk.create(d: Desk, w: Wires, repo: str, title: str, branch: str, local_network: bool) needs { Desking } fails { sql.Error, std.sys.IoError, hades.engine.GitError } {
+priv fn Desk.create(mut d: Desk, w: Wires, repo: str, title: str, branch: str, local_network: bool) needs { Desking } fails { sql.Error, std.sys.IoError, hades.engine.GitError } {
     let real = hades.engine.find_repo(repo)?
     let base = hades.engine.commit_id(hades.engine.repo_place(real), "refs/heads/$branch")?
     let id = "t${std.sys.Clock.wall().ns / 1_000_000}"
     let _ = hades.engine.append(d.config.device, id, d.me(), .TaskCreated { title: title.clone(), repo: real, base_branch: branch.clone(), base_commit: base, local_network })?
+    d.open = id.clone()
+    d.shown = ""
+    tell(w, .Created { task: id.clone() })
     give(w, .Drive { task: id })
 }
 
@@ -85,6 +89,10 @@ priv fn paste_key(provider: str) needs { std.sys.Process, std.sys.Clock, ui.desk
 
 priv fn Desk.setup(d: Desk, w: Wires) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
     tell(w, .Setup { config: d.config.clone(), keys: keys_held(d.config)? })
+}
+
+priv fn Desk.keys_changed(d: Desk, w: Wires) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    tell(w, .Keys { keys: keys_held(d.config)? })
 }
 
 priv fn Desk.open_task(mut d: Desk, w: Wires, id: str) needs { sql.Db } fails { sql.Error, hades.engine.StoreError } {
@@ -134,12 +142,12 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
         .PasteKey { provider } => {
             if !(d.config.providers.any { p => p.id == provider }) { fail BadConfig.Field("Save the provider $provider before pasting its key.") }
             paste_key(provider)?
-            d.setup(w)?
+            d.keys_changed(w)?
             tell(w, .Notice("The key for $provider is in your Keychain."))
         }
         .ForgetKey { provider } => {
             forget_key(provider)?
-            d.setup(w)?
+            d.keys_changed(w)?
         }
         .CheckRole { role } => give(w, .Check { role })
         .Quit => {}
@@ -181,10 +189,10 @@ priv fn Desk.show_change(mut d: Desk, w: Wires) needs { Desking } {
         try {
             let place = hades.engine.open_workspace(d.dir, t)?
             let tests: Vec<str> = [c.path.clone() for c in hades.engine.weakened_tests(hades.engine.changes(place, t.base_branch)?)]
-            tell(w, .Diff { task: t.id.clone(), text: hades.engine.diff_text(place, t.base_branch)?, tests })
+            tell(w, .Diff { task: t.id.clone(), head: t.head.clone(), text: hades.engine.diff_text(place, t.base_branch)?, tests })
         } catch {
-            hades.engine.GitError.Failed { command, detail } => tell(w, .Problem("The change could not be shown: git $command: $detail"))
-            std.sys.IoError { kind, path } => tell(w, .Problem("The change could not be shown: $path: $kind"))
+            hades.engine.GitError.Failed { command, detail } => tell(w, .Problem("The change could not be shown: git $command: $detail. Open the task again to try again."))
+            std.sys.IoError { kind, path } => tell(w, .Problem("The change could not be shown: $path: $kind. Open the task again to try again."))
         }
     }
 }
