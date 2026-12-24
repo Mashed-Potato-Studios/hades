@@ -1,0 +1,112 @@
+/// OpenAI-compatible Chat Completions: writing requests and reading streamed replies.
+namespace hades.engine
+
+/// One turn can become several messages, because each tool result is its own message.
+priv fn openai_messages(t: Turn) -> Vec<str> {
+    match t {
+        .User(text) => ["{\"role\":\"user\",\"content\":${quote(text)}}"]
+        .Model(raw) => [raw.clone()]
+        .Results { results, note } => {
+            let out: Vec<str> = [
+                "{\"role\":\"tool\",\"tool_call_id\":${quote(r.call_id)},\"content\":${quote(r.output)}}"
+                for r in results
+            ]
+            if !note.is_empty() { out.push("{\"role\":\"user\",\"content\":${quote(note)}}") }
+            out
+        }
+    }
+}
+
+pub fn openai_body(m: ModelRef, r: Request) -> str {
+    let messages: Vec<str> = ["{\"role\":\"system\",\"content\":${quote(r.system)}}"]
+    for t in r.turns {
+        for x in openai_messages(t) { messages.push(x.clone()) }
+    }
+    let tools: Vec<str> = [
+        "{\"type\":\"function\",\"function\":{\"name\":${quote(t.name)},\"description\":${quote(t.description)},\"parameters\":${t.schema}}}"
+        for t in r.tools
+    ]
+    "{\"model\":${quote(m.model)},\"stream\":true,\"stream_options\":{\"include_usage\":true},\"tools\":[${std.text.join(tools, ",")}],\"messages\":[${std.text.join(messages, ",")}]}"
+}
+
+@derive(std.Json)
+priv struct OpenAiFunction { name: Option<str>, arguments: Option<str> }
+
+@derive(std.Json)
+priv struct OpenAiCall { index: Option<u64>, id: Option<str>, function: Option<OpenAiFunction> }
+
+@derive(std.Json)
+priv struct OpenAiDelta { content: Option<str>, refusal: Option<str>, tool_calls: Option<Vec<OpenAiCall>> }
+
+@derive(std.Json)
+priv struct OpenAiChoice { delta: Option<OpenAiDelta>, finish_reason: Option<str> }
+
+@derive(Copy, std.Json)
+priv struct OpenAiCached { cached_tokens: Option<u64> }
+
+@derive(Copy, std.Json)
+priv struct OpenAiUsage { prompt_tokens: Option<u64>, completion_tokens: Option<u64>, prompt_tokens_details: Option<OpenAiCached> }
+
+@derive(std.Json)
+priv struct OpenAiProblem { message: Option<str> }
+
+@derive(std.Json)
+priv struct OpenAiChunk { choices: Option<Vec<OpenAiChoice>>, usage: Option<OpenAiUsage>, error: Option<OpenAiProblem> }
+
+priv struct OpenAiPart { index: u64, id: str, name: str, input: str }
+
+pub struct OpenAiStream { text: str, refusal: str, parts: Vec<OpenAiPart>, stop: str, input: u64, output: u64 }
+
+pub fn new_openai_stream() -> OpenAiStream { OpenAiStream { text: "", refusal: "", parts: [], stop: "", input: 0, output: 0 } }
+
+/// Some servers number every call 0, so a new ID also starts a new call.
+priv fn OpenAiStream.add_call(mut s: OpenAiStream, c: OpenAiCall) {
+    let index = c.index ?? 0
+    let id = c.id.clone() ?? ""
+    let n = s.parts.len()
+    let same = n > 0 && s.parts[n - 1].index == index && (id.is_empty() || id == s.parts[n - 1].id)
+    if !same { s.parts.push(OpenAiPart { index, id: if id.is_empty() { "call_$n" } else { id }, name: "", input: "" }) }
+    let at = s.parts.len() - 1
+    if c.function is .Some(f) {
+        s.parts[at].name.push(f.name.clone() ?? "")
+        s.parts[at].input.push(f.arguments.clone() ?? "")
+    }
+}
+
+pub fn OpenAiStream.push(mut s: OpenAiStream, data: str) -> str fails { StreamError } {
+    if data == "[DONE]" { return "" }
+    let e = try { std.json.decode<OpenAiChunk>(data)? } catch { std.json.Bad { .. } => fail StreamError.BrokeOff("The reply held something that is not a chat completion.") }
+    if e.error is .Some(p) { fail .BrokeOff(p.message.clone() ?? "The provider reported an error.") }
+    if e.usage is .Some(u) {
+        let cached: u64 = if u.prompt_tokens_details is .Some(d) { d.cached_tokens ?? 0 } else { 0 }
+        let all = u.prompt_tokens ?? 0
+        s.input = if all > cached { all - cached } else { 0 }
+        s.output = u.completion_tokens ?? 0
+    }
+    let shown = ""
+    for c in e.choices ?? [] {
+        if c.finish_reason is .Some(r) { s.stop = r.clone() }
+        if c.delta is .Some(d) {
+            shown.push(d.content.clone() ?? "")
+            s.refusal.push(d.refusal.clone() ?? "")
+            for x in d.tool_calls.clone() ?? [] { s.add_call(x) }
+        }
+    }
+    s.text.push(shown)
+    shown
+}
+
+pub fn OpenAiStream.finish(s: OpenAiStream) -> Reply fails { StreamError } {
+    if s.stop.is_empty() { fail .BrokeOff("The reply ended early.") }
+    let calls: Vec<ToolCall> = [
+        ToolCall { id: p.id.clone(), name: p.name.clone(), input: if p.input.trim().is_empty() { "{}" } else { p.input.clone() } }
+        for p in s.parts
+    ]
+    let stop: StopReason = if s.stop == "content_filter" || !s.refusal.is_empty() { .Refused } else if s.stop == "length" { .CutOff } else if calls.len() > 0 { .Tools } else { .Done }
+    let sent: Vec<str> = [
+        "{\"id\":${quote(c.id)},\"type\":\"function\",\"function\":{\"name\":${quote(c.name)},\"arguments\":${quote(c.input)}}}"
+        for c in calls
+    ]
+    let raw = if sent.is_empty() { "{\"role\":\"assistant\",\"content\":${quote(s.text)}}" } else { "{\"role\":\"assistant\",\"content\":${quote(s.text)},\"tool_calls\":[${std.text.join(sent, ",")}]}" }
+    Reply { text: if s.text.is_empty() { s.refusal.clone() } else { s.text.clone() }, calls: move calls, stop, input_tokens: s.input, output_tokens: s.output, raw }
+}

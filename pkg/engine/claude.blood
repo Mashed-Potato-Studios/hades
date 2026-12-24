@@ -1,0 +1,145 @@
+/// Anthropic Messages API: writing requests and reading streamed replies.
+namespace hades.engine
+
+/// Room for thinking and the answer. Every current model allows it.
+priv const CLAUDE_MAX_TOKENS: u64 = 32_000
+
+priv fn claude_turn(t: Turn) -> str {
+    match t {
+        .User(text) => "{\"role\":\"user\",\"content\":${quote(text)}}"
+        .Model(raw) => "{\"role\":\"assistant\",\"content\":$raw}"
+        .Results { results, note } => {
+            let parts: Vec<str> = [
+                "{\"type\":\"tool_result\",\"tool_use_id\":${quote(r.call_id)},\"is_error\":${r.failed},\"content\":${quote(r.output)}}"
+                for r in results
+            ]
+            if !note.is_empty() { parts.push("{\"type\":\"text\",\"text\":${quote(note)}}") }
+            "{\"role\":\"user\",\"content\":[${std.text.join(parts, ",")}]}"
+        }
+    }
+}
+
+/// `cache_control` lets the provider reuse the conversation so far, which costs far less.
+pub fn claude_body(m: ModelRef, r: Request) -> str {
+    let tools: Vec<str> = [
+        "{\"name\":${quote(t.name)},\"description\":${quote(t.description)},\"input_schema\":${t.schema}}"
+        for t in r.tools
+    ]
+    let turns: Vec<str> = [claude_turn(t) for t in r.turns]
+    "{\"model\":${quote(m.model)},\"max_tokens\":$CLAUDE_MAX_TOKENS,\"stream\":true,\"cache_control\":{\"type\":\"ephemeral\"},\"system\":${quote(r.system)},\"tools\":[${std.text.join(tools, ",")}],\"messages\":[${std.text.join(turns, ",")}]}"
+}
+
+@derive(Copy, std.Json)
+priv struct ClaudeUsage {
+    input_tokens: Option<u64>
+    cache_creation_input_tokens: Option<u64>
+    output_tokens: Option<u64>
+}
+
+@derive(Copy, std.Json)
+priv struct ClaudeMessage { usage: Option<ClaudeUsage> }
+
+@derive(std.Json)
+priv struct ClaudeDelta {
+    @std.Json(rename: "type") kind: Option<str>
+    text: Option<str>
+    thinking: Option<str>
+    signature: Option<str>
+    partial_json: Option<str>
+    stop_reason: Option<str>
+}
+
+@derive(std.Json)
+priv struct ClaudeStart {
+    @std.Json(rename: "type") kind: str
+    id: Option<str>
+    name: Option<str>
+}
+
+@derive(std.Json)
+priv struct ClaudeProblem {
+    @std.Json(rename: "type") kind: str
+    message: str = ""
+}
+
+@derive(std.Json)
+priv struct ClaudeEvent {
+    @std.Json(rename: "type") kind: str
+    message: Option<ClaudeMessage>
+    content_block: Option<ClaudeStart>
+    delta: Option<ClaudeDelta>
+    usage: Option<ClaudeUsage>
+    error: Option<ClaudeProblem>
+}
+
+priv struct ClaudeBlock { kind: str, id: str, name: str, raw: str, text: str, signature: str }
+
+pub struct ClaudeStream { blocks: Vec<ClaudeBlock>, stop: str, input: u64, output: u64, finished: bool }
+
+pub fn new_claude_stream() -> ClaudeStream { ClaudeStream { blocks: [], stop: "", input: 0, output: 0, finished: false } }
+
+priv fn ClaudeStream.count(mut s: ClaudeStream, u: ClaudeUsage) {
+    if u.input_tokens is .Some(n) { s.input = n + (u.cache_creation_input_tokens ?? 0) }
+    if u.output_tokens is .Some(n) { s.output = n }
+}
+
+priv fn ClaudeStream.start(mut s: ClaudeStream, data: str, b: ClaudeStart) fails { std.json.Bad } {
+    let raw = std.text.from_utf8_lossy(std.json.Cursor.new(data).field("content_block")?.raw()?)
+    s.blocks.push(ClaudeBlock { kind: b.kind.clone(), id: b.id.clone() ?? "", name: b.name.clone() ?? "", raw, text: "", signature: "" })
+}
+
+/// Adds a piece to the newest block. Returns the piece if it is text for the person.
+priv fn ClaudeStream.extend(mut s: ClaudeStream, d: ClaudeDelta) -> str {
+    let n = s.blocks.len()
+    if n == 0 { return "" }
+    let shown = d.text.clone() ?? ""
+    s.blocks[n - 1].text.push(shown)
+    s.blocks[n - 1].text.push(d.thinking.clone() ?? "")
+    s.blocks[n - 1].text.push(d.partial_json.clone() ?? "")
+    s.blocks[n - 1].signature.push(d.signature.clone() ?? "")
+    shown
+}
+
+/// Takes one event and returns any new text for the person.
+pub fn ClaudeStream.push(mut s: ClaudeStream, data: str) -> str fails { StreamError } {
+    let e = try { std.json.decode<ClaudeEvent>(data)? } catch { std.json.Bad { .. } => fail StreamError.BrokeOff("The reply held something that is not a Claude event.") }
+    if e.message is .Some(m) { if m.usage is .Some(u) { s.count(u) } }
+    if e.usage is .Some(u) { s.count(u) }
+    if e.error is .Some(p) {
+        if p.kind == "invalid_request_error" { fail StreamError.Refused(p.message.clone()) }
+        fail StreamError.BrokeOff("${p.kind}: ${p.message}")
+    }
+    if e.content_block is .Some(b) {
+        try { s.start(data, b)? } catch { std.json.Bad { .. } => fail StreamError.BrokeOff("A block could not be read.") }
+    }
+    if e.kind == "message_stop" { s.finished = true }
+    if e.delta is .Some(d) {
+        if d.stop_reason is .Some(r) { s.stop = r.clone() }
+        return s.extend(d)
+    }
+    ""
+}
+
+/// The block as the API would have sent it without streaming.
+priv fn ClaudeBlock.json(b: ClaudeBlock) -> str {
+    if b.kind == "text" { return "{\"type\":\"text\",\"text\":${quote(b.text)}}" }
+    if b.kind == "thinking" { return "{\"type\":\"thinking\",\"thinking\":${quote(b.text)},\"signature\":${quote(b.signature)}}" }
+    if b.kind == "tool_use" { return "{\"type\":\"tool_use\",\"id\":${quote(b.id)},\"name\":${quote(b.name)},\"input\":${b.input()}}" }
+    b.raw.clone()
+}
+
+priv fn ClaudeBlock.input(b: ClaudeBlock) -> str { if b.text.trim().is_empty() { "{}" } else { b.text.clone() } }
+
+/// The whole reply. Fails unless the provider said it was complete.
+pub fn ClaudeStream.finish(s: ClaudeStream) -> Reply fails { StreamError } {
+    if !s.finished { fail .BrokeOff("The reply ended early.") }
+    let text = ""
+    let calls: Vec<ToolCall> = []
+    for b in s.blocks {
+        if b.kind == "text" { text.push(b.text) }
+        if b.kind == "tool_use" { calls.push(ToolCall { id: b.id.clone(), name: b.name.clone(), input: b.input() }) }
+    }
+    let stop: StopReason = if s.stop == "refusal" { .Refused } else if s.stop == "max_tokens" || s.stop == "model_context_window_exceeded" { .CutOff } else if calls.len() > 0 { .Tools } else { .Done }
+    let blocks: Vec<str> = [b.json() for b in s.blocks]
+    Reply { text, calls: move calls, stop, input_tokens: s.input, output_tokens: s.output, raw: "[${std.text.join(blocks, ",")}]" }
+}

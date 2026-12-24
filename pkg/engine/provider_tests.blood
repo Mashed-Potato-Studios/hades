@@ -1,0 +1,130 @@
+/// Both provider formats, read from streams cut at every awkward place.
+namespace hades.engine
+
+priv fn a_model(api: Api) -> ModelRef { ModelRef { api, base_url: "https://x", model: "m\"1", key: "k" } }
+
+priv fn a_request() -> Request {
+    Request {
+        system: "Be \"brief\"", tools: [ToolSpec { name: "look", description: "Looks", schema: "{\"type\":\"object\"}" }]
+        turns: [
+            .User("Hi\n"),
+            .Model("[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"s==\"}]"),
+            .Results { results: [ToolResult { call_id: "c1", output: "out", failed: true }], note: "and hurry" },
+        ]
+    }
+}
+
+priv const CLAUDE_REPLY: str = r#"event: message_start
+data: {"type":"message_start","message":{"id":"m","content":[],"usage":{"input_tokens":10,"cache_creation_input_tokens":5,"cache_read_input_tokens":900,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hm"}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"Eq=="}}
+
+data: {"type":"content_block_stop","index":0}
+
+event: ping
+data: {"type": "ping"}
+
+data: {"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"zz"}}
+
+data: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}
+
+data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Héllo 🩸"}}
+
+data: {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"t1","name":"look","input":{}}}
+
+data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":""}}
+
+data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"a\":"}}
+
+data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":" 1}"}}
+
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":42}}
+
+data: {"type":"message_stop"}
+
+"#
+
+priv const OPENAI_REPLY: str = r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}],"usage":null}
+
+data: {"choices":[{"index":0,"delta":{"content":"Hé"},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"look","arguments":""}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"content":null,"tool_calls":[{"index":0,"function":{"arguments":"{\"a\""}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":":1}"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"look","arguments":"{}"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":80}}}
+
+data: [DONE]
+
+"#
+
+/// Feeds `stream` to the splitter `step` bytes at a time.
+priv fn events_of(stream: str, step: u64) -> Vec<str> {
+    let bytes: [u8] = stream
+    let sse = new_sse()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let end = if i + step < bytes.len() { i + step } else { bytes.len() }
+        for e in sse.push(bytes[i..end]) { out.push(e.clone()) }
+        i = end
+    }
+    out
+}
+
+test "a Claude reply is the same however the stream is cut" {
+    for step in [1u64, 7, 100_000] {
+        let s = new_claude_stream()
+        let shown = ""
+        for e in events_of(CLAUDE_REPLY, step) { shown.push(s.push(e)?) }
+        let r = s.finish()?
+        assert shown == "Héllo 🩸" && r.text == shown && r.stop == .Tools
+        assert r.calls == [ToolCall { id: "t1", name: "look", input: "{\"a\": 1}" }]
+        assert r.input_tokens == 15 && r.output_tokens == 42
+        assert r.raw == r#"[{"type":"thinking","thinking":"hm","signature":"Eq=="},{"type":"redacted_thinking","data":"zz"},{"type":"text","text":"Héllo 🩸"},{"type":"tool_use","id":"t1","name":"look","input":{"a": 1}}]"#
+    }
+}
+
+test "an OpenAI-compatible reply is the same however the stream is cut" {
+    for step in [1u64, 7, 100_000] {
+        let s = new_openai_stream()
+        let shown = ""
+        for e in events_of(OPENAI_REPLY, step) { shown.push(s.push(e)?) }
+        let r = s.finish()?
+        assert shown == "Hé" && r.stop == .Tools
+        assert r.calls == [ToolCall { id: "c1", name: "look", input: "{\"a\":1}" }, ToolCall { id: "c2", name: "look", input: "{}" }]
+        assert r.input_tokens == 20 && r.output_tokens == 7
+        assert r.raw.contains(r#""tool_calls":[{"id":"c1","type":"function""#)
+    }
+}
+
+test "a reply that breaks off is not a reply" {
+    let c = events_of(CLAUDE_REPLY, 100_000)
+    let s = new_claude_stream()
+    for i in 0..c.len() - 1 { let _ = s.push(c[i])? }
+    assert (try { let _ = s.finish()?; false } catch { StreamError.BrokeOff(_) => true, _ => ? })
+    let o = new_openai_stream()
+    let _ = o.push(r#"{"choices":[{"delta":{"content":"Hi"},"finish_reason":null}]}"#)?
+    assert (try { let _ = o.finish()?; false } catch { StreamError.BrokeOff(_) => true, _ => ? })
+    let bad = try { let _ = s.push(r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#)?; "" } catch { StreamError.BrokeOff(d) => d, _ => ? }
+    assert bad == "overloaded_error: Overloaded"
+}
+
+test "requests are valid JSON with the conversation in order" {
+    let c = std.json.decode<std.json.Value>(claude_body(a_model(.Claude), a_request()))?
+    assert c.encode().contains(r#"{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"s=="}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","is_error":true,"content":"out"},{"type":"text","text":"and hurry"}]}"#)
+    let r = Request { turns: [.User("Hi"), .Model(r#"{"role":"assistant","content":"x"}"#), .Results { results: [ToolResult { call_id: "c1", output: "out", failed: false }], note: "and hurry" }], ..a_request() }
+    let o = std.json.decode<std.json.Value>(openai_body(a_model(.OpenAi), r))?
+    assert o.encode().contains(r#"{"role":"tool","tool_call_id":"c1","content":"out"},{"role":"user","content":"and hurry"}"#)
+}
