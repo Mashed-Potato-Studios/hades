@@ -1,0 +1,270 @@
+/// One agent working at one station, from its first request to its submission.
+namespace hades.engine
+
+/// Set up by the person. `id` matches the owner of a station.
+pub struct Agent { pub id: str, pub model: ModelRef, pub instructions: str = "" }
+
+@derive(Copy)
+pub struct Limits {
+    pub turns: u64 = 60
+    /// Per task, since it started or was resumed. Rereading a cached conversation is not counted.
+    pub tokens: u64 = 1_000_000
+    pub command_ns: u64 = COMMAND_TIMEOUT_NS
+}
+
+pub struct Settings { pub agents: Vec<Agent>, pub toolchains: Vec<str> = [], pub limits: Limits = Limits {} }
+
+/// How much of each end of a diff a reviewer sees.
+priv const DIFF_HALF: u64 = 100_000
+
+bundle Working = { sql.Db, Model, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs }
+
+priv struct Session {
+    device: str
+    w: Workspace
+    me: hades.core.Actor
+    policy: SandboxPolicy
+    t: hades.core.Task
+    turns: Vec<Turn>
+    /// How many of the task's notes the agent has been given.
+    told: u64
+}
+
+/// What using a tool led to. `Over` means the session has ended.
+priv enum Did { Result { output: str, failed: bool }, Over }
+
+/// Replaces every stored key with a marker, so none reaches the log or a model.
+priv fn without_keys(config: Settings, text: str) -> str {
+    let out = text.clone()
+    for a in config.agents {
+        if a.model.key.len() >= 8 { out = std.text.replace(out, a.model.key, "[key removed]") }
+    }
+    out
+}
+
+/// Records something the agent did. Returns `false` if the task was paused or cancelled meanwhile.
+priv fn Session.log(mut s: Session, body: hades.core.Body) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError } {
+    s.t = try { record(s.device, s.t, s.me, body)? } catch {
+        hades.core.RuleError.TaskPaused | hades.core.RuleError.Finished => catch_up(s.t)?
+        _ => ?
+    }
+    s.t.status is .Running
+}
+
+priv fn Session.stop(mut s: Session, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError } {
+    s.t = settle(s.device, s.t, .Paused(reason.clone()))?
+}
+
+/// What people said since the agent last heard from them.
+priv fn Session.news(mut s: Session) -> str {
+    let fresh: Vec<str> = ["Message from a person: ${s.t.notes[i]}" for i in s.told..s.t.notes.len()]
+    s.told = s.t.notes.len()
+    std.text.join(fresh, "\n")
+}
+
+/// Asks the person about one command and waits for the answer, then runs it if allowed.
+priv fn Session.with_network(mut s: Session, config: Settings, command: str) -> Did needs { sql.Db, std.sys.Process, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
+    let _ = s.log(.NetworkRequested(command.clone()))?
+    while s.t.status is .WaitingForPerson {
+        std.sys.Clock.sleep(std.time.millis(250))
+        s.t = catch_up(s.t)?
+    }
+    if !(s.t.status is .Running) { return .Over }
+    if s.t.network_allowed != command { return .Result { output: "A person refused network access for this command.", failed: true } }
+    let out = new_clip()
+    let next_look: u64 = 0
+    let now = s.t.clone()
+    let ran = run_networked(s.device, s.w, now, config.toolchains, { b =>
+        out.push(b)
+        still_running(now, mut next_look)
+    })?
+    s.t = catch_up(ran.task)?
+    s.command_result(config, ran.end, out.text())?
+}
+
+priv fn Session.command_result(mut s: Session, config: Settings, end: RunEnd, output: str) -> Did needs { sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError } {
+    match end {
+        .Stopped => {
+            s.t = catch_up(s.t)?
+            .Over
+        }
+        .TimedOut => {
+            s.stop("A command reached the time limit of ${config.limits.command_ns / 60_000_000_000} minutes.")?
+            .Over
+        }
+        _ => .Result { output: "Exit code ${exit_code_of(end)}\n$output", failed: end != .Exited(0) }
+    }
+}
+
+priv fn Session.command(mut s: Session, config: Settings, call: ToolCall) -> Did needs { sql.Db, std.sys.Process, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
+    let a = try { std.json.decode<CommandArgs>(call.input)? } catch { std.json.Bad { .. } => return .Result { output: "The input does not match the tool's schema.", failed: true } }
+    if a.command.trim().is_empty() { return .Result { output: "Give a command.", failed: true } }
+    if a.network { return s.with_network(config, a.command)? }
+    let out = new_clip()
+    let next_look: u64 = 0
+    let now = s.t.clone()
+    let end = run_sandboxed(s.policy, a.command, config.limits.command_ns, { b =>
+        out.push(b)
+        still_running(now, mut next_look)
+    })?
+    s.command_result(config, end, out.text())?
+}
+
+/// The event a submission stands for, or why it cannot be accepted.
+priv fn Session.submission(s: Session, input: str) -> hades.core.Body needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { ToolError, std.sys.IoError } {
+    try {
+        match s.t.station {
+            .Spec => {
+                let a = std.json.decode<SpecArgs>(input)?
+                .SpecSubmitted { goal: a.goal.clone(), criteria: a.criteria.clone(), test_command: a.test_command.clone() }
+            }
+            .Plan => .PlanSubmitted(std.json.decode<PlanArgs>(input)?.steps.clone())
+            .Review => {
+                let a = std.json.decode<ReviewArgs>(input)?
+                if a.approve { .Approved { station: .Review, commit: s.t.head.clone() } } else { .Rejected { station: .Review, reason: a.reason.clone() } }
+            }
+            _ => {
+                let since = if s.t.head.is_empty() { s.t.base_commit.clone() } else { s.t.head.clone() }
+                let made = commit_work(s.w, since, s.t.title, s.me)?
+                if made is .Some(c) { .Committed(c.clone()) } else { fail ToolError.Failed("Nothing in the worktree has changed, so there is nothing to submit.") }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail ToolError.Failed("The input does not match the tool's schema.")
+        GitError.Failed { detail, .. } => fail ToolError.Failed(detail)
+        _ => ?
+    }
+}
+
+priv fn Session.submit(mut s: Session, config: Settings, call: ToolCall) -> Did needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError } {
+    let body = try { s.submission(without_keys(config, call.input))? } catch {
+        ToolError.Failed(d) => return .Result { output: d, failed: true }
+        _ => ?
+    }
+    try {
+        let _ = s.log(body)?
+        .Over
+    } catch {
+        hades.core.RuleError.UncoveredCriterion => .Result { output: "Every criterion needs a step that meets it, and `meets` may only hold existing criterion numbers, starting at 0.", failed: true }
+        hades.core.RuleError.EmptyValue | hades.core.RuleError.NoCriteria => .Result { output: "A required part is empty.", failed: true }
+        _ => ?
+    }
+}
+
+priv fn Session.use_tool(mut s: Session, config: Settings, call: ToolCall) -> Did needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
+    if call.name == "submit" { return s.submit(config, call)? }
+    if call.name == "run_command" { return s.command(config, call)? }
+    try { .Result { output: use_file_tool(s.w, s.policy, call)?, failed: false } } catch {
+        ToolError.Failed(d) => .Result { output: d, failed: true }
+        _ => ?
+    }
+}
+
+/// Runs the reply's tools in order. Returns `false` once the session is over.
+priv fn Session.use_tools(mut s: Session, config: Settings, calls: Vec<ToolCall>) -> bool needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
+    let results: Vec<ToolResult> = []
+    for c in calls {
+        if !s.log(.ToolCalled { call_id: c.id.clone(), name: c.name.clone(), input: shorten(without_keys(config, c.input), CLIP_HALF) })? { return false }
+        match s.use_tool(config, c)? {
+            .Over => return false
+            .Result { output, failed } => {
+                let safe = without_keys(config, output)
+                if !s.log(.ToolFinished { call_id: c.id.clone(), output: safe.clone(), failed })? { return false }
+                results.push(ToolResult { call_id: c.id.clone(), output: shorten(safe, SHOWN_HALF), failed })
+            }
+        }
+    }
+    s.turns.push(.Results { results: move results, note: s.news() })
+    true
+}
+
+/// One request and what follows from it. Returns `false` once the session is over.
+priv fn Session.turn(mut s: Session, config: Settings, a: Agent, system: str, on_text: LiveText -> ()) -> bool needs { Working } fails { sql.Error, StoreError, hades.core.RuleError, ModelError, std.sys.IoError, SandboxError } {
+    let tools = worktree_tools(s.policy.worktree_writable)
+    tools.push(submit_tool(s.t.station))
+    let next_look: u64 = 0
+    let now = s.t.clone()
+    let r = Model.ask(a.model, Request { system: system.clone(), tools: move tools, turns: s.turns.clone() }, on_text, { => still_running(now, mut next_look) })?
+    if !s.log(.TokensUsed { input: r.input_tokens, output: r.output_tokens })? { return false }
+    if !r.text.trim().is_empty() && !s.log(.MessageSent(without_keys(config, r.text)))? { return false }
+    match r.stop {
+        .Refused => {
+            s.stop("The model declined to go on: ${r.text}")?
+            false
+        }
+        // Its last tool call may be incomplete, so the whole reply is dropped.
+        .CutOff => {
+            s.turns.push(.User("Your last reply was too long and was dropped. Do less in one reply."))
+            true
+        }
+        .Tools => {
+            s.turns.push(.Model(r.raw.clone()))
+            s.use_tools(config, r.calls)?
+        }
+        .Done => {
+            if !r.text.trim().is_empty() { s.turns.push(.Model(r.raw.clone())) }
+            let news = s.news()
+            s.turns.push(.User(if news.is_empty() { "Go on, or call `submit` if you are done." } else { news }))
+            true
+        }
+    }
+}
+
+priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveText -> ()) needs { Working } fails { sql.Error, StoreError, hades.core.RuleError, ModelError, std.sys.IoError, SandboxError, GitError } {
+    let review = s.t.station is .Review
+    let extra = if review {
+        let tests: Vec<str> = ["- ${c.path} (${c.kind})" for c in weakened_tests(changes(s.w, s.t.base_branch)?)]
+        "${listed("Existing tests this change edits or deletes:", tests)}\n\nThe change:\n${shorten(diff_text(s.w, s.t.base_branch)?, DIFF_HALF)}"
+    } else { "" }
+    s.turns.push(.User(without_keys(config, opening(s.t, extra))))
+    let system = "$COMMON\n${role_text(s.t.station)}\n${a.instructions}".trim()
+    for _ in 0..config.limits.turns {
+        if s.t.tokens >= config.limits.tokens { return s.stop("This task reached its limit of ${config.limits.tokens} tokens. Resume to allow as many again.")? }
+        if !s.turn(config, a, system, on_text)? { return }
+    }
+    s.stop("The ${a.id} reached its limit of ${config.limits.turns} turns.")?
+}
+
+/// Runs the agent that owns the task's station until it submits, is stopped, or has to pause.
+pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Settings, on_text: LiveText -> ()) -> hades.core.Task needs { Working } fails { sql.Error, StoreError, hades.core.RuleError } {
+    let t = catch_up(known)?
+    let me = t.owner_of(t.station)
+    if !(t.status is .Queued) || !(me.kind is .Agent) { return t }
+    let found = config.agents.find { a => a.id == me.id }
+    if found is .Some(a) {
+        let policy = SandboxPolicy { worktree_writable: t.station is .Build, ..policy_of(w, t, config.toolchains) }
+        let running = record(device, t, me, .StationStarted(t.station))?
+        let s = Session { device: device.clone(), w: w.clone(), me: me.clone(), policy, told: running.notes.len(), t: running, turns: [] }
+        let problem = try {
+            s.run(config, a, on_text)?
+            ""
+        } catch {
+            ModelError.Rejected { detail, .. } => "The model provider refused: $detail"
+            ModelError.Unavailable(detail) => "The model provider is not available: $detail"
+            ModelError.BadSetup(detail) => "The model is not set up correctly: $detail"
+            ModelError.Stopped => "Stopped."
+            GitError.Failed { command, detail } => "git $command: $detail"
+            std.sys.IoError { kind, path } => "$path: $kind"
+            SandboxError.BadPath => "A folder name has a character the sandbox cannot accept."
+            _ => ?
+        }
+        if !problem.is_empty() { s.stop(without_keys(config, problem))? }
+        return s.t.clone()
+    }
+    settle(device, t, .Paused("No model is set up for the ${me.id}."))?
+}
+
+/// Moves a task as far as it can go without a person. Call it after every event from a person,
+/// when nothing else is working on the task.
+pub fn drive(device: str, w: Workspace, known: hades.core.Task, config: Settings, on_text: LiveText -> ()) -> Advanced needs { Working } fails { sql.Error, StoreError, hades.core.RuleError } {
+    let t = recover(device, w, catch_up(known)?)?
+    loop {
+        let before = t.events
+        if t.station is .Test | .Merge {
+            let a = advance(device, w, t, config.toolchains)?
+            if !a.waiting.is_empty() { return a }
+            t = a.task
+        } else { t = run_station(device, w, t, config, on_text)? }
+        if t.events == before { return Advanced { task: t } }
+    }
+}
