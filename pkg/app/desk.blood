@@ -85,6 +85,41 @@ priv fn Desk.create(mut d: Desk, w: Wires, repo: str, title: str, branch: str, l
     d.visit(w, real, branch, id)?
 }
 
+/// The first line of a follow-up, short enough for a task title.
+priv fn follow_title(text: str) -> str {
+    let a = std.text.replace(text, "\r\n", " ")
+    let b = std.text.replace(a, "\n", " ")
+    let c = std.text.replace(b, "\r", " ")
+    let s = std.text.trim(c)
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < s.len && n < 72 {
+        at = std.text.next_grapheme(s, at)
+        n += 1
+    }
+    if at >= s.len { return s }
+    let out = s[0..at].clone()
+    out.push("…")
+    out
+}
+
+/// Starts a new task from a merged task's branch, keeping the link to it.
+priv fn Desk.follow_up(mut d: Desk, w: Wires, t: hades.core.Task, text: str) needs { Desking } fails { sql.Error, std.sys.IoError } {
+    let title = follow_title(text)
+    if title.is_empty() { return }
+    let id = "t${std.sys.Clock.wall().ns / 1_000_000}"
+    let base = if !t.merge_commit.is_empty() { t.merge_commit.clone() } else if !t.head.is_empty() { t.head.clone() } else { t.base_commit.clone() }
+    let _ = hades.engine.append(d.config.device, id, d.me(), .FollowUpCreated {
+        title: title.clone(), repo: t.repo.clone(), base_branch: t.base_branch.clone()
+        base_commit: base, local_network: t.local_network, parent: t.id.clone()
+    })?
+    d.open = id.clone()
+    d.shown = ""
+    tell(w, .Created { task: id.clone() })
+    give(w, .Drive { task: id.clone() })
+    d.visit(w, t.repo, t.base_branch, id)?
+}
+
 priv fn Desk.finish_build(d: Desk, w: Wires, id: str) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, std.sys.IoError, hades.engine.GitError } {
     let t = d.find(id)?
     hades.core.require(t.station is .Build && is_mine(t), .WrongActor)?
@@ -184,7 +219,18 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
         .Create { repo, title, branch, local_network } => d.create(w, repo, title, branch, local_network)?
         .Approve { task, station, commit } => d.decide(w, task, .Approved { station, commit: commit.clone() })?
         .Reject { task, station, reason } => d.decide(w, task, .Rejected { station, reason: reason.clone() })?
-        .Say { task, text } => d.note(task, .MessageSent(text.clone()))?
+        .Say { task, text } => {
+            let t = d.find(task)?
+            if t.status is .Cancelled {
+                d.decide(w, task, .Reopened { note: text.clone() })?
+            } else if t.status is .Merged {
+                d.follow_up(w, t, text)?
+            } else {
+                d.note(task, .MessageSent(text.clone()))?
+                // A paused task waits for the person; speaking to it is the sign to go on.
+                if t.status is .Paused { d.decide(w, task, .Resumed(""))? }
+            }
+        }
         .Pause { task } => d.note(task, .Paused("Stopped by you."))?
         .Resume { task } => d.decide(w, task, .Resumed(""))?
         .Cancel { task } => {
@@ -240,7 +286,6 @@ priv fn Desk.look(mut d: Desk, w: Wires) needs { Desking } fails { sql.Error, ha
     for id in hades.engine.task_ids()? {
         let known: Option<hades.core.Task> = .None
         for t in d.tasks { if t.id == id { known = .Some(t.clone()) } }
-        if known is .Some(k) && k.is_finished() { continue }
         let since: u64 = if known is .Some(k) { k.events } else { 0 }
         let added = hades.engine.load_after(id, since)?
         if added.len() == 0 { continue }
