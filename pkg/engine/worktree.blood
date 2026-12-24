@@ -1,0 +1,71 @@
+/// One git worktree and one private folder per task.
+namespace hades.engine
+
+/// Where a task's files live. Every path is a real path.
+pub struct Workspace {
+    pub task_id: str
+    pub branch: str
+    pub worktree: str
+    pub private_dir: str
+    /// git's own folder for this worktree, inside the person's repository.
+    pub git_dir: str
+}
+
+pub fn Workspace.place(w: Workspace) -> GitPlace { GitPlace { git_dir: w.git_dir.clone(), work_tree: w.worktree.clone() } }
+
+/// The person's repository, for commands that do not touch any files.
+pub fn repo_place(repo: str) -> GitPlace { GitPlace { git_dir: "$repo/.git", work_tree: "" } }
+
+/// The main folder of the repository that holds `path`. This is what a task stores as its `repo`.
+pub fn find_repo(path: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, GitError } {
+    let dir = std.path.resolve(path)?
+    let common = git_read(GitPlace { git_dir: "", work_tree: dir }, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?.trim()
+    if !common.ends_with("/.git") { fail GitError.Failed { command: "open repository", detail: "Hades needs an ordinary repository with a .git folder" } }
+    common[0..common.len() - 5].clone()
+}
+
+/// Task IDs become folder and branch names, so only plain ones are allowed.
+priv fn is_plain_id(id: str) -> bool {
+    let bytes: [u8] = id
+    if bytes.len() == 0 || bytes.len() > 64 { return false }
+    for b in bytes {
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    bytes[0] != '-'
+}
+
+/// Opens the task's worktree, creating it at `base_commit` the first time.
+pub fn open_workspace(data_dir: str, t: hades.core.Task) -> Workspace needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, GitError } {
+    if !is_plain_id(t.id) { fail GitError.Failed { command: "open workspace", detail: "unusable task ID" } }
+    std.sys.Fs.make_dir_all("$data_dir/worktrees")?
+    std.sys.Fs.make_dir_all("$data_dir/private/${t.id}")?
+    let root = std.path.resolve(data_dir)?
+    let worktree = "$root/worktrees/${t.id}"
+    let branch = "hades/${t.id}"
+    let place = repo_place(t.repo)
+    if !std.sys.Fs.exists(worktree)? {
+        // A crash can leave git's record of a worktree whose folder is gone.
+        let _ = git(place, ["worktree", "prune"])?
+        let exists = git_asks(place, ["show-ref", "--verify", "--quiet", "refs/heads/$branch"])?
+        let args: Vec<str> = if exists { [worktree.clone(), branch.clone()] } else { ["-b", branch.clone(), worktree.clone(), t.base_commit.clone()] }
+        let all: Vec<str> = ["worktree", "add", "--quiet"]
+        for a in args { all.push(a.clone()) }
+        let _ = git(place, all)?
+    }
+    Workspace { task_id: t.id.clone(), branch, git_dir: "${t.repo}/.git/worktrees/${t.id}", worktree, private_dir: "$root/private/${t.id}" }
+}
+
+/// Files that differ from the last commit, including new ones that are not ignored.
+pub fn Workspace.is_clean(w: Workspace) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    git_read(w.place(), ["status", "--porcelain"])?.is_empty()
+}
+
+/// Removes the worktree. Refuses if it holds changes, unless the person confirmed with `force`.
+/// The branch stays, so committed work is never lost.
+pub fn Workspace.remove(w: Workspace, repo: str, force: bool) needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let args: Vec<str> = ["worktree", "remove"]
+    if force { args.push("--force") }
+    args.push(w.worktree.clone())
+    let _ = git(repo_place(repo), args)?
+}

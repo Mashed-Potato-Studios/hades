@@ -1,0 +1,77 @@
+/// Commits made by the engine, always in the name of whoever did the work.
+namespace hades.engine
+
+priv fn actor_label(a: hades.core.Actor) -> str { "${actor_kind_name(a.kind)}/${a.id}" }
+
+/// Reads the actor back out of a commit the engine made.
+priv fn actor_of_label(s: str) -> Option<hades.core.Actor> {
+    let cut = s.find("/") ?? return .None
+    let kind = actor_kind_of(s[0..cut])
+    if kind is .Some(k) { .Some(hades.core.Actor { kind: k, id: s[cut + 1..].clone() }) } else { .None }
+}
+
+priv fn commit_args(title: str, task_id: str, by: hades.core.Actor) -> Vec<str> {
+    let args: Vec<str> = [
+        "commit", "--quiet", "--no-verify", "--cleanup=verbatim",
+        "-m", title.clone(), "-m", "Hades-Task: $task_id\nHades-Actor: ${actor_label(by)}",
+    ]
+    // A person's commit uses their own git identity. An agent's names the agent as author.
+    if !(by.kind is .Person) { args.push("--author=Hades ${by.id} <${by.id}@hades.invalid>") }
+    args
+}
+
+/// Whether a merge was started but not committed.
+priv fn is_merging(p: GitPlace) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    git_asks(p, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])?
+}
+
+/// Commits everything in the worktree and returns the new commit, or `.None` if nothing changed
+/// since `since`. Fails if a merge conflict is still marked in a file.
+pub fn commit_work(w: Workspace, since: str, title: str, by: hades.core.Actor) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let p = w.place()
+    let _ = git(p, ["add", "--all"])?
+    let merging = is_merging(p)?
+    if merging {
+        let marked = git_read(p, ["diff", "--cached", "--name-only", "-G^<<<<<<< "])?.trim()
+        if !marked.is_empty() { fail GitError.Failed { command: "commit", detail: "A merge conflict is still marked in:\n$marked" } }
+    }
+    let same = git_asks(p, ["diff", "--cached", "--quiet"])?
+    if merging || !same { let _ = git(p, commit_args(title, w.task_id, by))? }
+    let head = commit_id(p, "HEAD")?
+    if head == since { .None } else { .Some(head) }
+}
+
+/// Who the engine recorded as the author of `commit` for this task, if it made that commit.
+pub fn recorded_actor(w: Workspace, commit: str) -> Option<hades.core.Actor> needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let text = git_read(w.place(), ["log", "-1", "--format=%(trailers:key=Hades-Task,valueonly)%(trailers:key=Hades-Actor,valueonly)", commit.clone()])?
+    let lines: Vec<str> = [l.trim() for l in text.lines() if !l.trim().is_empty()]
+    if lines.len() == 2 && lines[0] == w.task_id { actor_of_label(lines[1]) } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChangeKind { Added, Edited, Deleted }
+
+@derive(Eq, Show)
+pub struct Change { pub path: str, pub kind: ChangeKind }
+
+/// Files the task changed since it left the base branch.
+pub fn changes(w: Workspace, base_branch: str) -> Vec<Change> needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let text = git_read(w.place(), ["diff", "--no-renames", "--no-ext-diff", "--name-status", "-z", "refs/heads/$base_branch...HEAD"])?
+    let parts = text.split("\0")
+    let out: Vec<Change> = []
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let kind: ChangeKind = if parts[i] == "A" { .Added } else if parts[i] == "D" { .Deleted } else { .Edited }
+        out.push(Change { path: parts[i + 1].clone(), kind })
+        i += 2
+    }
+    out
+}
+
+/// Existing test files the change edits or deletes, which could weaken a gate.
+pub fn weakened_tests(all: Vec<Change>) -> Vec<Change> {
+    all.filter { c =>
+        let p = std.text.lower(c.path)
+        c.kind != .Added && (p.contains("test") || p.contains("spec"))
+    }
+}

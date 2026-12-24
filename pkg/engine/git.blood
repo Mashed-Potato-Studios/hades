@@ -1,0 +1,76 @@
+/// Runs git on the engine's behalf. Agents never run these commands.
+namespace hades.engine
+
+@derive(Eq, Show)
+pub enum GitError {
+    /// git refused. `detail` is what it printed.
+    Failed { command: str, detail: str }
+}
+
+/// Where git runs. `git_dir` is always given for a task's worktree, so its `.git` file is never
+/// trusted. It is empty only when looking up a folder the person picked.
+pub struct GitPlace {
+    pub git_dir: str
+    pub work_tree: str
+}
+
+pub struct GitOut { pub code: u8, pub text: str }
+
+/// Hooks and monitors can live in files an agent edits, so they never run. Signing could stop
+/// and ask for a passphrase.
+priv const SAFE: [str; 10] = [
+    "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false",
+    "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+]
+
+priv const GIT_TIMEOUT_NS: u64 = 120_000_000_000
+
+/// Runs git and returns its exit code and output, whatever the code is.
+pub fn git_raw(p: GitPlace, args: Vec<str>, drop_stderr: bool = false) -> GitOut needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let all: Vec<str> = []
+    for s in SAFE { all.push(s.clone()) }
+    if !p.git_dir.is_empty() { all.push("--git-dir=${p.git_dir}") }
+    if !p.work_tree.is_empty() { all.push("--work-tree=${p.work_tree}") }
+    for a in args { all.push(a.clone()) }
+    let home = std.sys.Env.var("HOME") ?? "/var/empty"
+    let out = std.bytes.Bytes.new()
+    let spec = RunSpec {
+        program: "/usr/bin/git", args: move all, cwd: p.work_tree.clone(), timeout_ns: GIT_TIMEOUT_NS, drop_stderr
+        env: ["HOME=$home", "PATH=/opt/homebrew/bin:/usr/bin:/bin", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=true"]
+    }
+    let end = run_streaming(spec) { b =>
+        out.push_bytes(b)
+        true
+    }?
+    let text = std.text.from_utf8_lossy(out.view_of())
+    match end {
+        .Exited(code) => GitOut { code, text }
+        _ => fail .Failed { command: std.text.join(args, " "), detail: "git did not finish: $end" }
+    }
+}
+
+/// Runs git, failing unless it exits with 0. Returns its output without the final newline.
+pub fn git(p: GitPlace, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let r = git_raw(p, args)?
+    if r.code != 0 { fail .Failed { command: std.text.join(args, " "), detail: r.text.trim() } }
+    r.text.trim()
+}
+
+/// Like `git`, for output that is parsed: warnings are dropped so they cannot be mistaken for data.
+pub fn git_read(p: GitPlace, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let r = git_raw(p, args, true)?
+    if r.code != 0 { fail .Failed { command: std.text.join(args, " "), detail: "exit code ${r.code}" } }
+    r.text
+}
+
+/// The full commit ID that `rev` names.
+pub fn commit_id(p: GitPlace, rev: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    git_read(p, ["rev-parse", "--verify", "--end-of-options", "$rev^{commit}"])?.trim()
+}
+
+/// A yes-or-no git question: 0 is yes, 1 is no, anything else is an error.
+pub fn git_asks(p: GitPlace, args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let r = git_raw(p, args)?
+    if r.code > 1 { fail .Failed { command: std.text.join(args, " "), detail: r.text.trim() } }
+    r.code == 0
+}
