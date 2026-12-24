@@ -1,0 +1,279 @@
+/// The browser's addresses and its native web view, on macOS at least.
+namespace hades.app
+
+/// What the person sees when the address is not one to open.
+pub const ADDRESS_REFUSED: str = "Only web addresses that begin with http or https can be opened."
+/// The slot `draw_browser_tool` gives the native page.
+pub const BROWSER_SLOT: u32 = 1u32
+
+/// What the native web view says about the page it holds.
+@derive(Eq, Show)
+pub struct WebState {
+    pub url: str = ""
+    pub title: str = ""
+    pub loading: bool = false
+    pub back: bool = false
+    pub forward: bool = false
+    pub error: i64 = 0i64
+    pub error_url: str = ""
+}
+
+@derive(std.Json)
+priv struct WireState {
+    url: str = ""
+    title: str = ""
+    loading: bool = false
+    back: bool = false
+    forward: bool = false
+    error: i64 = 0i64
+    error_url: str = ""
+}
+
+/// One WKWebView in Hades's own process. Other systems do nothing and say so.
+pub service WebPane {
+    fn place(host: u64, slot: u32, x: f32, y: f32, w: f32, h: f32, visible: bool)
+    fn load(host: u64, url: str)
+    fn back(host: u64)
+    fn forward(host: u64)
+    fn reload(host: u64)
+    fn stop(host: u64)
+    fn state(host: u64) -> WebState
+    fn close(host: u64)
+    fn works() -> bool
+}
+
+@target(os = "macos")
+pub extern service WebPaneSys {
+    fn place(host: u64, slot: u32, x: f32, y: f32, w: f32, h: f32, visible: u64) = "hades_webview_place"
+    fn load(host: u64, url: [u8]) = "hades_webview_load"
+    fn back(host: u64) = "hades_webview_back"
+    fn forward(host: u64) = "hades_webview_forward"
+    fn reload(host: u64) = "hades_webview_reload"
+    fn stop(host: u64) = "hades_webview_stop"
+    fn state(host: u64, mut out: [u8]) -> u64 = "hades_webview_state"
+    fn close(host: u64) = "hades_webview_close"
+    fn works() -> u64 = "hades_webview_works"
+}
+
+/// The real web view on macOS. On Linux, Windows and Wasm every call is a no-op.
+pub layer WebPane.Mac: WebPane needs { WebPaneSys } {
+    fn works() -> bool {
+        if !(std.os.target() is .MacOs) { return false }
+        WebPaneSys.works() != 0u64
+    }
+    fn place(host: u64, slot: u32, x: f32, y: f32, w: f32, h: f32, visible: bool) {
+        if !(std.os.target() is .MacOs) { return }
+        WebPaneSys.place(host, slot, x, y, w, h, if visible { 1u64 } else { 0u64 })
+    }
+    fn load(host: u64, url: str) {
+        if !(std.os.target() is .MacOs) { return }
+        WebPaneSys.load(host, url)
+    }
+    fn back(host: u64) {
+        if !(std.os.target() is .MacOs) { return }
+        WebPaneSys.back(host)
+    }
+    fn forward(host: u64) {
+        if !(std.os.target() is .MacOs) { return }
+        WebPaneSys.forward(host)
+    }
+    fn reload(host: u64) {
+        if !(std.os.target() is .MacOs) { return }
+        WebPaneSys.reload(host)
+    }
+    fn stop(host: u64) {
+        if !(std.os.target() is .MacOs) { return }
+        WebPaneSys.stop(host)
+    }
+    fn state(host: u64) -> WebState {
+        if !(std.os.target() is .MacOs) { return WebState {} }
+        let buf = Vec.filled<u8>(8192u64, 0u8)
+        let n = WebPaneSys.state(host, mut buf)
+        if n == 0u64 || n >= 8192u64 { return WebState {} }
+        let vs: [u8] = buf.view_of()
+        let text = try { std.text.from_utf8_slice(vs[0..n])? } catch { std.Malformed { .. } => return WebState {} }
+        let got = try { std.json.decode<WireState>(text)? } catch { std.json.Bad { .. } => return WebState {} }
+        WebState { url: got.url, title: got.title, loading: got.loading, back: got.back, forward: got.forward, error: got.error, error_url: got.error_url }
+    }
+    fn close(host: u64) {
+        if !(std.os.target() is .MacOs) { return }
+        WebPaneSys.close(host)
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn prefix_is(typed: str, start: u64, word: str) -> bool {
+    let b: [u8] = typed
+    let w: [u8] = word
+    if start + w.len > b.len { return false }
+    for i in 0..w.len {
+        if ascii_lower_byte(b[start + i]) != w[i] { return false }
+    }
+    true
+}
+
+/// Where the authority part ends: the first `/`, `?` or `#` from `start`.
+priv fn authority_end(typed: str, start: u64) -> u64 {
+    let b: [u8] = typed
+    let i = start
+    while i < b.len {
+        let c = b[i]
+        if c == 47u8 || c == 63u8 || c == 35u8 { break }
+        i += 1
+    }
+    i
+}
+
+priv fn valid_port(b: [u8], from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    let n: u64 = 0
+    for i in from..to {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return false }
+        n = n * 10 + (c - 48u8).to_u64()
+        if n > 65535 { return false }
+    }
+    true
+}
+
+/// Whether `typed[start..end]` is a host with an optional port, with no credentials.
+priv fn valid_authority(typed: str, start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let b: [u8] = typed
+    for i in start..end {
+        let c = b[i]
+        if c == 64u8 || c == 47u8 || c == 63u8 || c == 35u8 || c <= 32u8 || c == 127u8 { return false }
+    }
+    if b[start] == 91u8 {
+        let close = start + 1
+        while close < end && b[close] != 93u8 { close += 1 }
+        if close >= end || close == start + 1 { return false }
+        if close + 1 == end { return true }
+        if b[close + 1] != 58u8 { return false }
+        return valid_port(b, close + 2, end)
+    }
+    let colon = end
+    for i in start..end {
+        let c = b[i]
+        if c == 91u8 || c == 93u8 { return false }
+        if c == 58u8 {
+            if colon != end { return false }
+            colon = i
+        }
+    }
+    if colon == start { return false }
+    if colon == end { return b[start] != 46u8 && b[end - 1] != 46u8 }
+    valid_port(b, colon + 1, end)
+}
+
+/// Cleans what a person typed into an address. `.None` when it is not one to open.
+pub fn clean_address(typed: str) -> Option<str> {
+    let b: [u8] = typed
+    if b.len == 0 || b.len > 2048 { return .None }
+    for c in b {
+        if c <= 32u8 || c == 127u8 { return .None }
+    }
+    let at = typed.find("://") ?? b.len
+    if at < b.len {
+        if !(prefix_is(typed, 0, "http") || prefix_is(typed, 0, "https")) { return .None }
+        if !(at == 4 || at == 5) { return .None }
+        let start = at + 3
+        let end = authority_end(typed, start)
+        if !valid_authority(typed, start, end) { return .None }
+        return .Some(typed.clone())
+    }
+    // No `://`: a bare host, with a port, or a scheme we do not open.
+    let colon = typed.find(":") ?? b.len
+    let slash = authority_end(typed, 0)
+    if colon < slash {
+        if b[0] == 91u8 {
+            // An IPv6 host: colons inside the brackets are part of the host.
+        } else {
+            // A colon before the path is only a port when digits follow it.
+            if !valid_port(b, colon + 1, slash) { return .None }
+        }
+    }
+    if b[0] == 47u8 || b[0] == 63u8 || b[0] == 35u8 { return .None }
+    if !valid_authority(typed, 0, slash) { return .None }
+    let host_end = {
+        if b[0] == 91u8 {
+            let i = 1
+            while i < slash && b[i] != 93u8 { i += 1 }
+            if i < slash { i + 1 } else { slash }
+        } else {
+            if colon < slash { colon } else { slash }
+        }
+    }
+    let host: str = typed[0..host_end].clone()
+    let local = host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+    let lead = if local { "http://" } else { "https://" }
+    let out = lead.clone()
+    out.push(typed)
+    .Some(out)
+}
+
+/// `scheme://authority/path` -> `authority`.
+pub fn address_authority(url: str) -> str {
+    let at = url.find("://") ?? url.len
+    let start = if at < url.len { at + 3 } else { 0u64 }
+    let end = authority_end(url, start)
+    if end <= start { "" } else { url[start..end].clone() }
+}
+
+pub fn address_host(authority: str) -> str {
+    let b: [u8] = authority
+    if b.len == 0 { return "" }
+    if b[0] == 91u8 {
+        let i = 1
+        while i < b.len && b[i] != 93u8 { i += 1 }
+        if i < b.len { return authority[0..i + 1].clone() }
+        return authority.clone()
+    }
+    let colon = authority.find(":") ?? b.len
+    if colon > 0 { authority[0..colon].clone() } else { authority.clone() }
+}
+
+/// Plain words for why a page did not open.
+pub fn error_words(code: i64, url: str) -> str {
+    if code == 0i64 || code == -999i64 { return "" }
+    let authority = address_authority(url)
+    let where = if authority.is_empty() { "the server" } else { authority.clone() }
+    match code {
+        -1004i64 | -1001i64 | -1005i64 | -1009i64 => "Nothing answers at $where. Is the server running?"
+        -1003i64 | -1006i64 => {
+            let host = address_host(authority)
+            if host.is_empty() { "There is no host called $where." } else { "There is no host called $host." }
+        }
+        -1200i64 | -1201i64 | -1202i64 | -1203i64 | -1204i64 | -1205i64 | -1206i64 | -1207i64 =>
+            "The connection to $where is not secure."
+        -1i64 => "The page stopped working. Reload to try again."
+        _ => "That page could not be opened."
+    }
+}
+
+/// A page's title or text, safe for one text leaf, at most `max_chars` characters.
+pub fn page_text(text: str, max_chars: u64) -> str {
+    let out = ""
+    let gap = false
+    let used: u64 = 0
+    for c in std.text.chars(text) {
+        if used >= max_chars { break }
+        let cp: u32 = c
+        if cp <= 32u32 || cp == 127u32 || (cp >= 128u32 && cp < 160u32) || cp == 0x2028u32 || cp == 0x2029u32 {
+            if !out.is_empty() { gap = true }
+            continue
+        }
+        if gap && used < max_chars {
+            out.push(" ")
+            used += 1
+            if used >= max_chars { break }
+            gap = false
+        }
+        out.push(std.text.from_scalar(cp))
+        used += 1
+    }
+    out
+}

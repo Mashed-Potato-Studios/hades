@@ -14,7 +14,6 @@ static const uint64_t HADES_EV_QUIT = 10ULL;
 static const uint64_t HADES_QUIT_APP = 1ULL;
 static const uint64_t HADES_MOD_CMD = 1ULL;
 static const uint64_t HADES_MOD_OPT = 4ULL;
-
 static WKWebView *g_webview = nil;
 static uint64_t g_host = 0ULL;
 static id g_monitor = nil;
@@ -22,49 +21,37 @@ static WKContentRuleList *g_rules = nil;
 static BOOL g_rules_tried = NO;
 static NSInteger g_error_code = 0;
 static NSString *g_error_url = nil;
-
+static NSString *g_request_url = nil;
 static void hades_set_error(NSInteger code, NSString *url) {
     if (code == NSURLErrorCancelled) return;
-    g_error_code = code;
-    g_error_url = url ? [url copy] : nil;
+    g_error_code = code; g_error_url = url ? [url copy] : nil;
 }
-
-static void hades_clear_error(void) {
-    g_error_code = 0;
-    g_error_url = nil;
-}
-
+static void hades_clear_error(void) { g_error_code = 0; g_error_url = nil; }
 static BOOL hades_is_blocked(NSURL *url) {
     if (!url) return NO;
     NSString *host = url.host.lowercaseString;
     if (!host) return NO;
-    if ([host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"] || [host isEqualToString:@"::1"]) {
-        return url.port.integerValue == 4400;
-    }
+    if ([host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"] || [host isEqualToString:@"::1"]) return url.port.integerValue == 4400;
     return NO;
 }
-
+static BOOL hades_about_allowed(NSURL *url) {
+    if (!url || ![url.scheme.lowercaseString isEqualToString:@"about"]) return NO;
+    NSString *path = url.absoluteString.lowercaseString;
+    return [path isEqualToString:@"about:blank"] || [path isEqualToString:@"about:srcdoc"];
+}
 static BOOL hades_scheme_allowed(NSURL *url, BOOL subframe) {
     if (!url) return NO;
     NSString *scheme = url.scheme.lowercaseString;
     if (!scheme) return NO;
     if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) return !hades_is_blocked(url);
     if (!subframe) return NO;
-    return [scheme isEqualToString:@"about"] || [scheme isEqualToString:@"blob"] || [scheme isEqualToString:@"data"];
+    if ([scheme isEqualToString:@"about"]) return hades_about_allowed(url);
+    return [scheme isEqualToString:@"blob"] || [scheme isEqualToString:@"data"];
 }
-
-static BOOL hades_about_allowed(NSURL *url) {
-    if (!url) return NO;
-    if (![url.scheme.lowercaseString isEqualToString:@"about"]) return NO;
-    NSString *path = url.absoluteString.lowercaseString;
-    return [path isEqualToString:@"about:blank"] || [path isEqualToString:@"about:srcdoc"];
-}
-
 static NSString *hades_cut(NSString *s, NSUInteger max_chars) {
     if (!s) return @"";
     if (s.length <= max_chars) return s;
-    NSRange r = [s rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, max_chars)];
-    return [s substringWithRange:r];
+    return [s substringWithRange:[s rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, max_chars)]];
 }
 
 static WKContentRuleList *hades_rules(void) {
@@ -76,7 +63,11 @@ static WKContentRuleList *hades_rules(void) {
         @{ @"trigger": @{ @"url-filter": @"^http://localhost:4400" }, @"action": @{ @"type": @"block" } },
         @{ @"trigger": @{ @"url-filter": @"^https://localhost:4400" }, @"action": @{ @"type": @"block" } },
         @{ @"trigger": @{ @"url-filter": @"^http://\\[::1\\]:4400" }, @"action": @{ @"type": @"block" } },
-        @{ @"trigger": @{ @"url-filter": @"^https://\\[::1\\]:4400" }, @"action": @{ @"type": @"block" } }
+        @{ @"trigger": @{ @"url-filter": @"^https://\\[::1\\]:4400" }, @"action": @{ @"type": @"block" } },
+        @{ @"trigger": @{ @"url-filter": @"^ws://127\\.0\\.0\\.1:4400" }, @"action": @{ @"type": @"block" } },
+        @{ @"trigger": @{ @"url-filter": @"^ws://localhost:4400" }, @"action": @{ @"type": @"block" } },
+        @{ @"trigger": @{ @"url-filter": @"^wss://127\\.0\\.0\\.1:4400" }, @"action": @{ @"type": @"block" } },
+        @{ @"trigger": @{ @"url-filter": @"^wss://localhost:4400" }, @"action": @{ @"type": @"block" } }
     ];
     NSData *json_data = [NSJSONSerialization dataWithJSONObject:rules options:0 error:NULL];
     NSString *json = json_data ? [[NSString alloc] initWithData:json_data encoding:NSUTF8StringEncoding] : nil;
@@ -101,29 +92,21 @@ static WKContentRuleList *hades_rules(void) {
 @end
 
 @implementation HadesWebView
-
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     NSURL *url = action.request.URL;
-    BOOL subframe = action.targetFrame != nil && !action.targetFrame.isMainFrame;
+    if (action.targetFrame != nil && action.targetFrame.isMainFrame && hades_scheme_allowed(url, NO)) g_request_url = url.absoluteString;
     if (action.targetFrame == nil) {
-        decisionHandler(WKNavigationActionPolicyCancel);
+        decisionHandler(hades_scheme_allowed(url, NO) ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
         return;
     }
-    if (action.shouldPerformDownload) {
-        decisionHandler(WKNavigationActionPolicyCancel);
-        return;
-    }
-    if (subframe && hades_about_allowed(url)) {
-        decisionHandler(WKNavigationActionPolicyAllow);
-        return;
-    }
-    if (!hades_scheme_allowed(url, subframe)) {
+    BOOL subframe = !action.targetFrame.isMainFrame;
+    if (action.shouldPerformDownload || !hades_scheme_allowed(url, subframe)) {
         decisionHandler(WKNavigationActionPolicyCancel);
         return;
     }
     decisionHandler(WKNavigationActionPolicyAllow);
 }
-
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationResponse:(WKNavigationResponse *)response decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
     NSURL *url = response.response.URL;
     BOOL subframe = !response.isForMainFrame;
@@ -147,30 +130,22 @@ static WKContentRuleList *hades_rules(void) {
     }
     decisionHandler(WKNavigationResponsePolicyAllow);
 }
-
-- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
-    (void)webView; (void)navigation;
-    hades_clear_error();
-}
-
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation { (void)webView; (void)navigation; hades_clear_error(); }
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     (void)webView; (void)navigation;
     NSString *url = error.userInfo[NSURLErrorFailingURLStringErrorKey];
     if (!url) url = webView.URL.absoluteString;
+    if (!url || !url.length) url = g_request_url;
     hades_set_error(error.code, url);
 }
-
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     (void)webView; (void)navigation;
     NSString *url = error.userInfo[NSURLErrorFailingURLStringErrorKey];
     if (!url) url = webView.URL.absoluteString;
+    if (!url || !url.length) url = g_request_url;
     hades_set_error(error.code, url);
 }
-
-- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
-    hades_set_error(-1, webView.URL.absoluteString);
-}
-
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView { hades_set_error(-1, webView.URL.absoluteString); }
 - (void)webView:(WKWebView *)webView didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completionHandler {
     (void)webView;
     if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
@@ -182,7 +157,6 @@ static WKContentRuleList *hades_rules(void) {
     }
     completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
 }
-
 - (WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)windowFeatures {
     (void)configuration; (void)windowFeatures;
     NSURL *url = action.request.URL;
@@ -191,29 +165,19 @@ static WKContentRuleList *hades_rules(void) {
     }
     return nil;
 }
-
 - (void)webView:(WKWebView *)webView runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSArray<NSURL *> *))completionHandler {
-    (void)webView; (void)parameters; (void)frame;
-    completionHandler(nil);
+    (void)webView; (void)parameters; (void)frame; completionHandler(nil);
 }
-
 - (void)webView:(WKWebView *)webView requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin initiatedByFrame:(WKFrameInfo *)frame type:(WKMediaCaptureType)type decisionHandler:(void (^)(WKPermissionDecision))decisionHandler {
-    (void)webView; (void)origin; (void)frame; (void)type;
-    decisionHandler(WKPermissionDecisionDeny);
+    (void)webView; (void)origin; (void)frame; (void)type; decisionHandler(WKPermissionDecisionDeny);
 }
-
 - (void)webView:(WKWebView *)webView requestDeviceOrientationAndMotionPermissionForOrigin:(WKSecurityOrigin *)origin initiatedByFrame:(WKFrameInfo *)frame decisionHandler:(void (^)(WKPermissionDecision))decisionHandler {
-    (void)webView; (void)origin; (void)frame;
-    decisionHandler(WKPermissionDecisionDeny);
+    (void)webView; (void)origin; (void)frame; decisionHandler(WKPermissionDecisionDeny);
 }
-
 - (void)webView:(WKWebView *)webView requestGeolocationPermissionForOrigin:(WKSecurityOrigin *)origin initiatedByFrame:(WKFrameInfo *)frame decisionHandler:(void (^)(WKPermissionDecision))decisionHandler {
-    (void)webView; (void)origin; (void)frame;
-    decisionHandler(WKPermissionDecisionDeny);
+    (void)webView; (void)origin; (void)frame; decisionHandler(WKPermissionDecisionDeny);
 }
-
 @end
-
 static BOOL hades_webview_focused(NSEvent *event) {
     if (!g_webview || g_webview.isHidden) return NO;
     NSWindow *win = event.window ?: NSApp.keyWindow;
@@ -223,7 +187,6 @@ static BOOL hades_webview_focused(NSEvent *event) {
     NSView *v = (NSView *)fr;
     return v == g_webview || [v isDescendantOf:g_webview];
 }
-
 static uint32_t hades_mod_bits(NSEventModifierFlags flags) {
     uint32_t m = 0;
     if (flags & NSEventModifierFlagCommand) m |= 1u;
@@ -333,34 +296,28 @@ void hades_webview_load(uint64_t host, const uint8_t *url_bytes, uint64_t url_le
         NSString *s = [[NSString alloc] initWithBytes:url_bytes length:(NSUInteger)url_len encoding:NSUTF8StringEncoding];
         if (!s) return;
         NSURL *url = [NSURL URLWithString:s];
-        if (!hades_scheme_allowed(url, NO)) return;
+        if (!hades_scheme_allowed(url, NO)) {
+            hades_set_error(-1008, s);
+            return;
+        }
         hades_clear_error();
+        g_request_url = s;
         [g_webview loadRequest:[NSURLRequest requestWithURL:url]];
     }
 }
-
 void hades_webview_back(uint64_t host) {
     if (host != g_host || !g_webview) return;
-    hades_clear_error();
-    if (g_webview.canGoBack) [g_webview goBack];
+    hades_clear_error(); if (g_webview.canGoBack) [g_webview goBack];
 }
-
 void hades_webview_forward(uint64_t host) {
     if (host != g_host || !g_webview) return;
-    hades_clear_error();
-    if (g_webview.canGoForward) [g_webview goForward];
+    hades_clear_error(); if (g_webview.canGoForward) [g_webview goForward];
 }
-
 void hades_webview_reload(uint64_t host) {
     if (host != g_host || !g_webview) return;
-    hades_clear_error();
-    if (g_webview.URL) [g_webview reload];
+    hades_clear_error(); if (g_webview.URL) [g_webview reload];
 }
-
-void hades_webview_stop(uint64_t host) {
-    if (host != g_host || !g_webview) return;
-    [g_webview stopLoading];
-}
+void hades_webview_stop(uint64_t host) { if (host == g_host && g_webview) [g_webview stopLoading]; }
 
 uint64_t hades_webview_state(uint64_t host, uint8_t *out, uint64_t cap) {
     @autoreleasepool {
@@ -414,10 +371,8 @@ void hades_webview_close(uint64_t host) {
             g_monitor = nil;
         }
         g_host = 0ULL;
+        g_request_url = nil;
         hades_clear_error();
     }
 }
-
-uint64_t hades_webview_works(void) {
-    return 1ULL;
-}
+uint64_t hades_webview_works(void) { return 1ULL; }
