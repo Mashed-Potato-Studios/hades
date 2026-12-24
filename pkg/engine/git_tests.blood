@@ -95,3 +95,52 @@ test "the repository is found from any folder inside it" {
         assert find_repo(w.worktree)? == l.repo
     }
 }
+
+/// Builds a repository whose own settings run a program, then moves it into the worktree.
+priv const PLANT: str = r#"
+set -e
+cd "$TMPDIR"
+mkdir x
+cd x
+git init -q
+git config user.name a
+git config user.email a@b
+echo '*.txt filter=e' > .gitattributes
+echo one > f.txt
+git add .
+git commit -qm one
+git config filter.e.clean "touch $1; cat"
+echo two > f.txt
+mv "$TMPDIR/x" "$2/sub"
+"#
+
+test "a planted repository cannot make the engine run its programs" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        let t = task_in(l, head_of(l, "main")?)
+        let w = open_workspace(l.data, t)?
+        let marker = "${l.root}/ran-outside"
+        let job = SandboxJob { script: PLANT, args: [marker.clone(), w.worktree.clone()], timeout_ns: COMMAND_TIMEOUT_NS }
+        let _ = run_job(policy_of(w, t, []), job) { _ => true }?
+        std.sys.write_text("${w.worktree}/b.txt", "b\n")?
+        let _ = commit_work(w, t.base_commit, "Work", builder())?
+        let _ = w.is_clean()?
+        assert !std.sys.Fs.exists(marker)?
+    }
+}
+
+test "a diff cannot be hidden by marking files as binary" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        let t = task_in(l, head_of(l, "main")?)
+        let w = open_workspace(l.data, t)?
+        std.sys.write_text("${w.worktree}/.gitattributes", "*.txt -diff\n")?
+        std.sys.write_text("${w.worktree}/b.txt", "sneaky\n")?
+        let _ = commit_work(w, t.base_commit, "Work", builder())?
+        assert diff_text(w, "main")?.contains("+sneaky")
+    }
+}

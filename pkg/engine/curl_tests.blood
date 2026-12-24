@@ -40,11 +40,16 @@ end = time.time() + 60
 while os.path.exists(d) and time.time() < end: s.handle_request()
 "#
 
+/// Starts "$@" in its own session, because a command's own group ends with it.
+priv const DETACH: str = r#"exec /usr/bin/python3 -I -c 'import subprocess, sys
+q = subprocess.DEVNULL
+subprocess.Popen(sys.argv[1:], start_new_session=True, stdin=q, stdout=q, stderr=q)' "$@""#
+
 /// Starts the server and returns its address. It stops when the folder is deleted.
 priv fn start_server(dir: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     std.sys.write_text("$dir/server.py", SERVER)?
     std.sys.write_text("$dir/claude.txt", CLAUDE_REPLY)?
-    let spec = RunSpec { program: "/bin/sh", args: ["-c", "/usr/bin/python3 -I \"$$1/server.py\" \"$$1\" >/dev/null 2>&1 </dev/null &", "sh", dir.clone()], env: ["PATH=/usr/bin:/bin"] }
+    let spec = RunSpec { program: "/bin/sh", args: ["-c", DETACH, "sh", "/usr/bin/python3", "-I", "$dir/server.py", dir.clone()], env: ["PATH=/usr/bin:/bin"] }
     let _ = run_streaming(spec) { _ => true }?
     for _ in 0..200 {
         if std.sys.Fs.exists("$dir/port")? { return "http://127.0.0.1:${std.sys.Fs.read_text("$dir/port")?}" }
@@ -97,11 +102,23 @@ test "curl talks to a provider, tries again when that helps, and keeps the key p
             assert error_of(hello(base, "moved"))?.starts_with("rejected 302")
             assert error_of(hello(base, "later"))?.starts_with("unavailable slow down.")
             let polls: u64 = 0
+            let ps = std.bytes.Bytes.new()
+            let waiting = ""
             let stopped = try { let _ = Model.ask(hello(base, "slow"), hi(), { _ => () }, { =>
                 polls += 1
+                if polls == 3 {
+                    let _ = run_streaming(RunSpec { program: "/bin/ps", args: ["-axwwo", "command"] }) { b =>
+                        ps.push_bytes(b)
+                        true
+                    } ?? .Lost
+                    waiting = std.sys.Fs.read_text("$dir/requests/request.json") ?? ""
+                }
                 polls < 5
             })?; false } catch { ModelError.Stopped => true, _ => ? }
             assert stopped
+            let listing = std.text.from_utf8_lossy(ps.view_of())
+            assert listing.contains("/usr/bin/curl -q") && !listing.contains("sk-secret-1")
+            assert waiting.contains("\"Hi\"") && !waiting.contains("sk-secret-1")
             // One request each, except the flaky one.
             assert std.sys.Fs.read_text("$dir/seen")? == "flaky\nflaky\nflaky\ndenied\nmoved\nlater\nslow\n"
         }

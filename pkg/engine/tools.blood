@@ -5,6 +5,11 @@ namespace hades.engine
 /// How much of each end of a result the model sees. The log keeps more.
 priv const SHOWN_HALF: u64 = 20_000
 
+/// More than this from one file or search is refused, so it cannot fill the memory.
+priv const FILE_LIMIT: u64 = 16_000_000
+
+priv const LINE_LIMIT: u64 = 1_000_000_000
+
 priv const FILE_TIMEOUT_NS: u64 = 60_000_000_000
 
 /// `detail` is written for the model.
@@ -74,13 +79,14 @@ priv fn file_job(p: SandboxPolicy, script: str, args: Vec<str>, stdin: str = "")
     let job = SandboxJob { script: script.clone(), args: args.clone(), stdin: stdin.clone(), timeout_ns: FILE_TIMEOUT_NS }
     let end = run_job(p, job) { b =>
         bytes.push_bytes(b)
-        true
+        bytes.len() < FILE_LIMIT
     }?
     Output { end, bytes: move bytes }
 }
 
 /// The output, or a failure if the script did not succeed.
 priv fn Output.text(o: Output) -> str fails { ToolError } {
+    if o.end is .Stopped { fail .Failed("It is too large.") }
     let text = std.text.from_utf8_lossy(o.bytes.view_of())
     if o.end != .Exited(0) { fail .Failed(if text.trim().is_empty() { "It failed (${o.end})." } else { text.trim() }) }
     text
@@ -88,7 +94,8 @@ priv fn Output.text(o: Output) -> str fails { ToolError } {
 
 priv fn read_file(w: Workspace, p: SandboxPolicy, a: ReadArgs) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { ToolError, std.sys.IoError, SandboxError } {
     let path = inside(w, a.path)?
-    let last = a.first_line + a.line_count - 1
+    if a.first_line == 0 || a.line_count == 0 || a.first_line > LINE_LIMIT { fail .Failed("`first_line` and `line_count` start at 1.") }
+    let last = a.first_line + (if a.line_count > LINE_LIMIT { LINE_LIMIT } else { a.line_count }) - 1
     file_job(p, "[ -f \"./$$1\" ] || { echo 'There is no such file.'; exit 1; }; sed -n \"$$2,$$3p\" \"./$$1\"", [path, "${a.first_line}", "$last"])?.text()?
 }
 
@@ -112,6 +119,7 @@ priv fn edit_file(w: Workspace, p: SandboxPolicy, a: EditArgs) -> str needs { st
         return "Created `$path`."
     }
     let got = file_job(p, "cat \"./$$1\"", [path.clone()])?
+    if got.end is .Stopped { fail .Failed("`$path` is too large.") }
     if got.end != .Exited(0) { fail .Failed("`$path` could not be read.") }
     let text = try { got.bytes.to_str()? } catch { std.Malformed { .. } => fail ToolError.Failed("`$path` is not a text file.") }
     let parts = text.split(a.old)

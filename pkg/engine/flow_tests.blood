@@ -121,15 +121,17 @@ test "an approval lets one command use the network once" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let r = make_rig(tmp.path(), "true")?
         let running = record("dev", r.t, builder(), .StationStarted(.Build))?
-        let asked = record("dev", running, builder(), .NetworkRequested("echo ran"))?
-        let ok = record("dev", asked, hades.core.person("pat"), .NetworkApproved("echo ran"))?
+        let asked = record("dev", running, builder(), .NetworkRequested("echo ran; echo x > no.txt"))?
+        let ok = record("dev", asked, hades.core.person("pat"), .NetworkApproved("echo ran; echo x > no.txt"))?
         let out = new_clip()
-        let ran = run_networked("dev", r.w, ok, []) { b =>
+        let policy = SandboxPolicy { worktree_writable: false, ..policy_of(r.w, ok, []) }
+        let ran = run_networked("dev", ok, policy, COMMAND_TIMEOUT_NS) { b =>
             out.push(b)
             true
         }?
-        assert ran.end == .Exited(0) && out.text() == "ran\n"
-        let twice = try { let _ = run_networked("dev", r.w, ran.task, []) { _ => true }?; true } catch { hades.core.RuleError.NotApproved => false, _ => ? }
+        assert ran.end != .Exited(0) && out.text().starts_with("ran\n")
+        assert !std.sys.Fs.exists("${r.w.worktree}/no.txt")?
+        let twice = try { let _ = run_networked("dev", ran.task, policy, COMMAND_TIMEOUT_NS) { _ => true }?; true } catch { hades.core.RuleError.NotApproved => false, _ => ? }
         assert !twice
     }
 }
@@ -157,12 +159,25 @@ test "work in progress stops when the person pauses" {
         let running = record("dev", build(r, r.t, "b.txt", "b\n")?, hades.core.engine(), .StationStarted(.Test))?
         let looks: u64 = 0
         let next_look: u64 = 0
-        let out = run_tests(r.w, running, []) { =>
+        let out = run_tests(r.w, running, [], []) { =>
             looks += 1
             if looks == 3 { let _ = append("dev", "t1", hades.core.person("pat"), .Paused("Stopped by you")) ?? hades.core.Event { event_id: "", task_id: "", actor: builder(), at_ms: 0, version: 1, body: .Resumed("") } }
             still_running(running, mut next_look)
         }
         assert out == .Stuck("The tests were stopped.")
         assert settle("dev", running, .Paused("The tests were stopped."))?.last_reason == "Stopped by you"
+    }
+}
+
+test "an approved merge does not land once the task has moved on" {
+    provide { Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let t = approve_merge(test_and_review(r, build(r, r.t, "b.txt", "b\n")?)?)?
+        let _ = append("dev", "t1", hades.core.person("pat"), .Cancelled("no"))?
+        // The state from before the cancel, as the engine would hold it.
+        assert advance_merge("dev", r.w, t)?.task.status == .Cancelled
+        assert head_of(r.lab, "main")? == t.base_commit
     }
 }
