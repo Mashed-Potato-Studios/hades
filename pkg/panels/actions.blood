@@ -1,0 +1,360 @@
+/// Actions: every change takes a layout and returns a new one.
+namespace hades.panels
+
+pub fn show(lay: Layout, k: Kind) -> Layout {
+    let l = repaired(lay)
+    let cols = l.columns.clone()
+    let full: Option<Kind> = match l.full {
+        .Some(f) => if f == k { .Some(f) } else { .None }
+        .None => .None
+    }
+    let used = touched(l.used, k)
+    match find_kind(cols, k) {
+        .Some((ci, _)) => repaired(Layout { columns: set_folded(cols, ci, false), rows: l.rows, used, full })
+        .None => {
+            let at = column_of(cols, l.in_use()) + 1
+            let nc = Column { panels: [Panel { kind: k, share: 1.0 }], share: avg_col_share(cols), folded: false }
+            let out: Vec<Column> = []
+            for i in 0..cols.len() + 1 {
+                if i == at { out.push(nc.clone()) }
+                if i < cols.len() { out.push(cols[i].clone()) }
+            }
+            repaired(Layout { columns: out, rows: l.rows, used, full })
+        }
+    }
+}
+
+pub fn close(lay: Layout, k: Kind) -> Layout {
+    let l = repaired(lay)
+    if !l.can_close(k) { return l }
+    let cols = remove_panel_kind(l.columns, k)
+    let used = without_kind(l.used, k)
+    repaired(Layout { columns: cols, rows: l.rows, used, full: .None })
+}
+
+pub fn fold(lay: Layout, k: Kind) -> Layout {
+    let l = repaired(lay)
+    if !l.can_fold(k) { return l }
+    let ci = column_of(l.columns, k)
+    let cols = set_folded(l.columns, ci, true)
+    repaired(Layout { columns: cols, rows: l.rows, used: l.used.clone(), full: .None })
+}
+
+pub fn fill(lay: Layout, k: Kind) -> Layout {
+    let l = repaired(lay)
+    if !l.has(k) { return l }
+    let was_full = match l.full { .Some(f) => f == k, .None => false }
+    let full: Option<Kind> = if was_full { .None } else { .Some(k) }
+    repaired(Layout { columns: l.columns.clone(), rows: l.rows, used: touched(l.used, k), full })
+}
+
+pub fn turn(lay: Layout) -> Layout {
+    let l = repaired(lay)
+    let cols: Vec<Column> = []
+    for c in l.columns { cols.push(Column { share: 1.0, ..c.clone() }) }
+    repaired(Layout { columns: cols, rows: !l.rows, used: l.used.clone(), full: l.full })
+}
+
+priv fn is_agent(k: Kind) -> bool {
+    k is .Planner | .Builder | .Reviewer
+}
+
+pub fn follow(lay: Layout, agent: Kind) -> Layout {
+    let l = repaired(lay)
+    if !is_agent(agent) || l.has(agent) { return l }
+    let from: Option<Kind> = .None
+    for i in 0..l.used.len() {
+        let k = l.used[i]
+        if is_agent(k) && l.has(k) { from = .Some(k) }
+    }
+    match from {
+        .None => l
+        .Some(old) => {
+            let cols: Vec<Column> = []
+            for c in l.columns {
+                let ps: Vec<Panel> = []
+                for p in c.panels {
+                    if p.kind == old { ps.push(Panel { kind: agent, share: p.share }) }
+                    else { ps.push(p) }
+                }
+                cols.push(Column { panels: ps, share: c.share, folded: c.folded })
+            }
+            let used: Vec<Kind> = []
+            for x in l.used { if x == old { used.push(agent) } else { used.push(x) } }
+            let full: Option<Kind> = match l.full {
+                .Some(f) => if f == old { .Some(agent) } else { .Some(f) }
+                .None => .None
+            }
+            repaired(Layout { columns: cols, rows: l.rows, used, full })
+        }
+    }
+}
+
+priv fn put_beside(l: Layout, orig: Vec<Column>, moving: Kind, target: Kind, above: bool, used: Vec<Kind>) -> Layout {
+    if target == moving { return with_used(l, used) }
+    if find_kind(orig, target) is .None { return l.clone() }
+    let (rem, _) = take_panel(orig, moving)
+    let (tc, ti) = match find_kind(rem, target) { .Some(x) => x, .None => return l.clone() }
+    let avg = avg_panel_share(rem[tc].panels)
+    let at = if above { ti } else { ti + 1 }
+    let cols = insert_panel(rem, tc, at, Panel { kind: moving, share: avg }, false)
+    repaired(Layout { columns: cols, rows: l.rows, used: used.clone(), full: l.full })
+}
+
+priv fn put_beside_col(l: Layout, orig: Vec<Column>, src_c: u64, moving: Kind, t: u64, before: bool, used: Vec<Kind>) -> Layout {
+    if t >= orig.len() { return l.clone() }
+    let src_solo = orig[src_c].panels.len() == 1
+    if src_solo && t == src_c { return with_used(l, used) }
+    let (rem, panel) = take_panel(orig, moving)
+    let at = if before {
+        t - (if src_solo && src_c < t { 1 } else { 0 })
+    } else {
+        t + 1 - (if src_solo && src_c <= t { 1 } else { 0 })
+    }
+    let share = avg_col_share(rem)
+    let nc = Column { panels: [Panel { kind: moving, share: panel.share }], share, folded: false }
+    let cols = insert_col(rem, at, nc)
+    repaired(Layout { columns: cols, rows: l.rows, used: used.clone(), full: l.full })
+}
+
+pub fn put(lay: Layout, moving: Kind, spot: Spot) -> Layout {
+    let l = repaired(lay)
+    let loc = find_kind(l.columns, moving)
+    let src_c = match loc { .Some((c, _)) => c, .None => return l }
+    let orig = l.columns.clone()
+    let used = touched(l.used, moving)
+    match spot {
+        .Above { kind } => put_beside(l, orig, moving, kind, true, used)
+        .Below { kind } => put_beside(l, orig, moving, kind, false, used)
+        .Before { column } => put_beside_col(l, orig, src_c, moving, column, true, used)
+        .After { column } => put_beside_col(l, orig, src_c, moving, column, false, used)
+    }
+}
+
+priv fn step_along(l: Layout, ci: u64, pi: u64, dir: i64) -> Layout {
+    let cols = l.columns.clone()
+    let n = cols.len()
+    let c = cols[ci].clone()
+    if c.panels.len() > 1 {
+        let moved = c.panels[pi]
+        let remaining: Vec<Panel> = []
+        for i in 0..c.panels.len() { if i != pi { remaining.push(c.panels[i]) } }
+        let share = avg_col_share(cols)
+        let nc = Column { panels: [moved], share, folded: false }
+        let base: Vec<Column> = []
+        for i in 0..n {
+            if i == ci { base.push(Column { panels: remaining.clone(), share: c.share, folded: c.folded }) }
+            else { base.push(cols[i].clone()) }
+        }
+        let at = if dir < 0 { ci } else { ci + 1 }
+        Layout { columns: insert_col(base, at, nc), rows: l.rows, used: l.used.clone(), full: l.full }
+    } else {
+        let target = ci.to_i64() + dir
+        if target < 0 || target >= n.to_i64() { return l.clone() }
+        let ti = target.to_u64()
+        let moved = c.panels[0]
+        let dest = cols[ti].clone()
+        let avg = avg_panel_share(dest.panels)
+        let out: Vec<Column> = []
+        for i in 0..n {
+            if i != ci {
+                if i == ti {
+                    let ps: Vec<Panel> = []
+                    for p in dest.panels { ps.push(p) }
+                    ps.push(Panel { kind: moved.kind, share: avg })
+                    out.push(Column { panels: ps, share: dest.share, folded: false })
+                } else { out.push(cols[i].clone()) }
+            }
+        }
+        Layout { columns: out, rows: l.rows, used: l.used.clone(), full: l.full }
+    }
+}
+
+priv fn step_across(l: Layout, ci: u64, pi: u64, dir: i64) -> Layout {
+    let c = l.columns[ci].clone()
+    let target = pi.to_i64() + dir
+    if target < 0 || target >= c.panels.len().to_i64() { return l.clone() }
+    let ti = target.to_u64()
+    let ps: Vec<Panel> = []
+    for i in 0..c.panels.len() {
+        if i == pi { ps.push(c.panels[ti]) }
+        else if i == ti { ps.push(c.panels[pi]) }
+        else { ps.push(c.panels[i]) }
+    }
+    let cols: Vec<Column> = []
+    for i in 0..l.columns.len() {
+        if i == ci { cols.push(Column { panels: ps.clone(), share: c.share, folded: c.folded }) }
+        else { cols.push(l.columns[i].clone()) }
+    }
+    Layout { columns: cols, rows: l.rows, used: l.used.clone(), full: l.full }
+}
+
+pub fn step(lay: Layout, k: Kind, way: Way) -> Layout {
+    let l = repaired(lay)
+    let loc = find_kind(l.columns, k)
+    let (ci, pi) = match loc { .Some(x) => x, .None => return l }
+    let along: i64 = if l.rows {
+        match way { .Up => -1, .Down => 1, _ => 0 }
+    } else {
+        match way { .Left => -1, .Right => 1, _ => 0 }
+    }
+    let across: i64 = if l.rows {
+        match way { .Left => -1, .Right => 1, _ => 0 }
+    } else {
+        match way { .Up => -1, .Down => 1, _ => 0 }
+    }
+    let next = if along != 0 { step_along(l, ci, pi, along) }
+        else if across != 0 { step_across(l, ci, pi, across) }
+        else { l }
+    let rows = next.rows
+    let used = next.used.clone()
+    let full = next.full
+    let cols = next.columns.clone()
+    repaired(Layout { columns: cols, rows, used, full })
+}
+
+priv fn placed_of(a: Arranged, k: Kind) -> Option<Placed> {
+    for p in a.panels { if p.kind == k { return .Some(p) } }
+    .None
+}
+
+priv fn col_is_strip(l: Layout, a: Arranged, ci: u64) -> bool {
+    let k = l.columns[ci].panels[0].kind
+    match placed_of(a, k) {
+        .Some(p) => p.shown is .Strip
+        .None => false
+    }
+}
+
+/// (first size, second size, gap middle, first least, second least)
+priv fn along_geo(l: Layout, w0: f32, h0: f32, at: u64) -> Option<(f32, f32, f32, f32, f32)> {
+    if l.columns.len() < 2 || at >= l.columns.len() - 1 { return .None }
+    if l.full is .Some(_) { return .None }
+    let arr = arrange(l, w0, h0)
+    if col_is_strip(l, arr, at) || col_is_strip(l, arr, at + 1) { return .None }
+    let k1 = l.columns[at].panels[0].kind
+    let k2 = l.columns[at + 1].panels[0].kind
+    let p1 = match placed_of(arr, k1) { .Some(x) => x, .None => return .None }
+    let p2 = match placed_of(arr, k2) { .Some(x) => x, .None => return .None }
+    let d1 = if l.rows { p1.rect.h } else { p1.rect.w }
+    let d2 = if l.rows { p2.rect.h } else { p2.rect.w }
+    let start = if l.rows { p1.rect.y + p1.rect.h } else { p1.rect.x + p1.rect.w }
+    let end = if l.rows { p2.rect.y } else { p2.rect.x }
+    let mid = start + (end - start) * 0.5
+    let min1 = least_along_col(l.columns[at], l.rows)
+    let min2 = least_along_col(l.columns[at + 1], l.rows)
+    .Some((d1, d2, mid, min1, min2))
+}
+
+priv fn norm_share(size: f32, max: f32) -> f32 {
+    if max > 0.0 { size / max * 1000.0 } else { 1.0 }
+}
+
+priv fn resize_along(l: Layout, w0: f32, h0: f32, at: u64, to: f32) -> Layout {
+    let (d1, d2, mid, min1, min2) = match along_geo(l, w0, h0, at) { .Some(x) => x, .None => return l.clone() }
+    let lo = min1 - d1
+    let hi = d2 - min2
+    if lo > hi { return l.clone() }
+    let raw = to - mid
+    let delta = if raw < lo { lo } else if raw > hi { hi } else { raw }
+    let n1 = d1 + delta
+    let n2 = d2 - delta
+    let arr = arrange(l, w0, h0)
+    let max: f32 = 0.0
+    for i in 0..l.columns.len() {
+        if !col_is_strip(l, arr, i) {
+            let k = l.columns[i].panels[0].kind
+            let r = match placed_of(arr, k) { .Some(p) => p.rect, .None => Rect {} }
+            let s = if i == at { n1 } else if i == at + 1 { n2 } else if l.rows { r.h } else { r.w }
+            if s > max { max = s }
+        }
+    }
+    let cols: Vec<Column> = []
+    for i in 0..l.columns.len() {
+        if col_is_strip(l, arr, i) { cols.push(l.columns[i].clone()) } else {
+            let k = l.columns[i].panels[0].kind
+            let r = match placed_of(arr, k) { .Some(p) => p.rect, .None => Rect {} }
+            let s = if i == at { n1 } else if i == at + 1 { n2 } else if l.rows { r.h } else { r.w }
+            cols.push(Column { share: norm_share(s, max), ..l.columns[i].clone() })
+        }
+    }
+    Layout { columns: cols, rows: l.rows, used: l.used.clone(), full: l.full }
+}
+
+priv fn across_panel_shares(c: Column, arr: Arranged, rows: bool, at: u64, n1: f32, n2: f32) -> Vec<Panel> {
+    let max: f32 = 0.0
+    for j in 0..c.panels.len() {
+        match placed_of(arr, c.panels[j].kind) {
+            .Some(p) => if p.shown is .Open {
+                let s = if j == at { n1 } else if j == at + 1 { n2 } else if rows { p.rect.w } else { p.rect.h }
+                if s > max { max = s }
+            }
+            .None => {}
+        }
+    }
+    let ps: Vec<Panel> = []
+    for j in 0..c.panels.len() {
+        match placed_of(arr, c.panels[j].kind) {
+            .Some(p) => if p.shown is .Open {
+                let s = if j == at { n1 } else if j == at + 1 { n2 } else if rows { p.rect.w } else { p.rect.h }
+                ps.push(Panel { kind: c.panels[j].kind, share: norm_share(s, max) })
+            } else { ps.push(c.panels[j]) }
+            .None => { ps.push(c.panels[j]) }
+        }
+    }
+    ps
+}
+
+priv fn resize_across(l: Layout, w0: f32, h0: f32, column: u64, at: u64, to: f32) -> Layout {
+    if l.full is .Some(_) || column >= l.columns.len() { return l.clone() }
+    if l.columns[column].panels.len() < 2 || at >= l.columns[column].panels.len() - 1 { return l.clone() }
+    let arr = arrange(l, w0, h0)
+    let c = l.columns[column].clone()
+    let k1 = c.panels[at].kind
+    let k2 = c.panels[at + 1].kind
+    let p1 = match placed_of(arr, k1) { .Some(x) => x, .None => return l.clone() }
+    let p2 = match placed_of(arr, k2) { .Some(x) => x, .None => return l.clone() }
+    if p1.shown != .Open || p2.shown != .Open { return l.clone() }
+    let d1 = if l.rows { p1.rect.w } else { p1.rect.h }
+    let d2 = if l.rows { p2.rect.w } else { p2.rect.h }
+    let start = if l.rows { p1.rect.x + p1.rect.w } else { p1.rect.y + p1.rect.h }
+    let end = if l.rows { p2.rect.x } else { p2.rect.y }
+    let mid = start + (end - start) * 0.5
+    let lo = panel_least_across(k1, l.rows) - d1
+    let hi = d2 - panel_least_across(k2, l.rows)
+    if lo > hi { return l.clone() }
+    let raw = to - mid
+    let delta = if raw < lo { lo } else if raw > hi { hi } else { raw }
+    let ps = across_panel_shares(c, arr, l.rows, at, d1 + delta, d2 - delta)
+    let cols: Vec<Column> = []
+    for i in 0..l.columns.len() {
+        if i == column { cols.push(Column { panels: ps.clone(), share: c.share, folded: c.folded }) }
+        else { cols.push(l.columns[i].clone()) }
+    }
+    Layout { columns: cols, rows: l.rows, used: l.used.clone(), full: l.full }
+}
+
+pub fn resize(lay: Layout, w: f32, h: f32, gap: Gap, to: f32) -> Layout {
+    let l = repaired(lay)
+    if l.full is .Some(_) || !to.is_finite() { return l }
+    let w0 = sane(w)
+    let h0 = sane(h)
+    let next = match gap {
+        .Along { at } => resize_along(l, w0, h0, at, to)
+        .Across { column, at } => resize_across(l, w0, h0, column, at, to)
+    }
+    repaired(next)
+}
+
+pub fn grow(lay: Layout, w: f32, h: f32, k: Kind, by: f32) -> Layout {
+    let l = repaired(lay)
+    if !by.is_finite() || l.full is .Some(_) { return l }
+    let ci = match find_kind(l.columns, k) { .Some((c, _)) => c, .None => return l }
+    let n = l.columns.len()
+    if n < 2 { return l }
+    let gap = if ci + 1 < n { Gap.Along { at: ci } } else { Gap.Along { at: ci - 1 } }
+    let at = match gap { .Along { at } => at, .Across { .. } => return l }
+    let (_, _, mid, _, _) = match along_geo(l, sane(w), sane(h), at) { .Some(x) => x, .None => return l }
+    let sign: f32 = if ci + 1 < n { 1.0 } else { -1.0 }
+    resize(l, w, h, gap, mid + sign * by)
+}

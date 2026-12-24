@@ -1,0 +1,221 @@
+/// Layout arithmetic: the standard window, repair, and where every panel goes.
+namespace hades.panels
+
+priv fn near(a: f32, b: f32) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= 0.05 } else { d <= 0.05 }
+}
+
+priv fn rect_near(r: Rect, x: f32, y: f32, w: f32, h: f32) -> bool {
+    near(r.x, x) && near(r.y, y) && near(r.w, w) && near(r.h, h)
+}
+
+priv fn placement(a: Arranged, k: Kind) -> Placed {
+    for p in a.panels {
+        if p.kind == k { return p }
+    }
+    Placed { kind: k, rect: Rect { x: -1.0, y: -1.0, w: -1.0, h: -1.0 }, shown: .Open }
+}
+
+priv fn grip_of(a: Arranged, gap: Gap) -> Option<Rect> {
+    for g in a.grips {
+        if g.gap == gap { return .Some(g.rect) }
+    }
+    .None
+}
+
+priv fn cols3() -> Layout {
+    let l = standard()
+    l
+}
+
+test "standard is today's window with Builder in use" {
+    let s = cols3()
+    assert s.columns.len() == 3 && !s.rows && s.used.len() == 3 && s.full == .None
+    assert s.columns[0].panels.len() == 1 && s.columns[0].panels[0].kind == .Tasks
+    assert s.columns[1].panels[0].kind == .Builder && s.columns[2].panels[0].kind == .Change
+    assert near(s.columns[0].share, 0.5) && near(s.columns[1].share, 1.0) && near(s.columns[2].share, 1.0)
+    assert s.columns[0].panels[0].share == 1.0
+    assert s.in_use() == .Builder
+    assert s.has(.Tasks) && !s.has(.Files)
+    assert s.can_close(.Tasks) && s.can_fold(.Tasks)
+}
+
+test "standard at 1080 by 560 has the least width and gaps written out" {
+    let a = arrange(standard(), 1080.0, 560.0)
+    assert a.panels.len() == 3 && a.grips.len() == 2
+    let t = placement(a, .Tasks)
+    let b = placement(a, .Builder)
+    let c = placement(a, .Change)
+    assert rect_near(t.rect, 0.0, 0.0, 220.0, 560.0) && t.shown == .Open
+    assert rect_near(b.rect, 228.0, 0.0, 422.0, 560.0) && b.shown == .Open
+    assert rect_near(c.rect, 658.0, 0.0, 422.0, 560.0) && c.shown == .Open
+    let g0 = grip_of(a, Gap.Along { at: 0 })
+    let g1 = grip_of(a, Gap.Along { at: 1 })
+    assert g0 is .Some(r0) && rect_near(r0, 220.0, 0.0, 8.0, 560.0)
+    assert g1 is .Some(r1) && rect_near(r1, 650.0, 0.0, 8.0, 560.0)
+}
+
+test "standard at 1360 by 720 puts tasks back at their old share" {
+    let a = arrange(standard(), 1360.0, 720.0)
+    let t = placement(a, .Tasks)
+    let b = placement(a, .Builder)
+    let c = placement(a, .Change)
+    assert rect_near(t.rect, 0.0, 0.0, 268.8, 720.0)
+    assert rect_near(b.rect, 276.8, 0.0, 537.6, 720.0)
+    assert rect_near(c.rect, 822.4, 0.0, 537.6, 720.0)
+    assert grip_of(a, Gap.Along { at: 0 }) is .Some(r0) && rect_near(r0, 268.8, 0.0, 8.0, 720.0)
+    assert grip_of(a, Gap.Along { at: 1 }) is .Some(r1) && rect_near(r1, 814.4, 0.0, 8.0, 720.0)
+}
+
+test "repair keeps first kinds, fixes shares, used and full, and is idempotent" {
+    let broken = Layout {
+        rows: true,
+        used: [.Tasks, .Settings, .Tasks, .Builder],
+        full: .Some(.Settings),
+        columns: [
+            Column { share: 0.0, panels: [Panel { kind: .Tasks, share: -1.0 }, Panel { kind: .Tasks, share: 5.0 }] }
+            Column { share: 2.5, panels: [] }
+            Column { share: 100000.5, panels: [Panel { kind: .Builder, share: std.f32.NAN }, Panel { kind: .Change, share: std.f32.INFINITY }] }
+        ]
+    }
+    let r = repaired(broken)
+    assert r.columns.len() == 2 && r.rows && r.full == .None
+    assert near(r.columns[0].share, 1.0) && near(r.columns[1].share, 1.0)
+    assert r.columns[0].panels.len() == 1 && r.columns[0].panels[0].kind == .Tasks
+    assert near(r.columns[0].panels[0].share, 1.0)
+    assert r.columns[1].panels.len() == 2
+    assert near(r.columns[1].panels[0].share, 1.0) && near(r.columns[1].panels[1].share, 1.0)
+    assert r.used == [.Change, .Tasks, .Builder]
+    assert repaired(r) == r
+    let kept = repaired(Layout {
+        used: [.Tasks]
+        columns: [Column { share: 2.5, panels: [Panel { kind: .Tasks, share: 100000.0 }] }]
+    })
+    assert near(kept.columns[0].share, 2.5) && near(kept.columns[0].panels[0].share, 100000.0)
+    assert kept.used == [.Tasks]
+}
+
+test "repair opens the newest folded column and falls back to standard when empty" {
+    let folded = Layout {
+        used: [.Tasks, .Builder, .Change]
+        columns: [
+            Column { folded: true, panels: [Panel { kind: .Tasks }] }
+            Column { folded: true, panels: [Panel { kind: .Builder }] }
+            Column { folded: true, panels: [Panel { kind: .Change }] }
+        ]
+    }
+    let r = repaired(folded)
+    assert r.columns[2].folded == false && r.columns[0].folded && r.columns[1].folded
+    assert r.in_use() == .Change
+    let missing = repaired(Layout {
+        used: [.Builder]
+        columns: [
+            Column { panels: [Panel { kind: .Tasks }] }
+            Column { panels: [Panel { kind: .Planner }, Panel { kind: .Builder }] }
+        ]
+    })
+    assert missing.used == [.Tasks, .Planner, .Builder]
+    assert missing.in_use() == .Builder
+    assert repaired(Layout { columns: [], used: [.Tasks] }) == standard()
+    assert repaired(Layout { columns: [Column { panels: [] }] }) == standard()
+}
+
+test "a layout goes to JSON and back unchanged" {
+    let one = standard()
+    assert std.json.decode<Layout>(std.json.encode<Layout>(one))? == one
+    let many = fill(turn(show(standard(), .Files)), .Files)
+    assert std.json.decode<Layout>(std.json.encode<Layout>(many))? == many
+    let folded = fold(many, .Tasks)
+    assert std.json.decode<Layout>(std.json.encode<Layout>(folded))? == folded
+}
+
+test "a narrow window folds the oldest column and a wide one opens it again" {
+    let a = arrange(standard(), 700.0, 500.0)
+    let t = placement(a, .Tasks)
+    let b = placement(a, .Builder)
+    let c = placement(a, .Change)
+    assert t.shown == .Strip && rect_near(t.rect, 0.0, 0.0, 34.0, 500.0)
+    assert b.shown == .Open && rect_near(b.rect, 42.0, 0.0, 325.0, 500.0)
+    assert c.shown == .Open && rect_near(c.rect, 375.0, 0.0, 325.0, 500.0)
+    assert grip_of(a, Gap.Along { at: 0 }) == .None
+    assert grip_of(a, Gap.Along { at: 1 }) is .Some(rg) && rect_near(rg, 367.0, 0.0, 8.0, 500.0)
+    let wide = arrange(standard(), 1360.0, 720.0)
+    assert placement(wide, .Tasks).shown == .Open
+    assert placement(wide, .Tasks).rect.w > 268.0
+}
+
+test "the oldest non-used column folds first" {
+    let l = repaired(Layout {
+        used: [.Change, .Tasks, .Builder]
+        columns: [
+            Column { panels: [Panel { kind: .Tasks }] }
+            Column { panels: [Panel { kind: .Builder }] }
+            Column { panels: [Panel { kind: .Change }] }
+        ]
+    })
+    let a = arrange(l, 700.0, 500.0)
+    assert placement(a, .Change).shown == .Strip
+    assert placement(a, .Tasks).shown == .Open && placement(a, .Builder).shown == .Open
+}
+
+test "a short column titles its oldest panels, then shrinks titles to keep the newest open" {
+    let l = repaired(Layout {
+        used: [.Tasks, .Builder, .Change]
+        columns: [Column { panels: [Panel { kind: .Tasks }, Panel { kind: .Builder }, Panel { kind: .Change }] }]
+    })
+    let a = arrange(l, 300.0, 300.0)
+    let t = placement(a, .Tasks)
+    let b = placement(a, .Builder)
+    let c = placement(a, .Change)
+    assert t.shown == .Title && rect_near(t.rect, 0.0, 0.0, 300.0, 34.0)
+    assert b.shown == .Open && rect_near(b.rect, 0.0, 42.0, 300.0, 125.0)
+    assert c.shown == .Open && rect_near(c.rect, 0.0, 175.0, 300.0, 125.0)
+    assert grip_of(a, Gap.Across { column: 0, at: 0 }) == .None
+    assert grip_of(a, Gap.Across { column: 0, at: 1 }) is .Some(rg) && rect_near(rg, 0.0, 167.0, 300.0, 8.0)
+    let tiny = arrange(l, 300.0, 200.0)
+    let t2 = placement(tiny, .Tasks)
+    let b2 = placement(tiny, .Builder)
+    let c2 = placement(tiny, .Change)
+    assert t2.shown == .Title && near(t2.rect.h, 32.0)
+    assert b2.shown == .Title && near(b2.rect.h, 32.0)
+    assert c2.shown == .Open && near(c2.rect.h, 120.0) && near(c2.rect.y, 80.0)
+}
+
+test "rows are the same arrangement on its side" {
+    let l = Layout { rows: true, ..standard() }
+    let a = arrange(l, 1080.0, 560.0)
+    let t = placement(a, .Tasks)
+    let b = placement(a, .Builder)
+    let c = placement(a, .Change)
+    assert rect_near(t.rect, 0.0, 0.0, 1080.0, 120.0)
+    assert rect_near(b.rect, 0.0, 128.0, 1080.0, 212.0)
+    assert rect_near(c.rect, 0.0, 348.0, 1080.0, 212.0)
+    assert grip_of(a, Gap.Along { at: 0 }) is .Some(g0) && rect_near(g0, 0.0, 120.0, 1080.0, 8.0)
+    assert grip_of(a, Gap.Along { at: 1 }) is .Some(g1) && rect_near(g1, 0.0, 340.0, 1080.0, 8.0)
+}
+
+test "full puts only that panel over the whole area with no grips" {
+    let l = fill(standard(), .Change)
+    let a = arrange(l, 1080.0, 560.0)
+    assert a.panels.len() == 1 && a.grips.len() == 0
+    let p = placement(a, .Change)
+    assert p.shown == .Open && rect_near(p.rect, 0.0, 0.0, 1080.0, 560.0)
+}
+
+test "step five keeps everything in a 200 by 60 window and a 0 by 0 window" {
+    let small = arrange(standard(), 200.0, 60.0)
+    let t = placement(small, .Tasks)
+    let b = placement(small, .Builder)
+    let c = placement(small, .Change)
+    assert t.shown == .Strip && rect_near(t.rect, 0.0, 0.0, 0.0, 60.0)
+    assert b.shown == .Open && rect_near(b.rect, 8.0, 0.0, 184.0, 60.0)
+    assert c.shown == .Strip && rect_near(c.rect, 200.0, 0.0, 0.0, 60.0)
+    assert small.grips.len() == 0
+    let zero = arrange(standard(), 0.0, 0.0)
+    assert zero.panels.len() == 3 && zero.grips.len() == 0
+    for p in zero.panels {
+        assert rect_near(p.rect, 0.0, 0.0, 0.0, 0.0)
+    }
+    assert placement(zero, .Builder).shown == .Open
+}
