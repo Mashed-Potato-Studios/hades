@@ -1,4 +1,285 @@
 /// The right pane: the change, the test output and the history, with Approve and Reject.
 namespace hades.app
 
-pub fn draw_change(_s: State, mut v: ui.View<Msg>) { v.label("Change") }
+/// What a line of a unified diff is.
+@derive(Copy, Eq, Show)
+pub enum DiffKind { File, Hunk, Added, Removed, Same }
+
+/// The kind of a unified diff line, judged from its first characters.
+pub fn diff_kind(line: str) -> DiffKind {
+    // A removed line whose text starts with "-- " spells "--- " too, exactly like a file
+    // header. One line cannot tell them apart, so it is taken for a file header.
+    if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("diff ")
+        || line.starts_with("index ") || line.starts_with("new file") || line.starts_with("deleted file")
+        || line.starts_with("rename ") || line.starts_with("similarity ") {
+        return .File
+    }
+    if line.starts_with("@@") { return .Hunk }
+    if line.starts_with("+") { return .Added }
+    if line.starts_with("-") { return .Removed }
+    .Same
+}
+
+priv fn first_n(text: str, n: u64) -> str {
+    let end: u64 = if text.len < n { text.len } else { n }
+    let cut: u64 = std.text.floor_char_boundary(text, end)
+    text[0..cut].clone()
+}
+
+priv fn one_line(text: str, max: u64) -> str {
+    if max == 0u64 { return "" }
+    let flat = std.text.replace(text, "\r\n", " ")
+    let flat = std.text.replace(flat, "\n", " ")
+    let flat = std.text.replace(flat, "\r", " ")
+    if flat.char_count() <= max { return flat }
+    let keep: u64 = max - 1u64
+    let cut: u64 = 0u64
+    let seen: u64 = 0u64
+    for (i, _c) in flat.char_indices() {
+        if seen == keep { cut = i; break }
+        seen += 1u64
+    }
+    let out: str = flat[0..cut].clone()
+    out.push("…")
+    out
+}
+
+/// What one event did, in a few plain words, with a UTC time and actor.
+pub fn history_line(e: hades.core.Event) -> str {
+    let ts = std.time.Timestamp { ns: e.at_ms * 1_000_000i64 }
+    let dt = std.time.utc(ts)
+    let stamp = "${std.time.format_date(dt.date)} ${std.time.format_time(dt.time)}"
+    let what = match e.body {
+        .TaskCreated { title, repo: _, base_branch: _, base_commit: _, local_network: _ } => "created task \"$title\""
+        .OwnerChanged { station, owner } => "${station_name(station)} owner is ${actor_name(owner)}"
+        .StationStarted { station } => "started ${station_name(station)}"
+        .SpecSubmitted { goal: _, criteria: _, test_command: _ } => "submitted the spec"
+        .PlanSubmitted { steps } => "submitted a plan with ${steps.len()} steps"
+        .Committed { commit } => "committed ${first_n(commit, 12)}"
+        .TestFinished { commit, exit_code, output: _ } => if exit_code == 0 {
+            "tests passed for ${first_n(commit, 12)}"
+        } else {
+            "tests failed with exit code ${exit_code} for ${first_n(commit, 12)}"
+        }
+        .Approved { station, commit } => if commit.is_empty() {
+            "approved ${station_name(station)}"
+        } else {
+            "approved ${station_name(station)} at ${first_n(commit, 12)}"
+        }
+        .Rejected { station, reason } => "rejected ${station_name(station)}: $reason"
+        .Merged { commit } => "merged ${first_n(commit, 12)}"
+        .Paused { reason } => "paused: $reason"
+        .Resumed { note } => if note.is_empty() { "resumed" } else { "resumed: $note" }
+        .Cancelled { reason } => "cancelled: $reason"
+        .NetworkRequested { command } => "asked to use network: $command"
+        .NetworkApproved { command } => "allowed network once: $command"
+        .NetworkRefused { command, reason } => "refused network for \"$command\": $reason"
+        .NetworkUsed { command } => "used network: $command"
+        .LocalNetworkChanged { allowed } => if allowed {
+            "allowed servers on this Mac"
+        } else {
+            "stopped allowing servers on this Mac"
+        }
+        .MessageSent { text } => "said: $text"
+        .ToolCalled { call_id: _, name, input: _ } => "used tool $name"
+        .ToolFinished { call_id: _, output: _, failed } => if failed { "a tool failed" } else { "a tool finished" }
+        .TokensUsed { input, output } => "used $input input and $output output tokens"
+    }
+    one_line("$stamp ${actor_name(e.actor)}: $what", 200u64)
+}
+
+/// What the newest test run says: pass or fail, the commit and its output.
+pub fn test_report(log: Vec<hades.core.Event>) -> str {
+    let report: str = ""
+    for e in log {
+        match e.body {
+            .TestFinished { commit, exit_code, output } => {
+                let out: str = if exit_code == 0 {
+                    "Passed"
+                } else {
+                    "Failed with exit code ${exit_code}"
+                }
+                out.push("\nCommit ${first_n(commit, 12)}")
+                if !output.is_empty() { out.push("\n$output") }
+                report = out
+            }
+            _ => {}
+        }
+    }
+    report
+}
+
+priv const MAX_DIFF_LINES: u64 = 5_000
+priv const MAX_HISTORY_LINES: u64 = 500
+priv const TAB_MIN_H: f32 = 120.0
+priv const SPEC_SCROLL_H: f32 = 112.0
+priv const COMMAND_SCROLL_H: f32 = 64.0
+priv const WEAKENED_SCROLL_H: f32 = 72.0
+priv const TEST_COMMAND_LONG: u64 = 120u64
+
+priv fn tab_index(tab: Tab) -> u64 {
+    match tab { .Diff => 0, .Tests => 1, .History => 2 }
+}
+
+priv fn tab_from(i: u64) -> Tab {
+    match i { 0 => .Diff, 1 => .Tests, _ => .History }
+}
+
+priv fn can_decide(t: hades.core.Task) -> bool {
+    if t.station is .Spec | .Merge {
+        return t.status is .WaitingForPerson && t.network_asked.is_empty()
+    }
+    if t.station is .Review {
+        if t.status is .Paused { return false }
+        return is_mine(t)
+    }
+    false
+}
+
+priv fn approve_label(t: hades.core.Task) -> str {
+    match t.station {
+        .Spec => "Approve spec"
+        .Review => "Approve change ${first_n(t.head, 12)}"
+        .Merge => "Merge ${first_n(t.head, 12)} into ${t.base_branch}"
+        _ => "Approve"
+    }
+}
+
+priv fn draw_weakened(mut v: ui.View<Msg>, tests: Vec<str>) {
+    let n = tests.len()
+    let summary = if n == 1u64 {
+        "1 changed test file. This change edits or deletes tests."
+    } else {
+        "$n changed test files. This change edits or deletes tests."
+    }
+    ui.kit.callout(mut v, "weakened", .Warn, "Changed tests", summary, THEME)
+    v.scroll("weakened_files", ui.Box { h: .Fixed { pt: WEAKENED_SCROLL_H }, gap: 1.0 }) { mut v =>
+        for i in 0..n { v.item_styled(i, tests[i], ui.StyleId.none()) }
+    }
+}
+
+priv fn draw_diff(s: State, mut v: ui.View<Msg>) {
+    let th = ui.Theme.dark()
+    let lines = std.text.lines(s.diff)
+    let muted = v.style(ui.Style { color: .Some(th.muted) })
+    let added = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x4ade80u32, 1.0)) })
+    let removed = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xf87171u32, 1.0)) })
+    let file = v.style(ui.Style { color: .Some(th.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let hunk = v.style(ui.Style { color: .Some(th.muted) })
+    let same = ui.StyleId.none()
+    let shown: u64 = if lines.len() > MAX_DIFF_LINES { MAX_DIFF_LINES } else { lines.len() }
+    v.scroll("diff", ui.Box { h: .Fill, min_h: TAB_MIN_H, gap: 1.0 }) { mut v =>
+        if lines.len() == 0u64 {
+            v.text_box("empty", "No changes yet.", .Fill, .Hug, muted)
+        } else {
+            for i in 0..shown {
+                let st = match diff_kind(lines[i]) {
+                    .Added => added
+                    .Removed => removed
+                    .File => file
+                    .Hunk => hunk
+                    .Same => same
+                }
+                v.item_styled(i, lines[i], st)
+            }
+        }
+    }
+    let hidden = lines.len() - shown
+    if hidden > 0u64 {
+        let note = if hidden == 1u64 { "1 more line is not shown." } else { "$hidden more lines are not shown." }
+        v.text("more", note, muted)
+    }
+}
+
+priv fn draw_tests(s: State, mut v: ui.View<Msg>) {
+    let report = test_report(s.log)
+    let th = ui.Theme.dark()
+    let muted = v.style(ui.Style { color: .Some(th.muted) })
+    v.scroll("tests", ui.Box { h: .Fill, min_h: TAB_MIN_H, gap: 4.0 }) { mut v =>
+        if report.is_empty() {
+            v.text_box("none", "No tests have run yet.", .Fill, .Hug, muted)
+        } else {
+            v.text_box("report", report, .Fill, .Hug, ui.StyleId.none())
+        }
+    }
+}
+
+priv fn draw_history(s: State, mut v: ui.View<Msg>) {
+    let total = s.log.len()
+    let th = ui.Theme.dark()
+    let muted = v.style(ui.Style { color: .Some(th.muted) })
+    let shown: u64 = if total > MAX_HISTORY_LINES { MAX_HISTORY_LINES } else { total }
+    let hidden = total - shown
+    if hidden > 0u64 {
+        let note = if hidden == 1u64 { "1 older event is not shown." } else { "$hidden older events are not shown." }
+        v.text("older", note, muted)
+    }
+    v.scroll("history", ui.Box { h: .Fill, min_h: TAB_MIN_H, gap: 2.0 }) { mut v =>
+        if total == 0u64 {
+            v.text_box("none", "No history yet.", .Fill, .Hug, muted)
+        } else {
+            for i in 0..shown {
+                let e = s.log[total - 1u64 - i]
+                v.item_styled(i, history_line(e), ui.StyleId.none())
+            }
+        }
+    }
+}
+
+priv fn draw_spec_summary(t: hades.core.Task, mut v: ui.View<Msg>) {
+    let th = ui.Theme.dark()
+    let text = v.style(ui.Style { color: .Some(th.text) })
+    let muted = v.style(ui.Style { color: .Some(th.muted) })
+    let label_st = v.style(ui.Style { color: .Some(th.muted), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let listed: Vec<str> = []
+    for i in 0..t.criteria.len() {
+        listed.push("${i + 1u64}. ${t.criteria[i]}")
+    }
+    let criteria = std.text.join(listed, "\n")
+    v.scroll("spec", ui.Box { h: .Fixed { pt: SPEC_SCROLL_H }, gap: 2.0 }) { mut v =>
+        v.text_box("goal", t.goal, .Fill, .Hug, text)
+        v.text_box("criteria", criteria, .Fill, .Hug, text)
+    }
+    let chars = t.test_command.char_count()
+    v.col("test_command_box", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+        v.text("label", "Test command", label_st)
+        v.scroll("command", ui.Box { h: .Fixed { pt: COMMAND_SCROLL_H } }) { mut v =>
+            v.text_box("test_command", t.test_command, .Fill, .Hug, text)
+        }
+        if chars > TEST_COMMAND_LONG {
+            v.text_box("hint", "It has $chars characters; scroll to read the whole test command.", .Fill, .Hug, muted)
+        }
+    }
+}
+
+priv fn draw_decide(s: State, t: hades.core.Task, mut v: ui.View<Msg>) {
+    let label = approve_label(t)
+    v.row("decide", ui.Box { gap: 8.0, h: .Hug, align: .Center }) { mut v =>
+        ui.kit.button(mut v, "approve", label, ui.kit.ButtonStyle { kind: .Primary }, THEME, Msg.Approve)
+        ui.kit.button(mut v, "reject", "Reject", ui.kit.ButtonStyle { kind: .Danger }, THEME, Msg.Reject)
+        v.field("reason", "Why not", s.drafts.reason, ui.FieldSpec {}) { move text => Msg.DraftReason { text } }
+    }
+}
+
+/// The right pane: tabs for the diff, tests and history, plus a decision row when allowed.
+pub fn draw_change(s: State, mut v: ui.View<Msg>) {
+    ui.kit.tabs(mut v, "tabs", ["Diff", "Tests", "History"], tab_index(s.tab), .Underline, THEME, |i| Msg.PickTab { tab: tab_from(i) })
+    let .Some(t) = s.task() else {
+        let th = ui.Theme.dark()
+        let muted = v.style(ui.Style { color: .Some(th.muted) })
+        v.text("hint", "Select a task to see its change, tests and history.", muted)
+        return
+    }
+    let at_merge = t.station is .Merge
+    if at_merge && !s.changed_tests.is_empty() { draw_weakened(mut v, s.changed_tests) }
+    match s.tab {
+        .Diff => {
+            if !at_merge && !s.changed_tests.is_empty() { draw_weakened(mut v, s.changed_tests) }
+            draw_diff(s, mut v)
+        }
+        .Tests => draw_tests(s, mut v)
+        .History => draw_history(s, mut v)
+    }
+    if t.station is .Spec { draw_spec_summary(t, mut v) }
+    if can_decide(t) { draw_decide(s, t, mut v) }
+}
