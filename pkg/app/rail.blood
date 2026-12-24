@@ -1,0 +1,117 @@
+/// The line itself: six stations drawn as a track, with the task where it stands.
+namespace hades.app
+
+pub const STATIONS: [hades.core.Station; 6] = [.Spec, .Plan, .Build, .Test, .Review, .Merge]
+
+pub fn station_index(s: hades.core.Station) -> u64 {
+    match s { .Spec => 0, .Plan => 1, .Build => 2, .Test => 3, .Review => 4, .Merge => 5 }
+}
+
+/// Whose move it is, as a colour. Every place that uses it says the same in words.
+pub fn move_color(t: hades.core.Task) -> ui.Color {
+    if t.status is .Merged { return moss() }
+    if t.status is .Cancelled { return muted() }
+    if needs_person(t) { return gold() }
+    if t.status is .Running { return sky() }
+    muted()
+}
+
+/// Who works at a station of this task, in one word or two.
+pub fn holder_name(t: hades.core.Task, s: hades.core.Station) -> str {
+    if s is .Test { return "Hades" }
+    if s is .Merge { return "You" }
+    actor_name(t.owner_of(s))
+}
+
+priv const NODE: f32 = 9.0
+priv const RAIL_H: f32 = 30.0
+
+priv fn line(mut c: ui.canvas.Ctx, x0: f32, x1: f32, y: f32, st: ui.canvas.StrokeStyle) {
+    c.line(ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x1, y), st)
+}
+
+priv fn dot(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    c.arc(ui.canvas.Pt.new(x, y), r, 0.0, 6.2832, st)
+}
+
+/// What the track shows, apart from its size. `at` moves smoothly from station to station.
+@derive(Copy)
+priv struct Track { at: f32, color: ui.Color, working: bool, done: bool }
+
+priv fn paint_track(k: Track, step: f32, mut c: ui.canvas.Ctx) {
+    let y = RAIL_H * 0.5
+    let x0 = NODE + 3.0
+    let here = x0 + step * k.at
+    let end = x0 + step * 5.0
+    let round = ui.CAP_ROUND
+    line(mut c, x0, end, y, ui.canvas.StrokeStyle { width: 4.0, ink: edge(), caps: round })
+    if k.at > 0.01 { line(mut c, x0, here, y, ui.canvas.StrokeStyle { width: 4.0, ink: moss(), caps: round }) }
+    if k.working && k.at < 4.99 {
+        line(mut c, here + NODE, here + step - NODE, y, ui.canvas.StrokeStyle { width: 4.0, ink: k.color, s1: 0.35, tail_feather_px: 40.0, caps: round, drift: .Slide { period_ns: 1_800_000_000 } })
+    }
+    for i in 0..6 {
+        let x = x0 + step * i.to_f32()
+        let passed = k.done || i.to_f32() < k.at - 0.5
+        // A disc is a ring as wide as its radius. The ground-coloured one cuts the track around it.
+        dot(mut c, x, y, 5.0, ui.canvas.StrokeStyle { width: 10.0, ink: ground() })
+        dot(mut c, x, y, if passed { 3.5 } else { 6.0 }, ui.canvas.StrokeStyle { width: if passed { 7.0 } else { 3.0 }, ink: if passed { moss() } else { edge() } })
+    }
+    if k.done { return }
+    dot(mut c, here, y, 5.0, ui.canvas.StrokeStyle { width: 10.0, ink: ground() })
+    dot(mut c, here, y, 2.5, ui.canvas.StrokeStyle { width: 5.0, ink: k.color })
+    if k.working {
+        c.arc(ui.canvas.Pt.new(here, y), NODE, 0.0, 4.4, ui.canvas.StrokeStyle { width: 2.5, ink: k.color, caps: round, drift: .Spin { rad_per_s: 3.2 } })
+    } else {
+        dot(mut c, here, y, NODE, ui.canvas.StrokeStyle { width: 2.5, ink: k.color })
+    }
+}
+
+priv fn draw_signs(t: hades.core.Task, step: f32, mut v: ui.View<Msg>) {
+    let here = station_index(t.station)
+    v.row("signs", ui.Box {}) { mut v =>
+        for i in 0..6 {
+            let st = STATIONS[i]
+            let on = i == here && !t.is_finished()
+            let sign = ink(mut v, if on { text() } else { muted() }, 15.0, FACE_SIGN)
+            let who = ink(mut v, if on { move_color(t) } else { muted() }, 12.0, ui.FACE_REGULAR)
+            v.col_ix(i, ui.Box { w: .Fixed { pt: step }, gap: 1.0 }) { mut v =>
+                v.text("name", station_name(st), sign)
+                v.text("who", holder_name(t, st), who)
+            }
+        }
+    }
+}
+
+/// The open task's track with the names of its stations and who works at each. `w` is its width.
+pub fn draw_rail(t: hades.core.Task, w: f32, still: bool, mut v: ui.View<Msg>) {
+    // The last name needs room to the right of the last station.
+    let step = (w - 72.0) / 5.0
+    v.col("rail", ui.Box { gap: 4.0 }) { mut v =>
+        let at = v.spring("at", station_index(t.station).to_f32(), ui.motion.DRIFT)
+        let k = Track { at, color: move_color(t), working: !still && t.status is .Running && !needs_person(t), done: t.status is .Merged }
+        v.canvas("track", ui.Size { w, h: RAIL_H }, |mut c, _| paint_track(k, step, mut c))
+        v.decorative()
+        draw_signs(t, step, mut v)
+    }
+}
+
+/// A task's whole line in one thin strip, for the list of tasks.
+pub fn draw_strip(t: hades.core.Task, w: f32, still: bool, mut v: ui.View<Msg>) {
+    let here = station_index(t.station)
+    let color = move_color(t)
+    let done = t.status is .Merged
+    let working = !still && t.status is .Running && !needs_person(t)
+    let gap: f32 = 5.0
+    let seg = (w - gap * 5.0) / 6.0
+    v.canvas("strip", ui.Size { w, h: 4.0 }) { mut c, _ =>
+        for i in 0..6 {
+            let x = (seg + gap) * i.to_f32()
+            let shade = if done || i < here { moss() } else if i == here { color } else { edge() }
+            line(mut c, x + 1.5, x + seg - 1.5, 2.0, ui.canvas.StrokeStyle { width: 3.0, ink: if working && i == here { shade.with_alpha(0.4) } else { shade }, caps: ui.CAP_ROUND })
+            if working && i == here {
+                line(mut c, x + 1.5, x + seg - 1.5, 2.0, ui.canvas.StrokeStyle { width: 3.0, ink: shade, s1: 0.5, tail_feather_px: 10.0, caps: ui.CAP_ROUND, drift: .Slide { period_ns: 1_400_000_000 } })
+            }
+        }
+    }
+    v.decorative()
+}

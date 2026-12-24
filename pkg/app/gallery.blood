@@ -1,0 +1,109 @@
+/// Draws the real window with made-up tasks, so its look can be judged without an agent or a key.
+/// `gallery SCENE` opens it. `gallery SCENE --headless-render out.png --frames 60` writes a picture.
+namespace hades.app.gallery
+
+priv const T0: i64 = 1_766_570_000_000
+
+priv fn agent(id: str) -> hades.core.Actor { hades.core.agent(id) }
+priv fn me() -> hades.core.Actor { hades.core.person("mac-1") }
+
+priv fn task(id: str, title: str, station: hades.core.Station, status: hades.core.Status) -> hades.core.Task {
+    hades.core.Task {
+        id: id.clone(), title: title.clone(), repo: "/Users/pat/code/tidepool", base_branch: "main", base_commit: "4be1c09d2f71", station, status,
+        goal: "Let people export a tide table as JSON from the command line.",
+        criteria: ["tidepool export --json prints valid JSON", "Every row has a time, a height and a station", "The old text output does not change"],
+        test_command: "swift test --filter Export", head: "9f3c1a77be02d4", rounds: 1, tokens: 48_210,
+    }
+}
+
+priv fn ev(n: i64, by: hades.core.Actor, body: hades.core.Body) -> hades.core.Event {
+    hades.core.Event { event_id: "e$n", task_id: "t1", actor: by.clone(), at_ms: T0 + n * 41_000, version: hades.core.EVENT_VERSION, body: body.clone() }
+}
+
+priv fn story() -> Vec<hades.core.Event> {
+    [
+        ev(0, me(), .TaskCreated { title: "Export tide tables as JSON", repo: "/Users/pat/code/tidepool", base_branch: "main", base_commit: "4be1c09d2f71", local_network: false }),
+        ev(1, agent("planner"), .StationStarted(.Spec)),
+        ev(2, agent("planner"), .ToolCalled { call_id: "1", name: "search", input: "{\"text\":\"TideTable\"}" }),
+        ev(3, agent("planner"), .SpecSubmitted { goal: "Let people export a tide table as JSON.", criteria: ["a", "b", "c"], test_command: "swift test --filter Export" }),
+        ev(4, me(), .Approved { station: .Spec, commit: "" }),
+        ev(5, agent("planner"), .PlanSubmitted([hades.core.PlanStep { text: "Add an encoder", files: ["Sources/Export.swift"], meets: [0, 1] }])),
+        ev(6, agent("builder"), .StationStarted(.Build)),
+        ev(7, agent("builder"), .MessageSent("I'll add a JSON encoder next to the text one, then wire up the flag.")),
+        ev(8, agent("builder"), .ToolCalled { call_id: "2", name: "read_file", input: "{\"path\":\"Sources/Export.swift\"}" }),
+        ev(9, agent("builder"), .ToolCalled { call_id: "3", name: "edit_file", input: "{\"path\":\"Sources/Export.swift\"}" }),
+        ev(10, agent("builder"), .Committed("9f3c1a77be02d4")),
+        ev(11, hades.core.engine(), .TestFinished { commit: "9f3c1a77be02d4", exit_code: 1, output: "ExportTests.testHeights: expected 2.41, got nil\n1 of 14 tests failed" }),
+        ev(12, me(), .MessageSent("Heights come from TideTable.metres, not feet.")),
+        ev(13, agent("builder"), .MessageSent("Thanks. The encoder read the wrong field. Fixing it now.")),
+    ]
+}
+
+priv const DIFF: str = "diff --git a/Sources/Export.swift b/Sources/Export.swift\nindex 81c2..9f3c 100644\n--- a/Sources/Export.swift\n+++ b/Sources/Export.swift\n@@ -12,9 +12,17 @@ struct Export {\n     let table: TideTable\n \n-    func write() -> String {\n-        table.rows.map(\\.line).joined(separator: \"\\n\")\n+    enum Format { case text, json }\n+\n+    func write(as format: Format = .text) throws -> String {\n+        switch format {\n+        case .text: return table.rows.map(\\.line).joined(separator: \"\\n\")\n+        case .json: return try encode(table.rows)\n+        }\n     }\n"
+
+priv fn others() -> Vec<hades.core.Task> {
+    [
+        task("t2", "Fix the crash when a station has no name", .Review, .Running),
+        hades.core.Task { network_asked: "swift package resolve", ..task("t3", "Move to the new weather API", .Build, .Running) },
+        task("t4", "Shorter onboarding text", .Plan, .Queued),
+        task("t5", "Cache tide data for offline use", .Merge, .Merged),
+        task("t6", "Try a darker map style", .Build, .Cancelled),
+    ]
+}
+
+priv fn config(models: bool) -> hades.app.Config {
+    let c = hades.app.default_config("mac-1")
+    if !models { return c }
+    let p = hades.app.Provider { id: "anthropic", api: .Claude, base_url: "https://api.anthropic.com" }
+    let l = hades.app.Provider { id: "local", api: .OpenAi, base_url: "http://localhost:11434/v1" }
+    let r = hades.app.RoleModel { provider: "anthropic", model: "claude-opus-5-6", instructions: "" }
+    hades.app.Config { providers: [p, l], planner: r.clone(), builder: r.clone(), reviewer: hades.app.RoleModel { provider: "local", model: "qwen3-coder", instructions: "Look hard at error handling." }, ..c }
+}
+
+priv fn with(t: hades.core.Task) -> hades.app.State {
+    let tasks: Vec<hades.core.Task> = [t.clone()]
+    for o in others() { tasks.push(o.clone()) }
+    hades.app.State { tasks: move tasks, open: "t1", log: story(), diff: DIFF, settings: hades.app.draft_of(config(true)), keys: ["anthropic"] }
+}
+
+priv fn scene(name: str) -> hades.app.State {
+    let title = "Export tide tables as JSON"
+    let base = with(task("t1", title, .Build, .Running))
+    match name {
+        "empty" => hades.app.State { settings: hades.app.draft_of(config(true)), keys: ["anthropic"] }
+        "first" => hades.app.State { settings: hades.app.draft_of(config(false)) }
+        "none" => hades.app.State { open: "", log: [], diff: "", ..base }
+        "spec" => hades.app.State { log: [e.clone() for e in story().slice(0, 4)], diff: "", ..with(task("t1", title, .Spec, .WaitingForPerson)) }
+        "ask" => with(hades.core.Task { network_asked: "curl -sSL https://example.com/schema.json -o schema.json", ..task("t1", title, .Build, .Running) })
+        "review" => with(hades.core.Task { owners: [hades.core.StationOwner { station: .Review, owner: me() }], ..task("t1", title, .Review, .Queued) })
+        "merge" => hades.app.State { changed_tests: ["Tests/ExportTests.swift"], ..with(task("t1", title, .Merge, .WaitingForPerson)) }
+        "paused" => with(hades.core.Task { last_reason: "The agent used all 60 turns. Resume to give it 60 more.", ..task("t1", title, .Build, .Paused) })
+        "merged" => with(task("t1", title, .Merge, .Merged))
+        "writespec" => hades.app.State { log: [], diff: "", ..with(hades.core.Task { criteria: [], owners: [hades.core.StationOwner { station: .Spec, owner: me() }], ..task("t1", title, .Spec, .Queued) }) }
+        "tests" => hades.app.State { tab: .Tests, ..base }
+        "history" => hades.app.State { tab: .History, ..base }
+        "new" => hades.app.State { screen: .NewTask, new_task: hades.app.TaskDraft { repo: "/Users/pat/code/tidepool" }, ..base }
+        "settings" => hades.app.State { screen: .Settings, ..base }
+        "cancel" => hades.app.State { ask_cancel: "t1", ..base }
+        "problem" => hades.app.State { problem: "The change moved on since you looked. Look at the newest one.", ..base }
+        _ => hades.app.State { live: "Reading the failing test first. The encoder takes `feet`, but the table stores", ..base }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Env.Snapshot } {
+        let args = std.os.args()
+        let name = if args.len() > 0 { args[0].clone() } else { "build" }
+        let s = scene(name)
+        let r = ui.app.Runner.open<ui.app.Main, hades.app.Msg>()
+        r.set_fonts(hades.app.fonts())
+        while r.next(
+            mut s,
+            { _, mut sh => sh.window_with(ui.app.MAIN, "Hades", hades.app.window_spec(false)) },
+            { _, s, mut v => hades.app.draw(s, mut v) },
+            { mut s, move m, mut _cmds => let _ = hades.app.update(mut s, m) },
+        ) {}
+        r.close()
+        0
+    }
+}
