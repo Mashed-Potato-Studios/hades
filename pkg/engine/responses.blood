@@ -1,0 +1,164 @@
+/// OpenAI's Responses API: writing requests and reading streamed replies. A ChatGPT plan is only
+/// reached this way, and its route refuses every field that is not needed, so none is sent.
+namespace hades.engine
+
+/// One turn can become several input items, because each tool result is its own item.
+priv fn responses_items(t: Turn) -> Vec<str> {
+    match t {
+        .User(text) => ["{\"role\":\"user\",\"content\":${quote(text)}}"]
+        // The reply's own items, already with commas between them.
+        .Model(raw) => [x.clone() for x in [raw.clone()] if !x.is_empty()]
+        .Results { results, note } => {
+            let out: Vec<str> = [
+                "{\"type\":\"function_call_output\",\"call_id\":${quote(r.call_id)},\"output\":${quote(r.output)}}"
+                for r in results
+            ]
+            if !note.is_empty() { out.push("{\"role\":\"user\",\"content\":${quote(note)}}") }
+            out
+        }
+    }
+}
+
+/// The plan's route takes no loose tools, so they all travel in one namespace.
+priv fn responses_tools(specs: Vec<ToolSpec>) -> str {
+    if specs.is_empty() { return "" }
+    let tools: Vec<str> = [
+        "{\"type\":\"function\",\"name\":${quote(t.name)},\"description\":${quote(t.description)},\"parameters\":${t.schema}}"
+        for t in specs
+    ]
+    ",\"tools\":[{\"type\":\"namespace\",\"name\":\"hades\",\"description\":\"Hades' tools.\",\"tools\":[${std.text.join(tools, ",")}]}]"
+}
+
+/// `store` is false, so the whole conversation is sent each time.
+pub fn responses_body(m: ModelRef, r: Request) -> str {
+    let input: Vec<str> = []
+    for t in r.turns {
+        for x in responses_items(t) { input.push(x.clone()) }
+    }
+    "{\"model\":${quote(m.model)},\"instructions\":${quote(r.system)},\"input\":[${std.text.join(input, ",")}]${responses_tools(r.tools)},\"store\":false,\"stream\":true}"
+}
+
+/// Read first, so that an event Hades does not know cannot fail for the shape of its fields.
+@derive(std.Json)
+priv struct ResponsesKind { @std.Json(rename: "type") kind: str }
+
+@derive(std.Json)
+priv struct ResponsesPart { refusal: Option<str> }
+
+@derive(std.Json)
+priv struct ResponsesItem {
+    @std.Json(rename: "type") kind: str
+    call_id: Option<str>
+    name: Option<str>
+    arguments: Option<str>
+    content: Option<Vec<ResponsesPart>>
+}
+
+@derive(std.Json)
+priv struct ResponsesProblem { code: Option<str>, message: Option<str> }
+
+@derive(Copy, std.Json)
+priv struct ResponsesUsage { input_tokens: Option<u64>, output_tokens: Option<u64>, input_tokens_details: Option<OpenAiCached> }
+
+@derive(std.Json)
+priv struct ResponsesWhy { reason: Option<str> }
+
+@derive(std.Json)
+priv struct ResponsesEnd { usage: Option<ResponsesUsage>, error: Option<ResponsesProblem>, incomplete_details: Option<ResponsesWhy> }
+
+/// An `error` event names its code at the top or under `error`.
+@derive(std.Json)
+priv struct ResponsesEvent {
+    delta: Option<str>
+    item: Option<ResponsesItem>
+    response: Option<ResponsesEnd>
+    error: Option<ResponsesProblem>
+    code: Option<str>
+    message: Option<str>
+}
+
+pub struct ResponsesStream {
+    text: str
+    refusal: str
+    /// Every output item as it came, so that encrypted reasoning goes back unchanged.
+    items: Vec<str>
+    calls: Vec<ToolCall>
+    /// Why the reply is not whole, if it is not.
+    cut: str
+    input: u64
+    output: u64
+    finished: bool
+}
+
+pub fn new_responses_stream() -> ResponsesStream {
+    ResponsesStream { text: "", refusal: "", items: [], calls: [], cut: "", input: 0, output: 0, finished: false }
+}
+
+priv fn responses_failure(p: Option<ResponsesProblem>) -> StreamError {
+    let nothing = ResponsesProblem { code: .None, message: .None }
+    let found = p.clone() ?? nothing
+    let code = found.code.clone() ?? ""
+    if code == "subscription_sharing_usage_limit_exceeded" { return .LimitReached }
+    let message = found.message.clone() ?? "The provider reported an error."
+    .BrokeOff(if code.is_empty() { message } else { "$message ($code)" })
+}
+
+priv fn ResponsesStream.keep(mut s: ResponsesStream, data: str, item: ResponsesItem) fails { std.json.Bad } {
+    s.items.push(std.text.from_utf8_lossy(std.json.Cursor.new(data).field("item")?.raw()?))
+    if item.kind == "function_call" {
+        let input = item.arguments.clone() ?? ""
+        s.calls.push(ToolCall { id: item.call_id.clone() ?? "", name: item.name.clone() ?? "", input: if input.trim().is_empty() { "{}" } else { input } })
+    }
+    for part in item.content.clone() ?? [] { s.refusal.push(part.refusal.clone() ?? "") }
+}
+
+priv fn ResponsesStream.end(mut s: ResponsesStream, r: ResponsesEnd) {
+    s.finished = true
+    if r.usage is .Some(u) {
+        let cached: u64 = if u.input_tokens_details is .Some(d) { d.cached_tokens ?? 0 } else { 0 }
+        let all = u.input_tokens ?? 0
+        s.input = if all > cached { all - cached } else { 0 }
+        s.output = u.output_tokens ?? 0
+    }
+}
+
+/// Takes one event of a kind Hades knows and returns any new text for the person.
+priv fn ResponsesStream.take(mut s: ResponsesStream, kind: str, data: str) -> str fails { StreamError, std.json.Bad } {
+    let e = std.json.decode<ResponsesEvent>(data)?
+    if kind == "error" {
+        let flat = ResponsesProblem { code: e.code.clone(), message: e.message.clone() }
+        fail responses_failure(.Some(e.error.clone() ?? flat))
+    }
+    if kind == "response.output_text.delta" {
+        let shown = e.delta.clone() ?? ""
+        s.text.push(shown)
+        return shown
+    }
+    if e.item is .Some(item) { s.keep(data, item)? }
+    if e.response is .Some(r) {
+        if kind == "response.failed" { fail responses_failure(r.error) }
+        if kind == "response.incomplete" { s.cut = if r.incomplete_details is .Some(w) { w.reason.clone() ?? "unknown" } else { "unknown" } }
+        s.end(r)
+    }
+    ""
+}
+
+pub fn ResponsesStream.push(mut s: ResponsesStream, data: str) -> str fails { StreamError } {
+    try {
+        let kind = std.json.decode<ResponsesKind>(data)?.kind.clone()
+        match kind {
+            "response.output_text.delta" | "response.output_item.done" | "response.completed" | "response.incomplete" | "response.failed" | "error" => s.take(kind, data)?
+            _ => ""
+        }
+    } catch {
+        std.json.Bad { .. } => fail StreamError.BrokeOff("The reply held something that is not a Responses event.")
+        _ => ?
+    }
+}
+
+/// The whole reply. Fails unless the provider said how it ended.
+pub fn ResponsesStream.finish(s: ResponsesStream) -> Reply fails { StreamError } {
+    if !s.finished { fail .BrokeOff("The reply ended early.") }
+    let stop: StopReason = if s.cut == "content_filter" || !s.refusal.is_empty() { .Refused } else if !s.cut.is_empty() { .CutOff } else if s.calls.len() > 0 { .Tools } else { .Done }
+    Reply { text: if s.text.is_empty() { s.refusal.clone() } else { s.text.clone() }, calls: s.calls.clone(), stop, input_tokens: s.input, output_tokens: s.output, raw: std.text.join(s.items, ",") }
+}

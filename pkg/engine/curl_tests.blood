@@ -7,6 +7,8 @@ import http.server, os, sys, time
 d = sys.argv[1]
 n = {}
 claude = open(d + "/claude.txt", "rb").read()
+responses = open(d + "/responses.txt", "rb").read()
+spent = b'{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"sk-pass-token-1"}}'
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def out(self, code, body, *headers):
@@ -27,6 +29,11 @@ class H(http.server.BaseHTTPRequestHandler):
         if kind == "moved": return self.out(302, b"", ("Location", "/ok/v1/messages"))
         if kind == "later": return self.out(429, b'{"error":{"message":"slow down."}}', ("Retry-After", "9999"))
         if kind == "dated" and n[kind] == 1: return self.out(503, b'{"error":{"message":"busy"}}', ("Retry-After", "Fri, 25 Dec 2026 12:00:10 GMT"))
+        if kind == "resp": return self.out(200, responses)
+        if kind == "spent": return self.out(429, spent, ("Retry-After", "0"))
+        if kind == "spentlate": return self.out(200, b'data: {"type":"response.failed","response":' + spent + b'}\n\n')
+        if kind == "region": return self.out(403, b'{"detail":"Not in your region."}')
+        if kind == "echoes": return self.out(401, b'{"error":{"message":"bad sk-pass-token-1"}}')
         if kind == "slow":
             self.out(200, claude[:900])
             return time.sleep(10)
@@ -50,6 +57,7 @@ subprocess.Popen(sys.argv[1:], start_new_session=True, stdin=q, stdout=q, stderr
 priv fn start_server(dir: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     std.sys.write_text("$dir/server.py", SERVER)?
     std.sys.write_text("$dir/claude.txt", CLAUDE_REPLY)?
+    std.sys.write_text("$dir/responses.txt", RESPONSES_REPLY)?
     let spec = RunSpec { program: "/bin/sh", args: ["-c", DETACH, "sh", "/usr/bin/python3", "-I", "$dir/server.py", dir.clone()], env: ["PATH=/usr/bin:/bin"] }
     let _ = run_streaming(spec) { _ => true }?
     for _ in 0..200 {
@@ -73,6 +81,7 @@ priv fn error_of(m: ModelRef) -> str needs { Model } fails { std.sys.IoError } {
         ModelError.Unavailable(detail) => "unavailable $detail"
         ModelError.BadSetup(_) => "bad setup"
         ModelError.Stopped => "stopped"
+        ModelError.LimitReached(detail) => "limit $detail"
         _ => ?
     }
 }
@@ -83,7 +92,7 @@ test "curl talks to a provider, tries again when that helps, and keeps the key p
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = std.path.resolve(tmp.path())?
         let base = start_server(dir)?
-        provide { Model.Curl("$dir/requests") } {
+        provide { StoredPass, Model.Curl("$dir/requests") } {
             let shown = ""
             let restarts: u64 = 0
             let r = Model.ask(hello(base, "flaky"), hi(), { x =>
@@ -98,6 +107,7 @@ test "curl talks to a provider, tries again when that helps, and keeps the key p
             assert r.text == "Héllo 🩸" && shown == r.text && restarts == 2
             let last = std.sys.Fs.read_text("$dir/last")?
             assert last.contains("x-api-key: sk-secret-1") && last.contains("\"content\":\"Hi\"")
+            assert last.contains("User-Agent: hades/1.0") && !last.contains("x-opencode-session")
             assert !std.sys.Fs.exists("$dir/requests/request.json")?
             assert error_of(hello(base, "denied"))? == "rejected 401 bad key (status 401)"
             assert error_of(hello(base, "moved"))?.starts_with("rejected 302")
@@ -132,11 +142,71 @@ test "unsafe addresses and keys are refused before anything is sent" {
     provide { LabHost, std.sys.SystemEnv } {
         let tmp = std.r#test.TempDir.with_prefix("hades-curl")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        provide { Model.Curl(tmp.path()) } {
+        provide { StoredPass, Model.Curl(tmp.path()) } {
             for url in ["http://example.com", "http://localhost.evil.com", "http://127.0.0.1@evil.com", "http://localhost:x@evil.com", "file:///etc/passwd", "https://x\"\nurl = \"http://y", "ftp://x"] {
                 assert error_of(ModelRef { base_url: url.clone(), ..hello("", "") })? == "bad setup"
             }
             assert error_of(ModelRef { base_url: "https://x", key: "a\"\noutput = \"/tmp/x", ..hello("", "") })? == "bad setup"
         }
     }
+}
+
+/// Hands out another key than the model holds, and writes down each time it was asked.
+layer CountedPass(path: str): Pass needs { std.sys.Fs } {
+    fn key(m: ModelRef) -> str fails { ModelError } {
+        let before = std.sys.Fs.read_text(path) ?? ""
+        std.sys.write_text(path, "$before${m.model}\n") ?? ()
+        "sk-pass-token-1"
+    }
+}
+
+priv fn planned(base: str, kind: str) -> ModelRef { ModelRef { api: .Responses, key: "", ..hello(base, kind) } }
+
+test "the key is asked for once for each request, and a plan's limit is not tried again" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-curl")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.resolve(tmp.path())?
+        let base = start_server(dir)?
+        provide { CountedPass("$dir/asked"), Model.Curl("$dir/requests") } {
+            assert Model.ask(planned(base, "resp"), hi(), { _ => () }, { => true })?.text == "Héllo 🩸"
+            let last = std.sys.Fs.read_text("$dir/last")?
+            assert last.starts_with("/resp/responses\n") && last.contains("Authorization: Bearer sk-pass-token-1")
+            assert last.contains("User-Agent: hades/1.0") && last.contains("\"store\":false")
+            // Tried three times, asked once.
+            assert Model.ask(hello(base, "flaky"), hi(), { _ => () }, { => true })?.text == "Héllo 🩸"
+            assert std.sys.Fs.read_text("$dir/asked")? == "m\nm\n"
+            let words = "limit Your ChatGPT plan, or the limit you set for Hades, is used up for now. See chatgpt.com/settings/usage."
+            assert error_of(planned(base, "spent"))? == words
+            assert error_of(planned(base, "spentlate"))? == words
+            assert error_of(planned(base, "region"))? == "rejected 403 Not in your region. (status 403)"
+            // A provider that repeats the token does not get it into a log.
+            assert error_of(planned(base, "echoes"))? == "rejected 401 bad [key removed] (status 401)"
+            assert std.sys.Fs.read_text("$dir/seen")? == "resp\nflaky\nflaky\nflaky\nspent\nspentlate\nregion\nechoes\n"
+        }
+    }
+}
+
+priv fn at_url(url: str) -> ModelRef { ModelRef { api: .OpenAi, base_url: url.clone(), model: "m", key: "k" } }
+
+test "only OpenCode is told which session a request belongs to" {
+    assert curl_config(at_url("https://opencode.ai/inference/openai/v1"), "/b", "s9").contains("header = \"x-opencode-session: s9\"")
+    assert !curl_config(at_url("https://opencode.ai/inference/openai/v1"), "/b", "").contains("x-opencode-session")
+    for other in ["https://opencode.ai.evil.com/v1", "https://api.openai.com/v1", "http://localhost:1/opencode.ai/"] {
+        assert !curl_config(at_url(other), "/b", "s9").contains("x-opencode-session")
+    }
+}
+
+test "a key that could add lines to curl's settings is refused when it comes from Pass" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-curl")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { BadPass, Model.Curl(tmp.path()) } {
+            assert error_of(hello("https://x", "ok"))? == "bad setup"
+        }
+    }
+}
+
+layer BadPass: Pass {
+    fn key(m: ModelRef) -> str fails { ModelError } { "a\"\noutput = \"/tmp/x" }
 }
