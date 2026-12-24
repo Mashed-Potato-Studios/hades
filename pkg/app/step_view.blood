@@ -1,0 +1,260 @@
+/// One line of the session: what was said, a station, or a step with all it ran and got back.
+namespace hades.app
+
+@derive(Copy)
+priv struct LineInk {
+    body: ui.StyleId
+    quiet: ui.StyleId
+    you: ui.StyleId
+    agent: ui.StyleId
+    bad: ui.StyleId
+    station: ui.StyleId
+    bubble: ui.StyleId
+}
+
+priv fn line_ink(mut v: ui.View<Msg>) -> LineInk {
+    LineInk {
+        body: body_ink(mut v)
+        quiet: quiet_ink(mut v)
+        you: ink(mut v, text(), 12.0, ui.FACE_MEDIUM)
+        agent: ink(mut v, busy(), 12.0, ui.FACE_MEDIUM)
+        bad: ink(mut v, bright(), 12.0, ui.FACE_REGULAR)
+        station: title_ink(mut v, 15.0)
+        bubble: v.style(ui.Style { bg: .Some(raised()), radius: 10.0, pad: ui.Insets.xy(12.0, 9.0) })
+    }
+}
+
+priv fn above_space(kind: LineKind, heading: bool) -> f32 {
+    if heading { return 20.0 }
+    match kind { .Said => 14.0, .Did => 4.0, .Mark => 10.0, .Bad => 10.0 }
+}
+
+/// Whether this line is a tool step that can open to show its input and output.
+priv fn is_step(line: Line) -> bool { !line.tool.is_empty() }
+
+priv fn stopped_failure(t: hades.core.Task, lines: Vec<Line>, at: u64) -> bool {
+    let line = lines[at]
+    if !line.failed { return false }
+    let stopped = match t.status { .Paused | .WaitingForPerson => true, _ => false }
+    if !stopped { return false }
+    for i in (at + 1)..lines.len() {
+        let who = lines[i].who
+        if who != "You" && who != "Hades" { return false }
+    }
+    true
+}
+
+priv fn step_rev(line: Line, open: bool, card: bool) -> u64 {
+    let h = ui.stamp_mix(0x51u64, ui.Stamp.stamp(line.who))
+    let h = ui.stamp_mix(h, ui.Stamp.stamp(line.text))
+    let h = ui.stamp_mix(h, ui.Stamp.stamp(line.symbol))
+    let h = ui.stamp_mix(h, ui.Stamp.stamp(line.tool))
+    let h = ui.stamp_mix(h, ui.Stamp.stamp(line.input))
+    let h = ui.stamp_mix(h, ui.Stamp.stamp(line.output))
+    let h = ui.stamp_mix(h, ui.Stamp.stamp(line.place))
+    let h = ui.stamp_mix(h, ui.Stamp.stamp(if line.failed { 1u64 } else { 0u64 }))
+    let h = ui.stamp_mix(h, ui.Stamp.stamp(if line.pending { 1u64 } else { 0u64 }))
+    let h = ui.stamp_mix(h, ui.Stamp.stamp(if line.heading { 1u64 } else { 0u64 }))
+    let h = ui.stamp_mix(h, ui.Stamp.stamp(if open { 1u64 } else { 0u64 }))
+    let h = ui.stamp_mix(h, ui.Stamp.stamp(if card { 1u64 } else { 0u64 }))
+    let kind = match line.kind { .Said => 1u64, .Did => 2u64, .Mark => 3u64, .Bad => 4u64 }
+    ui.stamp_mix(h, ui.Stamp.stamp(kind))
+}
+
+priv fn draw_said(line: Line, st: LineInk, mut v: ui.View<Msg>) {
+    let name_st = if line.who == "You" { st.you } else { st.agent }
+    v.text("who", line.who.clone(), name_st)
+    let box_st = if line.who == "You" { st.bubble } else { ui.StyleId.none() }
+    v.col("body", ui.Box { w: .Fill, h: .Hug, style: box_st }) { mut v =>
+        v.text_box("line", line.text.clone(), .Fill, .Hug, st.body)
+    }
+}
+
+priv fn draw_symbol_line(text: str, symbol: str, color: ui.Color, words: ui.StyleId, mut v: ui.View<Msg>) {
+    let tint = ui.IconTint.Color { color }
+    v.row("line_row", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.system_symbol("icon", symbol.clone(), 14.0, 12.0, 1u8, tint)
+        v.decorative()
+        v.text_box("line", text.clone(), .Fill, .Hug, words)
+    }
+}
+
+priv fn draw_mark(line: Line, st: LineInk, mut v: ui.View<Msg>) {
+    if line.heading {
+        v.text_box("line", line.text.clone(), .Fill, .Hug, st.station)
+    } else {
+        v.text_box("line", "${line.who} ${line.text}", .Fill, .Hug, st.quiet)
+    }
+}
+
+priv fn toggle_button(open: bool, place: u64, color: ui.Color, mut v: ui.View<Msg>) {
+    let label = if open { "Hide what it ran" } else { "Show what it ran" }
+    let hit = v.style(ui.Style {
+        bg: .Some(raised().with_alpha(0.0)), hover_bg: .Some(raised()), pressed_bg: .Some(raised().with_alpha(0.7))
+        radius: 6.0, font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), animate: true
+    })
+    let over = v.style(ui.Style { blocks_input: false })
+    v.stack("toggle", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 } }) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, hit, .ToggleStep { place })
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: over }) { mut v =>
+            v.decorative()
+            v.system_symbol("icon", if open { "chevron.down" } else { "chevron.right" }, 12.0, 11.0, 2u8, .Color { color })
+        }
+    }
+}
+
+priv fn draw_summary(line: Line, suffix: str, words: ui.StyleId, color: ui.Color, mut v: ui.View<Msg>) {
+    if line.tool == "read_file" || line.tool == "edit_file" {
+        if decode_path(line.input) is .Some(path) {
+            let verb = if line.tool == "read_file" { "Read" } else { "Edited" }
+            let link = v.style(ui.Style {
+                font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(color)
+                bg: .Some(side().with_alpha(0.0)), hover_bg: .Some(raised()), pressed_bg: .Some(raised())
+                radius: 4.0, pad: ui.Insets.xy(0.0, 1.0), border_w: 0.0, animate: true
+            })
+            v.text("verb", verb, words)
+            v.button_box("path", path.clone(), .Hug, .Hug, link, .OpenFile { path: path.clone() })
+            if !suffix.is_empty() { v.text("after", suffix, words) }
+            return
+        }
+    }
+    let shown = if suffix.is_empty() { line.text.clone() } else { "${line.text}${suffix}" }
+    v.text_box("line", shown, .Fill, .Hug, words)
+}
+
+/// Draws the controls that open a step's input and the output it kept.
+priv fn step_has_path(line: Line) -> bool {
+    if line.tool != "read_file" && line.tool != "edit_file" { return false }
+    decode_path(line.input) is .Some(_)
+}
+
+priv fn step_head(line: Line, open: bool, suffix: str, color: ui.Color, symbol_color: ui.Color, words: ui.StyleId, mut v: ui.View<Msg>) {
+    let tint = ui.IconTint.Color { color: symbol_color }
+    let shown_symbol = if line.symbol.is_empty() { "wrench" } else { line.symbol.clone() }
+    v.row("line_row", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.system_symbol("icon", shown_symbol, 14.0, 12.0, 1u8, tint)
+        v.decorative()
+        if step_has_path(line.clone()) {
+            v.row("summary", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                draw_summary(line.clone(), suffix, words, color, mut v)
+            }
+        } else {
+            draw_summary(line.clone(), suffix, words, color, mut v)
+        }
+        toggle_button(open, line.place, symbol_color, mut v)
+    }
+}
+
+priv fn draw_detail(line: Line, mut v: ui.View<Msg>) {
+    let mono = ink(mut v, text(), 11.5, ui.FACE_MONO)
+    let label = ink(mut v, muted(), 11.0, ui.FACE_MEDIUM)
+    let box_st = v.style(ui.Style { bg: .Some(side()), border_w: 1.0, border: .Some(edge()), radius: 7.0, pad: ui.Insets.all(8.0) })
+    v.scroll("ran", ui.Box { w: .Fill, h: .Hug, max_h: 260.0, style: box_st }) { mut v =>
+        v.col("ran_body", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("input_label", "Input", label)
+            v.text_box("input", if line.input.is_empty() { "(empty)" } else { line.input.clone() }, .Fill, .Hug, mono)
+            v.text("output_label", "Output", label)
+            if line.pending {
+                v.text_box("output", "No result yet.", .Fill, .Hug, mono)
+            } else if line.output.is_empty() {
+                v.text_box("output", "No output.", .Fill, .Hug, mono)
+            } else {
+                v.text_box("output", line.output.clone(), .Fill, .Hug, mono)
+            }
+        }
+    }
+}
+
+priv fn draw_card_output(line: Line, mut v: ui.View<Msg>) {
+    if line.output.is_empty() { return }
+    let mono = ink(mut v, text(), 11.5, ui.FACE_MONO)
+    let box_st = v.style(ui.Style { bg: .Some(side()), border_w: 1.0, border: .Some(edge()), radius: 7.0, pad: ui.Insets.all(8.0) })
+    v.scroll("output_scroll", ui.Box { w: .Fill, h: .Hug, max_h: 260.0, style: box_st }) { mut v =>
+        v.text_box("output_shown", line.output.clone(), .Fill, .Hug, mono)
+    }
+}
+
+priv fn ask_text(line: Line) -> str {
+    if line.output.is_empty() { line.text.clone() } else { "${line.text}\n${line.output}" }
+}
+
+priv fn draw_failure_card(line: Line, open: bool, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style {
+        bg: .Some(tint(bright(), 0.10)), border_w: 1.0, border: .Some(bright().with_alpha(0.55))
+        radius: 10.0, pad: ui.Insets.all(10.0), animate: true, fade_enter: true, enter_dy: 6.0
+    })
+    let alert = ink(mut v, bright(), 11.0, ui.FACE_MEDIUM)
+    let title = ink(mut v, text(), 12.5, ui.FACE_SEMIBOLD)
+    let quiet = quiet_ink(mut v)
+    v.col("warning", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card }) { mut v =>
+        v.row("warning_head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.system_symbol("icon", "exclamationmark.triangle.fill", 15.0, 12.0, 1u8, ui.IconTint.Color { color: bright() })
+            v.decorative()
+            v.text("alert", "${line.who} · Needs attention", alert)
+        }
+        step_head(line.clone(), open, "", text(), bright(), title, mut v)
+        if open { draw_detail(line.clone(), mut v) } else { draw_card_output(line.clone(), mut v) }
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            action(mut v, "fix", "Ask to fix", .Plain, .AskFix { text: ask_text(line.clone()) })
+            v.text("fix_hint", "Puts it in the message box below.", quiet)
+        }
+    }
+}
+
+priv fn draw_step_line(line: Line, open: bool, st: LineInk, mut v: ui.View<Msg>) {
+    if line.failed {
+        let amber = ink(mut v, changed(), 12.5, ui.FACE_REGULAR)
+        step_head(line, open, " failed, the agent went on", changed(), changed(), amber, mut v)
+    } else {
+        step_head(line, open, "", muted(), muted(), st.quiet, mut v)
+    }
+    if open { draw_detail(line, mut v) }
+}
+
+priv fn draw_line_body(line: Line, open: bool, card: bool, st: LineInk, mut v: ui.View<Msg>) {
+    let above = above_space(line.kind, line.heading)
+    v.col_ix(line.place, ui.Box { h: .Hug, gap: 4.0, style: v.style(ui.Style {
+        pad: ui.Insets { top: above }
+        animate: true
+        fade_enter: true
+        enter_dy: 6.0
+    }) }) { mut v =>
+        if is_step(line) {
+            if card { draw_failure_card(line.clone(), open, mut v) } else { draw_step_line(line.clone(), open, st, mut v) }
+        } else {
+            match line.kind {
+                .Said => draw_said(line.clone(), st, mut v),
+                .Did => draw_symbol_line(line.text.clone(), line.symbol.clone(), muted(), st.quiet, mut v),
+                .Mark => draw_mark(line.clone(), st, mut v),
+                .Bad => draw_symbol_line("${line.who} ${line.text}", "xmark.circle", bright(), st.bad, mut v),
+            }
+        }
+    }
+}
+
+priv fn line_chunk_rev(s: State, t: hades.core.Task, lines: Vec<Line>, from: u64, to: u64) -> u64 {
+    let h = 0x77u64
+    let i = from
+    while i < to {
+        let line = lines[i]
+        let open = s.steps_open.contains(line.place)
+        let card = stopped_failure(t, lines, i)
+        h = ui.stamp_mix(h, step_rev(line, open, card))
+        i += 1
+    }
+    h
+}
+
+/// Draws the log lines in chunks, so unchanged lines keep their layout while live words or a tick pass.
+priv fn draw_lines(s: State, t: hades.core.Task, lines: Vec<Line>, prefix: str, st: LineInk, mut v: ui.View<Msg>) {
+    let start: u64 = 0
+    while start < lines.len() {
+        let end = std.num.min<u64>(start + 8u64, lines.len())
+        let rev = line_chunk_rev(s, t, lines, start, end)
+        if v.begin_memo_prefixed(prefix, start, rev) is .Some(g) {
+            for i in start..end { draw_line_body(lines[i].clone(), s.steps_open.contains(lines[i].place), stopped_failure(t, lines, i), st, mut v) }
+            v.end_memo(move g)
+        }
+        start = end
+    }
+}

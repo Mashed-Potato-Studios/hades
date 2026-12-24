@@ -129,7 +129,8 @@ test "session lines read messages and tools, and skip tokens" {
     assert ls.len() == 3
     assert ls[0].kind is .Said && ls[0].who == "You" && ls[0].text == "hello"
     assert ls[1].kind is .Did && ls[1].who == "Builder" && ls[1].text == "used read_file: a.txt" && ls[1].symbol == "doc.text"
-    assert ls[2].kind is .Bad && ls[2].who == "Builder" && ls[2].text == "Tool failed · bad" && ls[2].detail == "bad"
+    assert ls[1].output == "done" && !ls[1].pending && !ls[1].failed
+    assert ls[2].kind is .Bad && ls[2].who == "Builder" && ls[2].text == "A tool" && ls[2].output == "bad" && ls[2].failed
 }
 test "session lines cut tool text at character boundaries" {
     let a = std.text.repeat("a", 199u64)
@@ -143,10 +144,11 @@ test "session lines cut tool text at character boundaries" {
         sv_ev(hades.core.agent("builder"), .ToolFinished { call_id: "2", output: over_out.clone(), failed: true }),
     ]
     let ls = session_lines(es)
+    assert ls.len() == 2
     assert ls[0].kind is .Did && ls[0].symbol == "wrench"
+    assert ls[0].text == "used run: ${a}東" && ls[0].pending && ls[0].output == ""
     assert ls[1].text == "used run: ${a}東…"
-    assert ls[0].text == "used run: ${a}東"
-    assert ls[2].kind is .Bad && ls[2].text.starts_with("Tool run failed · ") && ls[2].text.ends_with("…") && ls[2].detail == over_out
+    assert ls[1].kind is .Bad && ls[1].failed && !ls[1].pending && ls[1].output == over_out
 }
 test "tool calls read in plain words and long commands keep the limit" {
     let long = std.text.repeat("a", 199u64)
@@ -168,18 +170,140 @@ test "tool calls read in plain words and long commands keep the limit" {
     assert ls[4].symbol == "wrench" && ls[4].text == "used mystery: raw"
     assert ls[5].text == "Ran ${long}東…"
 }
-test "a failed tool is a warning card whose Ask to fix button fills the message" {
+test "a finished step joins its call, and out of order results find their own" {
+    let first = r#"{"command":"make one"}"#
+    let second = r#"{"command":"make two"}"#
     let es: Vec<hades.core.Event> = [
-        sv_ev(hades.core.agent("builder"), .ToolCalled { call_id: "1", name: "run_command", input: r#"{"command":"npm test"}"# }),
-        sv_ev(hades.core.agent("builder"), .ToolFinished { call_id: "1", output: "Exit code 1\nboom", failed: true }),
+        sv_ev(hades.core.agent("builder"), .ToolCalled { call_id: "c1", name: "run_command", input: first.clone() }),
+        sv_ev(hades.core.agent("builder"), .ToolCalled { call_id: "c2", name: "run_command", input: second.clone() }),
+        sv_ev(hades.core.agent("builder"), .ToolFinished { call_id: "c2", output: "two out", failed: false }),
+        sv_ev(hades.core.agent("builder"), .ToolFinished { call_id: "c1", output: "one out", failed: true }),
+    ]
+    let ls = session_lines(es)
+    assert ls.len() == 2
+    assert ls[0].place == 0 && ls[0].text == "Ran make one" && ls[0].input == first && ls[0].output == "one out"
+    assert ls[0].failed && !ls[0].pending && ls[0].kind is .Bad
+    assert ls[1].place == 1 && ls[1].text == "Ran make two" && ls[1].input == second && ls[1].output == "two out"
+    assert !ls[1].failed && !ls[1].pending && ls[1].kind is .Did
+}
+test "a step without a result yet keeps its whole input" {
+    let input = r#"{"command":"sleep 5"}"#
+    let es: Vec<hades.core.Event> = [
+        sv_ev(hades.core.agent("builder"), .ToolCalled { call_id: "c1", name: "run_command", input: input.clone() }),
+    ]
+    let ls = session_lines(es)
+    assert ls.len() == 1 && ls[0].pending && !ls[0].failed && ls[0].kind is .Did
+    assert ls[0].input == input && ls[0].output == "" && ls[0].place == 0
+    let t = hades.core.Task { station: .Build, status: .Running, ..a_task("t1") }
+    let s = State { tasks: [t], open: "t1", log: es, steps_open: [0], ..a_state() }
+    let line = at(["main", "body", "session", "session"]).index(0)
+    assert says(s, line.child("ran").child("ran_body").child("input")).contains(input)
+    assert says(s, line.child("ran").child("ran_body").child("output")).contains("No result yet")
+    assert sv_h_ok(s, line.child("ran"), 260.0)
+}
+test "an output with 5,000 lines opens in a scroll at most 260 points high" {
+    let out = ""
+    for i in 0..5000u64 { out.push("line ${i}\n") }
+    let es: Vec<hades.core.Event> = [
+        sv_ev(hades.core.agent("builder"), .ToolCalled { call_id: "c1", name: "run_command", input: r#"{"command":"seq 5000"}"# }),
+        sv_ev(hades.core.agent("builder"), .ToolFinished { call_id: "c1", output: out.clone(), failed: false }),
+    ]
+    let ls = session_lines(es)
+    assert ls.len() == 1 && ls[0].output == out && ls[0].output.len() > 40_000
+    let t = hades.core.Task { station: .Build, status: .Running, ..a_task("t1") }
+    let s = State { tasks: [t], open: "t1", log: es, steps_open: [0], ..a_state() }
+    let line = at(["main", "body", "session", "session"]).index(0)
+    let got = says(s, line.child("ran").child("ran_body").child("output"))
+    assert got.contains("line 0") && got.contains("line 4999")
+    assert sv_h_ok(s, line.child("ran"), 260.0)
+}
+test "Read and Edited paths open in Files relative to the task folder" {
+    let es: Vec<hades.core.Event> = [
+        sv_ev(hades.core.agent("builder"), .ToolCalled { call_id: "c1", name: "read_file", input: r#"{"path":"Sources/Export.swift"}"# }),
+        sv_ev(hades.core.agent("builder"), .ToolCalled { call_id: "c2", name: "edit_file", input: r#"{"path":"Sources/Export.swift","old":"a","new":"b"}"# }),
     ]
     let t = hades.core.Task { station: .Build, status: .Running, ..a_task("t1") }
     let s = State { tasks: [t], open: "t1", log: es, ..a_state() }
-    let card = at(["main", "body", "session", "session"]).index(1).child("warning")
+    let session = at(["main", "body", "session", "session"])
+    let read_row = session.index(0).child("line_row")
+    let edit_row = session.index(1).child("line_row")
+    assert says(s, read_row.child("summary").child("verb")).starts_with("Read")
+    assert says(s, edit_row.child("summary").child("verb")).starts_with("Edited")
+    assert says(s, read_row.child("summary").child("path")).contains("Sources/Export.swift")
+    assert press(s, read_row.child("summary").child("path")) == [Msg.OpenFile { path: "Sources/Export.swift" }]
+    assert press(s, edit_row.child("summary").child("path")) == [Msg.OpenFile { path: "Sources/Export.swift" }]
+}
+test "a step opens with a press or Enter and says Show or Hide what it ran" {
+    let es: Vec<hades.core.Event> = [
+        sv_ev(hades.core.agent("builder"), .ToolCalled { call_id: "c1", name: "run_command", input: r#"{"command":"make test"}"# }),
+        sv_ev(hades.core.agent("builder"), .ToolFinished { call_id: "c1", output: "all good", failed: false }),
+    ]
+    let t = hades.core.Task { station: .Build, status: .Running, ..a_task("t1") }
+    let s = State { tasks: [t], open: "t1", log: es, ..a_state() }
+    let line = at(["main", "body", "session", "session"]).index(0)
+    let toggle = line.child("line_row").child("toggle").child("action")
+    assert says(s, toggle).starts_with("Show what it ran")
+    assert press(s, toggle) == [Msg.ToggleStep { place: 0 }]
+    assert sv_focus_key(s, toggle, .Enter) == [Msg.ToggleStep { place: 0 }]
+    let open = State { steps_open: [0], ..s.clone() }
+    assert says(open, toggle).starts_with("Hide what it ran")
+    assert press(open, toggle) == [Msg.ToggleStep { place: 0 }]
+    assert says(open, line.child("ran").child("ran_body").child("input")).contains(r#"{"command":"make test"}"#)
+    assert says(open, line.child("ran").child("ran_body").child("output")).contains("all good")
+    assert sv_h_ok(open, line.child("ran"), 260.0)
+}
+test "a failure the agent got past is one quiet amber line" {
+    let es: Vec<hades.core.Event> = [
+        sv_ev(hades.core.agent("builder"), .ToolCalled { call_id: "c1", name: "run_command", input: r#"{"command":"npm test"}"# }),
+        sv_ev(hades.core.agent("builder"), .ToolFinished { call_id: "c1", output: "Exit code 1\nboom", failed: true }),
+    ]
+    let t = hades.core.Task { station: .Build, status: .Running, ..a_task("t1") }
+    let s = State { tasks: [t], open: "t1", log: es, ..a_state() }
+    let line = at(["main", "body", "session", "session"]).index(0)
+    assert says(s, line.child("warning")) == ""
+    let words = line.child("line_row").child("line")
+    assert says(s, words).starts_with("Ran npm test failed, the agent went on")
+    let w = sv_scene(s, 1360.0, 860.0)
+    let node = w.slab.shown.find(words) ?? 0u64
+    assert w.slab.shown.style[node].color == .Some(changed())
+    assert says(s, line.child("line_row").child("toggle").child("action")).starts_with("Show what it ran")
+    let open = State { steps_open: [0], ..s.clone() }
+    assert says(open, line.child("ran").child("ran_body").child("output")).contains("Exit code 1")
+    assert says(open, line.child("ran").child("ran_body").child("output")).contains("boom")
+    assert sv_h_ok(open, line.child("ran"), 260.0)
+}
+test "a failure that stopped the task is a card with Ask to fix" {
+    let es: Vec<hades.core.Event> = [
+        sv_ev(hades.core.agent("builder"), .ToolCalled { call_id: "c1", name: "run_command", input: r#"{"command":"npm test"}"# }),
+        sv_ev(hades.core.agent("builder"), .ToolFinished { call_id: "c1", output: "Exit code 1\nboom", failed: true }),
+    ]
+    let t = hades.core.Task { station: .Build, status: .Paused, ..a_task("t1") }
+    let s = State { tasks: [t.clone()], open: "t1", log: es.clone(), ..a_state() }
+    let line = at(["main", "body", "session", "session"]).index(0)
+    let card = line.child("warning")
     assert says(s, card.child("warning_head").child("alert")).contains("Builder")
-    assert says(s, card.child("warning_text")).contains("Command failed: npm test") && says(s, card.child("warning_text")).contains("Exit code 1")
-    assert says(s, card.child("detail_box").child("detail_scroll").child("detail")).contains("boom")
-    assert press(s, card.child("actions").child("fix")) == [Msg.AskFix { text: "Command failed: npm test · Exit code 1 · boom\nExit code 1\nboom" }]
+    assert says(s, card.child("warning_head").child("alert")).contains("Needs attention")
+    let title = says(s, card.child("line_row").child("line"))
+    assert title.starts_with("Ran npm test") && !title.contains("boom") && !title.contains("Exit code")
+    assert says(s, card.child("output_scroll").child("output_shown")).contains("Exit code 1")
+    assert press(s, card.child("actions").child("fix")) == [Msg.AskFix { text: "Ran npm test\nExit code 1\nboom" }]
+    let toggle = card.child("line_row").child("toggle").child("action")
+    assert says(s, toggle).starts_with("Show what it ran")
+    assert press(s, toggle) == [Msg.ToggleStep { place: 0 }]
+    let open = State { steps_open: [0], ..s.clone() }
+    assert says(open, card.child("ran").child("ran_body").child("input")).contains("npm test")
+    assert says(open, card.child("ran").child("ran_body").child("output")).contains("boom")
+    assert says(open, card.child("output_scroll").child("output_shown")) == ""
+    assert sv_h_ok(open, card.child("ran"), 260.0)
+    let wait_task = hades.core.Task { station: .Build, status: .WaitingForPerson, ..a_task("t1") }
+    let waiting = State { tasks: [wait_task], open: "t1", log: es.clone(), ..a_state() }
+    assert says(waiting, card.child("warning_head").child("alert")).contains("Needs attention")
+    let later = sv_ev(hades.core.agent("builder"), .MessageSent { text: "trying again" })
+    let es2 = es.clone()
+    es2.push(later)
+    let paused = State { tasks: [t], open: "t1", log: es2, ..a_state() }
+    assert says(paused, card.child("warning_head").child("alert")) == ""
+    assert says(paused, line.child("line_row").child("line")).contains("failed, the agent went on")
 }
 test "session lines keep network commands whole and reasons with their event" {
     let cmd = std.text.repeat("c", 500u64)
@@ -283,7 +407,7 @@ test "session log draws a conversation, station headings and live text" {
     let empty = State { tasks: [a_task("t1")], open: "t1", ..a_state() }
     assert says(empty, at(["main", "body", "session", "session", "empty"])).contains("Nothing has happened yet.")
     let running = State { tasks: [hades.core.Task { station: .Build, status: .Running, ..a_task("t1") }], open: "t1", live: "Thinking", ..a_state() }
-    let live = at(["main", "body", "session", "session", "live_box", "live"])
+    let live = at(["main", "body", "session", "session", "live_box", "live_row", "live_body", "live"])
     assert says(running, at(["main", "body", "session", "session", "empty"])) == ""
     assert says(running, live).contains("Thinking")
     assert says(running, at(["main", "body", "session", "session", "live_box", "who_row", "who"])).contains("Builder")
@@ -536,7 +660,7 @@ test "without an open task the window says what to do, and an open one shows its
     let quiet = State { tasks: [t.clone()], open: "t1", live: "", ..a_state() }
     assert says(quiet, at(["main", "body", "session", "session", "live"])) == ""
     let talking = State { tasks: [t], open: "t1", live: "Thinking", ..a_state() }
-    assert says(talking, at(["main", "body", "session", "session", "live_box", "live"])).contains("Thinking")
+    assert says(talking, at(["main", "body", "session", "session", "live_box", "live_row", "live_body", "live"])).contains("Thinking")
     assert says(talking, at(["main", "head", "top", "names", "title"])).contains("Task t1")
     let logged = State { tasks: [a_task("t1")], open: "t1", log: [sv_ev(hades.core.person("me"), .MessageSent { text: "hi" })], ..a_state() }
     assert says(logged, at(["main", "body", "session", "session"]).index(0).child("body").child("line")).contains("hi")
@@ -653,6 +777,38 @@ test "long reasons, holds and plan criteria can be scrolled to their end" {
         assert sv_inside(w, sz.0, sz.1, at(["main", "head", "top", "actions", "cancel"]))
     }
 }
+priv fn sv_measure_state(live: str, n: u64) -> State {
+    let es: Vec<hades.core.Event> = []
+    for i in 0..n { es.push(sv_ev(hades.core.person("me"), .MessageSent { text: "line ${i}" })) }
+    let t = hades.core.Task { station: .Build, status: .Running, ..a_task("t1") }
+    State { tasks: [t], open: "t1", log: es, live: live.clone(), ..a_state() }
+}
+
+test "unchanged session lines are not measured again when live words change" {
+    let w = ui.Scene.open<Msg>(4096, 1360.0, 860.0)
+    let sh = ui.Window.headless(.Dark)
+    w.prefer(.Instant)
+    let s0 = sv_measure_state("one", 200)
+    w.invalidate()
+    let _ = w.step_outline_with(Shown { s: s0.clone() }, mut sh, ui.OutlineText {}, sv_show)
+    w.invalidate()
+    let _ = w.step_outline_with(Shown { s: s0.clone() }, mut sh, ui.OutlineText {}, sv_show)
+    w.invalidate()
+    let _ = w.step_outline_with(Shown { s: s0.clone() }, mut sh, ui.OutlineText {}, sv_show)
+    let base = w.slab.laid.all_probes()
+    let s1 = sv_measure_state("one and a much longer live answer", 200)
+    w.invalidate()
+    let _ = w.step_outline_with(Shown { s: s1.clone() }, mut sh, ui.OutlineText {}, sv_show)
+    let after = w.slab.laid.all_probes()
+    // The 200 older lines are not measured; only the live line's two texts are.
+    // Before memoizing, both frames measured 440 nodes; now unchanged frames measure 38.
+    assert after == base + 2u64
+    // A tick with the same live words draws again and measures nothing new.
+    w.invalidate()
+    let _ = w.step_outline_with(Shown { s: s1 }, mut sh, ui.OutlineText {}, sv_show)
+    assert w.slab.laid.all_probes() == base
+}
+
 test "a finished task keeps a message box for a follow-up" {
     let field = at(["main", "body", "session", "message", "text"])
     for st in [hades.core.Status.Merged, .Cancelled] {
