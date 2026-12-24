@@ -1,0 +1,62 @@
+/// One small real task with a real model, from Spec to Merge. It costs a little money, so a
+/// person runs it by hand through `scripts/live-check.sh`. Approvals are automatic here only.
+namespace hades.proofs.live_check
+
+bundle Needs = { sql.Db, hades.engine.Model, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+
+priv const TASK: str = "Create hello.txt holding the single line: hello. Use this exact test command: grep -qx hello hello.txt"
+
+/// The key arrives on standard input, so it is in no argument, file or environment variable.
+priv fn read_key() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut bytes)? > 0 {}
+    std.text.from_utf8_lossy(bytes.view_of()).trim()
+}
+
+priv fn show(x: hades.engine.LiveText) needs { std.sys.Stdio } {
+    match x {
+        .Text(t) => std.sys.Stdio.write_err_bytes(t) ?? ()
+        .Restarted => std.sys.Stdio.eprintln("\n[asking again]")
+    }
+}
+
+/// Approves whatever waits for a person, until nothing does.
+priv fn run_task(repo: str, dir: str, cfg: hades.engine.Settings) -> hades.core.Task needs { Needs } fails { sql.Error, hades.engine.StoreError, hades.engine.GitError, hades.core.RuleError, std.sys.IoError } {
+    let me = hades.core.person("live-check")
+    let base = hades.engine.commit_id(hades.engine.repo_place(repo), "main")?
+    let first = hades.engine.append("dev", "live", me, .TaskCreated { title: TASK, repo: repo.clone(), base_branch: "main", base_commit: base, local_network: false })?
+    let t = hades.core.apply(.None, first)?
+    let w = hades.engine.open_workspace(dir, t)?
+    loop {
+        t = hades.engine.drive("dev", w, t, cfg, { x => show(x) })?.task
+        std.sys.Stdio.eprintln("\n== ${t.station} ${t.status}, ${t.tokens} tokens ${t.last_reason}")
+        if !(t.status is .WaitingForPerson) || !t.network_asked.is_empty() { return t }
+        t = hades.engine.record("dev", t, me, .Approved { station: t.station, commit: t.head.clone() })?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { sql.Error, hades.engine.StoreError, hades.engine.GitError, hades.core.RuleError, std.sys.IoError, hades.engine.ModelError } {
+    let args = std.os.args()
+    if args.len() != 4 {
+        std.sys.Stdio.eprintln("Use scripts/live-check.sh")
+        return 2
+    }
+    let dir = std.path.resolve(args[3])?
+    let api: hades.engine.Api = if args[0] == "claude" { .Claude } else { .OpenAi }
+    let key = read_key()?
+    let agents: Vec<hades.engine.Agent> = [
+        hades.engine.Agent { id: id.clone(), model: hades.engine.ModelRef { api, base_url: args[1].clone(), model: args[2].clone(), key: key.clone() } }
+        for id in ["planner", "builder", "reviewer"]
+    ]
+    provide { sql.sqlite.Open("$dir/hades.db", .{}), hades.engine.Model.Curl("$dir/requests") } {
+        hades.engine.open_store()?
+        if !hades.engine.can_use_tools(agents[0].model)? {
+            std.sys.Stdio.eprintln("This model did not use a tool when told to, so Hades cannot use it.")
+            return 1
+        }
+        let t = run_task("$dir/repo", dir, hades.engine.Settings { agents: move agents, limits: hades.engine.Limits { turns: 20, tokens: 200_000 } })?
+        let passed = t.status == .Merged && std.sys.Fs.exists("$dir/repo/hello.txt")?
+        std.sys.Stdio.write_out(if passed { "ok: merged after ${t.rounds} extra rounds, ${t.tokens} tokens\n" } else { "FAILED: ${t.status} ${t.last_reason}\n" })?
+        if passed { 0 } else { 1 }
+    }
+}
