@@ -49,6 +49,44 @@ priv fn cut_title(text: str) -> str {
     out
 }
 
+priv fn grapheme_end(text: str, count: u64) -> u64 {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < text.len() && n < count {
+        at = std.text.next_grapheme(text, at)
+        n += 1
+    }
+    at
+}
+
+/// `text` on one line, cut with an ellipsis when it is wider than `max_w`.
+priv fn fit_title(mut v: ui.View<Msg>, text: str, max_w: f32, font: ui.Font) -> str {
+    let total = std.text.grapheme_count(text)
+    let cap: u64 = if total > 80u64 { 80u64 } else { total }
+    let cap_end = grapheme_end(text, cap)
+    let head: view str = text[0..cap_end]
+    let whole: str = ""
+    whole.push(head)
+    if total > cap { whole.push("…") }
+    if v.measure_text(whole, font) <= max_w { return whole }
+    let lo: u64 = 0
+    let hi: u64 = cap
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        let end = grapheme_end(text, mid)
+        let cand: str = ""
+        cand.push(text[0..end])
+        cand.push("…")
+        if v.measure_text(cand, font) <= max_w { lo = mid } else { hi = mid - 1u64 }
+    }
+    if lo == 0u64 { return "…" }
+    let end = grapheme_end(text, lo)
+    let out: str = ""
+    out.push(text[0..end])
+    out.push("…")
+    out
+}
+
 priv fn folder_name(repo: str) -> str {
     match std.path.file_name_view(repo) {
         .Some(name) => name.to_owned(),
@@ -59,38 +97,104 @@ priv fn folder_name(repo: str) -> str {
 priv fn task_label(t: hades.core.Task) -> str {
     let title = cut_title(t.title)
     let folder = folder_name(t.repo)
-    "$title — $folder · ${station_name(t.station)} · ${status_words(t)}"
+    "$title, $folder, ${station_name(t.station)}, ${status_words(t)}."
+}
+
+priv fn draw_settings_button(mut v: ui.View<Msg>) {
+    let hit = v.style(ui.Style {
+        bg: .Some(raised().with_alpha(0.0))
+        hover_bg: .Some(raised())
+        pressed_bg: .Some(raised().with_alpha(0.7))
+        radius: 7.0
+        font: ui.Font.sized(0.0, 0u8)
+        pad: ui.Insets.zero()
+        animate: true
+    })
+    let over = v.style(ui.Style { blocks_input: false })
+    let ink_color = text()
+    v.stack("settings", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 } }) { mut v =>
+        v.button_box("action", "Settings", .Fill, .Fill, hit, .ShowSettings)
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: over }) { mut v =>
+            v.decorative()
+            v.system_symbol("icon", "gearshape", 16.0, 14.0, 2u8, ui.IconTint.Color { color: ink_color })
+        }
+    }
+}
+
+priv fn draw_face(task: hades.core.Task, still: bool, mut v: ui.View<Msg>) {
+    v.decorative()
+    let title_st = ink(mut v, if task.is_finished() { muted() } else { text() }, 13.0, ui.FACE_MEDIUM)
+    let folder_st = quiet_ink(mut v)
+    let status_st = ink(mut v, move_color(task), 12.0, ui.FACE_REGULAR)
+    let font = ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    let title = fit_title(mut v, task.title, 220.0, font)
+    let folder = folder_name(task.repo)
+    let status = status_words(task)
+    v.text("title", title, title_st)
+    v.row("meta", ui.Box { gap: 0.0, h: .Hug }) { mut v =>
+        v.text("folder", "$folder, ", folder_st)
+        v.text("status", status, status_st)
+    }
+    v.spacer("strip_gap", .Fill, .Fixed { pt: 8.0 })
+    draw_strip(task, 220.0, still, mut v)
+}
+
+priv fn draw_task_item(s: State, index: u64, task: hades.core.Task, mut v: ui.View<Msg>) {
+    let opened = task.id == s.open
+    let label = task_label(task)
+    let hit = v.style(ui.Style {
+        bg: .Some(raised().with_alpha(0.0))
+        hover_bg: .Some(raised().with_alpha(0.5))
+        pressed_bg: .Some(raised().with_alpha(0.7))
+        radius: 9.0
+        font: ui.Font.sized(0.0, 0u8)
+        pad: ui.Insets.zero()
+        animate: true
+    })
+    let face_st = v.style(ui.Style { blocks_input: false })
+    v.stack_ix(index, ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug }) { mut v =>
+        if opened {
+            let hi = v.style(ui.Style { bg: .Some(raised()), radius: 9.0 })
+            v.rect("highlight", ui.Box { style: hi, w: .Fill, h: .Fill })
+            v.shared("open-task")
+            v.decorative()
+        }
+        v.button_box("open", label, .Fill, .Fill, hit, .OpenTask { id: task.id.clone() })
+        let flags = if opened { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+        v.describe(flags, "")
+        v.col("face", ui.Box { h: .Hug, pad: ui.Insets.all(10.0), style: face_st }) { mut v =>
+            draw_face(task, s.still, mut v)
+        }
+    }
+}
+
+priv fn draw_group(s: State, g: u64, group: TaskGroup, mut v: ui.View<Msg>) {
+    let top: f32 = if g > 0u64 { 18.0 } else { 0.0 }
+    let heading_st = ink(mut v, if group.title == "Waiting for you" { gold() } else { muted() }, 12.0, ui.FACE_MEDIUM)
+    v.col_ix(g, ui.Box { gap: 6.0, pad: ui.Insets { left: 0.0, top: top, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.text("title", group.title.clone(), heading_st)
+        for i in 0..group.tasks.len() {
+            let task = group.tasks[i].clone()
+            draw_task_item(s, i, task, mut v)
+        }
+    }
 }
 
 /// Draws the task groups and the buttons to add a task or open settings.
 pub fn draw_tasks(s: State, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let muted = v.style(ui.Style { color: .Some(t.muted) })
-    v.row("top", ui.Box { gap: 8.0 }) { mut v =>
-        ui.kit.button(mut v, "new", "New task", ui.kit.ButtonStyle { kind: .Primary }, THEME, .ShowNewTask)
-        ui.kit.button(mut v, "settings", "Settings", ui.kit.ButtonStyle { kind: .Ghost }, THEME, .ShowSettings)
+    v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        action(mut v, "new", "New task", .Plain, .ShowNewTask, .Fill)
+        draw_settings_button(mut v)
     }
-    v.scroll("list", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+    v.scroll("list", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
         let groups = task_groups(s.tasks.clone())
         if groups.is_empty() {
-            v.text("empty", "No tasks yet. Select New task to add one.", muted)
+            let empty_st = quiet_ink(mut v)
+            v.text("empty", "No tasks yet.", empty_st)
         }
         for g in 0..groups.len() {
             let group = groups[g].clone()
-            v.col_ix(g, ui.Box { gap: 4.0 }) { mut v =>
-                v.text("title", group.title.clone(), muted)
-                for i in 0..group.tasks.len() {
-                    let task = group.tasks[i].clone()
-                    let opened = task.id == s.open
-                    let kind: ui.kit.ButtonKind = if opened { .Primary } else { .Secondary }
-                    let label = task_label(task)
-                    v.row_ix(i, ui.Box {}) { mut v =>
-                        ui.kit.button(mut v, "open", label, ui.kit.ButtonStyle { kind, fill: true }, THEME, .OpenTask { id: task.id.clone() })
-                        let flags = if opened { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
-                        v.describe(flags, "")
-                    }
-                }
-            }
+            draw_group(s, g, group, mut v)
         }
     }
 }
