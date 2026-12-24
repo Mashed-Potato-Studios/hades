@@ -9,6 +9,10 @@ priv const LONGEST_WAIT_S: u64 = 300
 
 priv const ERROR_BODY_LIMIT: u64 = 65_536
 
+priv const LIMIT_CODE: str = "subscription_sharing_usage_limit_exceeded"
+
+priv const LIMIT_WORDS: str = "Your ChatGPT plan, or the limit you set for Hades, is used up for now. See chatgpt.com/settings/usage."
+
 /// Plain `http` only reaches this Mac. The rest keeps the address from ending its own quotes.
 priv fn check_setup(m: ModelRef) fails { ModelError } {
     for text in [m.base_url.clone(), m.key.clone()] {
@@ -29,11 +33,15 @@ priv fn check_setup(m: ModelRef) fails { ModelError } {
 }
 
 /// Everything secret goes here, on standard input, where other programs cannot see it.
-priv fn curl_config(m: ModelRef, body_path: str) -> str {
+priv fn curl_config(m: ModelRef, body_path: str, session: str) -> str {
     let lines: Vec<str> = match m.api {
         .Claude => ["url = \"${m.base_url}/v1/messages\"", "header = \"x-api-key: ${m.key}\"", "header = \"anthropic-version: 2023-06-01\""]
         .OpenAi => ["url = \"${m.base_url}/chat/completions\"", "header = \"Authorization: Bearer ${m.key}\""]
+        .Responses => ["url = \"${m.base_url}/responses\"", "header = \"Authorization: Bearer ${m.key}\""]
     }
+    lines.push("header = \"User-Agent: hades/1.0\"")
+    // OpenCode asks other agents to name their sessions. Nobody else is told.
+    if m.base_url.starts_with("https://opencode.ai/") && !session.is_empty() { lines.push("header = \"x-opencode-session: $session\"") }
     lines.push("header = \"Content-Type: application/json\"")
     lines.push("header = \"Expect:\"")
     lines.push("data-binary = ${quote("@$body_path")}")
@@ -69,43 +77,47 @@ priv fn Head.read(mut h: Head, text: str) {
     }
 }
 
-/// Reads either provider's stream.
-priv struct Reader { api: Api, sse: Sse, claude: ClaudeStream, openai: OpenAiStream }
+/// Reads any provider's stream.
+priv struct Reader { api: Api, sse: Sse, claude: ClaudeStream, openai: OpenAiStream, responses: ResponsesStream }
 
 priv fn Reader.push(mut r: Reader, xs: [u8]) -> str fails { StreamError } {
     let shown = ""
     for data in r.sse.push(xs) {
-        shown.push(match r.api { .Claude => r.claude.push(data)?, .OpenAi => r.openai.push(data)? })
+        shown.push(match r.api { .Claude => r.claude.push(data)?, .OpenAi => r.openai.push(data)?, .Responses => r.responses.push(data)? })
     }
     shown
 }
 
 priv fn Reader.finish(r: Reader) -> Reply fails { StreamError } {
-    match r.api { .Claude => r.claude.finish()?, .OpenAi => r.openai.finish()? }
+    match r.api { .Claude => r.claude.finish()?, .OpenAi => r.openai.finish()?, .Responses => r.responses.finish()? }
 }
 
 priv enum Attempt {
     Got { reply: Reply }
     Again { detail: str, wait_s: Option<u64> }
     Never { status: u64, detail: str }
+    Limit
     Stopped
 }
 
 @derive(std.Json)
 priv struct ProblemText { message: str = "" }
 
+/// `detail` is how OpenAI turns a request away before it reaches the Responses API.
 @derive(std.Json)
-priv struct ProblemBody { error: Option<ProblemText> }
+priv struct ProblemBody { error: Option<ProblemText>, detail: Option<str> }
 
 /// The provider's own words, or the start of whatever it sent.
 priv fn problem_of(status: u64, body: str) -> str {
-    let nothing = ProblemBody { error: .None }
+    let nothing = ProblemBody { error: .None, detail: .None }
     let parsed = std.json.decode<ProblemBody>(body) ?? nothing
     if parsed.error is .Some(p) { if !p.message.is_empty() { return "${p.message} (status $status)" } }
+    if parsed.detail is .Some(d) { if !d.is_empty() { return "$d (status $status)" } }
     "Status $status: ${body.trim()}"
 }
 
 priv fn judge(h: Head, body: str) -> Attempt {
+    if h.status == 429 && body.contains("\"$LIMIT_CODE\"") { return .Limit }
     let detail = problem_of(h.status, body)
     let busy = h.status == 408 || h.status == 409 || h.status == 429 || h.status >= 500
     if busy && !h.never_retry { .Again { detail, wait_s: h.retry_after_s } } else { .Never { status: h.status, detail } }
@@ -120,13 +132,13 @@ priv fn curl_problem(end: RunEnd) -> Attempt {
     }
 }
 
-priv fn attempt(m: ModelRef, body_path: str, on_text: LiveText -> (), keep_going: () -> bool) -> Attempt needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+priv fn attempt(m: ModelRef, session: str, body_path: str, on_text: LiveText -> (), keep_going: () -> bool) -> Attempt needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let head = Head { buf: std.bytes.Bytes.new(), status: 0, retry_after_s: .None, never_retry: false }
-    let reader = Reader { api: m.api, sse: new_sse(), claude: new_claude_stream(), openai: new_openai_stream() }
+    let reader = Reader { api: m.api, sse: new_sse(), claude: new_claude_stream(), openai: new_openai_stream(), responses: new_responses_stream() }
     let other = std.bytes.Bytes.new()
     let broke: Option<StreamError> = .None
     let spec = RunSpec {
-        program: "/usr/bin/curl", drop_stderr: true, stdin: curl_config(m, body_path)
+        program: "/usr/bin/curl", drop_stderr: true, stdin: curl_config(m, body_path, session)
         // `-q` must be first. Two silent minutes mean the connection is dead.
         args: ["-q", "-s", "-N", "-i", "--suppress-connect-headers", "--proto", "=http,https", "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "120", "-K", "-"]
         env: ["PATH=/usr/bin:/bin", "HOME=/var/empty"]
@@ -143,11 +155,15 @@ priv fn attempt(m: ModelRef, body_path: str, on_text: LiveText -> (), keep_going
         broke is .None && keep_going()
     }?
     if broke is .Some(.Refused(d)) { return .Never { status: 200, detail: d.clone() } }
+    if broke is .Some(.LimitReached) { return .Limit }
     if broke is .Some(.BrokeOff(d)) { return .Again { detail: d.clone(), wait_s: .None } }
     if end is .Stopped { return .Stopped }
     if head.status == 0 { return curl_problem(end) }
     if head.status != 200 { return judge(head, std.text.from_utf8_lossy(other.view_of())) }
-    try { .Got(reader.finish()?) } catch { StreamError.BrokeOff(d) | StreamError.Refused(d) => .Again { detail: d, wait_s: .None } }
+    try { .Got(reader.finish()?) } catch {
+        StreamError.BrokeOff(d) | StreamError.Refused(d) => .Again { detail: d, wait_s: .None }
+        StreamError.LimitReached => .Limit
+    }
 }
 
 /// Waits, still listening for a stop. Returns `false` if there was one.
@@ -168,26 +184,29 @@ priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys
 }
 
 /// `dir` holds the request while it is sent. Agents' commands must not be able to read it.
-pub layer Model.Curl(dir: str): Model needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+pub layer Model.Curl(dir: str): Model needs { Pass, std.sys.Process, std.sys.Clock, std.sys.Fs } {
     fn ask(m: ModelRef, r: Request, on_text: LiveText -> (), keep_going: () -> bool) -> Reply fails { ModelError, std.sys.IoError } {
-        check_setup(m)?
+        // Asked once, so trying again does not renew a key again.
+        let keyed = ModelRef { key: Pass.key(m)?, ..m.clone() }
+        check_setup(keyed)?
         std.sys.Fs.make_dir_all(dir)?
         // ponytail: one fixed name, because one session runs at a time. It also clears up after a crash.
         let path = "$dir/request.json"
         if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
-        write_private(path, match m.api { .Claude => claude_body(m, r), .OpenAi => openai_body(m, r) })?
+        write_private(path, match m.api { .Claude => claude_body(m, r), .OpenAi => openai_body(m, r), .Responses => responses_body(m, r) })?
         defer std.sys.Fs.remove(path)?
         let detail = ""
         for i in 0..RETRY_WAITS_S.len() + 1 {
-            match attempt(m, path, on_text, keep_going)? {
+            match attempt(keyed, r.session, path, on_text, keep_going)? {
                 .Got(reply) => return reply.clone()
                 .Stopped => fail .Stopped
-                .Never { status, detail: d } => fail .Rejected { status, detail: d.clone() }
+                .Never { status, detail: d } => fail .Rejected { status, detail: redact(d, [keyed.key.clone()]) }
+                .Limit => fail .LimitReached(LIMIT_WORDS)
                 .Again { detail: d, wait_s } => {
-                    detail = d.clone()
+                    detail = redact(d, [keyed.key.clone()])
                     if i == RETRY_WAITS_S.len() { break }
                     let wait = wait_s ?? RETRY_WAITS_S[i]
-                    if wait > LONGEST_WAIT_S { fail .Unavailable("${d} It asked for a long wait before trying again.") }
+                    if wait > LONGEST_WAIT_S { fail .Unavailable("${detail} It asked for a long wait before trying again.") }
                     on_text(.Restarted)
                     if !wait_for(wait, keep_going) { fail .Stopped }
                 }

@@ -1,0 +1,94 @@
+/// The Responses API: what is written, and what is read from streams cut at every awkward place.
+namespace hades.engine
+
+priv const RESPONSES_REPLY: str = r#"data: {"type":"response.created","response":{"id":"r1","status":"in_progress"}}
+
+data: {"type":"response.output_item.added","item":{"type":"reasoning","id":"rs"}}
+
+data: {"type":"response.output_item.done","item":{"type":"reasoning","id":"rs","summary":[],"encrypted_content":"AB==","new_field":{"x":1.50}}}
+
+data: {"type":"response.output_text.delta","delta":"Hé"}
+
+data: {"type":"response.output_text.delta","delta":"llo 🩸"}
+
+data: {"type":"response.output_item.done","item":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Héllo 🩸"}]}}
+
+data: {"type":"response.function_call_arguments.delta","delta":"{\"a\""}
+
+data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"c1","namespace":"hades","name":"look","arguments":"{\"a\":1}"}}
+
+data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"c2","name":"look","arguments":""}}
+
+data: {"type":"something.new","delta":{"not":"text"},"item":7}
+
+data: {"type":"response.completed","response":{"error":null,"incomplete_details":null,"usage":{"input_tokens":100,"output_tokens":7,"input_tokens_details":{"cached_tokens":80}}}}
+
+"#
+
+test "a Responses request holds only what the plan's route accepts" {
+    let r = Request { turns: [.User("Hi"), .Model(r#"{"type":"reasoning","encrypted_content":"AB"},{"type":"function_call","call_id":"c1"}"#), .Results { results: [ToolResult { call_id: "c1", output: "out", failed: true }], note: "and hurry" }], session: "s9", ..a_request() }
+    let body = responses_body(a_model(.Responses), r)
+    assert body == r#"{"model":"m\"1","instructions":"Be \"brief\"","input":[{"role":"user","content":"Hi"},{"type":"reasoning","encrypted_content":"AB"},{"type":"function_call","call_id":"c1"},{"type":"function_call_output","call_id":"c1","output":"out"},{"role":"user","content":"and hurry"}],"tools":[{"type":"namespace","name":"hades","description":"Hades' tools.","tools":[{"type":"function","name":"look","description":"Looks","parameters":{"type":"object"}}]}],"store":false,"stream":true}"#
+    let _ = std.json.decode<std.json.Value>(body)?
+    // Without tools there is no empty namespace, and without a note no empty message.
+    let bare = Request { system: "s", tools: [], turns: [.Model(""), .Results { results: [], note: "" }] }
+    assert responses_body(a_model(.Responses), bare) == r#"{"model":"m\"1","instructions":"s","input":[],"store":false,"stream":true}"#
+}
+
+test "a Responses reply is the same however the stream is cut, and every item is kept word for word" {
+    for step in [1u64, 7, 100_000] {
+        let s = new_responses_stream()
+        let shown = ""
+        for e in events_of(RESPONSES_REPLY, step) { shown.push(s.push(e)?) }
+        let r = s.finish()?
+        assert shown == "Héllo 🩸" && r.text == shown && r.stop == .Tools
+        assert r.calls == [ToolCall { id: "c1", name: "look", input: "{\"a\":1}" }, ToolCall { id: "c2", name: "look", input: "{}" }]
+        assert r.input_tokens == 20 && r.output_tokens == 7
+        assert r.raw.starts_with(r#"{"type":"reasoning","id":"rs","summary":[],"encrypted_content":"AB==","new_field":{"x":1.50}},{"type":"message","role":"assistant","phase":"commentary","#)
+        assert r.raw.contains(r#"{"type":"function_call","call_id":"c1","namespace":"hades","name":"look","arguments":"{\"a\":1}"}"#)
+        let _ = std.json.decode<std.json.Value>("[${r.raw}]")?
+    }
+}
+
+/// The reply after these events.
+priv fn responses_of(events: Vec<str>) -> Reply fails { StreamError } {
+    let s = new_responses_stream()
+    for e in events { let _ = s.push(e)? }
+    s.finish()?
+}
+
+test "a Responses reply can be done, cut off or refused" {
+    let done = responses_of([r#"{"type":"response.output_text.delta","delta":"Yes"}"#, r#"{"type":"response.completed","response":{}}"#])?
+    assert done.stop == .Done && done.text == "Yes" && done.input_tokens == 0
+    let long = responses_of([r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":5,"output_tokens":3}}}"#])?
+    assert long.stop == .CutOff && long.input_tokens == 5 && long.output_tokens == 3
+    let filtered = responses_of([r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}"#])?
+    assert filtered.stop == .Refused
+    let no = responses_of([r#"{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"refusal","refusal":"I will not"}]}}"#, r#"{"type":"response.completed","response":{}}"#])?
+    assert no.stop == .Refused && no.text == "I will not"
+}
+
+/// Why the stream failed at `event`.
+priv fn responses_trouble(event: str) -> str {
+    let s = new_responses_stream()
+    try {
+        let _ = s.push(event)?
+        let _ = s.finish()?
+        "a reply"
+    } catch {
+        StreamError.BrokeOff(d) => d
+        StreamError.Refused(d) => "refused $d"
+        StreamError.LimitReached => "limit"
+    }
+}
+
+test "a failed or broken Responses stream says why" {
+    assert responses_trouble(r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"Boom"}}}"#) == "Boom (server_error)"
+    assert responses_trouble(r#"{"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"x"}}}"#) == "limit"
+    assert responses_trouble(r#"{"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_unavailable","message":"Later"}}}"#) == "Later (subscription_sharing_usage_unavailable)"
+    assert responses_trouble(r#"{"type":"error","code":"rate_limit","message":"Slow"}"#) == "Slow (rate_limit)"
+    assert responses_trouble(r#"{"type":"error","error":{"code":"subscription_sharing_usage_limit_exceeded"}}"#) == "limit"
+    assert responses_trouble(r#"{"type":"response.failed","response":{}}"#) == "The provider reported an error."
+    assert responses_trouble(r#"{"type":"response.output_text.delta","delta":"Hi"}"#) == "The reply ended early."
+    assert responses_trouble("nonsense") == "The reply held something that is not a Responses event."
+}
