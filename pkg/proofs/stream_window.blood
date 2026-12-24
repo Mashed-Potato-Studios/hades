@@ -1,0 +1,110 @@
+/// Proof program: a live child process streams into a window beside a 50,000-line diff.
+/// It scrolls the diff on every tick, runs for eight seconds, then prints the longest gap
+/// between ticks. A blocked UI thread shows up as a long gap.
+namespace hades.proofs.stream_window
+
+priv const DIFF_LINES: u64 = 50_000
+priv const LINE_H: f32 = 18.0
+priv const RUN_NS: u64 = 8_000_000_000
+
+@derive(Copy, Eq)
+pub enum Msg { Tick }
+
+pub struct State {
+    pub diff: ui.VList
+    pub tail: Vec<str> = []
+    pub received: u64 = 0
+    pub ticks: u64 = 0
+    pub last_ns: u64 = 0
+    pub worst_ns: u64 = 0
+}
+
+priv fn new_state() -> State {
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    for _ in 0..DIFF_LINES {
+        heights.push(ui.engine.units(LINE_H))
+        heads.push(false)
+    }
+    State { diff: ui.VList.from(DIFF_LINES, 0, heights, heads, 640.0, 200.0) }
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(12.0) })
+    let added = v.style(ui.Style { color: .Some(t.accent) })
+    let at = s.diff.shown()
+    v.row("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        v.col("session", ui.Box { w: .Fixed(420.0), h: .Fill }) { mut v =>
+            v.text("count", "${s.received} bytes received", ui.StyleId.none())
+            for i in 0..s.tail.len() {
+                v.row_ix(i, ui.Box {}) { mut v => v.label(s.tail[i]) }
+            }
+        }
+        v.list("diff", ui.Box { h: .Fill }, at) { mut v =>
+            for r in at.first..at.end {
+                v.row_ix(r, ui.Box { h: .Fixed(LINE_H) }) { mut v =>
+                    v.text("l", "+ ${r}  let value_${r} = compute(${r})", if r % 3 == 0 { added } else { ui.StyleId.none() })
+                }
+            }
+        }
+    }
+}
+
+/// Keeps the last 30 lines of output.
+priv fn take_output(mut s: State, text: str) {
+    s.received += text.len()
+    for l in text.lines() { s.tail.push(l.clone()) }
+    if s.tail.len() > 30 { s.tail = s.tail.slice(s.tail.len() - 30, s.tail.len()) }
+}
+
+priv fn produce(ch: std.sync.Channel<str>) needs { std.sys.Process, std.sys.Clock } {
+    let spec = hades.engine.RunSpec {
+        program: "/bin/sh"
+        args: ["-c", "i=0; while :; do i=$$((i+1)); echo \"token $$i of the streamed reply\"; [ $$((i % 20)) = 0 ] && sleep 0.01; done"]
+        env: ["PATH=/usr/bin:/bin"]
+        timeout_ns: RUN_NS
+    }
+    let end = try {
+        Option.Some(hades.engine.run_streaming(spec) { out =>
+            out.len() == 0 || ch.try_send(std.text.from_utf8_lossy(out)) is .Ok(_)
+        }?)
+    } catch { std.sys.IoError { .. } => .None }
+    if end is .None { let _ = ch.try_send("child failed to start\n") }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ch = std.sync.Channel.new<str>(0)
+        let state = new_state()
+        scope {
+            let worker = fork { produce(ch) }
+            let r = ui.app.Runner.open<ui.app.Main, Msg>()
+            let begun = std.sys.Clock.now()
+            while r.next(
+                mut state,
+                { _, mut sh =>
+                    sh.window(ui.app.MAIN, "Hades proof", 1100.0, 700.0)
+                    sh.every("tick", std.time.millis(16), .Tick)
+                },
+                { _, s, mut v => draw(s, mut v) },
+                { mut s, move _m, mut cmds =>
+                    let now = std.sys.Clock.now()
+                    if s.last_ns > 0 && now - s.last_ns > s.worst_ns { s.worst_ns = now - s.last_ns }
+                    s.last_ns = now
+                    s.ticks += 1
+                    while ch.try_recv() is .Ok(text) { take_output(mut s, text) }
+                    let _ = s.diff.scroll_by(40.0)
+                    if now - begun > RUN_NS { cmds.quit() }
+                },
+            ) {}
+            r.close()
+            worker.cancel()
+        }
+        std.sync.Channel.release(move ch)
+        try {
+            std.sys.Stdio.write_out("ticks=${state.ticks} worst_gap_ms=${state.worst_ns / 1_000_000} bytes=${state.received}\n")?
+        } catch { std.sys.IoError { .. } => return 1 }
+        if state.received > 0 && state.worst_ns < 100_000_000 { 0 } else { 1 }
+    }
+}
