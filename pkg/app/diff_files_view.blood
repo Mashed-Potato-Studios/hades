@@ -1,0 +1,399 @@
+/// The change's rows, folds, scroll and file list, worked out in update and drawn with View.list.
+namespace hades.app
+
+/// Fixed row heights and one code column's advance in points.
+pub const DIFF_FILE_H: f32 = 32.0
+pub const DIFF_HUNK_H: f32 = 22.0
+pub const DIFF_LINE_H: f32 = 19.0
+pub const CODE_COL_W: f32 = 7.2
+priv const FILE_ROW_H: f32 = 26.0
+priv const TOOL_PAD_H: f32 = 30.0
+priv const CHANGE_GAP: f32 = 10.0
+priv const TOOL_INNER_WIDE: u64 = 1_000_000u64
+
+/// What messages from the Change tool do to its state.
+@derive(Copy, Eq, Show)
+pub enum ChangeMsg {
+    /// Folds or unfolds the file at `file` in the current list.
+    Fold { file: u64 }
+    /// Scrolls the rows so the file at `file` is at the top.
+    Jump { file: u64 }
+    /// Moves the rows by `dy` points and sideways by `dx` points; `view_h` is the list's height.
+    Scroll { dx: f32, dy: f32, view_h: f32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiffRowKind { File, Hunk, Line }
+
+/// One row of the change's flat list.
+@derive(Eq, Show)
+pub struct DiffRow {
+    pub kind: DiffRowKind
+    pub height: f32
+    pub file: u64
+    pub path: str = ""
+    pub old_path: str = ""
+    pub fold_label: str = ""
+    pub change: FileChange = .Edited
+    pub binary: bool = false
+    pub added: u64 = 0
+    pub removed: u64 = 0
+    pub folded: bool = false
+    pub note: str = ""
+    pub line: DiffKind = .Same
+    pub old_no: u64 = 0
+    pub new_no: u64 = 0
+    pub num: str = ""
+    pub text: str = ""
+    pub runs: Vec<DiffRun> = []
+}
+
+/// One file on top of the change, and the row where its head stands.
+@derive(Eq, Show)
+pub struct FileEntry {
+    pub path: str
+    pub old_path: str
+    pub change: FileChange
+    pub binary: bool
+    pub added: u64
+    pub removed: u64
+    pub row: u64
+    pub note: str = ""
+    pub label: str = ""
+}
+
+/// What the Change tool keeps for the open task.
+@derive(Eq, Show)
+pub struct ChangeState {
+    pub built: bool = false
+    pub dirty: bool = true
+    pub live: bool = false
+    pub rows: Vec<DiffRow> = []
+    pub offsets: Vec<f32> = []
+    pub entries: Vec<FileEntry> = []
+    pub folded: Vec<str> = []
+    pub rows_scroll: f32 = 0.0
+    pub scroll_x: f32 = 0.0
+    pub max_x: u64 = 0
+    pub view_h: f32 = 0.0
+    /// The last `WatchWork` task sent, or empty.
+    pub watching: str = ""
+}
+
+priv fn file_rows(fi: u64, f: DiffFile, is_folded: bool, note: str, mut max_x: u64) -> (Vec<DiffRow>, u64) {
+    let rows: Vec<DiffRow> = []
+    let fold_label = if is_folded { "Unfold ${f.path}" } else { "Fold ${f.path}" }
+    rows.push(DiffRow {
+        kind: .File, height: DIFF_FILE_H, file: fi, path: f.path.clone(), old_path: f.old_path.clone(),
+        fold_label, change: f.change, binary: f.binary, added: f.added, removed: f.removed,
+        folded: is_folded, note: note.clone(),
+    })
+    if is_folded { return (rows, max_x) }
+    let language = language_for_path(f.path)
+    let old_lex = syntax.start(language)
+    let new_lex = syntax.start(language)
+    for h in f.hunks {
+        rows.push(DiffRow { kind: .Hunk, height: DIFF_HUNK_H, file: fi, note: h.note.clone() })
+        for l in h.lines {
+            let expanded = expand_tabs(l.text)
+            let spans: Vec<syntax.Span> = match l.kind {
+                .Added => lex_spans(mut new_lex, expanded)
+                .Removed => lex_spans(mut old_lex, expanded)
+                _ => {
+                    let got = lex_spans(mut new_lex, expanded)
+                    let _ = lex_spans(mut old_lex, expanded)
+                    got
+                }
+            }
+            let chars = expanded.char_count()
+            if chars > max_x { max_x = chars }
+            let num = if l.kind is .Removed {
+                if l.old_no > 0u64 { "${l.old_no}" } else { "" }
+            } else if l.new_no > 0u64 { "${l.new_no}" } else { "" }
+            rows.push(DiffRow {
+                kind: .Line, height: DIFF_LINE_H, file: fi, line: l.kind, old_no: l.old_no,
+                new_no: l.new_no, num, text: expanded, runs: runs_of(expanded, spans),
+            })
+        }
+    }
+    (rows, max_x)
+}
+
+/// Builds the rows, offsets and file list for `text`, with `folded` files closed.
+pub fn build_change(text: str, live: bool, folded: Vec<str>) -> ChangeState {
+    let files = diff_files(text)
+    let rows: Vec<DiffRow> = []
+    let entries: Vec<FileEntry> = []
+    let max_x: u64 = 0u64
+    let fi = 0u64
+    for f in move files {
+        let is_folded = folded.any { p => p == f.path }
+        let note = file_note_of(f.change, f.old_path, f.binary)
+        let label = file_label(f.path, f.added, f.removed, note)
+        entries.push(FileEntry {
+            path: f.path.clone(), old_path: f.old_path.clone(), change: f.change, binary: f.binary,
+            added: f.added, removed: f.removed, row: rows.len(), note: note.clone(), label,
+        })
+        let (more, mx) = file_rows(fi, f, is_folded, note, mut max_x)
+        for r in move more { rows.push(r) }
+        max_x = mx
+        fi += 1u64
+    }
+    let offsets = offsets_of(rows)
+    ChangeState {
+        built: true, dirty: false, live, rows, offsets, entries, folded: folded.clone(), max_x,
+    }
+}
+
+pub fn ChangeState.cleared(st: ChangeState) -> ChangeState {
+    ChangeState { watching: st.watching.clone(), dirty: false }
+}
+
+pub fn ChangeState.rebuilt(st: ChangeState, text: str, live: bool) -> ChangeState {
+    let out = build_change(text, live, st.folded)
+    ChangeState { watching: st.watching.clone(), rows_scroll: st.rows_scroll, scroll_x: st.scroll_x, view_h: st.view_h, ..out }
+}
+
+/// Rebuilds the rows only when the source text, station or a fold needs it.
+pub fn State.sync_change(mut s: State) {
+    let .Some(t) = s.task() else {
+        if s.change.built || !s.change.rows.is_empty() || s.change.dirty {
+            s.change = ChangeState { watching: s.change.watching.clone(), dirty: false }
+        }
+        return
+    }
+    let live = !t.is_finished() && t.station is .Build
+    if !s.change.dirty && s.change.built && s.change.live == live { return }
+    let out = if live { s.change.rebuilt(s.work, live) } else { s.change.rebuilt(s.diff, live) }
+    s.change = out
+}
+
+/// Applies a Change message to the state in place, without copying the rows.
+pub fn State.apply_change(mut s: State, m: ChangeMsg) {
+    match m {
+        .Fold { file } => {
+            if file >= s.change.entries.len() { return }
+            let path = s.change.entries[file].path.clone()
+            let folded: Vec<str> = []
+            let had = s.change.folded.any { p => p == path }
+            for p in s.change.folded { if p != path { folded.push(p.clone()) } }
+            if !had { folded.push(path) }
+            s.change.folded = folded
+            s.change.dirty = true
+        }
+        .Jump { file } => {
+            if file >= s.change.entries.len() { return }
+            let row = s.change.entries[file].row
+            if row < s.change.offsets.len() { s.change.rows_scroll = s.change.offsets[row] }
+        }
+        .Scroll { dx, dy, view_h } => {
+            let total = if s.change.offsets.len() > 0u64 { s.change.offsets[s.change.offsets.len() - 1u64] } else { 0.0 }
+            let vh = if view_h.is_finite() && view_h > 0.0 { view_h } else { 0.0 }
+            if vh > 0.0 { s.change.view_h = vh }
+            let max_y = clamp_f32(total - vh, 0.0, total)
+            let y0 = clamp_f32(s.change.rows_scroll, 0.0, max_y)
+            s.change.rows_scroll = clamp_f32(y0 + (if dy.is_finite() { dy } else { 0.0 }), 0.0, max_y)
+            let max_px = s.change.max_x.to_f32() * CODE_COL_W
+            let x0 = clamp_f32(s.change.scroll_x, 0.0, max_px)
+            s.change.scroll_x = clamp_f32(x0 + (if dx.is_finite() { dx } else { 0.0 }), 0.0, max_px)
+        }
+    }
+}
+
+/// The rows visible in `view_h` points from `scroll_y`, and the clamped scroll offset.
+pub fn list_window(offsets: Vec<f32>, scroll_y: f32, view_h: f32) -> (ui.ListAt, f32) {
+    let n = if offsets.len() > 0u64 { offsets.len() - 1u64 } else { 0u64 }
+    if n == 0u64 {
+        return (ui.ListAt { first: 0u64, end: 0u64, anchor: 0u64, top: 0.0, sticky: .None, count: 0u64 }, 0.0)
+    }
+    let total = offsets[n]
+    let vh = if view_h.is_finite() && view_h > 0.0 { view_h } else { 0.0 }
+    let max_y = clamp_f32(total - vh, 0.0, total)
+    let y = clamp_f32(scroll_y, 0.0, max_y)
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if offsets[mid + 1u64] <= y { lo = mid + 1u64 } else { hi = mid }
+    }
+    let first = if lo >= n { n - 1u64 } else { lo }
+    let limit = y + vh
+    let lo2 = first
+    let hi2 = n
+    while lo2 < hi2 {
+        let mid = (lo2 + hi2) / 2u64
+        if offsets[mid] < limit { lo2 = mid + 1u64 } else { hi2 = mid }
+    }
+    let end = if lo2 > n { n } else { lo2 }
+    let top = offsets[first] - y
+    (ui.ListAt { first, end, anchor: first, top, sticky: .None, count: n }, y)
+}
+
+priv fn draw_fold_button(row: DiffRow, mut v: ui.View<Msg>) {
+    let hit = v.style(ui.Style {
+        bg: .Some(raised().with_alpha(0.0)), hover_bg: .Some(raised()), pressed_bg: .Some(raised().with_alpha(0.7)),
+        radius: 5.0, font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(),
+    })
+    let over = v.style(ui.Style { blocks_input: false })
+    let symbol = if row.folded { "chevron.right" } else { "chevron.down" }
+    v.stack("fold", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 } }) { mut v =>
+        v.button_box("action", row.fold_label, .Fill, .Fill, hit, .Change(.Fold { file: row.file }))
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: over }) { mut v =>
+            v.system_symbol("icon", symbol, 12.0, 11.0, 1u8, ui.IconTint.Color { color: muted() })
+            v.decorative()
+        }
+    }
+}
+
+priv fn draw_file_head_row(row: DiffRow, ix: u64, mut v: ui.View<Msg>) {
+    let path_st = v.style(ui.Style {
+        color: .Some(text()), font: ui.Font.sized(12.0, ui.FACE_MONO)
+        bg: .Some(raised().with_alpha(0.0)), hover_bg: .Some(raised()), radius: 4.0
+        pad: ui.Insets.xy(3.0, 2.0), text_align: .Some(.Left), animate: true,
+    })
+    let add_st = ink(mut v, added(), 12.0, ui.FACE_MONO)
+    let rem_st = ink(mut v, removed(), 12.0, ui.FACE_MONO)
+    let quiet = quiet_ink(mut v)
+    v.row_ix(ix, ui.Box { w: .Fill, h: .Fixed { pt: row.height }, gap: 8.0, align: .Center }) { mut v =>
+        draw_fold_button(row, mut v)
+        v.button_box("path", row.path, .Hug, .Hug, path_st, .OpenFile { path: row.path.clone() })
+        v.row("counts", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+            v.text("added", "+${row.added}", add_st)
+            v.text("removed", "-${row.removed}", rem_st)
+        }
+        if !row.note.is_empty() { v.text_box("note", row.note, .Hug, .Hug, quiet) }
+    }
+}
+
+priv fn draw_hunk_row(row: DiffRow, ix: u64, mut v: ui.View<Msg>) {
+    v.row_ix(ix, ui.Box { w: .Fill, h: .Fixed { pt: row.height }, gap: 0.0, align: .Center }) { mut v =>
+        if !row.note.is_empty() {
+            let quiet = quiet_ink(mut v)
+            v.text_box("hunk", row.note.clone(), .Fill, .Hug, quiet)
+        }
+    }
+}
+
+priv fn draw_code_runs(row: DiffRow, skip: u64, mut v: ui.View<Msg>) {
+    let lead = char_byte(row.text, skip)
+    v.row("text", ui.Box { w: .Fixed { pt: TOOL_INNER_WIDE.to_f32() }, h: .Hug, gap: 0.0, align: .Start }) { mut v =>
+        let shown = 0u64
+        for ri in 0..row.runs.len() {
+            let run = row.runs[ri]
+            if run.end <= lead { continue }
+            let from = if run.start < lead { lead } else { run.start }
+            if from >= run.end { continue }
+            let piece: view str = row.text[from..run.end]
+            let st = ink(mut v, tone_color(run.tone), 12.0, ui.FACE_MONO)
+            let key = if shown == 0u64 { "text" } else { "run_$shown" }
+            v.text_box(key, piece, .Hug, .Hug, st)
+            shown += 1u64
+        }
+    }
+}
+
+priv fn draw_code_row(row: DiffRow, ix: u64, skip: u64, mut v: ui.View<Msg>) {
+    let bg_st = match row.line {
+        .Added => v.style(ui.Style { bg: .Some(tint(added(), 0.10)), pad: ui.Insets.xy(0.0, 2.0) })
+        .Removed => v.style(ui.Style { bg: .Some(tint(removed(), 0.10)), pad: ui.Insets.xy(0.0, 2.0) })
+        _ => v.style(ui.Style { pad: ui.Insets.xy(0.0, 2.0) })
+    }
+    let sign = match row.line { .Added => "+", .Removed => "-", _ => " " }
+    let sign_color = match row.line { .Added => added(), .Removed => removed(), _ => muted() }
+    let num_st = v.style(ui.Style { color: .Some(muted().with_alpha(0.7)), font: ui.Font.aligned(12.0, ui.FACE_MONO, ui.TextAlign.Right) })
+    let sign_st = ink(mut v, sign_color, 12.0, ui.FACE_MONO)
+    v.row_ix(ix, ui.Box { w: .Fill, h: .Fixed { pt: row.height }, gap: 0.0, align: .Start, style: bg_st }) { mut v =>
+        v.text_box("num", row.num, .Fixed { pt: 40.0 }, .Hug, num_st)
+        v.text_box("sign", sign, .Fixed { pt: 12.0 }, .Hug, sign_st)
+        draw_code_runs(row, skip, mut v)
+    }
+}
+
+priv fn draw_diff_row(s: State, ix: u64, skip: u64, mut v: ui.View<Msg>) {
+    let row = s.change.rows[ix]
+    match row.kind {
+        .File => draw_file_head_row(row, ix, mut v)
+        .Hunk => draw_hunk_row(row, ix, mut v)
+        .Line => draw_code_row(row, ix, skip, mut v)
+    }
+}
+
+priv fn draw_rows_list(s: State, list_h: f32, mut v: ui.View<Msg>) {
+    let vh = if s.change.view_h > 0.0 { s.change.view_h } else { list_h }
+    let (at, _y) = list_window(s.change.offsets, s.change.rows_scroll, vh)
+    let skip = (s.change.scroll_x / CODE_COL_W).to_u64()
+    v.list("diff", ui.Box { w: .Fill, h: .Fill }, at, |mut v| {
+        for i in at.first..at.end { draw_diff_row(s, i, skip, mut v) }
+    })
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dx, dy, .. } => {
+                let shift = e.mods.shift && dx == 0.0
+                .Send(.Change(.Scroll { dx: if shift { dy } else { dx }, dy: if shift { 0.0 } else { dy }, view_h: e.rect.h }))
+            }
+            _ => .Pass,
+        }
+    }
+}
+
+priv fn draw_file_item(i: u64, e: FileEntry, mut v: ui.View<Msg>) {
+    let hit = v.style(ui.Style {
+        bg: .Some(raised().with_alpha(0.0)), hover_bg: .Some(raised().with_alpha(0.5)),
+        pressed_bg: .Some(raised().with_alpha(0.7)), radius: 6.0, font: ui.Font.sized(0.0, 0u8),
+        pad: ui.Insets.zero(), animate: true,
+    })
+    let face_st = v.style(ui.Style { blocks_input: false })
+    let path_st = ink(mut v, text(), 12.0, ui.FACE_MONO)
+    let add_st = ink(mut v, added(), 12.0, ui.FACE_MONO)
+    let rem_st = ink(mut v, removed(), 12.0, ui.FACE_MONO)
+    let quiet = quiet_ink(mut v)
+    v.stack_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: FILE_ROW_H } }) { mut v =>
+        v.button_box("open", e.label, .Fill, .Fill, hit, .Change(.Jump { file: i }))
+        v.describe(ui.SELECTABLE, "")
+        v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: face_st }) { mut v =>
+            v.text_box("path", e.path, .Fill, .Hug, path_st)
+            v.text_box("added", "+${e.added}", .Hug, .Hug, add_st)
+            v.text_box("removed", "-${e.removed}", .Hug, .Hug, rem_st)
+            if !e.note.is_empty() { v.text_box("note", e.note, .Hug, .Hug, quiet) }
+        }
+    }
+}
+
+priv fn draw_file_index(entries: Vec<FileEntry>, files_h: f32, mut v: ui.View<Msg>) {
+    v.scroll("files", ui.Box { w: .Fill, h: .Fixed { pt: files_h }, gap: 0.0 }) { mut v =>
+        let i = 0u64
+        for e in entries {
+            draw_file_item(i, e, mut v)
+            i += 1u64
+        }
+    }
+}
+
+/// Draws the change's live note, file list, rows and empty message in the Change tool.
+pub fn draw_change_body(s: State, t: hades.core.Task, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let _ = w
+    let live = !t.is_finished() && t.station is .Build
+    let entries = s.change.entries
+    let inner_h = std.num.max(0.0, h - TOOL_PAD_H)
+    let live_h = if live { 18.0 } else { 0.0 }
+    let max_files = std.num.max(0.0, h / 3.0)
+    let files_h = if entries.len() > 0u64 { std.num.min(entries.len().to_f32() * FILE_ROW_H, max_files) } else { 0.0 }
+    let stale = !live && !(t.station is .Spec) && !shows_change(s, t)
+    let empty = s.change.rows.is_empty() || stale
+    let gaps = (if live { CHANGE_GAP } else { 0.0 }) + (if files_h > 0.0 { CHANGE_GAP } else { 0.0 })
+    let list_h = std.num.max(0.0, inner_h - live_h - files_h - gaps)
+    let message = empty_message(s, t, live)
+    if live {
+        let st = ink(mut v, changed(), 12.0, ui.FACE_MEDIUM)
+        v.text_box("not_committed", "Not committed yet", .Fill, .Fixed { pt: 18.0 }, st)
+    }
+    if files_h > 0.0 { draw_file_index(entries, files_h, mut v) }
+    if empty {
+        v.col("diff", ui.Box { w: .Fill, h: .Fill, min_h: 120.0 }) { mut v =>
+            let quiet = quiet_ink(mut v)
+            v.text_box("empty", message, .Fill, .Hug, quiet)
+        }
+    } else {
+        draw_rows_list(s, list_h, mut v)
+    }
+}

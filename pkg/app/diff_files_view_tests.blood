@@ -1,0 +1,394 @@
+/// Tests for the change's rows, folds, file list, colours and live watch.
+namespace hades.app
+
+priv fn dv_id(keys: Vec<str>) -> ui.Id {
+    let id = at(["dock", "group_0", "body", "change_tool"])
+    for k in keys { id = id.child(k) }
+    id
+}
+
+priv fn dv_in_tool(s: State, t: hades.panels.Tool) -> State {
+    let out = State { window: Panes { loose: .Some(hades.panels.open(hades.panels.standard(), t)) }, tool_picked: true, ..s.clone() }
+    out.sync_change()
+    out
+}
+
+priv struct DvWin { pub s: State, pub sent: Vec<Msg> = [] }
+
+priv fn dv_show(x: DvWin, mut v: ui.View<Msg>) { draw(x.s, mut v) }
+
+priv fn dv_take(mut x: DvWin, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    x.sent.push(m.clone())
+    let _ = update(mut x.s, m)
+    cmds
+}
+
+priv fn dv_scene(s: State, vw: f32, vh: f32) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(8192u64, vw, vh)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w
+}
+
+priv fn dv_rect(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect { w.rect_of(id) ?? ui.Rect.zero() }
+
+priv fn dv_file_diff(path: str, lines: Vec<str>) -> str {
+    let out = "diff --git a/$path b/$path\nnew file mode 100644\n--- /dev/null\n+++ b/$path\n@@ -0,0 +1,${lines.len()} @@\n"
+    for l in lines { out.push("+$l\n") }
+    out
+}
+
+priv fn dv_two_files() -> str {
+    let one = dv_file_diff("a.txt", ["one", "two"])
+    let two = dv_file_diff("b.txt", ["three", "four"])
+    "$one$two"
+}
+
+priv fn dv_task(station: hades.core.Station, id: str) -> hades.core.Task {
+    hades.core.Task { head: "c1", station, status: .Running, ..a_task(id) }
+}
+
+priv fn dv_state(station: hades.core.Station, diff: str, work: str) -> State {
+    let t = dv_task(station, "t1")
+    let n = diff_files(diff).len()
+    let w = diff_files(work).len()
+    let out = State {
+        tasks: [t, dv_task(.Spec, "t2")], open: "t1"
+        diff: diff.clone(), diff_files: n, diff_head: "c1"
+        work: work.clone(), work_files: w
+        ..a_state()
+    }
+    out.sync_change()
+    out
+}
+
+priv fn dv_watch(out: Vec<Command>) -> Vec<str> {
+    let got: Vec<str> = []
+    for c in out { if c is .WatchWork { task } { got.push(task.clone()) } }
+    got
+}
+
+test "a change is one flat list of rows with fixed heights and expanded tabs" {
+    let text = dv_file_diff("a.txt", ["\tone", "two"])
+    let st = build_change(text, false, [])
+    assert st.entries.len() == 1u64 && st.rows.len() == 4u64
+    assert st.rows[0].kind is .File && st.rows[0].height == 32.0 && st.rows[0].path == "a.txt"
+    assert st.rows[1].kind is .Hunk && st.rows[1].height == 22.0
+    assert st.rows[2].kind is .Line && st.rows[2].height == 19.0
+    assert st.rows[2].text == "    one" && st.rows[2].new_no == 1u64
+    assert st.rows[3].text == "two" && st.rows[3].new_no == 2u64
+    assert st.offsets.len() == 5u64 && st.offsets[4] == 32.0 + 22.0 + 19.0 + 19.0
+    assert st.max_x == 7u64
+    // The rows are worked out once when text arrives.
+    let s = dv_state(.Test, text, "")
+    s.sync_change()
+    assert s.change.rows.len() == 4u64
+    let again = s.change.rows.len()
+    s.sync_change()
+    assert s.change.rows.len() == again
+}
+
+test "folding a file keeps its head and survives a refresh, and a new task starts open" {
+    let s = dv_state(.Test, dv_two_files(), "")
+    let open_rows = s.change.rows.len()
+    assert open_rows == 8u64
+    let _ = update(mut s, .Change(.Fold { file: 0 }))
+    assert s.change.rows.len() == open_rows - 3u64
+    assert s.change.rows[0].folded && s.change.rows[0].kind is .File
+    let two = dv_file_diff("b.txt", ["changed"])
+    let one = dv_file_diff("a.txt", ["one", "two"])
+    take_news(mut s, .Diff { task: "t1", head: "c1", text: "$one$two", tests: [] })
+    assert s.change.rows[0].folded
+    assert s.change.rows.len() == 4u64
+    let _ = update(mut s, .OpenTask { id: "t2" })
+    assert s.change.folded.is_empty()
+}
+
+test "the file list names each file's change and a press jumps to it" {
+    let text = dv_two_files()
+    let s = dv_in_tool(dv_state(.Test, text, ""), .Change)
+    let first = dv_id(["files"]).index(0)
+    assert says(s, first.child("face").child("path")).contains("a.txt")
+    assert says(s, first.child("face").child("added")).starts_with("+2")
+    assert says(s, first.child("face").child("removed")).starts_with("-0")
+    assert says(s, first.child("open")).contains("a.txt +2 -0")
+    assert press(s, first.child("open")) == [Msg.Change(.Jump { file: 0 })]
+    let second = dv_id(["files"]).index(1)
+    let jump = press(s, second.child("open"))
+    assert jump == [Msg.Change(.Jump { file: 1 })]
+    let t = s.clone()
+    for m in jump { let _ = update(mut t, m) }
+    assert t.change.rows_scroll == t.change.offsets[t.change.entries[1].row]
+    let w = dv_scene(t, 1360.0, 860.0)
+    let tool = dv_rect(w, dv_id([]))
+    let files = dv_rect(w, dv_id(["files"]))
+    assert files.h <= tool.h / 3.0 + 0.6 && files.h > 0.0
+    let head_row = t.change.entries[1].row
+    assert says(t, dv_id(["diff"]).index(head_row).child("path")).contains("b.txt")
+    let more = dv_two_files()
+    more.push(dv_file_diff("c.txt", ["five"]))
+    more.push(dv_file_diff("d.txt", ["six"]))
+    more.push(dv_file_diff("e.txt", ["seven"]))
+    let long = dv_in_tool(dv_state(.Test, more, ""), .Change)
+    let w2 = dv_scene(long, 1080.0, 700.0)
+    let f2 = dv_rect(w2, dv_id(["files"]))
+    assert f2.h <= dv_rect(w2, dv_id([])).h / 3.0 + 0.6
+}
+
+test "a file's path opens it and the fold button names its state" {
+    let s = dv_in_tool(dv_state(.Test, dv_file_diff("Sources/Export.swift", ["let x = 1"]), ""), .Change)
+    let head = dv_id(["diff"]).index(0)
+    assert press(s, head.child("path")) == [Msg.OpenFile { path: "Sources/Export.swift" }]
+    assert says(s, head.child("fold").child("action")).contains("Fold Sources/Export.swift")
+    let folded = press(s, head.child("fold").child("action"))
+    assert folded == [Msg.Change(.Fold { file: 0 })]
+    let t = s.clone()
+    for m in folded { let _ = update(mut t, m) }
+    assert says(t, dv_id(["diff"]).index(0).child("fold").child("action")).contains("Unfold Sources/Export.swift")
+}
+
+
+test "the file list notes new, deleted and renamed files" {
+    let text = "diff --git a/fresh.txt b/fresh.txt\nnew file mode 100644\n--- /dev/null\n+++ b/fresh.txt\n@@ -0,0 +1 @@\n+x\ndiff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-y\ndiff --git a/from.txt b/to.txt\nsimilarity index 90%\nrename from from.txt\nrename to to.txt\n--- a/from.txt\n+++ b/to.txt\n@@ -1 +1 @@\n-a\n+b\n"
+    let s = dv_in_tool(dv_state(.Test, text, ""), .Change)
+    assert says(s, dv_id(["files"]).index(0).child("face").child("note")).starts_with("new")
+    assert says(s, dv_id(["files"]).index(1).child("face").child("note")).starts_with("deleted")
+    let renamed = says(s, dv_id(["files"]).index(2).child("face").child("note"))
+    assert renamed.contains("renamed from from.txt")
+    assert says(s, dv_id(["diff"]).index(0).child("note")).starts_with("new")
+}
+
+test "a wheel over the rows scrolls down and sideways" {
+    let lines: Vec<str> = []
+    for i in 0..60u64 { lines.push("line $i ${std.text.repeat("z", 120u64)}") }
+    let s = dv_in_tool(dv_state(.Test, dv_file_diff("a.txt", lines), ""), .Change)
+    let x = DvWin { s }
+    let w = ui.Scene.open<Msg>(8192u64, 1360.0, 860.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, dv_show)
+    let r = dv_rect(w, dv_id(["diff"]))
+    assert r.w > 0.0 && r.h > 0.0
+    w.input_with(mut x, .Wheel { x: r.x + r.w * 0.5, y: r.y + 20.0, dy: 80.0 }, dv_show, dv_take)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, dv_show)
+    assert x.s.change.rows_scroll > 0.0
+    w.input_with(mut x, .Wheel { x: r.x + r.w * 0.5, y: r.y + 20.0, dx: 72.0, dy: 0.0 }, dv_show, dv_take)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, dv_show)
+    assert x.s.change.scroll_x > 0.0
+    let got = x.sent.any { m => m is .Change(.Scroll { .. }) }
+    assert got
+}
+
+test "the change shows live work at Build and committed work from Test on" {
+    let live = dv_file_diff("live.txt", ["live"])
+    let done = dv_file_diff("done.txt", ["done"])
+    let stations: Vec<hades.core.Station> = [.Spec, .Plan, .Build, .Test, .Review, .Merge]
+    for station in stations {
+        let s = dv_in_tool(dv_state(station, done, live), .Change)
+        let first = dv_id(["files"]).index(0)
+        if station is .Build {
+            assert says(s, dv_id(["not_committed"])).contains("Not committed yet")
+            assert says(s, first.child("face").child("path")).contains("live.txt")
+            assert !says(s, first.child("face").child("path")).contains("done.txt")
+        } else {
+            assert says(s, dv_id(["not_committed"])) == ""
+            assert says(s, first.child("face").child("path")).contains("done.txt")
+            assert !says(s, first.child("face").child("path")).contains("live.txt")
+        }
+    }
+    let waiting = dv_task(.Build, "t1")
+    let owned = State {
+        tasks: [hades.core.Task { status: .WaitingForPerson, owners: [hades.core.StationOwner { station: .Build, owner: hades.core.person("mac-1") }], ..waiting }]
+        open: "t1", work: live, work_files: 1, ..a_state()
+    }
+    let shown = dv_in_tool(owned, .Change)
+    assert says(shown, dv_id(["decide", "approve"])) == ""
+}
+
+test "a finish message shows and stale committed work waits for its newest diff" {
+    let t = hades.core.Task { status: .Merged, station: .Merge, head: "c2", ..a_task("t1") }
+    let finished = State { tasks: [t], open: "t1", diff: "", diff_head: "c2", ..a_state() }
+    let s = dv_in_tool(finished, .Change)
+    assert says(s, dv_id(["diff", "empty"])).contains("This task is finished.")
+    let t2 = hades.core.Task { station: .Review, status: .Running, head: "c2", ..a_task("t1") }
+    let stale = State { tasks: [t2], open: "t1", diff: dv_two_files(), diff_head: "c1", ..a_state() }
+    let s2 = dv_in_tool(stale, .Change)
+    assert says(s2, dv_id(["diff", "empty"])).contains("Loading the newest change.")
+}
+
+test "a hunk colours each file by its ending and keeps removed and added lexers apart" {
+    let diff = "diff --git a/a.swift b/a.swift\nnew file mode 100644\n--- /dev/null\n+++ b/a.swift\n@@ -1,2 +1,1 @@\n-/* open\n+let x = 1\n-still comment\n"
+    let st = build_change(diff, false, [])
+    assert st.rows.len() == 5u64
+    let removed1 = st.rows[2]
+    let added = st.rows[3]
+    let removed2 = st.rows[4]
+    assert removed1.line is .Removed && added.line is .Added && removed2.line is .Removed
+    let added_comment = added.runs.any { r => r.tone is .Comment }
+    assert !added_comment
+    let added_keyword = added.runs.any { r => r.tone is .Keyword || r.tone is .Type }
+    assert added_keyword
+    assert !removed2.runs.is_empty() && removed2.runs[0].tone is .Comment
+    let plain = build_change(dv_file_diff("notes.txt", ["let x = 1"]), false, [])
+    let line = plain.rows[2]
+    assert !line.runs.is_empty() && line.runs[0].tone is .Plain
+}
+
+test "long lines scroll sideways together while line numbers stay and a tab is four spaces" {
+    let long = "let veryLongName = \"${std.text.repeat("x", 120u64)}\""
+    let s = dv_in_tool(dv_state(.Test, dv_file_diff("a.swift", ["\t$long"]), ""), .Change)
+    let row = s.change.rows[2]
+    assert row.text.starts_with("    let veryLongName")
+    let before = dv_scene(s, 1360.0, 860.0)
+    let line_id = dv_id(["diff"]).index(2)
+    assert says(s, line_id.child("num")).starts_with("1")
+    assert says(s, line_id.child("text").child("text")).starts_with("    ")
+    assert !says(s, line_id.child("text").child("text")).contains("let")
+    assert says(s, line_id.child("text").child("run_1")).starts_with("let")
+    let _ = update(mut s, .Change(.Scroll { dx: 72.0, dy: 0.0, view_h: 600.0 }))
+    assert s.change.scroll_x > 0.0
+    let _ = update(mut s, .Change(.Scroll { dx: 72.0, dy: 0.0, view_h: 600.0 }))
+    let after = dv_scene(s, 1360.0, 860.0)
+    assert says(s, line_id.child("num")).starts_with("1")
+    let shown_after = says(s, line_id.child("text").child("text"))
+    assert !shown_after.is_empty() && !shown_after.starts_with("    ")
+    let _ = before
+    let _ = after
+}
+
+priv fn sample_diff() -> str {
+    "diff --git a/a.txt b/a.txt\nindex 123..456 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@ note\n--- old\n+new\n same\n"
+}
+test "the diff shows file heads, counts, line numbers, signs and colours without raw headers" {
+    let s = dv_in_tool(State { tasks: [a_task("t1")], open: "t1", diff: sample_diff(), ..a_state() }, .Change)
+    let ground = dv_id(["diff"])
+    let file = ground.index(0)
+    assert says(s, file.child("path")).starts_with("a.txt")
+    assert says(s, file.child("counts").child("added")).starts_with("+1") && says(s, file.child("counts").child("removed")).starts_with("-1")
+    let hunk = ground.index(1)
+    assert says(s, hunk.child("hunk")).starts_with("note")
+    let l0 = ground.index(2)
+    assert says(s, l0.child("num")).starts_with("1") && says(s, l0.child("sign")).starts_with("-") && says(s, l0.child("text").child("text")).starts_with("-- old")
+    let l1 = ground.index(3)
+    assert says(s, l1.child("num")).starts_with("1") && says(s, l1.child("sign")).starts_with("+") && says(s, l1.child("text").child("text")).starts_with("new")
+    let l2 = ground.index(4)
+    assert says(s, l2.child("num")).starts_with("2") && says(s, l2.child("text").child("text")).starts_with("same")
+    assert !says(s, ground).contains("diff --git") && !says(s, ground).contains("index ") && !says(s, ground).contains("+++ ") && !says(s, ground).contains("--- a/")
+    let w = dv_scene(s, 1360.0, 860.0)
+    assert (dv_rect(w, l0).h - 19.0).abs() < 0.05 && (dv_rect(w, l1).h - 19.0).abs() < 0.05 && (dv_rect(w, l1).y - (dv_rect(w, l0).y + 19.0)).abs() < 0.05
+    assert (dv_rect(w, l0.child("num")).w - 40.0).abs() < 0.05
+    let a = w.slab.shown.find(l1) ?? 0u64
+    let r = w.slab.shown.find(l0) ?? 0u64
+    assert w.slab.shown.style[a].bg == .Some(tint(added(), 0.10)) && w.slab.shown.style[r].bg == .Some(tint(removed(), 0.10))
+    assert w.slab.shown.style[w.slab.shown.find(l1.child("text").child("text")) ?? 0u64].color == .Some(text())
+    let empty = dv_in_tool(State { tasks: [a_task("t1")], open: "t1", diff: "", ..a_state() }, .Change)
+    assert says(empty, dv_id(["diff", "empty"])).starts_with("No spec yet.")
+    let building = dv_in_tool(State { tasks: [task_in(.Build, .Running, false)], open: "t1", diff: "", ..a_state() }, .Change)
+    assert says(building, dv_id(["diff", "empty"])).starts_with("No changes yet.")
+    let finished_task = hades.core.Task { status: .Merged, ..task_in(.Merge, .Merged, true) }
+    let finished = dv_in_tool(State { tasks: [finished_task], open: "t1", diff: "", ..a_state() }, .Change)
+    assert says(finished, dv_id(["diff", "empty"])).contains("This task is finished. Its commits are on the branch hades/t1.")
+}
+
+test "twenty thousand lines make twenty thousand line rows and draw few text nodes" {
+    let one = std.text.repeat("+line\n", 20_000u64)
+    let diff = "diff --git a/big.txt b/big.txt\nnew file mode 100644\n--- /dev/null\n+++ b/big.txt\n@@ -0,0 +1,20000 @@\n$one"
+    let s = dv_state(.Test, diff, "")
+    s.sync_change()
+    let lines: u64 = 0
+    for r in s.change.rows { if r.kind is .Line { lines += 1u64 } }
+    assert lines == 20_000u64
+    assert s.change.rows.len() == 20_002u64
+    let shown = dv_in_tool(s, .Change)
+    let w = dv_scene(shown, 1360.0, 860.0)
+    let nodes: u64 = 0
+    for i in 0..w.slab.v.decl.len() {
+        if w.slab.v.decl.kind[i] is .Text { nodes += 1u64 }
+    }
+    assert nodes < 200u64
+}
+
+test "WatchWork goes out once for each change of task, station or Change's visibility" {
+    let s = dv_state(.Build, "", dv_file_diff("a.txt", ["one"]))
+    let first = update(mut s, .Tick)
+    assert dv_watch(first) == ["t1"]
+    assert dv_watch(update(mut s, .Tick)).is_empty()
+    let run: State = State { open: "t1", tool_picked: true, ..dv_state(.Build, "", dv_file_diff("a.txt", ["one"])).clone() }
+    let s2 = State { window: Panes { loose: .Some(hades.panels.open(hades.panels.standard(), .Change)) }, ..run.clone() }
+    let a = s2.clone()
+    let _ = update(mut a, .Tick)
+    assert dv_watch(update(mut a, .Panel(.OpenTool { tool: .Files }))) == [""]
+    assert dv_watch(update(mut a, .Tick)).is_empty()
+    let b = s2.clone()
+    let _ = update(mut b, .Tick)
+    assert dv_watch(update(mut b, .Panel(.ToggleDock))) == [""]
+    let c = s2.clone()
+    let _ = update(mut c, .Tick)
+    assert dv_watch(update(mut c, .OpenTask { id: "t2" })) == [""]
+    let d = s2.clone()
+    let _ = update(mut d, .Tick)
+    take_news(mut d, .TaskChanged { task: task_in(.Test, .Running, false), added: [] })
+    assert dv_watch(update(mut d, .Tick)) == [""]
+    assert dv_watch(update(mut d, .Tick)).is_empty()
+}
+
+test "diff_kind and diff_files name every kind and count lines inside hunks" {
+    for line in ["+++ b/a.txt", "--- a/a.txt", "diff --git a/a.txt b/a.txt", "index 1..2 100644", "new file mode 100644", "deleted file mode 100644", "rename from o", "similarity index 95%"] { assert diff_kind(line) is .File }
+    assert diff_kind("@@ -1 +1 @@") is .Hunk
+    assert diff_kind("+let x = 1") is .Added && diff_kind("-let x = 1") is .Removed && diff_kind(" let x = 1") is .Same
+    assert diff_kind("--- old comment") is .File
+    assert diff_files("").is_empty()
+    let parts: Vec<str> = [
+        "diff --git a/notes.txt b/notes.txt\nnew file mode 100644\n--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1,2 @@\n+hello\n+world\n",
+        "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-bye\n",
+        "diff --git a/old.txt b/renamed.txt\nsimilarity index 90%\nrename from old.txt\nrename to renamed.txt\n--- a/old.txt\n+++ b/renamed.txt\n@@ -1,3 +1,2 @@ fn run\n--- old comment\n same\n-gone\n+added\n",
+        "diff --git a/img.png b/img.png\nnew file mode 100644\nBinary files /dev/null and b/img.png differ\n",
+    ]
+    let text = std.text.join(parts, "")
+    let fs = diff_files(text)
+    assert fs.len() == 4u64
+    assert fs[0].path == "notes.txt" && fs[0].change is .New && fs[0].added == 2u64 && fs[0].removed == 0u64
+    assert fs[0].hunks[0].lines[0].kind is .Added && fs[0].hunks[0].lines[0].new_no == 1u64 && fs[0].hunks[0].lines[0].old_no == 0u64
+    assert fs[1].path == "gone.txt" && fs[1].change is .Deleted && fs[1].removed == 1u64
+    assert fs[2].path == "renamed.txt" && fs[2].change is .Renamed && fs[2].old_path == "old.txt" && fs[2].hunks[0].note == "fn run"
+    let hl = fs[2].hunks[0].lines
+    assert hl.len() == 4u64 && hl[0].kind is .Removed && hl[0].text == "-- old comment" && hl[0].old_no == 1u64
+    assert hl[1].kind is .Same && hl[1].old_no == 2u64 && hl[1].new_no == 1u64
+    assert hl[2].kind is .Removed && hl[2].text == "gone" && hl[2].old_no == 3u64 && hl[2].new_no == 0u64
+    assert hl[3].kind is .Added && hl[3].text == "added" && hl[3].new_no == 2u64 && hl[3].old_no == 0u64
+    assert fs[3].path == "img.png" && fs[3].binary && fs[3].change is .New
+}
+
+test "the change's real text builds fast and a scroll frame stays under budget" {
+    let parts: Vec<str> = []
+    let made: u64 = 0u64
+    let target: u64 = 7_876u64
+    for f in 0..53u64 {
+        let left = target - made
+        let n = std.num.min<u64>(left, 148u64 + (if f < 32u64 { 1u64 } else { 0u64 }))
+        let lines: Vec<str> = []
+        for i in 0..n { lines.push("let value_${f}_$i = \"<item data-value=\\\"$i\\\">text</item>\"") }
+        if n > 0u64 {
+            parts.push(dv_file_diff("Sources/File$f.swift", lines))
+            made += n
+        }
+    }
+    assert made == target
+    let all = std.text.join(parts, "")
+    let start = std.perf.now_ns()
+    let st = build_change(all, false, [])
+    let build_ns = std.perf.now_ns() - start
+    assert st.rows.len() > target
+    assert build_ns < 100_000_000u64
+    let s = dv_state(.Test, all, "")
+    s.sync_change()
+    let shown = dv_in_tool(s, .Change)
+    let w = ui.Scene.open<Msg>(16_384u64, 1360.0, 860.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(shown, mut sh, ui.OutlineText {}, draw)
+    let scrolled = shown.clone()
+    let frame_start = std.perf.now_ns()
+    let _ = update(mut scrolled, .Change(.Scroll { dx: 0.0, dy: 40.0, view_h: 700.0 }))
+    let _ = w.step_with(scrolled, mut sh, ui.OutlineText {}, draw)
+    let frame_ns = std.perf.now_ns() - frame_start
+    assert frame_ns < 16_000_000u64
+}
