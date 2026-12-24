@@ -1,0 +1,164 @@
+/// Drawing the Files tool: wide and narrow panes, keys, editor and conflict.
+namespace hades.app
+
+priv struct FvWin { s: State, sent: Vec<Msg> = [] }
+
+priv fn fv_show(x: FvWin, mut v: ui.View<Msg>) { draw(x.s, mut v) }
+
+priv fn fv_take(mut x: FvWin, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    x.sent.push(m.clone())
+    let _ = update(mut x.s, m)
+    cmds
+}
+
+priv fn fv_open(s: State, w: f32, h: f32) -> (FvWin, ui.Scene<Msg>) {
+    let x = FvWin { s: s.clone() }
+    let scene = ui.Scene.open<Msg>(16384u64, w, h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(x, mut sh, ui.OutlineText {}, fv_show)
+    (x, move scene)
+}
+
+priv fn fv_loaded(station: hades.core.Station = .Build) -> State {
+    let s = fs_state(station, .Running)
+    let _ = update(mut s, .Tick)
+    let _ = take_file_jobs(mut s)
+    fs_list(mut s, "t1", ["Sources/Export.swift", "README.md"])
+    fs_open(mut s, "Sources/Export.swift", "let x = 1\n")
+    s
+}
+
+priv fn fv_wide(s: State) -> State {
+    State { window: Panes { loose: .Some(hades.panels.fill(hades.panels.standard(), .Files)) }, ..s.clone() }
+}
+
+test "Files shows tree and file together from 560 points and one with All files below" {
+    let wide = fv_wide(fv_loaded())
+    let (_, ww) = fv_open(wide, 1360.0, 860.0)
+    assert ww.rect_of(at(["filled", "body", "files_tool", "split", "tree_col", "tree"])) is .Some(_)
+    assert ww.rect_of(at(["filled", "body", "files_tool", "split", "file_col", "file", "code"])) is .Some(_)
+    assert ww.rect_of(at(["filled", "body", "files_tool", "split", "file_col", "file", "file_head", "all_files"])) is .None
+    let narrow = fv_loaded()
+    let (_, wn) = fv_open(narrow, 1080.0, 700.0)
+    assert wn.rect_of(at(["dock", "group_0", "body", "files_tool", "file"])) is .Some(_)
+    assert wn.rect_of(at(["dock", "group_0", "body", "files_tool", "tree"])) is .None
+    let all_id = at(["dock", "group_0", "body", "files_tool", "file", "file_head", "all_files"])
+    assert wn.rect_of(all_id) is .Some(_)
+    let shown = State { files: FilesState { narrow_tree: true, ..narrow.files.clone() }, ..narrow.clone() }
+    let (_, wt) = fv_open(shown, 1080.0, 700.0)
+    assert wt.rect_of(at(["dock", "group_0", "body", "files_tool", "tree"])) is .Some(_)
+    assert wt.rect_of(at(["dock", "group_0", "body", "files_tool", "file"])) is .None
+}
+
+test "search keys move, open and close the results" {
+    let s = fv_wide(fv_loaded())
+    let (x, w) = fv_open(s, 1360.0, 860.0)
+    let input = at(["filled", "body", "files_tool", "split", "tree_col", "tree", "search", "box", "input"])
+    w.input_with(mut x, .Focus { id: input }, fv_show, fv_take)
+    w.input_with(mut x, .Key { key: .Down, mods: ui.Mods {} }, fv_show, fv_take)
+    w.input_with(mut x, .Key { key: .Up, mods: ui.Mods {} }, fv_show, fv_take)
+    w.input_with(mut x, .Key { key: .Enter, mods: ui.Mods {} }, fv_show, fv_take)
+    w.input_with(mut x, .Key { key: .Escape, mods: ui.Mods {} }, fv_show, fv_take)
+    assert x.sent == [
+        .Files(.SearchStep { down: true }), .Files(.SearchStep { down: false }),
+        .Files(.SearchOpen), .Files(.SearchEscape),
+    ]
+}
+
+test "Edit, Save, Stop editing, conflict answers and the locked sentence are on screen" {
+    let build = fv_loaded()
+    let edit_id = at(["dock", "group_0", "body", "files_tool", "file", "file_head", "edit"])
+    assert says(build, edit_id).contains("Edit")
+    assert press(build, edit_id) == [.Files(.StartEdit)]
+    let editing = build.clone()
+    let _ = update(mut editing, .Files(.StartEdit))
+    assert says(editing, at(["dock", "group_0", "body", "files_tool", "file", "file_head", "save"])).contains("Save")
+    assert says(editing, at(["dock", "group_0", "body", "files_tool", "file", "file_head", "stop_edit"])).contains("Stop editing")
+    let (_, we) = fv_open(editing, 1080.0, 700.0)
+    assert we.rect_of(at(["dock", "group_0", "body", "files_tool", "file", "editor_box", "editor"])) is .Some(_)
+    let conflict = State { files: FilesState { conflict: .Some(FilesConflict { now: "agent\n" }), ..editing.files.clone() }, ..editing.clone() }
+    assert says(conflict, at(["dock", "group_0", "body", "files_tool", "file", "conflict", "message"])).contains("The agent changed this file.")
+    assert press(conflict, at(["dock", "group_0", "body", "files_tool", "file", "conflict", "buttons", "load_new"])) == [.Files(.LoadNew)]
+    assert press(conflict, at(["dock", "group_0", "body", "files_tool", "file", "conflict", "buttons", "keep_mine"])) == [.Files(.KeepMine)]
+    let locked = fv_loaded(.Review)
+    assert says(locked, at(["dock", "group_0", "body", "files_tool", "file", "locked"])).contains("Files can be changed while the task is at Build.")
+    assert says(locked, at(["dock", "group_0", "body", "files_tool", "file", "file_head", "edit"])) == ""
+}
+
+test "many rows and lines are drawn as a short list" {
+    let s = fs_state()
+    let many: Vec<str> = []
+    for i in 0..400u64 { many.push("dir/file_$i.txt") }
+    let _ = update(mut s, .Tick)
+    let _ = take_file_jobs(mut s)
+    fs_list(mut s, "t1", many)
+    let _ = update(mut s, .Files(.ToggleFolder { path: "dir" }))
+    let wide = fv_wide(s.clone())
+    let (_, w) = fv_open(wide, 1360.0, 860.0)
+    assert w.node_count() < 200u64
+    let lines = std.text.repeat("let x = 1\n", 5000u64)
+    let big = s.clone()
+    let _ = update(mut big, .Files(.Open { path: "big.blood" }))
+    let _ = take_file_jobs(mut big)
+    take_news(mut big, .FileRead { task: "t1", project: "", path: "big.blood", result: FilesReadResult.Text { text: lines } })
+    let (_, wb) = fv_open(fv_wide(big), 1360.0, 860.0)
+    assert wb.node_count() < 1000u64
+}
+
+test "the Files gallery scenes draw at both window sizes" {
+    let names: Vec<str> = ["files-tree", "files-narrow", "files-edit", "files-conflict", "files-locked"]
+    let sizes: Vec<(f32, f32)> = [(1080.0, 700.0), (1360.0, 860.0)]
+    for name in names {
+        let .Some(s) = hades.app.gallery.files_scene(name.clone()) else { assert false; return }
+        for sz in sizes {
+            let (_, w) = fv_open(s, sz.0, sz.1)
+            assert w.node_count() > 10u64
+        }
+    }
+}
+
+test "Command-S saves an edit and the unsaved dialog names its three answers" {
+    let s = fv_loaded()
+    let _ = update(mut s, .Files(.StartEdit))
+    let (x, w) = fv_open(s, 1080.0, 700.0)
+    let input = at(["dock", "group_0", "body", "files_tool", "file", "editor_box", "editor"])
+    let _ = input
+    w.input_with(mut x, .Key { key: .Char { ch: 115u32 }, mods: ui.Mods { cmd: true } }, fv_show, fv_take)
+    assert x.sent == [.Files(.Save)]
+    let asking = State { files: FilesState { ask: .Some(FilesAsk { next: .Quit }), ..s.files.clone() }, ..s.clone() }
+    assert says(asking, at(["dock", "group_0", "body", "files_tool", "ask_dialog", "buttons", "save"])).contains("Save")
+    assert says(asking, at(["dock", "group_0", "body", "files_tool", "ask_dialog", "buttons", "discard"])).contains("Do not save")
+    assert says(asking, at(["dock", "group_0", "body", "files_tool", "ask_dialog", "buttons", "cancel"])).contains("Cancel")
+    assert press(asking, at(["dock", "group_0", "body", "files_tool", "ask_dialog", "buttons", "save"])) == [.Files(.AskSave)]
+    assert press(asking, at(["dock", "group_0", "body", "files_tool", "ask_dialog", "buttons", "discard"])) == [.Files(.AskDiscard)]
+    assert press(asking, at(["dock", "group_0", "body", "files_tool", "ask_dialog", "buttons", "cancel"])) == [.Files(.AskCancel)]
+}
+
+test "every Files control stays inside the window at both sizes" {
+    let names: Vec<str> = ["files-tree", "files-narrow", "files-edit", "files-conflict", "files-locked"]
+    let sizes: Vec<(f32, f32)> = [(1080.0, 700.0), (1360.0, 860.0)]
+    for name in names {
+        let .Some(s) = hades.app.gallery.files_scene(name.clone()) else { assert false; return }
+        for sz in sizes {
+            let (_, w) = fv_open(s, sz.0, sz.1)
+            assert w.node_count() > 10u64
+            let candidates: Vec<ui.Id> = [
+                at(["filled", "body", "files_tool", "split", "file_col", "file", "file_head", "edit"]),
+                at(["filled", "body", "files_tool", "split", "file_col", "file", "file_head", "save"]),
+                at(["filled", "body", "files_tool", "split", "file_col", "file", "file_head", "stop_edit"]),
+                at(["filled", "body", "files_tool", "split", "file_col", "file", "conflict", "buttons", "load_new"]),
+                at(["filled", "body", "files_tool", "split", "file_col", "file", "conflict", "buttons", "keep_mine"]),
+                at(["dock", "group_0", "body", "files_tool", "file", "file_head", "all_files"]),
+                at(["dock", "group_0", "body", "files_tool", "file", "file_head", "edit"]),
+                at(["dock", "group_0", "body", "files_tool", "file", "file_head", "save"]),
+                at(["dock", "group_0", "body", "files_tool", "file", "file_head", "stop_edit"]),
+            ]
+            for id in candidates {
+                if w.rect_of(id) is .Some(r) {
+                    assert r.w > 0.0 && r.h > 0.0 && r.x >= -0.05 && r.y >= -0.05
+                    assert r.x + r.w <= sz.0 + 0.05 && r.y + r.h <= sz.1 + 0.05
+                }
+            }
+        }
+    }
+}

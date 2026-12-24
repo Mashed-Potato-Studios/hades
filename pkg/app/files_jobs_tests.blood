@@ -1,0 +1,136 @@
+/// File jobs on the work thread against a real scratch repository.
+namespace hades.app
+
+bundle FilesJobRig = { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Snapshot, std.sys.SystemFs }
+
+priv fn fj_sh(cwd: str, script: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let env: Vec<str> = ["HOME=${cwd}", "TMPDIR=${cwd}", "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C"]
+    let spec = hades.engine.RunSpec { program: "/bin/sh", args: ["-ec", script.clone()], cwd: cwd.clone(), env }
+    let end = hades.engine.run_streaming(spec) { b =>
+        out.push_bytes(b)
+        true
+    }?
+    if end != .Exited(0) { std.r#test.fail_msg("${std.text.from_utf8_lossy(out.view_of())}") }
+}
+
+priv fn fj_lab(base: str) -> (str, hades.engine.Workspace, hades.core.Task, str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, hades.engine.GitError } {
+    std.sys.Fs.make_dir_all("${base}/data")?
+    std.sys.Fs.make_dir_all(base)?
+    let repo = "${base}/repo"
+    fj_sh(base, "mkdir -p repo && cd repo && git init -q -b main && printf 'one\\n' > a.txt && git add . && git -c user.name=t -c user.email=t@t.invalid commit -qm start")?
+    let commit = hades.engine.commit_id(hades.engine.repo_place(repo), "refs/heads/main")?
+    let t = hades.core.Task { id: "t1", title: "Files", repo: repo.clone(), base_branch: "main", base_commit: commit, station: .Build, status: .Running }
+    let ws = hades.engine.open_workspace("${base}/data", t.clone())?
+    (repo, ws, t, "${base}/data".clone())
+}
+
+priv fn fj_next(w: Wires) -> News {
+    match w.news.recv_timeout(3_000_000_000) {
+        .Ok(n) => n.clone(),
+        .Err(_) => News.Problem("no news"),
+    }
+}
+
+priv fn fj_worker(t: hades.core.Task) -> Worker { Worker { open: .Some(t.clone()), open_id: t.id.clone() } }
+
+test "file jobs list, read and save in a task's worktree" {
+    provide { FilesJobRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-files-jobs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let (repo, ws, t, data) = fj_lab(base)?
+        let w = new_wires()
+        defer drop_wires(move w)
+        let job = WorkJob.ListFiles { task: "t1", project: "", state: .Some(t.clone()) }
+        let worker = fj_worker(t.clone())
+        run_file_job(data, w, mut worker, job)
+        match fj_next(w) {
+            .FileList { task, files, why, .. } => assert task == "t1" && why.is_empty() && files.contains("a.txt")
+            _ => assert false
+        }
+        let job = WorkJob.ReadFile { task: "t1", project: "", state: .Some(t.clone()), path: "a.txt" }
+        let worker2 = fj_worker(t.clone())
+        run_file_job(data, w, mut worker2, job)
+        match fj_next(w) {
+            .FileRead { path, result, .. } => {
+                assert path == "a.txt"
+                assert result == FilesReadResult.Text { text: "one\n" }
+            }
+            _ => assert false
+        }
+        let job = WorkJob.SaveFile { task: "t1", project: "", path: "a.txt", before: "one\n", after: "two\n" }
+        let worker3 = fj_worker(t.clone())
+        run_file_job(data, w, mut worker3, job)
+        match fj_next(w) {
+            .FileSaved { path, result, .. } => assert path == "a.txt" && result == FilesSaveResult.Saved { text: "two\n" }
+            _ => assert false
+        }
+        assert std.sys.Fs.read_text("${ws.worktree}/a.txt")? == "two\n"
+        assert std.sys.Fs.read_text("${repo}/a.txt")? == "one\n"
+    }
+}
+
+test "the work thread refuses to save outside Build, for a finished task and without a task" {
+    provide { FilesJobRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-files-jobs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let (repo, ws, t, data) = fj_lab(base)?
+        let w = new_wires()
+        defer drop_wires(move w)
+        let stations: Vec<hades.core.Station> = [.Test, .Review, .Merge]
+        for station in stations {
+            let bad = hades.core.Task { station, ..t.clone() }
+            let job = WorkJob.SaveFile { task: "t1", project: "", path: "a.txt", before: "one\n", after: "bad\n" }
+            let worker = fj_worker(bad)
+            run_file_job(data, w, mut worker, job)
+            match fj_next(w) {
+                .FileSaved { result, .. } => assert result is FilesSaveResult.Refused { .. }
+                _ => assert false
+            }
+            assert std.sys.Fs.read_text("${ws.worktree}/a.txt")? == "one\n"
+        }
+        let done = hades.core.Task { status: .Merged, ..t.clone() }
+        let job = WorkJob.SaveFile { task: "t1", project: "", path: "a.txt", before: "one\n", after: "bad\n" }
+        let worker_done = fj_worker(done)
+        run_file_job(data, w, mut worker_done, job)
+        match fj_next(w) {
+            .FileSaved { result, .. } => assert result is FilesSaveResult.Refused { .. }
+            _ => assert false
+        }
+        let empty = Worker {}
+        let job = WorkJob.SaveFile { task: "", project: repo.clone(), path: "a.txt", before: "one\n", after: "bad\n" }
+        run_file_job(data, w, mut empty, job)
+        match fj_next(w) {
+            .FileSaved { result, .. } => assert result is FilesSaveResult.Refused { .. }
+            _ => assert false
+        }
+        assert std.sys.Fs.read_text("${ws.worktree}/a.txt")? == "one\n"
+        assert std.sys.Fs.read_text("${repo}/a.txt")? == "one\n"
+    }
+}
+
+test "the work thread answers a file job while it waits" {
+    provide { FilesJobRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-files-jobs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let (_, ws, t, data) = fj_lab(base)?
+        let w = new_wires()
+        defer drop_wires(move w)
+        scope {
+            let work = fork { run_work(data, w); true }
+            let _ = w.work.try_send(WorkJob.ReadFile { task: "t1", project: "", state: .Some(t.clone()), path: "a.txt" })
+            match fj_next(w) {
+                .FileRead { path, result, .. } => {
+                    assert path == "a.txt" && result == FilesReadResult.Text { text: "one\n" }
+                }
+                _ => std.r#test.fail_msg("no file read from the work thread")
+            }
+            w.work.close()
+            assert work.join_ok()
+        }
+        assert std.sys.Fs.exists("${ws.worktree}/a.txt")?
+    }
+}

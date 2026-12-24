@@ -1,0 +1,375 @@
+/// What the Files tool's messages and the work thread's answers do to the window state.
+namespace hades.app
+
+pub fn State.files_begin_open(mut s: State, path: str) {
+    s.files.editing = .None
+    s.files.before = ""
+    s.files.conflict = .None
+    s.files.error = ""
+    s.files.path = path.clone()
+    s.files.shown = FilesShown.Loading
+    s.files.code = []
+    s.files.scroll_code = 0.0
+    s.files.scroll_tree = 0.0
+    s.files.narrow_tree = false
+    s.files.read_wanted = true
+    s.files_remember_parents(path)
+    s.files_rebuild_rows()
+}
+
+pub fn State.files_request_open(mut s: State, path: str) -> Vec<Command> {
+    if s.files_dirty() {
+        let same = s.files.editing is .Some(d) && d.path == path
+        if !same {
+            s.files.ask = .Some(FilesAsk { next: .OpenFile { path: path.clone() } })
+            return []
+        }
+        return []
+    }
+    s.files_begin_open(path)
+    []
+}
+
+/// Opens a file asked for outside the tool, such as from a session step.
+pub fn State.files_open_outside(mut s: State, path: str) -> Vec<Command> {
+    let _ = s.files_ensure_context()
+    let out = s.files_request_open(path)
+    s.show_tool(.Files)
+    out
+}
+
+pub fn State.files_open_task(mut s: State, id: str) -> Vec<Command> {
+    let _ = s.files_ensure_context()
+    if s.files_dirty() {
+        s.files.ask = .Some(FilesAsk { next: .OpenTask { id: id.clone() } })
+        return []
+    }
+    s.files_next(.OpenTask { id: id.clone() })
+}
+
+pub fn State.files_quit(mut s: State) -> Vec<Command> {
+    let _ = s.files_ensure_context()
+    if s.files_dirty() {
+        s.files.ask = .Some(FilesAsk { next: .Quit })
+        return []
+    }
+    s.files.quit = true
+    []
+}
+
+pub fn State.files_next(mut s: State, move next: FilesNext) -> Vec<Command> {
+    match next {
+        .OpenFile { path } => {
+            s.files_begin_open(path)
+            []
+        }
+        .OpenTask { id } => {
+            s.screen = .Line
+            s.clear_task(id.clone())
+            [.Open { task: id.clone() }]
+        }
+        .StopEdit => {
+            s.files.editing = .None
+            s.files.before = ""
+            s.files.conflict = .None
+            s.files.error = ""
+            []
+        }
+        .Quit => {
+            s.files.quit = true
+            []
+        }
+    }
+}
+
+priv fn State.files_next_news(mut s: State, move next: FilesNext) {
+    if next is .OpenTask { id } {
+        let task = id.clone()
+        s.screen = .Line
+        s.clear_task(task.clone())
+        s.window.load = task
+        return
+    }
+    let _ = s.files_next(next)
+}
+
+priv fn State.files_start_doc(mut s: State, path: str, move text: str) -> bool {
+    let base = text.clone()
+    let made = ui.SharedDocument.new(ui.key("files-doc"), move text, ui.doc.HistoryLimit {}, 1)
+    let .Some(doc) = made else {
+        s.files.error = "The editor could not open this file."
+        return false
+    }
+    let d = doc
+    let mounted = d.mount(ui.key("files-editor-pane"), 1u64)
+    let .Some(owner) = mounted else {
+        s.files.error = "The editor could not open this file."
+        return false
+    }
+    s.files.edit_gen += 1u64
+    s.files.editing = .Some(FilesDoc { doc: d, owner, path: path.clone(), gen: s.files.edit_gen })
+    s.files.before = base
+    s.files.conflict = .None
+    s.files.error = ""
+    true
+}
+
+pub fn State.files_save_job(mut s: State) -> bool {
+    if !s.files_can_edit() {
+        s.files.error = s.files_locked_words()
+        return false
+    }
+    if s.files.editing is .None {
+        s.files.error = "No file is being edited."
+        return false
+    }
+    let after = if s.files.editing is .Some(d) { FilesState.doc_text(d) } else { "" }
+    let task = s.open.clone()
+    let project = s.files.project.clone()
+    let path = s.files.path.clone()
+    let before = s.files.before.clone()
+    s.files.error = ""
+    s.files.outbox.push(WorkJob.SaveFile { task, project, path, before, after })
+    true
+}
+
+priv fn State.files_save_and(mut s: State, move next: FilesNext) {
+    s.files.after_save = .Some(next)
+    if !s.files_save_job() { s.files.after_save = .None }
+}
+
+pub fn State.files_handle(mut s: State, move m: FilesMsg) -> Vec<Command> {
+    let _ = s.files_ensure_context()
+    match m {
+        .Open { .. } | .ToggleFolder { .. } | .Search { .. } | .SearchStep { .. } | .SearchOpen
+        | .SearchEscape | .ScrollTree { .. } | .ScrollCode { .. } | .AllFiles | .WindowFocus { .. } => s.files_handle_nav(m),
+        .StartEdit | .StopEdit | .Save | .LoadNew | .KeepMine => { let _ = s.files_handle_edit(m); [] }
+        .AskSave | .AskDiscard | .AskCancel => s.files_handle_ask(m),
+    }
+}
+
+priv fn State.files_handle_nav(mut s: State, move m: FilesMsg) -> Vec<Command> {
+    match m {
+        .Open { path } => return s.files_request_open(path),
+        .ToggleFolder { path } => s.files_toggle_dir(path),
+        .Search { text } => {
+            s.files.query = text.clone()
+            s.files.picked = 0u64
+            s.files.scroll_tree = 0.0
+            s.files_rebuild_rows()
+        }
+        .SearchStep { down } => {
+            if !s.files.query.trim().is_empty() && s.files.rows.len() > 0u64 {
+                if down { if s.files.picked + 1u64 < s.files.rows.len() { s.files.picked += 1u64 } }
+                else if s.files.picked > 0u64 { s.files.picked -= 1u64 }
+            }
+        }
+        .SearchOpen => {
+            if !s.files.query.trim().is_empty() && s.files.picked < s.files.rows.len() {
+                let path = s.files.rows[s.files.picked].path.clone()
+                return s.files_request_open(path)
+            }
+        }
+        .SearchEscape => {
+            s.files.query = ""
+            s.files.picked = 0u64
+            s.files.scroll_tree = 0.0
+            s.files_rebuild_rows()
+        }
+        .ScrollTree { dy, max } => s.files.scroll_tree = clamp_scroll(s.files.scroll_tree + dy, max),
+        .ScrollCode { dy, max } => s.files.scroll_code = clamp_scroll(s.files.scroll_code + dy, max),
+        .AllFiles => s.files.narrow_tree = true,
+        .WindowFocus { on } => {
+            if on {
+                if !s.files.window_focused && !s.files.path.is_empty() { s.files.read_wanted = true }
+                s.files.window_focused = true
+            } else { s.files.window_focused = false }
+        }
+        _ => {}
+    }
+    []
+}
+
+priv fn State.files_stop_edit(mut s: State) {
+    s.files.editing = .None
+    s.files.before = ""
+    s.files.conflict = .None
+    s.files.error = ""
+}
+
+priv fn State.files_start_edit(mut s: State) {
+    if s.files_can_edit() && s.files.editing is .None {
+        if s.files.shown is .Text { text } {
+            let path = s.files.path.clone()
+            let copy = text.clone()
+            let _ = s.files_start_doc(path, move copy)
+        }
+    }
+}
+
+priv fn State.files_load_new(mut s: State) {
+    if s.files.conflict is .Some(c) {
+        let now = c.now.clone()
+        let path = s.files.path.clone()
+        let copy = now.clone()
+        if s.files_start_doc(path.clone(), move copy) {
+            let next_now = now.clone()
+            s.files.shown = FilesShown.Text { text: now }
+            s.files.code = code_lines(path, next_now)
+        }
+    }
+}
+
+priv fn State.files_handle_edit(mut s: State, move m: FilesMsg) {
+    match m {
+        .StartEdit => s.files_start_edit(),
+        .StopEdit => {
+            if s.files_dirty() { s.files.ask = .Some(FilesAsk { next: .StopEdit }) }
+            else { s.files_stop_edit() }
+        }
+        .Save => { let _ = s.files_save_job() }
+        .LoadNew => s.files_load_new(),
+        .KeepMine => {
+            if s.files.conflict is .Some(c) {
+                s.files.before = c.now.clone()
+                s.files.conflict = .None
+                s.files.error = ""
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn State.files_handle_ask(mut s: State, move m: FilesMsg) -> Vec<Command> {
+    match m {
+        .AskSave => {
+            if s.files.ask is .Some(a) {
+                let next = a.next.clone()
+                s.files.ask = .None
+                s.files_save_and(next)
+            }
+        }
+        .AskDiscard => {
+            if s.files.ask is .Some(a) {
+                let next = a.next.clone()
+                s.files.ask = .None
+                s.files_stop_edit()
+                return s.files_next(next)
+            }
+        }
+        .AskCancel => {
+            s.files.ask = .None
+            s.files.after_save = .None
+        }
+        _ => {}
+    }
+    []
+}
+
+priv fn clamp_scroll(v: f32, max: f32) -> f32 {
+    let top = if max.is_finite() && max > 0.0 { max } else { 0.0 }
+    let x = if v.is_finite() { v } else { 0.0 }
+    if x < 0.0 { 0.0 } else if x > top { top } else { x }
+}
+
+pub fn State.files_news(mut s: State, move news: News) {
+    s.files_ensure_context()
+    match news {
+        .FileList { task, project, files, why } => {
+            if task != s.files.task || project != s.files.project { return }
+            s.files.loading = false
+            if !why.is_empty() {
+                s.files.note = why.clone()
+                s.files.all = []
+                s.files.rows = []
+                return
+            }
+            s.files.note = if files.len() >= 50_000u64 { "Showing the first 50,000 files." } else { "" }
+            s.files.all = files
+            let _ = s.files_update_changed()
+            s.files_rebuild_rows()
+        }
+        .FileRead { task, project, path, result } => {
+            if task != s.files.task || project != s.files.project || path != s.files.path { return }
+            s.files_apply_read(path, result)
+        }
+        .FileSaved { task, project, path, result } => {
+            if task != s.files.task || project != s.files.project || path != s.files.path { return }
+            s.files_apply_save(path, result)
+        }
+        _ => {}
+    }
+}
+
+priv fn State.files_apply_read(mut s: State, path: str, move result: FilesReadResult) {
+    let editing = s.files.editing is .Some(d) && d.path == path
+    let unsaved = editing && s.files_dirty()
+    match result {
+        .Text { text } => {
+            if editing && unsaved {
+                if text != s.files.before { s.files.conflict = .Some(FilesConflict { now: text }) }
+                else { s.files.conflict = .None }
+                return
+            }
+            if editing {
+                if text == s.files.before { return }
+                let copy = text.clone()
+                if s.files_start_doc(path.clone(), move copy) {
+                    let next = text.clone()
+                    s.files.shown = FilesShown.Text { text }
+                    s.files.code = code_lines(path, next)
+                }
+                return
+            }
+            s.files.shown = FilesShown.Text { text: text.clone() }
+            s.files.code = code_lines(path, text)
+            s.files.error = ""
+        }
+        .TooLarge { bytes } => {
+            if editing { s.files.error = "The file changed on disk."; return }
+            s.files.shown = FilesShown.TooLarge { bytes }
+            s.files.code = []
+        }
+        .Binary { bytes } => {
+            if editing { s.files.error = "The file changed on disk."; return }
+            s.files.shown = FilesShown.Binary { bytes }
+            s.files.code = []
+        }
+        .Failed { why } => {
+            if editing { s.files.error = why.clone(); return }
+            s.files.shown = FilesShown.Failed { why }
+            s.files.code = []
+        }
+    }
+}
+
+priv fn State.files_apply_save(mut s: State, path: str, move result: FilesSaveResult) {
+    match result {
+        .Saved { text } => {
+            let editing = s.files.editing is .Some(d) && d.path == path
+            if editing {
+                s.files.before = text.clone()
+                s.files.conflict = .None
+                s.files.shown = FilesShown.Text { text: text.clone() }
+                s.files.code = code_lines(path, text)
+                s.files.error = ""
+            }
+            let next: Option<FilesNext> = if s.files.after_save is .Some(n) { .Some(n.clone()) } else { .None }
+            s.files.after_save = .None
+            if next is .Some(n) { s.files_next_news(n.clone()) }
+        }
+        .Changed { now } => {
+            s.files.after_save = .None
+            s.files.conflict = .Some(FilesConflict { now })
+            s.files.error = ""
+        }
+        .Refused { why } => {
+            s.files.after_save = .None
+            s.files.error = why.clone()
+        }
+        .Failed { why } => {
+            s.files.after_save = .None
+            s.files.error = why.clone()
+        }
+    }
+}

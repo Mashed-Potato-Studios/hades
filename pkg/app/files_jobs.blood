@@ -1,0 +1,118 @@
+/// File jobs run on the diff thread so the window never waits for disk or Git.
+namespace hades.app
+
+priv fn file_problem(e: hades.engine.FileError) -> str {
+    match e {
+        .Outside => "That path is outside the folder."
+        .Gone => "That file is gone."
+        .Changed { now: _ } => "The file changed on disk."
+        .Io { why } => why.clone()
+    }
+}
+
+priv fn job_root(
+    dir: str, task: str, project: str, state: Option<hades.core.Task>
+) -> std.Result<str, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if task.is_empty() {
+        if project.is_empty() { return .Err("There is no project folder.") }
+        return try {
+            .Ok(std.sys.Fs.resolve(project)?)
+        } catch {
+            std.sys.IoError { kind, path } => .Err("$path: $kind")
+        }
+    }
+    let .Some(t) = state else { return .Err("The task's folder is not ready.") }
+    try {
+        let ws = hades.engine.open_workspace(dir, t)?
+        .Ok(ws.worktree)
+    } catch {
+        hades.engine.GitError.Failed { command, detail } => .Err("git $command: $detail")
+        std.sys.IoError { kind, path } => .Err("$path: $kind")
+    }
+}
+
+priv fn list_job_result(root: str) -> std.Result<Vec<str>, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    try {
+        .Ok(hades.engine.list_files(root)?)
+    } catch {
+        hades.engine.FileError.Outside => .Err(file_problem(.Outside))
+        hades.engine.FileError.Gone => .Err(file_problem(.Gone))
+        hades.engine.FileError.Changed { now } => .Err(file_problem(.Changed { now }))
+        hades.engine.FileError.Io { why } => .Err(why.clone())
+    }
+}
+
+priv fn read_job(root: str, path: str) -> std.Result<FilesReadResult, str> needs { std.sys.Fs } {
+    try {
+        match hades.engine.read_file(root, path)? {
+            .Text { text } => .Ok(FilesReadResult.Text { text })
+            .TooLarge { bytes } => .Ok(FilesReadResult.TooLarge { bytes })
+            .Binary { bytes } => .Ok(FilesReadResult.Binary { bytes })
+        }
+    } catch {
+        hades.engine.FileError.Outside => .Err(file_problem(.Outside))
+        hades.engine.FileError.Gone => .Err(file_problem(.Gone))
+        hades.engine.FileError.Changed { now } => .Err(file_problem(.Changed { now }))
+        hades.engine.FileError.Io { why } => .Err(why.clone())
+    }
+}
+
+priv fn save_job(root: str, path: str, before: str, after: str) -> FilesSaveResult needs { std.sys.Fs } {
+    try {
+        hades.engine.save_file(root, path, before, after)?
+        FilesSaveResult.Saved { text: after.clone() }
+    } catch {
+        hades.engine.FileError.Changed { now } => FilesSaveResult.Changed { now }
+        hades.engine.FileError.Outside => FilesSaveResult.Failed { why: file_problem(.Outside) }
+        hades.engine.FileError.Gone => FilesSaveResult.Failed { why: file_problem(.Gone) }
+        hades.engine.FileError.Io { why } => FilesSaveResult.Failed { why }
+    }
+}
+
+/// Answers one file job with news for the window.
+priv fn run_file_job(dir: str, w: Wires, mut s: Worker, move job: WorkJob) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    match job {
+        .ListFiles { task, project, state } => {
+            let root = job_root(dir, task.clone(), project.clone(), state)
+            let answer: std.Result<Vec<str>, str> = match root {
+                .Ok(real) => list_job_result(real)
+                .Err(why) => std.Result.Err { error: why }
+            }
+            match answer {
+                .Ok(files) => tell(w, .FileList { task, project, files, why: "" })
+                .Err(why) => tell(w, .FileList { task, project, files: [], why })
+            }
+        }
+        .ReadFile { task, project, state, path } => {
+            let root = job_root(dir, task.clone(), project.clone(), state)
+            let answer: std.Result<FilesReadResult, str> = match root {
+                .Ok(real) => read_job(real, path.clone())
+                .Err(why) => std.Result.Err { error: why }
+            }
+            match answer {
+                .Ok(result) => tell(w, .FileRead { task, project, path, result })
+                .Err(why) => tell(w, .FileRead { task, project, path, result: FilesReadResult.Failed { why } })
+            }
+        }
+        .SaveFile { task, project, path, before, after } => {
+            let allowed = if task.is_empty() {
+                false
+            } else if s.open is .Some(t) {
+                t.id == task && t.station is .Build && !t.is_finished()
+            } else { false }
+            if !allowed {
+                let why = if task.is_empty() { "Open a task to change files." } else { "Files can be changed while the task is at Build." }
+                tell(w, .FileSaved { task, project, path, result: FilesSaveResult.Refused { why: why.clone() } })
+                return
+            }
+            let .Some(t) = s.open else { return }
+            let root = job_root(dir, task.clone(), project.clone(), .Some(t.clone()))
+            let result = match root {
+                .Ok(real) => save_job(real, path.clone(), before, after)
+                .Err(why) => FilesSaveResult.Failed { why }
+            }
+            tell(w, .FileSaved { task, project, path, result })
+        }
+        _ => {}
+    }
+}

@@ -19,6 +19,7 @@ pub fn State.clear_task(mut s: State, id: str) {
     s.live = ""
     s.spec_open = .None
     s.drafts = Drafts {}
+    s.files_forget()
 }
 
 /// Commands that need the open task. Nothing happens if there is none.
@@ -189,6 +190,7 @@ pub fn update(mut s: State, msg: Msg) -> Vec<Command> {
         s.ask_disconnect = ""
     }
     for c in s.want_lists() { commands.push(c.clone()) }
+    s.files_watch()
     commands
 }
 
@@ -197,27 +199,20 @@ priv fn State.apply(mut s: State, msg: Msg) -> Vec<Command> {
         .Tick => s.tick()
         .Panel(m) => s.panel(m)
         .Dismiss => { s.notice = ""; s.problem = ""; [] }
+        .Quit => s.files_quit(),
         .ShowLine => { s.screen = .Line; [] }
         .ShowNewTask => { s.screen = .NewTask; [] }
         .ShowSettings => { s.screen = .Settings; [] }
-        .OpenFile { path } => {
-            s.files = FilesState.take(s.files.clone(), .Open { path: path.clone() })
-            s.show_tool(.Files)
-            []
-        }
+        .OpenFile { path } => s.files_open_outside(path),
         .OpenAddress { url } => {
             s.browser = BrowserState.take(s.browser.clone(), .Open { address: url.clone() })
             s.show_tool(.Browser)
             []
         }
-        .Files(m) => { s.files = FilesState.take(s.files.clone(), m); [] }
+        .Files(m) => s.files_handle(m.clone()),
         .Terminal(m) => { s.terminal = TerminalState.take(s.terminal.clone(), m); [] }
         .Browser(m) => { s.browser = BrowserState.take(s.browser.clone(), m); [] }
-        .OpenTask { id } => {
-            s.screen = .Line
-            s.clear_task(id)
-            [.Open { task: id.clone() }]
-        }
+        .OpenTask { id } => s.files_open_task(id),
         .CreateTask => s.create_task()
         .AskCancel => { s.ask_cancel = s.open.clone(); [] }
         .KeepTask => { s.ask_cancel = ""; [] }
@@ -240,7 +235,7 @@ priv fn State.apply(mut s: State, msg: Msg) -> Vec<Command> {
         | .AddModel { .. } | .RemoveModel { .. } | .ContinueSetup | .OpenMenu { .. } | .CloseMenu | .MenuStep { .. } | .UseModel { .. }
         | .AskDisconnect { .. } | .KeepConnected | .Disconnect => s.models(msg)
         // `main.blood` has done these already.
-        .ChooseFolder | .ShowFile | .ManageUsage | .Quit | .TitleBarDoubleClick | .Auth(_) => []
+        .ChooseFolder | .ShowFile | .ManageUsage | .TitleBarDoubleClick | .Auth(_) => []
         .DraftName { .. } | .PickColor { .. } | .DraftRole { .. } | .DraftTurns { .. } | .DraftTokens { .. }
         | .DraftMinutes { .. } | .DraftToolchains { .. } | .CheckRole { .. } | .SaveSettings => s.change_settings(msg)
         _ => s.draft_task(msg)
@@ -294,10 +289,12 @@ pub fn take_news(mut s: State, news: News) {
         .TaskChanged { task, added } => {
             s.put_task(task)
             if task.id == s.open {
+                let tool_done = added.any { e => e.body is .ToolFinished { .. } }
                 for e in added { s.log.push(e.clone()) }
                 // The finished message is in the log now.
                 let spoke = added.any { e => e.actor.kind is .Agent }
                 if spoke || !(task.status is .Running) { s.live = "" }
+                if tool_done { s.files_tool_done() }
             }
         }
         .Log { task, events } => if task == s.open { s.log = events.clone() }
@@ -306,10 +303,12 @@ pub fn take_news(mut s: State, news: News) {
             s.diff_files = diff_files(text).len()
             s.diff_head = head.clone()
             s.changed_tests = tests.clone()
+            s.files_change_updated()
         }
         .Work { task, text, files } => if task == s.open {
             s.work = text.clone()
             s.work_files = files
+            s.files_change_updated()
         }
         .Live { task, text } => if task == s.open { s.live.push(text) }
         .LiveRestarted { task } => if task == s.open { s.live = "" }
@@ -324,5 +323,7 @@ pub fn take_news(mut s: State, news: News) {
             s.creating = false
             s.checking = false
         }
+        .FileList { .. } | .FileRead { .. } | .FileSaved { .. } => s.files_news(news.clone())
     }
+    s.files_watch()
 }

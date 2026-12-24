@@ -1,0 +1,177 @@
+/// Keeping the Files tool's list, tree, open folders and work in step with the window.
+namespace hades.app
+
+/// The key that tells one task's, or one project's, Files state from another.
+pub fn files_context_key(s: State) -> str {
+    match s.task() {
+        .Some(t) => "task:${t.id}"
+        .None => "project:${s.places.open}"
+    }
+}
+
+/// Starts a fresh Files state when the open task or project changes; open folders stay.
+pub fn State.files_ensure_context(mut s: State) -> bool {
+    let key = files_context_key(s)
+    if key == s.files.context { return false }
+    let task_id = match s.task() { .Some(t) => t.id.clone(), .None => "" }
+    let dirs = s.files.open_dirs.clone()
+    let focused = s.files.window_focused
+    let quit = s.files.quit
+    s.files = FilesState {
+        context: key, task: task_id, project: s.places.open.clone(), open_dirs: dirs,
+        window_focused: focused, quit, list_wanted: true,
+    }
+    true
+}
+
+/// Drops what belonged to the task whose window is closing, while folders remembered stay.
+pub fn State.files_forget(mut s: State) {
+    let dirs = s.files.open_dirs.clone()
+    let focused = s.files.window_focused
+    let quit = s.files.quit
+    s.files = FilesState { open_dirs: dirs, window_focused: focused, quit, list_wanted: true }
+}
+
+/// The folders open in the tree for the current task.
+pub fn State.files_open_list(s: State) -> Vec<str> {
+    let dirs = s.files.open_dirs
+    for set in dirs {
+        if set.key == s.files.context { return set.dirs.clone() }
+    }
+    []
+}
+
+pub fn State.files_toggle_dir(mut s: State, path: str) {
+    let key = s.files.context.clone()
+    let sets = s.files.open_dirs.clone()
+    let at = sets.find_index { d => d.key == key } ?? sets.len()
+    if at >= sets.len() {
+        sets.push(FilesDirSet { key, dirs: [path.clone()] })
+    } else {
+        let dirs = sets[at].dirs.clone()
+        if dirs.contains(path.clone()) {
+            sets[at].dirs = dirs.filter { d => d != path }
+        } else {
+            let next = dirs.clone()
+            next.push(path.clone())
+            sets[at].dirs = next
+        }
+    }
+    s.files.open_dirs = sets
+    s.files_rebuild_rows()
+}
+
+/// Remembers the folders above a file so it shows in the tree.
+pub fn State.files_remember_parents(mut s: State, path: str) {
+    let parts = path.split("/")
+    if parts.len() < 2u64 { return }
+    let sets = s.files.open_dirs.clone()
+    let key = s.files.context.clone()
+    let at = sets.find_index { d => d.key == key } ?? sets.len()
+    if at >= sets.len() { sets.push(FilesDirSet { key, dirs: [] }) }
+    let dirs = sets[at].dirs.clone()
+    let prefix: str = ""
+    for i in 0..parts.len() - 1u64 {
+        let part = parts[i].clone()
+        if part.is_empty() { continue }
+        prefix = if prefix.is_empty() { part } else { "$prefix/$part" }
+        if !dirs.contains(prefix.clone()) { dirs.push(prefix.clone()) }
+    }
+    sets[at].dirs = dirs
+    s.files.open_dirs = sets
+}
+
+/// Marks what an agent may have changed when a tool step ends.
+pub fn State.files_tool_done(mut s: State) {
+    s.files.list_wanted = true
+    if !s.files.path.is_empty() { s.files.read_wanted = true }
+}
+
+/// Rebuilds the visible rows from the flat list, changed set, query and open folders.
+pub fn State.files_rebuild_rows(mut s: State) {
+    let dirs = s.files_open_list()
+    let rows = tree_rows(s.files.all.clone(), s.files.changed.clone(), dirs, s.files.query.clone())
+    s.files.rows = rows
+    if s.files.picked >= s.files.rows.len() {
+        s.files.picked = if s.files.rows.len() > 0u64 { s.files.rows.len() - 1u64 } else { 0u64 }
+    }
+}
+
+/// Reads the changed paths from the current work or committed diff, once per new text.
+pub fn State.files_update_changed(mut s: State) -> bool {
+    let text: str = match s.task() {
+        .Some(t) => if t.station is .Build { s.work.clone() } else { s.diff.clone() }
+        .None => s.diff.clone()
+    }
+    let found = diff_files(text)
+    let paths: Vec<str> = []
+    for f in found {
+        if !f.path.is_empty() && !paths.contains(f.path.clone()) { paths.push(f.path.clone()) }
+    }
+    if paths == s.files.changed { return false }
+    s.files.changed = paths
+    true
+}
+
+pub fn State.files_change_updated(mut s: State) {
+    if s.files_update_changed() { s.files_rebuild_rows() }
+}
+
+/// Sends the list and read jobs the Files tool is waiting for, at most once each.
+pub fn State.files_watch(mut s: State) {
+    s.files_ensure_context()
+    let visible = s.screen is .Line && s.visible_layout().shows(.Files)
+    if !visible { return }
+    if s.files.list_wanted {
+        s.files.list_wanted = false
+        s.files.loading = true
+        let state = s.task()
+        s.files.outbox.push(WorkJob.ListFiles {
+            task: s.files.task.clone(), project: s.files.project.clone(), state,
+        })
+    }
+    if s.files.read_wanted && !s.files.path.is_empty() {
+        s.files.read_wanted = false
+        s.files.shown = FilesShown.Loading
+        s.files.code = []
+        let state = s.task()
+        s.files.outbox.push(WorkJob.ReadFile {
+            task: s.files.task.clone(), project: s.files.project.clone(), state, path: s.files.path.clone(),
+        })
+    }
+}
+
+/// The file jobs waiting for the diff thread.
+pub fn take_file_jobs(mut s: State) -> Vec<WorkJob> {
+    let out = s.files.outbox.clone()
+    s.files.outbox = []
+    out
+}
+
+/// Whether the window should close now after a Quit request or answer.
+pub fn take_quit(mut s: State) -> bool {
+    if !s.files.quit { return false }
+    s.files.quit = false
+    true
+}
+
+pub fn State.files_dirty(s: State) -> bool {
+    match s.files.editing {
+        .Some(d) => FilesState.doc_text(d) != s.files.before
+        .None => false
+    }
+}
+
+pub fn State.files_can_edit(s: State) -> bool {
+    match s.task() {
+        .Some(t) => t.station is .Build && !t.is_finished()
+        .None => false
+    }
+}
+
+/// The sentence shown when editing is off.
+pub fn State.files_locked_words(s: State) -> str {
+    if s.task() is .None { return "Open a task to change files." }
+    if !s.files_can_edit() { return "Files can be changed while the task is at Build." }
+    ""
+}
