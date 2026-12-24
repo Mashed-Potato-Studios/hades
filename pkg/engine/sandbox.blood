@@ -2,6 +2,10 @@
 /// `sandbox-exec` is deprecated by Apple; this file is the only place that knows about it.
 namespace hades.engine
 
+/// `Local` reaches every server on this Mac, including databases, so only a person turns it on.
+@derive(Copy, Eq, Show)
+pub enum NetworkAccess { None, Local, Full }
+
 pub struct SandboxPolicy {
     /// Real path of the task's worktree, with symlinks resolved.
     pub worktree: str
@@ -11,8 +15,7 @@ pub struct SandboxPolicy {
     pub worktree_writable: bool = true
     /// Extra read-only toolchain folders chosen by the person.
     pub toolchains: Vec<str> = []
-    /// One approved command may use the network. See `run_sandboxed`.
-    pub network: bool = false
+    pub network: NetworkAccess = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -67,6 +70,19 @@ priv fn quoted(path: str) -> str fails { SandboxError } {
     "\"$path\""
 }
 
+priv fn network_rules(n: NetworkAccess) -> str {
+    match n {
+        .None => "(deny network*)\n"
+        .Local => """
+            (deny network*)
+            (allow network-bind network-inbound (local ip "localhost:*"))
+            (allow network-outbound (remote ip "localhost:*"))
+
+            """
+        .Full => "(allow network*)\n(allow system-socket)\n(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\") (global-name \"com.apple.trustd.agent\"))\n"
+    }
+}
+
 pub fn sandbox_profile(p: SandboxPolicy) -> str fails { SandboxError } {
     let out = BASE.clone()
     for r in READABLE { out.push("(allow file-read* (subpath ${quoted(r)?}))\n") }
@@ -76,8 +92,9 @@ pub fn sandbox_profile(p: SandboxPolicy) -> str fails { SandboxError } {
     out.push("(allow file-read* file-write* (subpath $home))\n")
     out.push("(allow file-read* (subpath $wt))\n")
     if p.worktree_writable { out.push("(allow file-write* (subpath $wt))\n") }
-    out.push("(deny file-write* (subpath ${quoted("${p.worktree}/.git")?}))\n")
-    out.push(if p.network { "(allow network*)\n(allow system-socket)\n" } else { "(deny network*)\n" })
+    // No `.git` anywhere in the worktree, so an agent cannot plant a repository with its own config.
+    out.push("(deny file-write* (require-all (subpath $wt) (regex #\"/\\.[gG][iI][tT](/|$)\")))\n")
+    out.push(network_rules(p.network))
     out.push(DENIES)
     out
 }
