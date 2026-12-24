@@ -1,0 +1,141 @@
+/// Draws every screen without a window, presses the controls as a keyboard does and reads what a screen
+/// reader would say.
+namespace charon.ui
+
+@derive(Eq, Show)
+priv enum Sent { Auth(charon.client.Msg), Skip }
+
+priv struct Page { a: charon.client.Auth, l: Look, skip: bool = false, sent: Vec<Sent> = [] }
+
+priv fn words() -> Words { Words { app: "Fernway" } }
+
+priv fn show(p: Page, mut v: ui.View<Sent>) {
+    v.stack("page", ui.Box { h: .Fill }) { mut v =>
+        if p.a.user() is .Some(user) {
+            account_button(mut v, user, words(), p.l, { move m => .Auth(m) })
+            account_menu(mut v, p.a, words(), p.l, 40.0, 12.0, { move m => .Auth(m) })
+        } else {
+            sign_in(mut v, p.a, words(), p.l, if p.skip { .Some(Sent.Skip) } else { .None }, { move m => .Auth(m) })
+        }
+    }
+}
+
+priv fn keep(mut p: Page, move m: Sent, move cmds: ui.Cmds<Sent>) -> ui.Cmds<Sent> {
+    p.sent.push(move m)
+    cmds
+}
+
+priv fn at(keys: Vec<str>) -> ui.Id {
+    let id = ui.key("page")
+    for k in keys { id = id.child(k) }
+    id
+}
+
+/// What a screen reader says at `keys`, in both looks. Empty if nothing is there.
+priv fn says(a: charon.client.Auth, keys: Vec<str>, skip: bool = false) -> str {
+    let heard = ""
+    let id = at(keys)
+    for l in [dark(), light()] {
+        let w = ui.Scene.open<Sent>(4096, 900.0, 600.0)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(Page { a: a.clone(), l: l.clone(), skip }, mut sh, ui.OutlineText {}, show)
+        let now = if w.a11y.node(id) is .None { "" } else { w.a11y.speak(id).clone() }
+        if l.ground == dark().ground { heard = now } else { assert heard == now }
+    }
+    heard
+}
+
+priv fn press(a: charon.client.Auth, keys: Vec<str>, skip: bool = false) -> Vec<Sent> {
+    let p = Page { a: a.clone(), l: dark(), skip }
+    let w = ui.Scene.open<Sent>(4096, 900.0, 600.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(p, mut sh, ui.OutlineText {}, show)
+    w.input_with(mut p, .Activate { id: at(keys) }, show, keep)
+    p.sent.clone()
+}
+
+priv fn google() -> charon.core.Way { charon.core.Way { id: "google", name: "Google" } }
+priv fn github() -> charon.core.Way { charon.core.Way { id: "github", name: "GitHub" } }
+
+priv fn offered(s: charon.client.Shown) -> charon.client.Auth {
+    charon.client.Auth { ready: true, shown: charon.client.Shown { ways: [google(), github()], ..s.clone() } }
+}
+
+priv fn maya(s: charon.client.Shown) -> charon.client.Auth {
+    let person = charon.core.Person { id: "p1", name: "maya Chen", email: "maya@example.com" }
+    charon.client.Auth { menu_open: true, ..offered(charon.client.Shown { me: .Some(charon.api.Me { person, ways: [google()] }), ..s.clone() }) }
+}
+
+test "every way to sign in has its own button, and the last one used says so" {
+    let a = offered(charon.client.Shown { last_way: "github" })
+    assert says(a, ["sign_in", "title"]).contains("Sign in to Fernway")
+    assert says(a, ["sign_in", "way-google", "press"]).contains("Continue with Google")
+    assert !says(a, ["sign_in", "way-google", "press"]).contains("last time")
+    let last = says(a, ["sign_in", "way-github", "press"])
+    assert last.contains("Continue with GitHub") && last.contains("Used last time")
+    assert press(a, ["sign_in", "way-google", "press"]) == [Sent.Auth(.Start { way: "google" })]
+    assert says(a, ["sign_in", "again"]) == ""
+}
+
+test "going on without an account is there only if the app offers it" {
+    let a = offered(charon.client.Shown {})
+    assert says(a, ["sign_in", "skip"]) == ""
+    assert says(a, ["sign_in", "skip"], true).contains("Work without an account")
+    assert press(a, ["sign_in", "skip"], true) == [Sent.Skip]
+}
+
+test "a server that does not answer can be asked again, and one still being asked says so" {
+    let a = charon.client.Auth { ready: true, shown: charon.client.Shown { trouble: .Some(.NoServer) } }
+    assert says(a, ["sign_in", "problem"]).contains("does not answer")
+    assert press(a, ["sign_in", "again"]) == [Sent.Auth(.TryAgain)]
+    let early = charon.client.Auth {}
+    assert says(early, ["sign_in", "looking"]).contains("Asking") && says(early, ["sign_in", "again"]) == ""
+    let bare = charon.client.Auth { ready: true }
+    assert says(bare, ["sign_in", "no_ways"]).contains("no way to sign in")
+}
+
+test "the waiting screen names the provider and can open the browser again or stop" {
+    let a = offered(charon.client.Shown { waiting: "github" })
+    assert says(a, ["waiting", "lead"]).contains("Sign in with GitHub there")
+    assert press(a, ["waiting", "buttons", "reopen"]) == [Sent.Auth(.OpenAgain)]
+    assert press(a, ["waiting", "buttons", "cancel"]) == [Sent.Auth(.Cancel)]
+    assert says(a, ["sign_in", "title"]) == ""
+}
+
+test "the round button names the person and opens the menu" {
+    let a = charon.client.Auth { menu_open: false, ..maya(charon.client.Shown {}) }
+    assert says(a, ["account", "press"]).contains("Account of maya Chen")
+    assert press(a, ["account", "press"]) == [Sent.Auth(.ToggleMenu)]
+    assert says(a, ["account_menu", "place", "panel", "sign_out"]) == ""
+}
+
+test "the menu shows who it is, connects another provider and signs out" {
+    let a = maya(charon.client.Shown { offline: true, trouble: .Some(.Taken) })
+    assert says(a, ["account_menu", "place", "panel", "who", "lines", "email"]).contains("maya@example.com")
+    assert says(a, ["account_menu", "place", "panel", "offline"]).contains("No connection")
+    assert says(a, ["account_menu", "place", "panel", "problem"]).contains("someone else")
+    assert says(a, ["account_menu", "place", "panel", "way-google", "note"]).contains("Connected")
+    assert says(a, ["account_menu", "place", "panel", "way-google", "connect"]) == ""
+    let connect = says(a, ["account_menu", "place", "panel", "way-github", "connect"])
+    assert connect.contains("Connect") && connect.contains("GitHub")
+    assert press(a, ["account_menu", "place", "panel", "way-github", "connect"]) == [Sent.Auth(.Start { way: "github" })]
+    assert press(a, ["account_menu", "place", "panel", "sign_out"]) == [Sent.Auth(.SignOut)]
+    let busy = maya(charon.client.Shown { waiting: "github" })
+    assert says(busy, ["account_menu", "place", "panel", "way-github", "connect"]) == ""
+    assert press(busy, ["account_menu", "place", "panel", "cancel"]) == [Sent.Auth(.Cancel)]
+}
+
+test "every trouble has its own sentence with nothing left to fill in" {
+    let all: Vec<charon.client.Trouble> = [
+        .Cancelled, .NoServer, .BadAddress { why: "it is not https" }, .TooLate, .Provider, .Busy, .KnownEmail { ways: [google(), github()] }
+        .Taken, .Refused { why: "the team is full" }, .NoBrowser, .NoPort, .NotKept, .Ended, .OnlyHere
+    ]
+    let seen: Vec<str> = []
+    for t in all {
+        let s = words().say(t)
+        assert !s.is_empty() && !s.contains("{") && !seen.any { x => x == s }
+        seen.push(s)
+    }
+    assert words().say(.KnownEmail { ways: [google(), github()] }).contains("Google or GitHub")
+    assert words().say(.Refused { why: "the team is full" }).contains("the team is full")
+}

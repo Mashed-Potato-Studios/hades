@@ -43,14 +43,13 @@ priv layer DoorLive(app: str, state: str, box: Box): Door {
     }
 }
 
-/// Serves `listener` until the browser came back, the person changed their mind, or the time is up.
+/// Serves `listener` until the browser came back, the person changed their mind, or the clock passes `until`.
 /// `again` opens the browser once more.
-priv fn wait_at_door(listener: std.os.Fd, app: str, state: str, w: Wires, again: () -> ()) -> Caught needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+priv fn wait_at_door(listener: std.os.Fd, app: str, state: str, until: u64, w: Wires, again: () -> ()) -> Caught needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let box = Box { cell: std.sync.Shared.new_mutex<Option<Caught>>(.None) }
     defer drop_box(move box)
-    let until = std.sys.Clock.now() + (charon.core.ATTEMPT_MS * 1_000_000).to_u64()
     provide { DoorLive(app, state, box), Door.App } {
-        http.serve_on(listener, http.ServeOptions { tick_ms: .Some(100), drain_ms: 1_000, max_conns: 16 }, |_ms| -> http.TickAction {
+        try { http.serve_on(listener, http.ServeOptions { tick_ms: .Some(100), drain_ms: 1_000, max_conns: 16 }, |_ms| -> http.TickAction {
             while w.asks.try_recv() is .Ok(ask) {
                 match ask {
                     .Cancel | .SignOut => catch_it(box, .Cancelled)
@@ -61,7 +60,10 @@ priv fn wait_at_door(listener: std.os.Fd, app: str, state: str, w: Wires, again:
             }
             if std.sys.Clock.now() >= until { catch_it(box, .TooLate) }
             if caught(box) is .Some(_) { .Stop } else { .Continue }
-        })?
+        })? } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path: path.clone() }
+            _ => fail std.sys.IoError { kind: .Invalid, path: "/" }
+        }
     }
     caught(box) ?? .Cancelled
 }

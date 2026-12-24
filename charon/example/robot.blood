@@ -1,0 +1,52 @@
+/// Signs a made-up person in and out against a running example server, with `curl` as the browser and a
+/// Keychain that forgets. `check.sh` uses it to try the real programs together.
+namespace charon.example.robot
+
+/// Agrees as Maya. The last address is this program's own port, so nothing waits for its answer.
+layer Robot: charon.client.Browser needs { http.Call, std.sys.Process } {
+    fn open(url: str) fails { charon.client.BrowserError } {
+        let tab = charon.testing.Tab {}
+        let provider = tab.visit(url) catch { _ => fail charon.client.BrowserError.Failed }
+        let back = tab.visit(charon.testing.agree(provider.to, "maya")) catch { _ => fail charon.client.BrowserError.Failed }
+        let cmd = std.sys.command("/bin/sh")
+        for a in ["-c", "/usr/bin/curl -q -s -m 5 -o /dev/null \"$$1\" >/dev/null 2>&1 &", "sh", back.to.clone()] { std.sys.arg(mut cmd, a) }
+        let _ = std.sys.Process.run(cmd) catch { _ => fail charon.client.BrowserError.Failed }
+    }
+}
+
+/// Waits for news that `fits`, up to ten seconds.
+fn wait_for(mut a: charon.client.Auth, w: charon.client.Wires, what: str, fits: |charon.client.Shown| -> bool) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    for _ in 0..200u64 {
+        let _ = a.take_news(w)
+        if a.ready && fits(a.shown) { std.sys.Stdio.eprintln("ok: $what"); return true }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    std.sys.Stdio.eprintln("FAILED: $what. Last seen: ${a.shown}")
+    false
+}
+
+fn walk(w: charon.client.Wires) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let a = charon.client.Auth {}
+    if !wait_for(mut a, w, "the server offers two ways", { s => s.ways.len() == 2 }) { return false }
+    a.update(.Start { way: "google" }, w)
+    if !wait_for(mut a, w, "Maya is signed in", { s => s.me is .Some(me) && me.person.name == "Maya Odunsi" }) { return false }
+    a.update(.Start { way: "github" }, w)
+    if !wait_for(mut a, w, "GitHub is connected too", { s => s.me is .Some(me) && me.ways.len() == 2 }) { return false }
+    a.update(.SignOut, w)
+    wait_for(mut a, w, "nobody is signed in", { s => s.me is .None && s.trouble is .None })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory, charon.curl.Curl, Robot } {
+        let w = charon.client.new_wires()
+        let good = false
+        scope {
+            let behind = fork { charon.client.work(charon.client.Settings { app: "Fernway", server: "http://localhost:4400", device: "Robot" }, w) }
+            good = walk(w)
+            charon.client.stop(w)
+            behind.join_ok()
+        }
+        charon.client.drop_wires(move w)
+        if good { 0 } else { 1 }
+    }
+}

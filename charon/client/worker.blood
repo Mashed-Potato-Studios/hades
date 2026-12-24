@@ -33,12 +33,20 @@ priv fn Worker.session(k: Worker) -> Option<str> { if k.kept.token.is_empty() { 
 priv fn Worker.tell(k: Worker, w: Wires) { let _ = w.news.try_send(k.shown.clone()) }
 
 priv fn load_kept(s: Settings) -> Kept needs { ui.desktop.CredentialHost } {
-    try { std.json.decode<Kept>(std.text.from_utf8_lossy(ui.desktop.CredentialHost.get(s.shelf(), s.server)?))? } catch { _ => Kept {} }
+    try { std.json.decode<Kept>(std.text.from_utf8_lossy(ui.desktop.CredentialHost.get(s.shelf(), s.server)?))? } catch {
+        ui.desktop.CredentialError.NotFound | ui.desktop.CredentialError.AccessDenied
+        | ui.desktop.CredentialError.InvalidKey
+        | ui.desktop.CredentialError.InvalidSecret | ui.desktop.CredentialError.Unsupported | ui.desktop.CredentialError.Failed => Kept {}
+        // An older or damaged entry. The next sign-in replaces it.
+        std.json.Bad { .. } => Kept {}
+    }
 }
 
 /// Returns whether it worked.
 priv fn Worker.save(k: Worker) -> bool needs { ui.desktop.CredentialHost } {
-    try { ui.desktop.CredentialHost.set(k.set.shelf(), k.set.server, std.json.encode(k.kept))?; true } catch { _ => false }
+    try { ui.desktop.CredentialHost.set(k.set.shelf(), k.set.server, std.json.encode(k.kept))?; true } catch {
+        ui.desktop.CredentialError.NotFound | ui.desktop.CredentialError.AccessDenied | ui.desktop.CredentialError.InvalidKey | ui.desktop.CredentialError.InvalidSecret | ui.desktop.CredentialError.Unsupported | ui.desktop.CredentialError.Failed => false
+    }
 }
 
 priv fn trouble_of(e: http.ClientError) -> Trouble {
@@ -82,7 +90,7 @@ pub fn Worker.look(mut k: Worker) needs { http.Call, ui.desktop.CredentialHost }
 }
 
 /// Goes through the browser and returns the code it brought back, or why there is none.
-priv fn Worker.ask_browser(k: Worker, w: Wires, way: str, secret: str) -> std.Result<Caught, Trouble> needs { Working } fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
+priv fn Worker.ask_browser(k: Worker, w: Wires, way: str, secret: str) -> std.Result<Caught, Trouble> needs { Working } fails { std.sys.IoError, std.os.Errno } {
     let state = charon.core.new_secret()?
     let listener = http.listen(0)?
     defer { std.sys.Net.close(move listener) ?? () }
@@ -91,8 +99,9 @@ priv fn Worker.ask_browser(k: Worker, w: Wires, way: str, secret: str) -> std.Re
     let url = match begun { .Ok(b) => b.url.clone(), .Err(e) => return .Err(trouble_of(e)) }
     // A server may only send the browser to itself.
     if !url.starts_with("${k.set.server}/v1/go/") { return .Err(.NoServer) }
-    try { Browser.open(url)? } catch { _ => return .Err(.NoBrowser) }
-    .Ok(wait_at_door(listener, k.set.app, state, w, { => Browser.open(url) ?? () })?)
+    try { Browser.open(url)? } catch { BrowserError.Failed => return .Err(.NoBrowser) }
+    let until = std.sys.Clock.now() + (charon.core.ATTEMPT_MS * 1_000_000).to_u64()
+    .Ok(wait_at_door(listener, k.set.app, state, until, w, { => Browser.open(url) ?? () })?)
 }
 
 /// Takes the result of a finished sign-in.
@@ -135,7 +144,10 @@ pub fn Worker.sign_in(mut k: Worker, w: Wires, way: str) -> bool needs { Working
             .Ok(.TooLate) => .Some(.TooLate)
             .Ok(.Quit) => { on = false; .None }
         }
-    } catch { _ => .Some(.NoBrowser) }
+    } catch {
+        std.sys.IoError { .. } => .Some(.NoPort)
+        std.os.Errno { .. } => .Some(.NoPort)
+    }
     k.shown.waiting = ""
     if failed is .Some(t) {
         if t is .Ended { k.forget() }
