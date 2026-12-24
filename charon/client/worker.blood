@@ -1,0 +1,188 @@
+/// The thread behind the window. It alone holds the session token.
+namespace charon.client
+
+@derive(Eq, Show)
+pub struct Settings {
+    /// The app's name, for the page the browser shows at the end and for the Keychain.
+    pub app: str
+    /// The accounts server: `http://localhost:4400`.
+    pub server: str
+    /// What this machine is called in the person's list of devices.
+    pub device: str
+}
+
+/// What is kept in the Keychain: the token, and the person as last seen, for a start without a connection.
+@derive(std.Json)
+priv struct Kept { token: str = "", me: Option<charon.api.Me> = .None, last_way: str = "" }
+
+/// How often a quiet thread asks whether the session is still good.
+priv const LOOK_AGAIN_NS: u64 = 600_000_000_000
+/// How often it asks while the server does not answer.
+priv const RETRY_NS: u64 = 30_000_000_000
+
+pub bundle Working = { http.Call, Browser, ui.desktop.CredentialHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+
+pub struct Worker { set: Settings, kept: Kept, shown: Shown }
+
+priv fn Settings.shelf(s: Settings) -> str { "${s.app} sign-in" }
+
+priv fn Worker.api(k: Worker) -> charon.api.Accounts.Client { charon.api.Accounts.Client { base: k.set.server.clone() } }
+
+priv fn Worker.session(k: Worker) -> Option<str> { if k.kept.token.is_empty() { .None } else { .Some(charon.api.bearer(k.kept.token)) } }
+
+priv fn Worker.tell(k: Worker, w: Wires) { let _ = w.news.try_send(k.shown.clone()) }
+
+priv fn load_kept(s: Settings) -> Kept needs { ui.desktop.CredentialHost } {
+    try { std.json.decode<Kept>(std.text.from_utf8_lossy(ui.desktop.CredentialHost.get(s.shelf(), s.server)?))? } catch { _ => Kept {} }
+}
+
+/// Returns whether it worked.
+priv fn Worker.save(k: Worker) -> bool needs { ui.desktop.CredentialHost } {
+    try { ui.desktop.CredentialHost.set(k.set.shelf(), k.set.server, std.json.encode(k.kept))?; true } catch { _ => false }
+}
+
+priv fn trouble_of(e: http.ClientError) -> Trouble {
+    match e {
+        .Response { status: 401, .. } => .Ended
+        .Response { status: 410, .. } => .TooLate
+        .Response { status: 429, .. } => .Busy
+        _ => .NoServer
+    }
+}
+
+/// Forgets the session here. The provider used last stays, to mark its button.
+priv fn Worker.forget(mut k: Worker) needs { ui.desktop.CredentialHost } {
+    k.kept.token = ""
+    k.kept.me = .None
+    k.shown.me = .None
+    k.shown.offline = false
+    // If nothing can be saved the old entry has to go, or the next start would find the token again.
+    if !k.save() { ui.desktop.CredentialHost.delete(k.set.shelf(), k.set.server) ?? () }
+}
+
+/// Asks the server who this is and what it offers.
+pub fn Worker.look(mut k: Worker) needs { http.Call, ui.desktop.CredentialHost } {
+    let ways = try k.api().ways()
+    match ways {
+        .Ok(found) => { k.shown.ways = found.list.clone(); if k.shown.trouble is .Some(.NoServer) { k.shown.trouble = .None } }
+        .Err(_) => if k.shown.me is .None { k.shown.trouble = .Some(.NoServer) }
+    }
+    if k.kept.token.is_empty() { return }
+    let me = try k.api().me(k.session())
+    match me {
+        .Ok(who) => {
+            k.shown.offline = false
+            if k.kept.me != .Some(who.clone()) { k.kept.me = .Some(who.clone()); let _ = k.save() }
+            k.shown.me = .Some(who.clone())
+        }
+        // Only the server's own word ends a session. Anything else means that it could not be asked.
+        .Err(.Response { status: 401, .. }) => { k.forget(); k.shown.trouble = .Some(.Ended) }
+        .Err(_) => k.shown.offline = true
+    }
+}
+
+/// Goes through the browser and returns the code it brought back, or why there is none.
+priv fn Worker.ask_browser(k: Worker, w: Wires, way: str, secret: str) -> std.Result<Caught, Trouble> needs { Working } fails { std.sys.IoError, http.RouteConflict, std.os.Errno } {
+    let state = charon.core.new_secret()?
+    let listener = http.listen(0)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    let begun = try k.api().begin(k.session(), charon.api.Begin { way: way.clone(), challenge: charon.core.challenge(secret), port, state: state.clone(), device: k.set.device.clone() })
+    let url = match begun { .Ok(b) => b.url.clone(), .Err(e) => return .Err(trouble_of(e)) }
+    // A server may only send the browser to itself.
+    if !url.starts_with("${k.set.server}/v1/go/") { return .Err(.NoServer) }
+    try { Browser.open(url)? } catch { _ => return .Err(.NoBrowser) }
+    .Ok(wait_at_door(listener, k.set.app, state, w, { => Browser.open(url) ?? () })?)
+}
+
+/// Takes the result of a finished sign-in.
+priv fn Worker.settle(mut k: Worker, way: str, e: charon.api.Entry) needs { ui.desktop.CredentialHost } {
+    match e {
+        .In { token, me } => {
+            k.kept = Kept { token: token.clone(), me: .Some(me.clone()), last_way: way.clone() }
+            k.shown.me = .Some(me.clone())
+            k.shown.last_way = way.clone()
+            k.shown.offline = false
+            if !k.save() { k.shown.trouble = .Some(.NotKept) }
+        }
+        .Connected { me } => {
+            k.kept.me = .Some(me.clone())
+            k.shown.me = .Some(me.clone())
+            if !k.save() { k.shown.trouble = .Some(.NotKept) }
+        }
+        .KnownEmail { ways } => k.shown.trouble = .Some(.KnownEmail { ways: ways.clone() })
+        .Taken => k.shown.trouble = .Some(.Taken)
+        .Refused { why } => k.shown.trouble = .Some(.Refused { why: charon.core.one_line(why, 200) })
+    }
+}
+
+/// One sign-in from start to end. Returns `false` if the app is closing.
+pub fn Worker.sign_in(mut k: Worker, w: Wires, way: str) -> bool needs { Working } {
+    k.shown.waiting = way.clone()
+    k.shown.trouble = .None
+    k.tell(w)
+    let on = true
+    let failed: Option<Trouble> = try {
+        let secret = charon.core.new_secret()?
+        match k.ask_browser(w, way, secret)? {
+            .Err(t) => .Some(t.clone())
+            .Ok(.Code { code }) => {
+                let entry = try k.api().enter(charon.api.Enter { code: code.clone(), secret })
+                match entry { .Ok(e) => { k.settle(way, e); .None }, .Err(e) => .Some(trouble_of(e)) }
+            }
+            .Ok(.Problem { what }) => .Some(if what == "cancelled" { .Cancelled } else { .Provider })
+            .Ok(.Cancelled) => .Some(.Cancelled)
+            .Ok(.TooLate) => .Some(.TooLate)
+            .Ok(.Quit) => { on = false; .None }
+        }
+    } catch { _ => .Some(.NoBrowser) }
+    k.shown.waiting = ""
+    if failed is .Some(t) {
+        if t is .Ended { k.forget() }
+        k.shown.trouble = .Some(t.clone())
+    }
+    on
+}
+
+pub fn Worker.sign_out(mut k: Worker) needs { http.Call, ui.desktop.CredentialHost } {
+    k.shown.trouble = .None
+    let told = try k.api().leave(k.session())
+    let known = match told { .Ok(_) => true, .Err(.Response { status: 401, .. }) => true, .Err(_) => false }
+    k.forget()
+    if !known { k.shown.trouble = .Some(.OnlyHere) }
+}
+
+/// Does what the window asks until it says `Quit`. `run` gives it the real browser and `curl`.
+pub fn work(s: Settings, w: Wires) needs { Working } {
+    try { charon.core.check_address(s.server)? } catch { charon.core.BadAddress.Refused { why } => {
+        let _ = w.news.try_send(Shown { trouble: .Some(.BadAddress { why }) })
+        // Nothing can be done with it, but the window may still ask.
+        while !((w.asks.recv() ?? .Quit) is .Quit) {}
+        return
+    } }
+    let kept = load_kept(s)
+    let k = Worker { set: s.clone(), shown: Shown { me: kept.me.clone(), last_way: kept.last_way.clone() }, kept }
+    // The person as last seen is shown before the server has answered.
+    if k.shown.me is .Some(_) { k.tell(w) }
+    k.look()
+    k.tell(w)
+    loop {
+        let lost = k.shown.offline || k.shown.trouble is .Some(.NoServer)
+        let ask = w.asks.recv_timeout(if lost { RETRY_NS } else { LOOK_AGAIN_NS })
+        match ask {
+            .Ok(.Start { way }) => if !k.sign_in(w, way) { return }
+            .Ok(.SignOut) => k.sign_out()
+            .Ok(.Quit) | .Err(.Closed) => return
+            .Ok(.TryAgain) => { k.shown.trouble = .None; k.look() }
+            .Err(_) => k.look()
+            // Left over from a wait that has ended.
+            .Ok(.Cancel) | .Ok(.OpenAgain) => {}
+        }
+        k.tell(w)
+    }
+}
+
+/// The whole client on its own thread, on a Mac. Everything it needs is in `std.sys.Host` and `Keychain`.
+pub fn run(s: Settings, w: Wires) needs { ui.desktop.CredentialHost, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { charon.curl.Curl, MacBrowser } { work(s, w) }
+}
