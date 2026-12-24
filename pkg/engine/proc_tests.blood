@@ -1,0 +1,61 @@
+/// Live tests of the process runner against `/bin/sh`.
+namespace hades.engine
+
+priv fn sh(script: str) -> RunSpec {
+    RunSpec { program: "/bin/sh", args: ["-c", script.clone()], env: ["PATH=/usr/bin:/bin"] }
+}
+
+test "output arrives while the child is still running" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let started = std.sys.Clock.now()
+        let first_ms: u64 = 0
+        let all = std.bytes.Bytes.new()
+        let end = run_streaming(sh("echo one; sleep 0.6; echo two >&2")) { out =>
+            if out.len() > 0 && first_ms == 0 { first_ms = (std.sys.Clock.now() - started) / 1_000_000 + 1 }
+            all.push_bytes(out)
+            true
+        }?
+        assert end == .Exited(0)
+        assert all.to_str()? == "one\ntwo\n"
+        assert first_ms > 0 && first_ms < 400
+    }
+}
+
+test "stdin is delivered and the environment is not inherited" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let all = std.bytes.Bytes.new()
+        let spec = RunSpec { stdin: "hello", ..sh("cat; echo \":$${HOME-unset}\"") }
+        let end = run_streaming(spec) { out =>
+            all.push_bytes(out)
+            true
+        }?
+        assert end == .Exited(0)
+        assert all.to_str()? == "hello:unset\n"
+    }
+}
+
+test "stopping kills the child and everything it started" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let pid_text = std.bytes.Bytes.new()
+        let end = run_streaming(sh("sleep 30 & echo $$!; wait")) { out =>
+            pid_text.push_bytes(out)
+            pid_text.is_empty()
+        }?
+        assert end == .Stopped
+        let probe = run_streaming(sh("sleep 0.2; kill -0 ${pid_text.to_str()?.trim()} 2>/dev/null")) { _ => true }?
+        assert probe != .Exited(0)
+    }
+}
+
+test "a silent child is stopped at its time limit" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let end = run_streaming(RunSpec { timeout_ns: 300_000_000, ..sh("sleep 30") }) { _ => true }?
+        assert end == .TimedOut
+    }
+}
+
+test "a failing exit code is reported" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        assert run_streaming(sh("exit 7")) { _ => true }? == .Exited(7)
+    }
+}

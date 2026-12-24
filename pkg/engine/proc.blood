@@ -1,0 +1,79 @@
+/// Runs one child process and hands its output over as it arrives.
+namespace hades.engine
+
+/// How long one wait for output lasts, so `on_output` can stop a silent child.
+priv const POLL_NS: u64 = 50_000_000
+
+pub struct RunSpec {
+    pub program: str
+    pub args: Vec<str>
+    pub cwd: str = ""
+    /// The whole environment as `KEY=VALUE`. Nothing is inherited.
+    pub env: Vec<str> = []
+    pub stdin: str = ""
+    /// `0` means no limit.
+    pub timeout_ns: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum RunEnd {
+    Exited { code: u8 }
+    Signaled { number: u8 }
+    Stopped
+    TimedOut
+    Lost
+}
+
+priv fn end_of(e: std.sys.Exit) -> RunEnd {
+    match e {
+        .Code { code } => .Exited(code)
+        .Signal { number } => .Signaled(number)
+        .Unknown => .Lost
+    }
+}
+
+/// Streams stdout and stderr, merged, to `on_output`. It is also called with no bytes about
+/// every 50 ms while the child is quiet. Returning `false` kills the child and its whole group.
+pub fn run_streaming(spec: RunSpec, on_output: [u8] -> bool) -> RunEnd needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command(spec.program)
+    for a in spec.args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = spec.cwd.clone()
+    cmd.env = .Some(spec.env.clone())
+    cmd.timeout_ns = spec.timeout_ns
+    let opts = std.sys.SpawnOptions { stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let started = std.sys.Clock.now()
+    let stopped = false
+    let failed: Option<std.sys.IoError> = try {
+        if !spec.stdin.is_empty() { child.write_all(spec.stdin)? }
+        child.close_stdin()
+        let buf = std.bytes.Bytes.new()
+        loop {
+            buf.clear()
+            // A quiet poll and an expired limit both arrive as `TimedOut`; the clock tells them apart.
+            let n: Option<u64> = try { .Some(child.read_stdout_within(mut buf, POLL_NS)?) } catch {
+                std.sys.IoError { kind, path } => {
+                    let expired = spec.timeout_ns > 0 && std.sys.Clock.now() - started >= spec.timeout_ns
+                    if !(kind is .TimedOut) || expired { fail std.sys.IoError { kind, path } }
+                    .None
+                }
+            }
+            if n == .Some(0) { break }
+            if !on_output(buf.view_of()) {
+                stopped = true
+                break
+            }
+        }
+        .None
+    } catch { e => .Some(e) }
+    if stopped {
+        child.abort()
+        return .Stopped
+    }
+    if failed is .Some(e) {
+        child.abort()
+        if e.kind is .TimedOut { return .TimedOut }
+        fail e
+    }
+    end_of(child.close_exit()?)
+}
