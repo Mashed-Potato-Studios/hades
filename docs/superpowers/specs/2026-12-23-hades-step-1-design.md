@@ -358,3 +358,31 @@ Known sandbox limits:
 - A cancel that arrives in the instant the base branch is being moved comes too late.
 - A command can read the names of the person's running background jobs through `launchctl`. It cannot create one, and stopping one is untested.
 - Tools that start their own `sandbox-exec`, such as `swift build`, need their own sandbox turned off.
+
+### Desktop app results
+
+Measured on 2026-12-24, after carrying out plan 4. All 168 tests pass, twice in a row without
+cached results, and lint finds nothing.
+
+- A scripted model takes a task from Spec to Merge through both threads, with one failed test
+  and one rejected review. Stop ends a request in progress, a network question waits for the
+  person, and closing the window pauses the working agent.
+- Every pane is measured with long content in windows of 1360x860 and 1024x700: the buttons a
+  person needs to decide stay on screen, and long text scrolls.
+- `scripts/run-app.sh` builds and opens the app.
+
+What these results do not cover:
+
+- No real model has run a task. `scripts/live-check.sh` does that and uses API credit.
+- Nobody has yet confirmed by eye that the window looks right.
+- Test coverage is not measured.
+
+Known app limits:
+
+- The diff tab draws the first 5,000 lines and says how many are left out. History shows the
+  newest 500 events and the session pane the newest 200 lines.
+- Changing a provider's address or name deletes its key, so that no server gets a key meant for
+  another. The person pastes it again.
+- Keys are pasted from the clipboard, because the window library has no password field. The key
+  stays on the clipboard until something else is copied.
+- The line works on one task at a time.

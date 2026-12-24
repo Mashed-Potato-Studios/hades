@@ -1,0 +1,135 @@
+/// Agents driven by a scripted model behind the real window logic and both threads.
+namespace hades.app
+
+priv fn ag_call(name: str, input: str) -> hades.engine.Reply {
+    hades.engine.Reply { text: "Working", calls: [hades.engine.ToolCall { id: "c", name: name.clone(), input: input.clone() }], stop: .Tools, input_tokens: 10, output_tokens: 1, raw: "[]" }
+}
+
+priv const AG_SPEC: str = r#"{"goal":"A file","criteria":["ok.txt exists"],"test_command":"test -f ok.txt"}"#
+
+/// How many replies came before, and the first message of the session.
+priv fn ag_seen(r: hades.engine.Request) -> (u64, str) {
+    let first = ""
+    let n: u64 = 0
+    for t in r.turns {
+        match t {
+            .User(text) => if first.is_empty() { first = text.clone() }
+            .Model(_) => n += 1
+            _ => {}
+        }
+    }
+    (n, first)
+}
+
+/// The first build fails the tests and the second one is rejected for its missing docs.
+priv fn ag_worker(r: hades.engine.Request) -> hades.engine.Reply {
+    let (n, first) = ag_seen(r)
+    if r.system.contains("at Spec") { return ag_call("submit", AG_SPEC) }
+    if r.system.contains("at Plan") { return ag_call("submit", r#"{"steps":[{"text":"write it","files":["ok.txt"],"meets":[0]}]}"#) }
+    if r.system.contains("the reviewer") {
+        return ag_call("submit", "{\"approve\":${first.contains("+++ b/docs.txt")},\"reason\":\"add docs\"}")
+    }
+    if n > 0 { return ag_call("submit", r#"{"summary":"done"}"#) }
+    let file = if first.contains("Tests failed") { "ok.txt" } else if first.contains("add docs") { "docs.txt" } else { "b.txt" }
+    ag_call("edit_file", "{\"path\":\"$file\",\"old\":\"\",\"new\":\"x\\n\"}")
+}
+
+/// `model` picks the script. "slow" never answers and ends only when it is told to.
+layer Acted: hades.engine.Model needs { std.sys.Clock } {
+    fn ask(m: hades.engine.ModelRef, r: hades.engine.Request, on_text: hades.engine.LiveText -> (), keep_going: () -> bool) -> hades.engine.Reply fails { hades.engine.ModelError, std.sys.IoError } {
+        on_text(.Text("thinking"))
+        if m.model == "worker" { return ag_worker(r) }
+        if m.model == "online" {
+            let (n, _) = ag_seen(r)
+            return if n == 0 { ag_call("run_command", r#"{"command":"echo ran","network":true}"#) } else { ag_call("submit", AG_SPEC) }
+        }
+        while keep_going() { std.sys.Clock.sleep(std.time.millis(20)) }
+        fail .Stopped
+    }
+}
+
+priv fn ag_config(model: str) -> Config {
+    let r = RoleModel { provider: "local", model: model.clone(), instructions: "" }
+    Config { providers: [Provider { id: "local", api: .OpenAi, base_url: "http://localhost:1/v1" }], planner: r.clone(), builder: r.clone(), reviewer: r.clone(), ..default_config("mac-1") }
+}
+
+priv fn ag_line(dir: str, w: Wires) -> bool needs { Parts } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    defer w.news.close()
+    provide { Acted } { run_line(dir, w)? }
+    true
+}
+
+/// One thing the person does, or waits to see.
+priv enum AgStep { Does { m: Msg }, Sees { place: str } }
+
+/// Starts both threads on an empty project, saves the settings as the person would, creates a
+/// task and follows `steps`. Then closes the window. Returns what the window knew at the end.
+priv fn ag_play(root: str, model: str, steps: Vec<AgStep>) -> State needs { std.r#test.Asserts, Parts, sql.sqlite.Sqlite, std.tasks.Tasks } fails { std.sys.IoError, sql.Error, BadConfig } {
+    let repo = make_repo(root)?
+    let dir = "$root/data"
+    std.sys.Fs.make_dir_all(dir)?
+    save_config(dir, default_config("mac-1"))?
+    hades.engine.open_store()?
+    let w = new_wires()
+    let s = State { settings: draft_of(ag_config(model)), new_task: TaskDraft { repo: repo.clone(), title: "Add ok.txt" } }
+    scope {
+        let desk = fork { desk_part(dir, w) ?? false }
+        let line = fork { ag_line(dir, w) ?? false }
+        s.does(w, .SaveSettings)
+        s.does(w, .CreateTask)
+        for step in steps {
+            match step {
+                .Does(m) => s.does(w, m.clone())
+                .Sees(place) => s.reaches(w, place)
+            }
+        }
+        let _ = w.commands.try_send(.Quit)
+        assert desk.join_ok()
+        assert line.join_ok()
+    }
+    drop_wires(move w)
+    s
+}
+
+/// The only task's log.
+priv fn ag_log() -> Vec<hades.core.Event> needs { sql.Db } fails { sql.Error, hades.engine.StoreError } {
+    hades.engine.load(hades.engine.task_ids()?[0])?
+}
+
+test "agents take a task to Merge through a failed test and a rejected review" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-agents")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = ag_play(tmp.path(), "worker", [.Sees("Spec: Waiting for you"), .Does(.Approve), .Sees("Merge: Waiting for you"), .Does(.Approve), .Sees("Merge: Merged")])?
+        assert s.now().rounds == 2 && s.log == ag_log()?
+        for f in ["b.txt", "ok.txt", "docs.txt"] { assert std.sys.Fs.exists("${tmp.path()}/repo/$f")? }
+    }
+}
+
+test "an agent's network question waits for the person and goes on after yes" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-agents")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = ag_play(tmp.path(), "online", [.Sees("Spec: Asks for network"), .Does(.AllowNetwork), .Sees("Spec: Waiting for you")])?
+        assert ag_log()?.any { e => e.body == .NetworkUsed("echo ran") }
+    }
+}
+
+test "Stop ends an agent's request, and the task can go on later" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-agents")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = ag_play(tmp.path(), "slow", [.Sees("Spec: Working"), .Does(.PauseTask), .Sees("Spec: Paused"), .Does(.ResumeTask), .Sees("Spec: Working")])?
+        assert ag_log()?.any { e => e.body == .Paused("Stopped by you.") }
+    }
+}
+
+test "closing the window stops a working agent and says so in the log" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-agents")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = ag_play(tmp.path(), "slow", [.Sees("Spec: Working")])?
+        let t = hades.core.replay(ag_log()?)?
+        assert t.status is .Paused && t.last_reason == "Hades was closed."
+    }
+}
