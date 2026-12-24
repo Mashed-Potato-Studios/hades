@@ -258,3 +258,15 @@ pub fn pages<Msg>(mut v: ui.View<Msg>, a: charon.client.Auth, w: Words, l: Look,
 - [ ] Small things the reviews of tasks 3 and 4 left: a page that closes while the browser fails to reopen keeps its old link until the wait ends; a name or address cut with an ellipsis should still be read out whole; the account menu says "Switch or manage" to a person with no team; a page left open when a session ends is there again at the next sign-in (fixed only in Hades so far, belongs in `Auth.take_news`); `check.sh` should stop with a clear sentence if port 4400 or 4401 is taken.
 - [ ] A security review and a code review, then fixes with a test for each fault, then every test without cache, lint, `charon/check.sh`, the pictures and the start cases.
 - [ ] Tick this plan, write what was not verified, and merge into `main` if the user agrees.
+
+### Found by the reviews, for part 3
+
+These do no harm while the server runs on 127.0.0.1 for one person. Before it goes on the internet, each needs an answer in part 3's design:
+
+- Signed-in calls have no rate limit: making and deleting teams, renaming, inviting. `events` and the sessions of one person grow without end.
+- The limit of 200 sign-ins under way counts for everybody together, so one stranger could block all others.
+- A stolen session can connect the thief's own provider to the account, and there is no way to disconnect one. Connecting should ask for a fresh sign-in.
+- With several server processes, a device that is signed out in the middle of connecting a provider could still finish. The starting session has to be checked again inside the transaction.
+- A team can be handed to somebody who did not agree to own it.
+- `events` does not say who was removed or got a role.
+- Every Hades device has the same name in the list. It should name the computer.
