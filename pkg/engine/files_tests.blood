@@ -1,0 +1,171 @@
+/// Safe paths, listing, reading and saving files in a scratch folder.
+namespace hades.engine
+
+bundle FilesHost = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv }
+
+priv fn files_run(cwd: str, program: str, args: Vec<str>) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let env: Vec<str> = ["HOME=$cwd", "TMPDIR=$cwd", "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C"]
+    let spec = RunSpec { program: program.clone(), args: args.clone(), cwd: cwd.clone(), env }
+    let end = run_streaming(spec) { b =>
+        out.push_bytes(b)
+        true
+    }?
+    if end != .Exited(0) {
+        std.r#test.fail_msg("$program ${std.text.join(args, " ")}: ${std.text.from_utf8_lossy(out.view_of())}")
+    }
+}
+
+priv fn files_sh(cwd: str, script: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    files_run(cwd, "/bin/sh", ["-ec", script.clone()])?
+}
+
+priv fn files_root(tmp: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "${tmp}/root"
+    std.sys.Fs.make_dir_all(root)?
+    root
+}
+
+priv fn outside_err(got: Result<FileText, FileError>) -> bool {
+    match got {
+        .Err(.Outside) => true
+        _ => false
+    }
+}
+
+priv fn outside_save(got: Result<(), FileError>) -> bool {
+    match got {
+        .Err(.Outside) => true
+        _ => false
+    }
+}
+
+priv fn read_err(got: Result<FileText, FileError>) -> FileError {
+    match got {
+        .Err(e) => e.clone()
+        .Ok(_) => FileError.Gone
+    }
+}
+
+priv fn save_err(got: Result<(), FileError>) -> FileError {
+    match got {
+        .Err(e) => e.clone()
+        .Ok(_) => FileError.Gone
+    }
+}
+
+test "unsafe paths never reach the file system" {
+    provide { FilesHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let root = files_root(base)?
+        std.sys.write_text("${root}/ok.txt", "ok\n")?
+        std.sys.Fs.make_dir_all("${root}/.git")?
+        std.sys.write_text("${root}/.git/config", "x")?
+        std.sys.Fs.make_dir_all("${root}/a")?
+        let bad: Vec<str> = ["", "../x", "/etc/passwd", ".git/config", ".GIT/config", "a/../../x", "a\0b"]
+        for path in bad {
+            assert outside_err(try read_file(root, path))
+            assert outside_save(try save_file(root, path, "", "x"))
+        }
+        assert read_file(root, "ok.txt")? == FileText.Text { text: "ok\n" }
+        let _ = save_file(root, "ok.txt", "ok\n", "new\n")?
+    }
+}
+
+test "links that leave the folder are refused, links inside are read, writing through any link is refused" {
+    provide { FilesHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let root = files_root(base)?
+        std.sys.write_text("${base}/outside.txt", "secret\n")?
+        std.sys.Fs.make_dir_all("${base}/outside_dir")?
+        std.sys.write_text("${base}/outside_dir/inner.txt", "secret\n")?
+        std.sys.write_text("${root}/inside.txt", "inside\n")?
+        // A sibling folder whose name only begins like the root's.
+        std.sys.Fs.make_dir_all("${root}-other")?
+        std.sys.write_text("${root}-other/sibling.txt", "sibling\n")?
+        std.sys.Fs.symlink("${base}/outside.txt", "${root}/out_link")?
+        std.sys.Fs.symlink("${base}/outside_dir", "${root}/out_dir")?
+        std.sys.Fs.symlink("${root}-other/sibling.txt", "${root}/sibling_link")?
+        std.sys.Fs.symlink("${root}/inside.txt", "${root}/in_link")?
+        assert outside_err(try read_file(root, "out_link"))
+        assert outside_err(try read_file(root, "out_dir/inner.txt"))
+        assert outside_err(try read_file(root, "sibling_link"))
+        assert read_file(root, "in_link")? == FileText.Text { text: "inside\n" }
+        assert outside_save(try save_file(root, "in_link", "inside\n", "changed\n"))
+        assert outside_save(try save_file(root, "out_link", "secret\n", "changed\n"))
+        assert std.sys.Fs.read_text("${root}/inside.txt")? == "inside\n"
+        assert std.sys.Fs.read_text("${base}/outside.txt")? == "secret\n"
+    }
+}
+
+test "a named pipe is refused without opening it" {
+    provide { FilesHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let root = files_root(base)?
+        files_run(root, "/usr/bin/mkfifo", ["pipe"])?
+        assert read_err(try read_file(root, "pipe")) is .Io { .. }
+        assert save_err(try save_file(root, "pipe", "", "x")) is .Io { .. }
+    }
+}
+
+test "read distinguishes text, too large, binary and gone files" {
+    provide { FilesHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let root = files_root(base)?
+        std.sys.write_text("${root}/a.txt", "héllo\n")?
+        assert read_file(root, "a.txt")? == FileText.Text { text: "héllo\n" }
+        let big = std.text.repeat("a", 2 * 1024 * 1024 + 1u64)
+        std.sys.write_text("${root}/big.txt", big)?
+        assert read_file(root, "big.txt")? == FileText.TooLarge { bytes: big.len }
+        std.sys.Fs.write("${root}/zero.bin", [97u8, 0u8, 98u8])?
+        assert read_file(root, "zero.bin")? == FileText.Binary { bytes: 3u64 }
+        std.sys.Fs.write("${root}/bad.bin", [0xffu8, 0xfeu8])?
+        assert read_file(root, "bad.bin")? == FileText.Binary { bytes: 2u64 }
+        assert read_err(try read_file(root, "missing.txt")) is .Gone
+    }
+}
+
+test "save checks the old text, keeps the mode and leaves no extra file behind" {
+    provide { FilesHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let root = files_root(base)?
+        std.sys.write_text("${root}/a.txt", "one\n")?
+        files_run(root, "/bin/chmod", ["600", "${root}/a.txt"])?
+        let mode_before = std.sys.Fs.stat("${root}/a.txt")?.mode
+        assert save_err(try save_file(root, "a.txt", "wrong\n", "two\n")) == FileError.Changed { now: "one\n" }
+        assert std.sys.Fs.read_text("${root}/a.txt")? == "one\n"
+        let _ = save_file(root, "a.txt", "one\n", "two\n")?
+        assert std.sys.Fs.read_text("${root}/a.txt")? == "two\n"
+        let st = std.sys.Fs.stat("${root}/a.txt")?
+        assert st.kind is .File && st.mode == mode_before
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(root)? { names.push(e.name.clone()) }
+        assert names == ["a.txt"]
+        assert save_err(try save_file(root, "missing.txt", "", "x")) is .Gone
+    }
+}
+
+test "list uses git and leaves out deleted and ignored files" {
+    provide { FilesHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-files")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path().clone()
+        let root = files_root(base)?
+        files_sh(root, "git init -q -b main . && printf '*.log\\n' > .gitignore && printf 'one\\n' > a.txt && printf 'bye\\n' > gone.txt && git add . && git -c user.name=t -c user.email=t@t.invalid commit -qm one")?
+        std.sys.write_text("${root}/new.txt", "new\n")?
+        std.sys.write_text("${root}/skip.log", "skip\n")?
+        std.sys.Fs.remove("${root}/gone.txt")?
+        let got = list_files(root)?
+        assert got.len() == 3u64 && got.contains("a.txt") && got.contains("new.txt") && got.contains(".gitignore")
+    }
+}
