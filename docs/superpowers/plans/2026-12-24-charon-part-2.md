@@ -226,20 +226,20 @@ pub fn pages<Msg>(mut v: ui.View<Msg>, a: charon.client.Auth, w: Words, l: Look,
 
 ### Task 3: Client
 
-- [ ] `team_worker.blood` does every `TeamAsk` with the calls of the contract. After each change it asks for the team again, unless the answer already was the new `TeamView`.
-- [ ] What the server refuses becomes a `Refusal`: 400 `BadName` or `BadLink`, 403 `NotAllowed`, 404 `NotThere`, 410 `DeadInvite`, 429 `Full`, anything else `NoServer`. 401 ends the session exactly as `look` does.
-- [ ] The current team's ID is kept in `Kept` as `team: str = ""`. An entry from part 1 is still read. A team that is gone or was left makes the first other team the current one, or none.
-- [ ] `look` also asks for the teams and the current team, and never drops them only because the server does not answer.
-- [ ] `LookAtInvite` and `Accept` refuse a link that is not of this server with `BadLink`, without a call. The secret goes only into the body.
-- [ ] `CopyLink` puts `shown.link` on the clipboard and sets `copied`, or `NoCopy`.
-- [ ] `team_client_tests.blood`: the server is being built at the same time, so test against a small stand-in layer for `charon.api.Accounts` that answers from fixed values and writes down what it was asked. Test every ask, every refusal, a restart that remembers the team, being removed from the current team, and a session that ends during a page's wish.
-- [ ] Commit: `feat: let Charon's client manage teams and devices`
+- [x] `team_worker.blood` does every `TeamAsk` with the calls of the contract. After each change it asks for the team again, unless the answer already was the new `TeamView`.
+- [x] What the server refuses becomes a `Refusal`: 400 `BadName` or `BadLink`, 403 `NotAllowed`, 404 `NotThere`, 410 `DeadInvite`, 429 `Full`, anything else `NoServer`. 401 ends the session exactly as `look` does.
+- [x] The current team's ID is kept in `Kept` as `team: str = ""`. An entry from part 1 is still read. A team that is gone or was left makes the first other team the current one, or none.
+- [x] `look` also asks for the teams and the current team, and never drops them only because the server does not answer.
+- [x] `LookAtInvite` and `Accept` refuse a link that is not of this server with `BadLink`, without a call. The secret goes only into the body.
+- [x] `CopyLink` puts `shown.link` on the clipboard and sets `copied`, or `NoCopy`.
+- [x] `team_client_tests.blood`: the server is being built at the same time, so test against a small stand-in layer for `charon.api.Accounts` that answers from fixed values and writes down what it was asked. Test every ask, every refusal, a restart that remembers the team, being removed from the current team, and a session that ends during a page's wish.
+- [x] Commit: `feat: let Charon's client manage teams and devices`
 
 ### Task 4: Screens
 
 - [ ] `pages.blood` (the frame, the closing and the question), `devices.blood`, `team.blood`, `join.blood` do section 7 of the design. Copy the way `account.blood` covers the window, closes with Escape and draws its panel. The panel is 460 wide, at most the window's height less 80, and its content scrolls when it is longer.
 - [ ] Only colours and type of `Look`, only sentences of `Words`. Red (`alert`) is for problems and for nothing else. No icon without a name for screen readers.
-- [ ] A control is drawn only if `charon.core.may` allows it. While `busy` or `offline`, controls that change something are not drawn, and the page says why.
+- [ ] A control is drawn only if `charon.core.may` allows it. While `offline`, controls that change something are not drawn, and the page says why. While `busy` they stay and wait, so the page does not jump.
 - [ ] Ages are words: "Active now" for this device, else "Last used today", "yesterday", "5 days ago". Invites: "Ends today", "in 5 days". They come from `shown.now_ms`.
 - [ ] `team_ui_tests.blood` in the manner of `ui_tests.blood`: what each control sends and says, for each role; that every sentence is there; that at 900 x 600 nothing leaves the window, with 1 and with 40 members (`Scene.rect_of`).
 - [ ] New scenes in `pictures.blood`: `devices`, `team`, `teamadmin`, `teammember`, `manymembers`, `invitelink`, `newteam`, `join`, `invitation`, `sure`, `refused`, `offlineteam`.
@@ -254,6 +254,6 @@ pub fn pages<Msg>(mut v: ui.View<Msg>, a: charon.client.Auth, w: Words, l: Look,
 
 ### Task 6: Reviews
 
-- [ ] Two people who accept one invite at the same moment, on two real connections to one database file, leave one new member. Task 2 only tested one after the other.
+- [x] Two people who accept one invite at the same moment, on two real connections to one database file, leave one new member. Task 2 only tested one after the other.
 - [ ] A security review and a code review, then fixes with a test for each fault, then every test without cache, lint, `charon/check.sh`, the pictures and the start cases.
 - [ ] Tick this plan, write what was not verified, and merge into `main` if the user agrees.
