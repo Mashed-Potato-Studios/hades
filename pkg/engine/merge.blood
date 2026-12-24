@@ -1,0 +1,68 @@
+/// Bringing the base branch into a task, and the finished task into the base branch.
+namespace hades.engine
+
+@derive(Eq, Show)
+pub enum Synced {
+    /// The task already contains the base branch.
+    UpToDate
+    /// The base branch was merged in, making this new commit.
+    Merged { commit: str }
+    /// The conflicts are marked in the worktree. The next `commit_work` finishes the merge.
+    Conflict { files: Vec<str> }
+}
+
+@derive(Eq, Show)
+pub enum Landed {
+    Done
+    /// Nothing was changed. `reason` is written for the person.
+    Waiting { reason: str }
+    /// The base branch moved, so the approval no longer describes the result.
+    BaseMoved
+}
+
+/// Merges the base branch into the task branch if it has moved.
+pub fn sync_base(w: Workspace, base_branch: str) -> Synced needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let p = w.place()
+    let base = commit_id(p, "refs/heads/$base_branch")?
+    if git_asks(p, ["merge-base", "--is-ancestor", base.clone(), "HEAD"])? { return .UpToDate }
+    let r = git_raw(p, ["merge", "--quiet", "--no-commit", "--no-ff", "--no-verify", base.clone()])?
+    let files = git_read(p, ["diff", "--name-only", "--diff-filter=U", "-z"])?.split("\0").filter { f => !f.is_empty() }
+    if files.len() > 0 { return .Conflict(files) }
+    if r.code != 0 { fail GitError.Failed { command: "merge $base_branch", detail: r.text.trim() } }
+    let _ = git(p, commit_args("Merge $base_branch", w.task_id, hades.core.engine()))?
+    .Merged(commit_id(p, "HEAD")?)
+}
+
+/// The folder that has `branch` checked out, if any.
+priv fn checkout_of(repo: str, branch: str) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let folder = ""
+    for line in git_read(repo_place(repo), ["worktree", "list", "--porcelain", "-z"])?.split("\0") {
+        if line.starts_with("worktree ") { folder = line[9..].clone() }
+        if line == "branch refs/heads/$branch" { return .Some(folder) }
+    }
+    .None
+}
+
+/// Moves the base branch forward to `commit`, which must already contain it. Never forces.
+pub fn land(repo: str, base_branch: str, commit: str) -> Landed needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let p = repo_place(repo)
+    let base = commit_id(p, "refs/heads/$base_branch")?
+    if base == commit { return .Done }
+    if !git_asks(p, ["merge-base", "--is-ancestor", base.clone(), commit.clone()])? { return .BaseMoved }
+    match checkout_of(repo, base_branch)? {
+        .None => {
+            // The last argument makes git refuse if the branch moved in the meantime.
+            let _ = git(p, ["update-ref", "-m", "hades: merge", "refs/heads/$base_branch", commit.clone(), base.clone()])?
+        }
+        .Some(folder) => {
+            let git_dir = git_read(GitPlace { git_dir: "$folder/.git", work_tree: "" }, ["rev-parse", "--absolute-git-dir"])?.trim()
+            let there = GitPlace { git_dir, work_tree: folder.clone() }
+            if !git_read(there, ["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
+                return .Waiting("$base_branch is checked out in $folder with uncommitted changes. Commit or put them aside, then try again.")
+            }
+            let r = git_raw(there, ["merge", "--ff-only", "--quiet", commit.clone()])?
+            if r.code != 0 { return .Waiting("git could not update $folder: ${r.text.trim()}") }
+        }
+    }
+    .Done
+}

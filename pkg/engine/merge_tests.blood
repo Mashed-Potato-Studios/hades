@@ -1,0 +1,78 @@
+/// Bringing the base branch in, and landing, on real scratch repositories.
+namespace hades.engine
+
+test "landing moves the base branch and the person's checkout" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        let t = task_in(l, head_of(l, "main")?)
+        let w = open_workspace(l.data, t)?
+        std.sys.write_text("${w.worktree}/b.txt", "b\n")?
+        let c = commit_work(w, t.base_commit, "Add b", builder())? ?? ""
+        l.run("echo mine >> a.txt")?
+        assert land(l.repo, "main", c)? is .Waiting(_)
+        assert std.sys.Fs.read_text("${l.repo}/a.txt")? == "one\ntwo\nmine\n"
+        assert head_of(l, "main")? == t.base_commit
+        l.run("git checkout -q a.txt")?
+        assert land(l.repo, "main", c)? == .Done
+        assert head_of(l, "main")? == c
+        assert std.sys.Fs.read_text("${l.repo}/b.txt")? == "b\n"
+    }
+}
+
+test "landing works when the base branch is not checked out" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        let t = task_in(l, head_of(l, "main")?)
+        let w = open_workspace(l.data, t)?
+        std.sys.write_text("${w.worktree}/b.txt", "b\n")?
+        let c = commit_work(w, t.base_commit, "Add b", builder())? ?? ""
+        l.run("git checkout -q -b other; echo mine >> a.txt")?
+        assert land(l.repo, "main", c)? == .Done
+        assert head_of(l, "main")? == c
+        assert std.sys.Fs.read_text("${l.repo}/a.txt")? == "one\ntwo\nmine\n"
+    }
+}
+
+test "a moved base branch is merged in before landing" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        let t = task_in(l, head_of(l, "main")?)
+        let w = open_workspace(l.data, t)?
+        std.sys.write_text("${w.worktree}/b.txt", "b\n")?
+        let c = commit_work(w, t.base_commit, "Add b", builder())? ?? ""
+        assert sync_base(w, "main")? == .UpToDate
+        l.run("echo c > c.txt; git add .; git commit -qm c")?
+        assert land(l.repo, "main", c)? == .BaseMoved
+        let synced = sync_base(w, "main")?
+        assert synced is .Merged(_)
+        let m = commit_id(w.place(), "HEAD")?
+        assert synced == .Merged(m.clone()) && recorded_actor(w, m)? == .Some(hades.core.engine())
+        assert land(l.repo, "main", m)? == .Done
+    }
+}
+
+test "a conflict is left for the builder and cannot be committed unresolved" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        let t = task_in(l, head_of(l, "main")?)
+        let w = open_workspace(l.data, t)?
+        std.sys.write_text("${w.worktree}/a.txt", "ONE\ntwo\n")?
+        let c = commit_work(w, t.base_commit, "Shout", builder())? ?? ""
+        l.run("printf 'uno\\ntwo\\n' > a.txt; git commit -qam uno")?
+        assert sync_base(w, "main")? == .Conflict(["a.txt"])
+        let refused = try { let _ = commit_work(w, c, "Merge", builder())?; false } catch { GitError.Failed { .. } => true, std.sys.IoError { .. } => false }
+        assert refused && commit_id(w.place(), "HEAD")? == c
+        std.sys.write_text("${w.worktree}/a.txt", "UNO\ntwo\n")?
+        let m = commit_work(w, c, "Merge", builder())? ?? ""
+        assert sync_base(w, "main")? == .UpToDate
+        assert land(l.repo, "main", m)? == .Done
+    }
+}
