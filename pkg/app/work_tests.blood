@@ -1,0 +1,160 @@
+/// The diff thread against scratch repositories, without a window.
+namespace hades.app
+
+bundle WorkRig = { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Snapshot, std.sys.SystemFs }
+
+priv fn wt_sh(script: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let spec = hades.engine.RunSpec { program: "/bin/sh", args: ["-ec", script.clone()], env: ["PATH=/usr/bin:/bin", "HOME=/var/empty"] }
+    let end = hades.engine.run_streaming(spec) { b =>
+        out.push_bytes(b)
+        true
+    }?
+    if end != .Exited(0) { std.r#test.fail_msg("$script: ${std.text.from_utf8_lossy(out.view_of())}") }
+}
+
+priv fn wt_repo(root: str) -> str needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    wt_sh("mkdir -p '$root/repo' && cd '$root/repo' && git init -q -b main && git -c user.name=t -c user.email=t@t.invalid commit -q --allow-empty -m start && git config user.name t && git config user.email t@t.invalid")?
+    "$root/repo"
+}
+
+priv fn wt_task(repo: str, base: str) -> hades.core.Task {
+    hades.core.Task { id: "t1", title: "Live work", repo: repo.clone(), base_branch: "main", base_commit: base.clone(), station: .Build, status: .Running }
+}
+
+priv fn wt_next(w: Wires, wait_ns: u64) -> Option<News> {
+    match w.news.recv_timeout(wait_ns) {
+        .Ok(n) => .Some(n.clone()),
+        .Err(_) => .None,
+    }
+}
+
+test "live work starts when a task opens at Build and stays quiet when unchanged" {
+    provide { WorkRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-work")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = wt_repo(tmp.path())?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let base = hades.engine.commit_id(hades.engine.repo_place(repo), "refs/heads/main")?
+        let t = wt_task(repo, base)
+        let ws = hades.engine.open_workspace(dir, t)?
+        std.sys.write_text("${ws.worktree}/a.txt", "one\n")?
+        let w = new_wires()
+        scope {
+            let work = fork { hades.app.run_work(dir, w); true }
+            let _ = w.work.try_send(WorkJob.Open { task: "t1", state: .Some(t.clone()) })
+            match wt_next(w, 3_000_000_000) {
+                .Some(.Work { task, text, files }) => assert task == "t1" && files == 1 && text.contains("+one")
+                _ => std.r#test.fail_msg("the first live change did not arrive")
+            }
+            assert (try std.sys.write_text("${ws.worktree}/a.txt", "two\n")) is .Ok(_)
+            let _ = w.work.try_send(WorkJob.ToolDone { task: t.clone() })
+            assert wt_next(w, 400_000_000) is .None
+            match wt_next(w, 3_000_000_000) {
+                .Some(.Work { text, files, .. }) => assert files == 1 && text.contains("+two") && !text.contains("+one")
+                _ => std.r#test.fail_msg("the next live change did not arrive")
+            }
+            let _ = w.work.try_send(WorkJob.Watch { task: "t1" })
+            assert wt_next(w, 2_500_000_000) is .None
+            w.work.close()
+            assert work.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+test "the patch cap describes a patch over eight megabytes instead of sending it" {
+    provide { WorkRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let small = "diff --git a/a b/a\n+x"
+        assert cap_patch(small, 1) == small
+        assert cap_patch("x".repeat(9_437_184), 53).contains("9 MB")
+        assert cap_patch("x".repeat(9_437_184), 53).contains("53 files")
+        let tmp = std.r#test.TempDir.with_prefix("hades-work")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = wt_repo(tmp.path())?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let base = hades.engine.commit_id(hades.engine.repo_place(repo), "refs/heads/main")?
+        let t = wt_task(repo, base)
+        let ws = hades.engine.open_workspace(dir, t)?
+        std.sys.write_text("${ws.worktree}/big.txt", "x".repeat(9_437_184))?
+        let w = new_wires()
+        scope {
+            let work = fork { hades.app.run_work(dir, w); true }
+            let _ = w.work.try_send(WorkJob.Open { task: "t1", state: .Some(t.clone()) })
+            match wt_next(w, 6_000_000_000) {
+                .Some(.Work { text, files, .. }) => assert files == 1 && text.len < 200 && text.contains("MB") && text.contains("1 file")
+                _ => std.r#test.fail_msg("the large change was not described")
+            }
+            w.work.close()
+            assert work.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+test "a live result for a task that is no longer open is dropped" {
+    provide { WorkRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-work")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = wt_repo(tmp.path())?
+        let marker = "${tmp.path()}/started"
+        wt_sh("cd '$repo' && printf '*.txt filter=slow\\n' > .gitattributes && echo one > a.txt && git add . && git -c user.name=t -c user.email=t@t.invalid commit -qm slow && git config filter.slow.clean 'touch $marker; sleep 1; cat'")?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let base = hades.engine.commit_id(hades.engine.repo_place(repo), "refs/heads/main")?
+        let t = wt_task(repo, base)
+        let ws = hades.engine.open_workspace(dir, t)?
+        std.sys.write_text("${ws.worktree}/a.txt", "two\n")?
+        let w = new_wires()
+        scope {
+            let work = fork { hades.app.run_work(dir, w); true }
+            let _ = w.work.try_send(WorkJob.Open { task: "t1", state: .Some(t.clone()) })
+            assert await_file(marker, 3_000_000_000)
+            let _ = w.work.try_send(WorkJob.Open { task: "t2", state: .None })
+            assert wt_next(w, 1_600_000_000) is .None
+            w.work.close()
+            assert work.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+test "a live git failure is quiet twice and shown as a Problem on the third" {
+    provide { WorkRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-work")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = wt_repo(tmp.path())?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let base = hades.engine.commit_id(hades.engine.repo_place(repo), "refs/heads/main")?
+        let t = hades.core.Task { id: "t1", title: "Live work", repo: repo.clone(), base_branch: "missing", base_commit: base.clone(), station: .Build, status: .Running }
+        let ws = hades.engine.open_workspace(dir, t)?
+        std.sys.write_text("${ws.worktree}/a.txt", "one\n")?
+        let w = new_wires()
+        scope {
+            let work = fork { hades.app.run_work(dir, w); true }
+            let _ = w.work.try_send(WorkJob.Open { task: "t1", state: .Some(t.clone()) })
+            assert wt_next(w, 500_000_000) is .None
+            let ended = false
+            let works: u64 = 0
+            let end = std.sys.Clock.now() + 8_000_000_000
+            while !ended && std.sys.Clock.now() < end {
+                let _ = w.work.try_send(WorkJob.ToolDone { task: t.clone() })
+                match wt_next(w, 300_000_000) {
+                    .None => {}
+                    .Some(.Problem(text)) => {
+                        assert text.contains("three tries") && text.contains("missing")
+                        ended = true
+                    }
+                    .Some(_) => works += 1
+                }
+            }
+            assert ended && works == 0
+            w.work.close()
+            assert work.join_ok()
+        }
+        drop_wires(move w)
+    }
+}

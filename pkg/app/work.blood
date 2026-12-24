@@ -1,0 +1,174 @@
+/// The diff thread: reads committed and uncommitted work without holding up the desk.
+namespace hades.app
+
+/// How long the work thread waits for a job or the next live refresh.
+priv const WORK_WAIT_NS: u64 = 100_000_000
+/// At most one live read in this much time.
+priv const LIVE_EVERY_NS: u64 = 2_000_000_000
+/// A patch larger than this is described, not sent.
+priv const MAX_PATCH_BYTES: u64 = 8 * 1024 * 1024
+/// Consecutive failures before a live read is reported.
+priv const SHOWN_FAILURES: u64 = 3
+
+/// Work for the diff thread. The desk sends the open task's state and triggers.
+@derive(Eq, Show)
+pub enum WorkJob {
+    /// The open task changed. `state` is its newest known state, if the desk has it yet.
+    Open { task: str, state: Option<hades.core.Task> }
+    /// The open task's state moved without a tool step ending.
+    Task { task: hades.core.Task }
+    /// A tool step ended in the open task.
+    ToolDone { task: hades.core.Task }
+    /// The task whose uncommitted work is on screen, or empty.
+    Watch { task: str }
+    /// Show the committed change of `task`.
+    Commit { task: hades.core.Task }
+}
+
+struct Worker {
+    open: Option<hades.core.Task> = .None
+    open_id: str = ""
+    watch: str = ""
+    commit: Option<hades.core.Task> = .None
+    live_wanted: bool = false
+    has_live: bool = false
+    last_live: u64 = 0
+    sent_once: bool = false
+    sent_text: str = ""
+    sent_files: u64 = 0
+    fails: u64 = 0
+}
+
+/// Says how large an over-limit patch is instead of sending it.
+priv fn cap_patch(text: str, files: u64) -> str {
+    if text.len <= MAX_PATCH_BYTES { return text.clone() }
+    let tenths = (text.len * 10 + 524_288) / 1_048_576
+    let size = if tenths % 10 == 0 { "${tenths / 10} MB" } else { "${tenths / 10}.${tenths % 10} MB" }
+    let count = if files == 1 { "1 file" } else { "$files files" }
+    "The patch is $size across $count, too large to show here."
+}
+
+priv fn Worker.open_changed(mut s: Worker, id: str, state: Option<hades.core.Task>) {
+    s.open_id = id.clone()
+    s.open = state.clone()
+    s.commit = .None
+    s.live_wanted = false
+    s.has_live = false
+    s.last_live = 0
+    s.sent_once = false
+    s.sent_text = ""
+    s.sent_files = 0
+    s.fails = 0
+    if state is .Some(t) && t.station is .Build && !t.is_finished() { s.live_wanted = true }
+}
+
+priv fn Worker.task_moved(mut s: Worker, t: hades.core.Task, tool_done: bool) {
+    if t.id != s.open_id { return }
+    let first = s.open is .None
+    s.open = .Some(t.clone())
+    if !(t.station is .Build) || t.is_finished() { s.live_wanted = false; return }
+    if tool_done || first { s.live_wanted = true }
+}
+
+/// Takes in a job from the desk.
+priv fn Worker.take(mut s: Worker, j: WorkJob) {
+    match j {
+        .Open { task, state } => s.open_changed(task, state)
+        .Task { task } => s.task_moved(task, false)
+        .ToolDone { task } => s.task_moved(task, true)
+        .Watch { task } => s.watch = task.clone()
+        .Commit { task } => if task.id == s.open_id { s.commit = .Some(task.clone()) }
+    }
+}
+
+/// Takes every job waiting on the channel, so a result is checked against the newest open task.
+priv fn Worker.absorb(mut s: Worker, w: Wires) {
+    while w.work.try_recv() is .Ok(j) { s.take(j) }
+}
+
+/// The open task to read when it is at Build and a turn or watch asks for it.
+priv fn Worker.live_job(s: Worker, now: u64) -> Option<hades.core.Task> {
+    let .Some(t) = s.open else { return .None }
+    if !(t.station is .Build) || t.is_finished() { return .None }
+    if !(s.live_wanted || s.watch == s.open_id) { return .None }
+    if s.has_live && now < s.last_live + LIVE_EVERY_NS { return .None }
+    .Some(t.clone())
+}
+
+priv fn run_live(dir: str, w: Wires, mut s: Worker, t: hades.core.Task) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let made: Option<hades.engine.WorkNow> = .None
+    let error = ""
+    try {
+        let place = hades.engine.open_workspace(dir, t)?
+        made = .Some(hades.engine.work_now(place, t.base_branch)?)
+    } catch {
+        hades.engine.GitError.Failed { command, detail } => { error = "git $command: $detail" }
+        std.sys.IoError { kind, path } => { error = "$path: $kind" }
+    }
+    s.absorb(w)
+    if t.id != s.open_id { return }
+    if made is .Some(got) {
+        s.fails = 0
+        let text = cap_patch(got.text, got.files)
+        if s.sent_once && s.sent_text == text && s.sent_files == got.files { return }
+        s.sent_once = true
+        s.sent_text = text.clone()
+        s.sent_files = got.files
+        tell(w, .Work { task: t.id.clone(), text, files: got.files })
+        return
+    }
+    s.fails += 1
+    if s.fails == SHOWN_FAILURES {
+        tell(w, .Problem("The change could not be shown after three tries: $error"))
+    }
+}
+
+priv fn run_commit(dir: str, w: Wires, mut s: Worker, t: hades.core.Task) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let made: Option<(str, Vec<str>)> = .None
+    let error = ""
+    try {
+        let place = hades.engine.open_workspace(dir, t)?
+        let all = hades.engine.changes(place, t.base_branch)?
+        let tests: Vec<str> = [c.path.clone() for c in hades.engine.weakened_tests(all)]
+        let text = hades.engine.diff_text(place, t.base_branch)?
+        made = .Some((cap_patch(text, all.len()), tests))
+    } catch {
+        hades.engine.GitError.Failed { command, detail } => { error = "git $command: $detail" }
+        std.sys.IoError { kind, path } => { error = "$path: $kind" }
+    }
+    s.absorb(w)
+    if t.id != s.open_id { return }
+    if made is .Some(got) {
+        tell(w, .Diff { task: t.id.clone(), head: t.head.clone(), text: got.0.clone(), tests: got.1.clone() })
+        return
+    }
+    tell(w, .Problem("The change could not be shown: $error. Open the task again to try again."))
+}
+
+/// Runs until the window closes its work channel.
+pub fn run_work(dir: str, w: Wires) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let s = Worker {}
+    loop {
+        if w.work.is_closed() { break }
+        s.absorb(w)
+        let commit = s.commit.clone()
+        s.commit = .None
+        if commit is .Some(t) {
+            run_commit(dir, w, mut s, t)
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if s.live_job(now) is .Some(t) {
+            s.live_wanted = false
+            s.has_live = true
+            s.last_live = now
+            run_live(dir, w, mut s, t)
+            continue
+        }
+        match w.work.recv_timeout(WORK_WAIT_NS) {
+            .Ok(j) => s.take(j),
+            .Err(.Closed) => break
+            .Err(.Timeout) => {}
+        }
+    }
+}

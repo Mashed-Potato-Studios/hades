@@ -39,9 +39,23 @@ bundle Rig = { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Snapshot, 
 
 bundle Parts = { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost }
 
-priv fn desk_part(dir: str, w: Wires) -> bool needs { Parts } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, ui.desktop.CredentialError, std.sys.IoError, BadConfig } {
-    run_desk(dir, load_config(dir)?, w)?
+priv fn work_part(dir: str, w: Wires) -> bool needs { Parts } {
+    run_work(dir, w)
     true
+}
+
+priv fn desk_part(dir: str, w: Wires) -> bool needs { Parts, std.tasks.Tasks } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, ui.desktop.CredentialError, std.sys.IoError, BadConfig } {
+    let config = load_config(dir)?
+    let ok = true
+    scope {
+        let work = fork { work_part(dir, w) }
+        defer {
+            w.work.close()
+            ok = work.join_ok()
+        }
+        run_desk(dir, config, w)?
+    }
+    ok
 }
 
 priv fn line_part(dir: str, w: Wires) -> bool needs { Parts } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
@@ -105,5 +119,78 @@ test "a person can take a task from Spec to Merge through the two threads" {
         }
         drop_wires(move w)
         assert std.sys.Fs.exists("$repo/ok.txt")?
+    }
+}
+
+/// Waits until `path` exists, at most `within_ns`. Returns whether it did.
+priv fn await_file(path: str, within_ns: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let end = std.sys.Clock.now() + within_ns
+    while !(std.sys.Fs.exists(path) ?? false) && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(20)) }
+    std.sys.Fs.exists(path) ?? false
+}
+
+test "approval still needs the diff of the newest commit" {
+    let t = hades.core.Task { id: "t1", title: "Try", repo: "/r", base_branch: "main", base_commit: "b0", station: .Review, status: .WaitingForPerson, head: "c2" }
+    let s = State { tasks: [t], open: "t1", diff: "+++ b/a", diff_head: "c1", settings: draft_of(default_config("mac-1")) }
+    let blocked = update(mut s, .Approve)
+    assert blocked.len() == 0 && s.problem.contains("still loading")
+    s.diff_head = "c2"
+    let allowed = update(mut s, .Approve)
+    assert allowed == [.Approve { task: "t1", station: .Review, commit: "c2" }]
+}
+
+test "Pause is recorded while a slow diff runs on the work thread" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-app")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = make_repo(tmp.path())?
+        let marker = "${tmp.path()}/slow-started"
+        sh("cd '$repo' && printf '*.txt filter=slow\\n' > .gitattributes && echo one > a.txt && git add . && git commit -qm files && git config filter.slow.clean 'touch $marker; sleep 2; cat'")?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        save_config(dir, default_config("mac-1"))?
+        hades.engine.open_store()?
+        let w = new_wires()
+        let s = State { settings: draft_of(default_config("mac-1")), new_task: TaskDraft { repo: repo.clone(), title: "Slow change" } }
+        scope {
+            let desk = fork { desk_part(dir, w) ?? false }
+            let line = fork { line_part(dir, w) ?? false }
+            s.does(w, .CreateTask)
+            s.reaches(w, "Spec: Paused")
+            s.does(w, .TakeOver)
+            s.does(w, .ResumeTask)
+            s.reaches(w, "Spec: Yours to do")
+            s.does(w, .DraftGoal { text: "A file" })
+            s.does(w, .DraftTestCommand { text: "test -f a.txt" })
+            s.does(w, .DraftCriterion { at: 0, text: "a.txt exists" })
+            s.does(w, .SubmitSpec)
+            s.does(w, .Approve)
+            s.reaches(w, "Plan: Paused")
+            s.does(w, .TakeOver)
+            s.does(w, .ResumeTask)
+            s.reaches(w, "Plan: Yours to do")
+            s.does(w, .DraftStep { at: 0, step: StepDraft { text: "Edit it", files: "a.txt", meets: "1" } })
+            s.does(w, .SubmitPlan)
+            s.reaches(w, "Build: Paused")
+            s.does(w, .TakeOver)
+            s.does(w, .ResumeTask)
+            s.reaches(w, "Build: Yours to do")
+            assert (try std.sys.write_text("$dir/worktrees/${s.open}/a.txt", "changed\n")) is .Ok(_)
+            let _ = w.commands.try_send(.WatchWork { task: s.open.clone() })
+            assert await_file(marker, 5_000_000_000)
+            let started = std.sys.Clock.now()
+            s.does(w, .PauseTask)
+            let stop = started + 900_000_000
+            while !(s.now().status is .Paused) && std.sys.Clock.now() < stop {
+                if w.news.recv_timeout(50_000_000) is .Ok(n) { take_news(mut s, n) }
+            }
+            assert s.now().status is .Paused
+            assert std.sys.Clock.now() - started < 1_000_000_000
+            assert s.work.is_empty()
+            let _ = w.commands.try_send(.Quit)
+            assert desk.join_ok()
+            assert line.join_ok()
+        }
+        drop_wires(move w)
     }
 }
