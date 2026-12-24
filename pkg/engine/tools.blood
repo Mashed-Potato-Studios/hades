@@ -1,0 +1,134 @@
+/// The tools an agent has for the worktree. Each one does its work inside the sandbox, so the
+/// system enforces the limits even if a check here is wrong.
+namespace hades.engine
+
+/// How much of each end of a result the model sees. The log keeps more.
+priv const SHOWN_HALF: u64 = 20_000
+
+priv const FILE_TIMEOUT_NS: u64 = 60_000_000_000
+
+/// `detail` is written for the model.
+@derive(Eq, Show)
+pub enum ToolError { Failed { detail: str } }
+
+@derive(std.Json)
+priv struct ReadArgs { path: str, first_line: u64 = 1, line_count: u64 = 1000 }
+
+@derive(std.Json)
+priv struct SearchArgs { text: str }
+
+@derive(std.Json)
+priv struct EditArgs { path: str, old: str, new: str }
+
+@derive(std.Json)
+pub struct CommandArgs { pub command: str, pub network: bool = false }
+
+priv fn worktree_tools(can_edit: bool) -> Vec<ToolSpec> {
+    let out: Vec<ToolSpec> = [
+        ToolSpec {
+            name: "read_file", description: "Reads lines of a text file in the worktree. Paths are relative to the worktree."
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"first_line":{"type":"integer","minimum":1},"line_count":{"type":"integer","minimum":1}},"required":["path"]}"#
+        },
+        ToolSpec {
+            name: "search", description: "Finds files whose path contains the text, and lines that contain it. The text is matched exactly, not as a pattern."
+            schema: r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"#
+        },
+        ToolSpec {
+            name: "run_command", description: "Runs a shell command in the worktree. It has no network, cannot see files outside the worktree and system tools, and cannot use git on this project. Set `network` to true only when the command needs the internet; a person then decides, and it may be refused."
+            schema: r#"{"type":"object","properties":{"command":{"type":"string"},"network":{"type":"boolean"}},"required":["command"]}"#
+        },
+    ]
+    if can_edit {
+        out.push(ToolSpec {
+            name: "edit_file", description: "Replaces `old` with `new` in a file. `old` must appear exactly once. To create a file, leave `old` empty."
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}"#
+        })
+    }
+    out
+}
+
+priv fn has_git_part(path: str) -> bool { path.split("/").any { p => std.text.lower(p) == ".git" } }
+
+/// The path relative to the worktree. Refuses anything outside it, also through a symlink.
+pub fn inside(w: Workspace, path: str) -> str needs { std.sys.Fs } fails { ToolError, std.sys.IoError } {
+    let root = "${w.worktree}/"
+    let rel = if path.starts_with(root) { path[root.len()..].clone() } else { path.clone() }
+    let odd = rel.is_empty() || rel.starts_with("/") || rel.contains("\0") || rel.split("/").any { p => p == ".." }
+    if odd || has_git_part(rel) { fail .Failed("`$path` is not a path inside the worktree.") }
+    // The nearest part that exists shows where symlinks lead.
+    let near = "$root$rel"
+    while !std.sys.Fs.exists(near)? {
+        let cut = std.text.rfind(near, "/") ?? 0
+        near = near[0..cut].clone()
+    }
+    let real = std.path.resolve(near)?
+    let within = real == w.worktree || real.starts_with(root)
+    if !within || has_git_part(real[w.worktree.len()..]) { fail .Failed("`$path` leads outside the worktree.") }
+    rel
+}
+
+priv struct Output { end: RunEnd, bytes: std.bytes.Bytes }
+
+priv fn file_job(p: SandboxPolicy, script: str, args: Vec<str>, stdin: str = "") -> Output needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, SandboxError } {
+    let bytes = std.bytes.Bytes.new()
+    let job = SandboxJob { script: script.clone(), args: args.clone(), stdin: stdin.clone(), timeout_ns: FILE_TIMEOUT_NS }
+    let end = run_job(p, job) { b =>
+        bytes.push_bytes(b)
+        true
+    }?
+    Output { end, bytes: move bytes }
+}
+
+/// The output, or a failure if the script did not succeed.
+priv fn Output.text(o: Output) -> str fails { ToolError } {
+    let text = std.text.from_utf8_lossy(o.bytes.view_of())
+    if o.end != .Exited(0) { fail .Failed(if text.trim().is_empty() { "It failed (${o.end})." } else { text.trim() }) }
+    text
+}
+
+priv fn read_file(w: Workspace, p: SandboxPolicy, a: ReadArgs) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { ToolError, std.sys.IoError, SandboxError } {
+    let path = inside(w, a.path)?
+    let last = a.first_line + a.line_count - 1
+    file_job(p, "[ -f \"./$$1\" ] || { echo 'There is no such file.'; exit 1; }; sed -n \"$$2,$$3p\" \"./$$1\"", [path, "${a.first_line}", "$last"])?.text()?
+}
+
+priv const SEARCH: str = r#"
+find . \( -name .git -o -name node_modules -o -name .build \) -prune -o -type f -ipath "*$1*" -print | head -50
+grep -rnIF --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.build -e "$1" . | cut -c1-300 | head -200
+true
+"#
+
+priv fn search(p: SandboxPolicy, a: SearchArgs) -> str needs { std.sys.Process, std.sys.Clock } fails { ToolError, std.sys.IoError, SandboxError } {
+    if a.text.trim().is_empty() { fail .Failed("Give some text to search for.") }
+    let found = file_job(p, SEARCH, [a.text.clone()])?.text()?
+    if found.is_empty() { "Nothing found." } else { found }
+}
+
+priv fn edit_file(w: Workspace, p: SandboxPolicy, a: EditArgs) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { ToolError, std.sys.IoError, SandboxError } {
+    let path = inside(w, a.path)?
+    if a.old.is_empty() {
+        if std.sys.Fs.exists("${w.worktree}/$path")? { fail .Failed("`$path` already exists. Give the text to replace.") }
+        let _ = file_job(p, "mkdir -p \"$$(dirname \"./$$1\")\" && cat > \"./$$1\"", [path.clone()], a.new)?.text()?
+        return "Created `$path`."
+    }
+    let got = file_job(p, "cat \"./$$1\"", [path.clone()])?
+    if got.end != .Exited(0) { fail .Failed("`$path` could not be read.") }
+    let text = try { got.bytes.to_str()? } catch { std.Malformed { .. } => fail ToolError.Failed("`$path` is not a text file.") }
+    let parts = text.split(a.old)
+    if parts.len() != 2 { fail .Failed("`old` appears ${parts.len() - 1} times in `$path`. It must appear exactly once.") }
+    let _ = file_job(p, "cat > \"./$$1\"", [path.clone()], "${parts[0]}${a.new}${parts[1]}")?.text()?
+    "Changed `$path`."
+}
+
+/// Runs one of the file tools.
+pub fn use_file_tool(w: Workspace, p: SandboxPolicy, call: ToolCall) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { ToolError, std.sys.IoError, SandboxError } {
+    try {
+        if call.name == "read_file" { return read_file(w, p, std.json.decode<ReadArgs>(call.input)?)? }
+        if call.name == "search" { return search(p, std.json.decode<SearchArgs>(call.input)?)? }
+        if call.name == "edit_file" && p.worktree_writable { return edit_file(w, p, std.json.decode<EditArgs>(call.input)?)? }
+    } catch {
+        std.json.Bad { .. } => fail ToolError.Failed("The input does not match the tool's schema.")
+        _ => ?
+    }
+    fail .Failed("There is no tool named `${call.name}` here.")
+}
