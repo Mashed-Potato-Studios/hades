@@ -2,12 +2,14 @@
 namespace charon.ui
 
 priv const PANEL_W: f32 = 460.0
+priv const PANEL_PAD: f32 = 18.0
 
-/// A control that changes something is drawn only when this is true.
-priv fn can_change(a: charon.client.Auth) -> bool { !a.shown.busy && !a.shown.offline }
+/// A control that changes something is drawn only when this is true. Busy keeps them drawn because the
+/// client ignores wishes while busy; only being offline hides them.
+priv fn can_change(a: charon.client.Auth) -> bool { !a.shown.offline }
 
 /// A field whose name stays above it, drawn in the looks of `Look`. The field is at `key` / `box` / `input`.
-priv fn entry<Msg>(mut v: ui.View<Msg>, key: str, label: str, l: Look, hint: str, value: str, send: |move str| -> Msg) {
+priv fn entry<Msg>(mut v: ui.View<Msg>, key: str, label: str, l: Look, hint: str, value: str, send: |move str| -> Msg, move enter: Msg) {
     let name = ink(mut v, l.muted, 12.0, ui.FACE_MEDIUM)
     let example = ink(mut v, l.muted.with_alpha(0.65), 13.0, ui.FACE_REGULAR)
     let st = v.style(ui.Style {
@@ -22,6 +24,7 @@ priv fn entry<Msg>(mut v: ui.View<Msg>, key: str, label: str, l: Look, hint: str
         }
         v.stack("box", ui.Box { h: .Fixed { pt: 34.0 } }) { mut v =>
             v.field("input", if label.is_empty() { hint } else { label }, value, ui.FieldSpec { style: st }, send)
+            v.on_key(.Enter, ui.Mods {}, move enter)
             if value.is_empty() && !hint.is_empty() {
                 v.row("hint", ui.Box { h: .Fill, align: .Center, style: v.style(ui.Style { blocks_input: false, pad: ui.Insets.xy(10.0, 0.0) }) }) { mut v =>
                     v.decorative()
@@ -32,27 +35,70 @@ priv fn entry<Msg>(mut v: ui.View<Msg>, key: str, label: str, l: Look, hint: str
     }
 }
 
-priv fn page_title(page: charon.client.Page, w: Words) -> str {
-    match page {
+/// The end of `text` after `count` whole characters.
+priv fn grapheme_at(text: str, count: u64) -> u64 {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < text.len() && n < count {
+        at = std.text.next_grapheme(text, at)
+        n += 1
+    }
+    at
+}
+
+/// `text` on one line, cut with an ellipsis when it is wider than `max_w`.
+priv fn fit_line<Msg>(mut v: ui.View<Msg>, text: str, max_w: f32, pt: f32, face: u8) -> str {
+    let font = ui.Font.sized(pt, face)
+    let total = std.text.grapheme_count(text)
+    if total == 0u64 || max_w <= 0.0 { return "" }
+    if v.measure_text(text.clone(), font) <= max_w { return text.clone() }
+    let lo: u64 = 0
+    let hi: u64 = total
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        let end = grapheme_at(text, mid)
+        let cand: str = ""
+        cand.push(text[0..end])
+        cand.push("…")
+        if v.measure_text(cand, font) <= max_w { lo = mid } else { hi = mid - 1u64 }
+    }
+    if lo == 0u64 { return "…" }
+    let end = grapheme_at(text, lo)
+    let out: str = ""
+    out.push(text[0..end])
+    out.push("…")
+    out
+}
+
+priv fn page_title(a: charon.client.Auth, w: Words) -> str {
+    match a.page {
         .Devices => w.devices_title.clone()
-        .Team => w.team_title.clone()
+        .Team => if a.shown.team is .Some(view) { view.mine.team.name.clone() } else { w.team_title.clone() }
         .NewTeam => w.new_team_title.clone()
         .Join => w.join_title.clone()
         .Closed => ""
     }
 }
 
-priv fn header<Msg>(mut v: ui.View<Msg>, title: str, w: Words, l: Look, to: |move charon.client.Msg| -> Msg) {
+priv fn header<Msg>(mut v: ui.View<Msg>, title: str, busy: bool, w: Words, l: Look, to: |move charon.client.Msg| -> Msg) {
+    let close_w = v.measure_text(w.close.clone(), ui.Font.sized(13.0, ui.FACE_MEDIUM)) + 30.0
+    let working_w = if busy { v.measure_text(w.working.clone(), ui.Font.sized(12.0, ui.FACE_REGULAR)) } else { 0.0 }
+    let gaps = if busy { 24.0 } else { 12.0 }
+    let max_w = PANEL_W - 2.0 * PANEL_PAD - close_w - working_w - gaps - 8.0
+    let shown = fit_line(mut v, title, max_w, l.title_pt, l.title_face)
     let st = ink(mut v, l.text, l.title_pt, l.title_face)
     v.row("head", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-        v.text_box("title", title, .Fill, .Hug, st)
+        v.text_box("title", shown, .Fill, .Hug, st)
+        if busy {
+            let ws = ink(mut v, l.muted, 12.0, ui.FACE_REGULAR)
+            v.text("working", w.working.clone(), ws)
+        }
         press_box(mut v, "close", w.close.clone(), l, true, to(.Team(.Close)))
     }
 }
 
 priv fn status<Msg>(mut v: ui.View<Msg>, a: charon.client.Auth, w: Words, l: Look) {
     if a.shown.offline { quiet_line(mut v, "offline", w.pages_offline.clone(), l) }
-    if a.shown.busy { quiet_line(mut v, "working", w.working.clone(), l) }
 }
 
 priv fn team_name(a: charon.client.Auth) -> str {
@@ -109,7 +155,7 @@ pub fn pages<Msg>(mut v: ui.View<Msg>, a: charon.client.Auth, w: Words, l: Look,
     let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
     let panel = v.style(ui.Style {
         overlay: true, bg: .Some(l.ground), border_w: 1.0, border: .Some(l.outline), radius: l.radius + 5.0
-        pad: ui.Insets.all(18.0), fade_enter: true, animate: true
+        pad: ui.Insets.all(PANEL_PAD), fade_enter: true, animate: true
     })
     let asking = a.sure is .Some(_)
     v.stack("pages", ui.Box { h: .Fill, style: cover }) { mut v =>
@@ -119,7 +165,7 @@ pub fn pages<Msg>(mut v: ui.View<Msg>, a: charon.client.Auth, w: Words, l: Look,
         v.decorative()
         v.row("place", ui.Box { h: .Fill, w: .Fill, justify: .Center, align: .Center }) { mut v =>
             v.col("panel", ui.Box { w: .Fixed { pt: PANEL_W }, max_h, gap: 12.0, style: panel }) { mut v =>
-                header(mut v, page_title(a.page, w.clone()), w.clone(), l, to)
+                header(mut v, page_title(a.clone(), w.clone()), a.shown.busy, w.clone(), l, to)
                 status(mut v, a.clone(), w.clone(), l)
                 if !asking && a.shown.refusal is .Some(r) {
                     let st = ink(mut v, l.alert, 13.0, ui.FACE_REGULAR)
