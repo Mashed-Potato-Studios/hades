@@ -1,0 +1,224 @@
+/// What a task's log says before anything is drawn: the lines a person reads and what each step kept.
+namespace hades.app
+
+/// What a line in the conversation is.
+@derive(Copy, Eq, Show)
+pub enum LineKind {
+    /// Someone spoke.
+    Said
+    /// An agent used a tool.
+    Did
+    /// Something went well.
+    Mark
+    /// Something failed, was refused or was cancelled.
+    Bad
+}
+
+/// One line a person reads in the session pane.
+pub struct Line {
+    /// Who did or said it.
+    pub who: str
+    /// What happened, in plain words. For a step this is what was tried.
+    pub text: str
+    /// Which kind of line this is.
+    pub kind: LineKind
+    /// Where the line sits in the whole log, so old lines keep their place when new ones arrive.
+    pub place: u64
+    /// The SF Symbol for a tool call, or empty for other kinds.
+    pub symbol: str = ""
+    /// Whether the line names a station that just began.
+    pub heading: bool = false
+    /// The call this step answers, so a late result joins this line.
+    pub call_id: str = ""
+    /// The tool of a step, or empty for a word that is not a tool step.
+    pub tool: str = ""
+    /// The whole input the log kept for this step.
+    pub input: str = ""
+    /// The whole output the log kept for this step. Empty until the step finishes.
+    pub output: str = ""
+    /// Whether the step failed.
+    pub failed: bool = false
+    /// Whether the step is still waiting for its result.
+    pub pending: bool = false
+}
+
+priv struct Entry {
+    kind: LineKind
+    text: str
+    symbol: str = ""
+    heading: bool = false
+}
+
+@derive(std.Json)
+priv struct SearchInput { text: str }
+@derive(std.Json)
+priv struct PathInput { path: str }
+@derive(std.Json)
+priv struct CommandInput { command: str }
+
+priv const CUT_TOOL: u64 = 200
+
+priv fn take_graphemes(text: str, max: u64) -> str {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < text.len() && n < max {
+        at = std.text.next_grapheme(text, at)
+        n += 1
+    }
+    text[0..at].clone()
+}
+priv fn cut(text: str, max: u64) -> str {
+    let head = take_graphemes(text, max)
+    if head.len() == text.len() { return head }
+    head.push("…")
+    head
+}
+priv fn short_text(text: str, max: u64) -> str { take_graphemes(text, max) }
+
+priv fn tool_called_text(name: str, input: str) -> str {
+    if input.is_empty() { return "used $name" }
+    "used $name: ${cut(input, CUT_TOOL)}"
+}
+priv fn decode_search(input: str) -> Option<str> {
+    try {
+        let got = std.json.decode<SearchInput>(input)?
+        .Some(got.text)
+    } catch { std.json.Bad { .. } => .None }
+}
+priv fn decode_path(input: str) -> Option<str> {
+    try {
+        let got = std.json.decode<PathInput>(input)?
+        .Some(got.path)
+    } catch { std.json.Bad { .. } => .None }
+}
+priv fn decode_command(input: str) -> Option<str> {
+    try {
+        let got = std.json.decode<CommandInput>(input)?
+        .Some(got.command)
+    } catch { std.json.Bad { .. } => .None }
+}
+priv fn tool_symbol(name: str) -> str {
+    if name == "search" { "magnifyingglass" }
+    else if name == "read_file" { "doc.text" }
+    else if name == "edit_file" { "pencil" }
+    else if name == "run_command" { "terminal" }
+    else { "wrench" }
+}
+priv fn tool_words(name: str, input: str) -> str {
+    if name == "search" {
+        if decode_search(input) is .Some(words) {
+            let out = "Searched for \""
+            out.push(cut(words, CUT_TOOL))
+            out.push("\"")
+            return out
+        }
+    } else if name == "read_file" {
+        if decode_path(input) is .Some(path) { return "Read ${cut(path, CUT_TOOL)}" }
+    } else if name == "edit_file" {
+        if decode_path(input) is .Some(path) { return "Edited ${cut(path, CUT_TOOL)}" }
+    } else if name == "run_command" {
+        if decode_command(input) is .Some(command) { return "Ran ${cut(command, CUT_TOOL)}" }
+    }
+    tool_called_text(name, input)
+}
+priv fn tests_text(exit_code: i64) -> str {
+    if exit_code == 0 { "ran the tests, which passed" } else { "ran the tests, which failed with exit code ${exit_code}" }
+}
+priv fn approved_text(station: hades.core.Station, commit: str) -> str {
+    if commit.is_empty() { return "approved ${station_name(station)}" }
+    "approved ${station_name(station)} ${short_text(commit, 12)}"
+}
+
+priv fn resumed_text(note: str) -> str {
+    if note.trim().is_empty() { return "resumed" }
+    "resumed: $note"
+}
+
+priv fn local_network_text(allowed: bool) -> str {
+    if allowed { "allowed servers on this computer" } else { "blocked servers on this computer" }
+}
+
+priv fn event_entry(body: hades.core.Body) -> Option<Entry> {
+    match body {
+        .MessageSent { text } => .Some(Entry { kind: .Said, text: text.clone() }),
+        .ToolCalled { name, input, .. } => .Some(Entry { kind: .Did, text: tool_words(name, input), symbol: tool_symbol(name) }),
+        // `session_lines` joins these to their steps.
+        .ToolFinished { .. } => .None,
+        .TokensUsed { .. } => .None,
+        .NetworkRequested { command } => .Some(Entry { kind: .Mark, text: "asked to use the network for: $command" }),
+        .NetworkApproved { command } => .Some(Entry { kind: .Mark, text: "allowed the network once for: $command" }),
+        .NetworkRefused { command, reason } => .Some(Entry { kind: .Bad, text: "refused the network for: $command. Reason: $reason" }),
+        .NetworkUsed { command } => .Some(Entry { kind: .Mark, text: "used the network for: $command" }),
+        .Rejected { station, reason } => .Some(Entry { kind: .Bad, text: "rejected ${station_name(station)}: $reason" }),
+        .Paused { reason } => .Some(Entry { kind: .Bad, text: "paused: $reason" }),
+        .Cancelled { reason } => .Some(Entry { kind: .Bad, text: "cancelled: $reason" }),
+        .TaskCreated { title, .. } => .Some(Entry { kind: .Mark, text: "created the task: $title" }),
+        .FollowUpCreated { title, .. } => .Some(Entry { kind: .Mark, text: "started a follow-up task: $title" }),
+        .Reopened { note } => if note.trim().is_empty() {
+            .Some(Entry { kind: .Mark, text: "reopened the task" })
+        } else {
+            .Some(Entry { kind: .Said, text: note.clone() })
+        },
+        .OwnerChanged { station, owner } => .Some(Entry { kind: .Mark, text: "gave ${station_name(station)} to ${actor_name(owner)}" }),
+        .StationStarted { station } => .Some(Entry { kind: .Mark, text: station_name(station), heading: true }),
+        .SpecSubmitted { .. } => .Some(Entry { kind: .Mark, text: "submitted the spec" }),
+        .PlanSubmitted { .. } => .Some(Entry { kind: .Mark, text: "submitted a plan" }),
+        .Committed { commit } => .Some(Entry { kind: .Mark, text: "committed ${short_text(commit, 12)}" }),
+        .TestFinished { exit_code, .. } => if exit_code == 0 {
+            .Some(Entry { kind: .Mark, text: tests_text(exit_code) })
+        } else {
+            .Some(Entry { kind: .Bad, text: tests_text(exit_code) })
+        },
+        .Approved { station, commit } => .Some(Entry { kind: .Mark, text: approved_text(station, commit) }),
+        .Merged { commit } => .Some(Entry { kind: .Mark, text: "merged ${short_text(commit, 12)}" }),
+        .Resumed { note } => .Some(Entry { kind: .Mark, text: resumed_text(note) }),
+        .LocalNetworkChanged { allowed } => .Some(Entry { kind: .Mark, text: local_network_text(allowed) }),
+    }
+}
+
+/// The lines a person wants to read from a task's log, oldest first. A step's result joins its call.
+pub fn session_lines(log: Vec<hades.core.Event>) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for e in log {
+        match e.body {
+            .ToolCalled { call_id, name, input } => {
+                let place = out.len()
+                out.push(Line {
+                    who: actor_name(e.actor), text: tool_words(name, input), kind: .Did, place,
+                    symbol: tool_symbol(name), call_id: call_id.clone(), tool: name.clone(),
+                    input: input.clone(), pending: true,
+                })
+            }
+            .ToolFinished { call_id, output, failed } => {
+                let joined = for i in 0..out.len() {
+                    if out[i].pending && out[i].call_id == call_id {
+                        out[i].pending = false
+                        out[i].failed = failed
+                        out[i].output = output.clone()
+                        if failed { out[i].kind = .Bad }
+                        break true
+                    }
+                } else { false }
+                if !joined && failed {
+                    let place = out.len()
+                    out.push(Line {
+                        who: actor_name(e.actor), text: "A step", kind: .Bad, place,
+                        symbol: "xmark.circle", tool: "unknown", output: output.clone(), failed: true,
+                    })
+                }
+            }
+            _ => if event_entry(e.body) is .Some(entry) {
+                let place = out.len()
+                out.push(Line {
+                    who: actor_name(e.actor), text: entry.text, kind: entry.kind, place,
+                    symbol: entry.symbol, heading: entry.heading,
+                })
+            }
+        }
+    }
+    if out.len() <= 200 { return out }
+    let dropped = out.len() - 200
+    let kept: Vec<Line> = [Line { who: actor_name(hades.core.engine()), text: "$dropped earlier lines are only in History.", kind: .Mark, place: 0 }]
+    for i in (out.len() - 200)..out.len() { kept.push(out[i].clone()) }
+    kept
+}
