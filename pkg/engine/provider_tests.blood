@@ -137,3 +137,36 @@ test "tool calls that arrive in turns stay apart" {
     let _ = s.push("{\"choices\":[{\"finish_reason\":\"tool_calls\"}]}")?
     assert s.finish()?.calls == [ToolCall { id: "a", name: "x", input: "{}" }, ToolCall { id: "b", name: "y", input: "{}" }]
 }
+
+test "Claude through OpenRouter asks for the conversation to be kept, and no other server gets that field" {
+    let through = ModelRef { base_url: "https://openrouter.ai/api/v1", model: "anthropic/claude-opus-5.6", ..a_model(.OpenAi) }
+    assert openai_body(through, a_request()).contains(r#""cache_control":{"type":"ephemeral"}"#)
+    let _ = std.json.decode<std.json.Value>(openai_body(through, a_request()))?
+    for other in [ModelRef { base_url: "https://openrouter.ai/api/v1", model: "deepseek/deepseek-v4.1-flash", ..a_model(.OpenAi) }, ModelRef { base_url: "https://x.example/v1", model: "anthropic/claude", ..a_model(.OpenAi) }] {
+        assert !openai_body(other, a_request()).contains("cache_control")
+    }
+}
+
+test "what a model thought before a tool call goes back with it, in order and whole" {
+    let s = new_openai_stream()
+    for piece in [
+        r#""reasoning":"Let","reasoning_details":[{"type":"reasoning.text","text":"Let","format":"f1","index":0}]"#
+        r#""reasoning":" me","reasoning_details":[{"type":"reasoning.text","text":" me","index":0}]"#
+        r#""reasoning_details":[{"type":"reasoning.text","signature":"s==","index":0}]"#
+        r#""reasoning_details":[{"type":"reasoning.encrypted","data":"AB","id":"e1","index":1},{"type":"reasoning.encrypted","data":"CD","id":"e2","index":2}]"#
+        r#""tool_calls":[{"index":0,"id":"c1","function":{"name":"look","arguments":"{}"}}]"#
+    ] { assert s.push("{\"choices\":[{\"delta\":{$piece}}]}")? == "" }
+    let _ = s.push(r#"{"choices":[{"finish_reason":"tool_calls"}]}"#)?
+    let raw = std.json.decode<std.json.Value>(s.finish()?.raw)?.encode()
+    assert raw.contains(r#""reasoning_details":[{"type":"reasoning.text","format":"f1","index":0,"text":"Let me","signature":"s=="},{"type":"reasoning.encrypted","id":"e1","index":1,"data":"AB"},{"type":"reasoning.encrypted","id":"e2","index":2,"data":"CD"}]"#)
+}
+
+test "plain reasoning goes back under the name it came with" {
+    for name in ["reasoning", "reasoning_content"] {
+        let s = new_openai_stream()
+        for text in ["Hm", "m"] { let _ = s.push("{\"choices\":[{\"delta\":{\"$name\":\"$text\"}}]}")? }
+        let _ = s.push(r#"{"choices":[{"delta":{"content":"Yes"},"finish_reason":"stop"}]}"#)?
+        let r = s.finish()?
+        assert r.text == "Yes" && r.raw.contains("\"$name\":\"Hmm\"")
+    }
+}

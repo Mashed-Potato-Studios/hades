@@ -47,7 +47,7 @@ Mobile stays after these.
 | Step | Asks for | Finished when | Can be skipped |
 |---|---|---|---|
 | You | Name and avatar colour | The name is 1 to 40 characters after trimming, with no control characters | No |
-| A model | Claude or an OpenAI-compatible server, its address, a model name, and a key | A short test request succeeds | Yes |
+| A model | OpenRouter, Claude or an OpenAI-compatible server, its address, a model name, and a key | A short test request succeeds | Yes |
 | A project | A folder, from the Mac's own folder picker | The folder is the top of a Git project with at least one commit | Yes |
 | Your team | An invite link | Joined | Yes |
 
@@ -55,6 +55,11 @@ Mobile stays after these.
 - The key goes from the clipboard to the Keychain, as it does in Settings today. It is never shown, logged
   or held by the window. A local server may need no key.
 - One model is used for all three agents. Settings can give each agent its own later.
+- OpenRouter is offered first, because one key reaches almost every model. It takes OpenAI-style requests, so
+  it needs no code of its own except two things: Claude's conversation is cached only when asked for, and a
+  model's reasoning is sent back with its tool calls.
+- Mastra is not used. It is an agent framework in TypeScript, and Hades has its own agent loop, with its own
+  gates, limits, sandbox and log. Using it would add a second runtime and a second loop.
 - The test request costs a few tokens. The step says so.
 - Which step comes next is worked out from what is saved. There is no separate "setup finished" flag that
   could disagree with it. The exception is a skipped step, which is saved as skipped so that it is not
