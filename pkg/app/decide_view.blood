@@ -1,0 +1,227 @@
+/// The change pane's tabs, the spec, the decision bar, and the plain words behind them.
+namespace hades.app
+
+priv const TEST_COMMAND_LONG: u64 = 120u64
+priv const TEST_COMMAND_LINES: u64 = 3u64
+
+priv fn first_n(text: str, n: u64) -> str {
+    let end: u64 = if text.len < n { text.len } else { n }
+    let cut: u64 = std.text.floor_char_boundary(text, end)
+    text[0u64..cut].clone()
+}
+
+priv fn flat(text: str) -> str {
+    let s = std.text.replace(text, "\r\n", " ")
+    let s = std.text.replace(s, "\n", " ")
+    std.text.replace(s, "\r", " ")
+}
+
+priv fn one_line(text: str, max: u64) -> str {
+    if max == 0u64 { return "" }
+    let flat_text = flat(text)
+    if flat_text.char_count() <= max { return flat_text }
+    let keep: u64 = max - 1u64
+    let cut: u64 = 0u64
+    let seen: u64 = 0u64
+    for (i, _c) in flat_text.char_indices() {
+        if seen == keep { cut = i; break }
+        seen += 1u64
+    }
+    let out: str = flat_text[0u64..cut].clone()
+    out.push("…")
+    out
+}
+
+priv fn event_what(body: hades.core.Body) -> str {
+    match body {
+        .TaskCreated { title, .. } => "created task \"$title\""
+        .OwnerChanged { station, owner } => "${station_name(station)} owner is ${actor_name(owner)}"
+        .StationStarted { station } => "started ${station_name(station)}"
+        .SpecSubmitted { .. } => "submitted the spec"
+        .PlanSubmitted { steps } => "submitted a plan with ${steps.len()} steps"
+        .Committed { commit } => "committed ${first_n(commit, 12)}"
+        .TestFinished { commit, exit_code, .. } => if exit_code == 0 {
+            "tests passed for ${first_n(commit, 12)}"
+        } else {
+            "tests failed with exit code ${exit_code} for ${first_n(commit, 12)}"
+        }
+        .Approved { station, commit } => if commit.is_empty() {
+            "approved ${station_name(station)}"
+        } else {
+            "approved ${station_name(station)} at ${first_n(commit, 12)}"
+        }
+        .Rejected { station, reason } => "rejected ${station_name(station)}: $reason"
+        .Merged { commit } => "merged ${first_n(commit, 12)}"
+        .Paused { reason } => "paused: $reason"
+        .Resumed { note } => if note.is_empty() { "resumed" } else { "resumed: $note" }
+        .Cancelled { reason } => "cancelled: $reason"
+        .NetworkRequested { command } => "asked to use network: $command"
+        .NetworkApproved { command } => "allowed network once: $command"
+        .NetworkRefused { command, reason } => "refused network for \"$command\": $reason"
+        .NetworkUsed { command } => "used network: $command"
+        .LocalNetworkChanged { allowed } => if allowed { "allowed servers on this Mac" } else { "stopped allowing servers on this Mac" }
+        .MessageSent { text } => "said: $text"
+        .ToolCalled { name, .. } => "used tool $name"
+        .ToolFinished { failed, .. } => if failed { "a tool failed" } else { "a tool finished" }
+        .TokensUsed { input, output } => "used $input input and $output output tokens"
+    }
+}
+
+/// One event as a UTC date-time, actor and what happened, on one line of at most 200 characters.
+pub fn history_line(e: hades.core.Event) -> str {
+    let ts = std.time.Timestamp { ns: e.at_ms * 1_000_000i64 }
+    let dt = std.time.utc(ts)
+    let stamp = "${std.time.format_date(dt.date)} ${std.time.format_time(dt.time)}"
+    one_line("$stamp ${actor_name(e.actor)}: ${event_what(e.body)}", 200u64)
+}
+
+priv fn event_parts(e: hades.core.Event) -> (str, str, str) {
+    let ts = std.time.Timestamp { ns: e.at_ms * 1_000_000i64 }
+    let dt = std.time.utc(ts)
+    let day = std.text.trim(std.time.format_civil(dt, "%e %B %Y"))
+    let hm = std.time.format_civil(dt, "%H:%M")
+    (day, hm, "${actor_name(e.actor)} ${flat(event_what(e.body))}")
+}
+
+priv struct TestRun { passed: bool, exit_code: i64, commit: str, output: str }
+
+priv fn newest_test(log: Vec<hades.core.Event>) -> Option<TestRun> {
+    let found: Option<TestRun> = .None
+    for i in 0..log.len() {
+        let e = log[i].clone()
+        match e.body {
+            .TestFinished { commit, exit_code, output } => {
+                found = .Some(TestRun { passed: exit_code == 0, exit_code, commit: commit.clone(), output: output.clone() })
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The newest test run as "Passed" or "Failed with exit code N", its commit and its output.
+pub fn test_report(log: Vec<hades.core.Event>) -> str {
+    match newest_test(log) {
+        .Some(r) => {
+            let out: str = if r.exit_code == 0 { "Passed" } else { "Failed with exit code ${r.exit_code}" }
+            out.push("\nCommit ${first_n(r.commit, 12)}")
+            if !r.output.is_empty() { out.push("\n${r.output}") }
+            out
+        }
+        .None => ""
+    }
+}
+
+priv fn tab_index(tab: Tab) -> u64 { match tab { .Diff => 0u64, .Tests => 1u64, .History => 2u64 } }
+
+priv fn tab_from(i: u64) -> Tab { match i { 0u64 => .Diff, 1u64 => .Tests, _ => .History } }
+
+priv fn draw_tabs(tab: Tab, mut v: ui.View<Msg>) {
+    let words: [str; 3] = ["Change", "Tests", "History"]
+    v.col("tabs", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        v.row("items", ui.Box { w: .Hug, h: .Hug, gap: 20.0, align: .Center }) { mut v =>
+            let active = tab_index(tab)
+            for i in 0..3u64 {
+                let selected = i == active
+                let st = v.style(ui.Style {
+                    font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+                    color: .Some(if selected { text() } else { muted() })
+                    hover_color: .Some(text())
+                    bg: .Some(pane())
+                    hover_bg: .Some(pane())
+                    pressed_bg: .Some(pane())
+                    pad: ui.Insets.xy(0.0, 2.0)
+                })
+                v.col_ix(i, ui.Box { w: .Hug, h: .Hug, gap: 0.0 }) { mut v =>
+                    v.button_box("tab", words[i], .Hug, .Hug, st, Msg.PickTab { tab: tab_from(i) })
+                    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                    if selected {
+                        let line_st = v.style(ui.Style { bg: .Some(text()) })
+                        v.col("line", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: line_st }) { mut v => v.decorative() }
+                        v.shared("tab-line")
+                    }
+                }
+            }
+        }
+        let rule_st = v.style(ui.Style { bg: .Some(edge()) })
+        v.col("rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st }) { mut v => v.decorative() }
+    }
+}
+
+priv fn draw_spec_summary(t: hades.core.Task, mut v: ui.View<Msg>) {
+    let goal_st = ink(mut v, text(), 17.0, ui.FACE_REGULAR)
+    let quiet = quiet_ink(mut v)
+    let body = body_ink(mut v)
+    let mono = ink(mut v, text(), 12.0, ui.FACE_MONO)
+    let box_st = v.style(ui.Style { bg: .Some(side()), radius: 10.0, pad: ui.Insets.all(12.0) })
+    v.scroll("spec", ui.Box { h: .Fill, min_h: PANE_MIN_H, gap: 10.0 }) { mut v =>
+        v.text_box("goal", t.goal.clone(), .Fill, .Hug, goal_st)
+        v.col("when", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("done", "It is done when", quiet)
+            v.col("criteria", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                for i in 0..t.criteria.len() {
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start }) { mut v =>
+                        v.text_box("num", "${i + 1u64}.", .Fixed { pt: 24.0 }, .Hug, quiet)
+                        v.text_box("text", t.criteria[i].clone(), .Fill, .Hug, body)
+                    }
+                }
+            }
+        }
+        let chars = t.test_command.char_count()
+        let long = chars > TEST_COMMAND_LONG || std.text.lines(t.test_command).len() > TEST_COMMAND_LINES
+        v.col("test_command_box", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("label", "Test command", quiet)
+            v.col("command_box", ui.Box { w: .Fill, h: .Hug, style: box_st }) { mut v =>
+                v.text_box("test_command", t.test_command.clone(), .Fill, .Hug, mono)
+            }
+            if long { v.text_box("hint", "It has $chars characters; scroll to read the whole test command.", .Fill, .Hug, quiet) }
+        }
+    }
+}
+
+priv fn can_decide(t: hades.core.Task) -> bool {
+    if t.station is .Spec | .Merge {
+        return t.status is .WaitingForPerson && t.network_asked.is_empty()
+    }
+    if t.station is .Review {
+        if t.status is .Paused { return false }
+        return is_mine(t)
+    }
+    false
+}
+
+priv fn approve_label(t: hades.core.Task) -> str {
+    match t.station {
+        .Spec => "Approve spec"
+        .Review => "Approve change ${first_n(t.head, 12)}"
+        .Merge => "Merge ${first_n(t.head, 12)} into ${one_line(t.base_branch, 24)}"
+        _ => "Approve"
+    }
+}
+
+priv fn approve_action(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        bg: .Some(gold()), color: .Some(side())
+        hover_bg: .Some(ui.Color.over_srgb(gold(), text(), 0.14))
+        pressed_bg: .Some(ui.Color.over_srgb(gold(), side(), 0.2))
+        radius: 7.0, pad: ui.Insets.xy(14.0, 8.0), text_align: .Some(.Center)
+        focus_for: v.scope_id().child(key), animate: true
+    })
+    v.button_box(key, label, .Fill, .Fixed { pt: 36.0 }, st, move msg)
+}
+
+priv fn draw_decide(reason: str, t: hades.core.Task, mut v: ui.View<Msg>) {
+    let d_st = v.style(ui.Style { fade_enter: true, enter_dy: 10.0 })
+    let rule_st = v.style(ui.Style { bg: .Some(edge()) })
+    v.col("decide", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: d_st }) { mut v =>
+        v.col("rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st }) { mut v => v.decorative() }
+        v.spacer("space", .Fill, .Fixed { pt: 16.0 })
+        approve_action(mut v, "approve", approve_label(t.clone()), Msg.Approve)
+        v.spacer("gap", .Fill, .Fixed { pt: 10.0 })
+        v.row("no", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            entry(mut v, "reason", "", "Say what must change", reason, |move text| Msg.DraftReason { text })
+            action(mut v, "reject", "Send back", .Danger, .Reject)
+        }
+    }
+}

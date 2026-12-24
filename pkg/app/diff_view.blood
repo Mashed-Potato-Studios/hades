@@ -1,0 +1,399 @@
+/// Reading and drawing a unified diff: files, hunks, numbered lines and changed-test warning.
+namespace hades.app
+/// What a line of a unified diff is.
+@derive(Copy, Eq, Show)
+pub enum DiffKind { File, Hunk, Added, Removed, Same }
+/// The kind of a unified diff line, judged from its first characters.
+pub fn diff_kind(line: str) -> DiffKind {
+    // A removed line whose text starts with "-- " spells "--- " too, exactly like a file
+    // header. One line cannot tell them apart, so it is taken for a file header.
+    if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("diff ")
+        || line.starts_with("index ") || line.starts_with("new file") || line.starts_with("deleted file")
+        || line.starts_with("rename ") || line.starts_with("similarity ") {
+        return .File
+    }
+    if line.starts_with("@@") { return .Hunk }
+    if line.starts_with("+") { return .Added }
+    if line.starts_with("-") { return .Removed }
+    .Same
+}
+/// How a file changed.
+@derive(Copy, Eq, Show)
+pub enum FileChange { Edited, New, Deleted, Renamed }
+/// One numbered line inside a hunk. `old_no` or `new_no` is 0 when that side has no line.
+@derive(Eq, Show)
+pub struct DiffLine { pub kind: DiffKind, pub old_no: u64, pub new_no: u64, pub text: str }
+/// One hunk of a file: the words after its second `@@` and its lines.
+@derive(Eq, Show)
+pub struct DiffHunk { pub note: str, pub lines: Vec<DiffLine> }
+/// One file in a unified diff, with the lines added and removed and where it went.
+@derive(Eq, Show)
+pub struct DiffFile {
+    pub path: str
+    pub old_path: str
+    pub change: FileChange
+    pub binary: bool
+    pub added: u64
+    pub removed: u64
+    pub hunks: Vec<DiffHunk>
+}
+priv const MAX_DIFF_LINES: u64 = 5_000u64
+priv struct DiffScan {
+    files: Vec<DiffFile>
+    cur: DiffFile
+    has: bool = false
+    from_git: bool = false
+    saw_plus: bool = false
+    in_hunk: bool = false
+    old_no: u64 = 0
+    new_no: u64 = 0
+    old_left: u64 = 0
+    new_left: u64 = 0
+}
+
+priv struct HunkHead {
+    old_start: u64
+    old_count: u64
+    new_start: u64
+    new_count: u64
+    note: str
+}
+
+priv fn empty_file() -> DiffFile {
+    DiffFile { path: "", old_path: "", change: .Edited, binary: false, added: 0, removed: 0, hunks: [] }
+}
+
+priv fn flush_file(mut sc: DiffScan) {
+    if sc.has {
+        let f = std.mem.replace(mut sc.cur, empty_file())
+        if !f.path.is_empty() || !f.old_path.is_empty() || !f.hunks.is_empty() { sc.files.push(f) }
+        sc.has = false
+        sc.from_git = false
+        sc.saw_plus = false
+        sc.in_hunk = false
+    }
+}
+
+priv fn start_file(mut sc: DiffScan, path: str, old_path: str, from_git: bool) {
+    flush_file(mut sc)
+    sc.cur = DiffFile { path: path.clone(), old_path: old_path.clone(), change: .Edited, binary: false, added: 0, removed: 0, hunks: [] }
+    sc.has = true
+    sc.from_git = from_git
+    sc.saw_plus = false
+    sc.in_hunk = false
+}
+
+priv fn clean_path(raw: str) -> str {
+    let end: u64 = std.text.find_byte_in(raw, 0u64, raw.len, 9u8)
+    let p = if end < raw.len { raw[0u64..end].clone() } else { raw.clone() }
+    if p.starts_with("a/") || p.starts_with("b/") { p[2u64..].clone() } else { p }
+}
+
+priv fn git_paths(line: str) -> (str, str) {
+    let split = std.text.find_sub_in(line, 11u64, line.len, " b/") ?? line.len
+    if split >= line.len { return ("", "") }
+    let old_raw = line[13u64..split].clone()
+    let new_raw = line[split + 1u64..].clone()
+    (clean_path(old_raw), clean_path(new_raw))
+}
+
+priv fn parse_range(tok: str) -> Option<(u64, u64)> {
+    if tok.len < 2u64 { return .None }
+    let sign: u8 = tok.byte(0)
+    if sign != '-' && sign != '+' { return .None }
+    let parts = std.text.split(tok[1u64..].clone(), ",")
+    if parts.len() == 0u64 || parts.len() > 2u64 { return .None }
+    let start = std.text.parse_u64(parts[0]) ?? return .None
+    let count: u64 = if parts.len() == 2u64 { std.text.parse_u64(parts[1]) ?? return .None } else { 1u64 }
+    .Some((start, count))
+}
+
+priv fn parse_hunk_head(line: str) -> Option<HunkHead> {
+    if !line.starts_with("@@") { return .None }
+    let close = std.text.find_sub_in(line, 2u64, line.len, "@@") ?? line.len
+    let body = if close > 2u64 && close <= line.len { line[2u64..close].clone() } else { "" }
+    let note: str = if close + 2u64 < line.len { std.text.trim(line[close + 2u64..line.len]) } else { "" }
+    let toks = std.text.split_whitespace(body)
+    if toks.len() < 2u64 { return .None }
+    let (old_start, old_count) = parse_range(toks[0]) ?? return .None
+    let (new_start, new_count) = parse_range(toks[1]) ?? return .None
+    .Some(HunkHead { old_start, old_count, new_start, new_count, note })
+}
+
+priv fn start_hunk(mut sc: DiffScan, h: HunkHead) {
+    sc.cur.hunks.push(DiffHunk { note: h.note.clone(), lines: [] })
+    sc.old_no = h.old_start
+    sc.new_no = h.new_start
+    sc.old_left = h.old_count
+    sc.new_left = h.new_count
+    sc.in_hunk = h.old_count > 0u64 || h.new_count > 0u64
+}
+
+priv fn push_line(mut sc: DiffScan, kind: DiffKind, old_no: u64, new_no: u64, text: str) {
+    let n = sc.cur.hunks.len()
+    if n == 0u64 { return }
+    sc.cur.hunks[n - 1u64].lines.push(DiffLine { kind, old_no, new_no, text: text.clone() })
+    if kind is .Added { sc.cur.added += 1u64 } else if kind is .Removed { sc.cur.removed += 1u64 }
+}
+
+priv fn scan_hunk_line(mut sc: DiffScan, line: str) {
+    if line.starts_with("\\") { return }
+    let b: u8 = if line.len == 0u64 { 32u8 } else { line.byte(0) }
+    let text: str = if line.len == 0u64 { "" } else if b == 43u8 || b == 45u8 || b == 32u8 { line[1u64..].clone() } else { line.clone() }
+    if b == 43u8 && sc.new_left > 0u64 {
+        push_line(mut sc, .Added, 0u64, sc.new_no, text)
+        sc.new_no += 1u64
+        sc.new_left -= 1u64
+    } else if b == 45u8 && sc.old_left > 0u64 {
+        push_line(mut sc, .Removed, sc.old_no, 0u64, text)
+        sc.old_no += 1u64
+        sc.old_left -= 1u64
+    } else if sc.old_left > 0u64 && sc.new_left > 0u64 {
+        push_line(mut sc, .Same, sc.old_no, sc.new_no, text)
+        sc.old_no += 1u64
+        sc.new_no += 1u64
+        sc.old_left -= 1u64
+        sc.new_left -= 1u64
+    } else {
+        sc.old_left = 0u64
+        sc.new_left = 0u64
+    }
+    if sc.old_left == 0u64 && sc.new_left == 0u64 { sc.in_hunk = false }
+}
+
+priv fn apply_binary(mut sc: DiffScan, line: str) {
+    sc.cur.binary = true
+    let tail = line[13u64..].clone()
+    let cut = std.text.find_sub_in(tail, 0u64, tail.len, " and ") ?? tail.len
+    if cut >= tail.len { return }
+    let left = tail[0u64..cut].clone()
+    let right0 = tail[cut + 5u64..].clone()
+    let right = if right0.ends_with(" differ") { right0[0u64..right0.len - 7u64].clone() } else { right0 }
+    if left == "/dev/null" { sc.cur.change = .New }
+    if right == "/dev/null" {
+        sc.cur.change = .Deleted
+        if sc.cur.path.is_empty() { sc.cur.path = clean_path(left) }
+    } else {
+        let p = clean_path(right)
+        if !p.is_empty() { sc.cur.path = p }
+    }
+}
+
+priv fn handle_meta(mut sc: DiffScan, line: str) {
+    if !sc.has {
+        if line.starts_with("Binary files ") {
+            start_file(mut sc, "", "", false)
+            apply_binary(mut sc, line)
+        }
+        return
+    }
+    if line.starts_with("new file mode") { sc.cur.change = .New }
+    else if line.starts_with("deleted file mode") { sc.cur.change = .Deleted }
+    else if line.starts_with("rename from ") { sc.cur.old_path = clean_path(line[12u64..].clone()); sc.cur.change = .Renamed }
+    else if line.starts_with("rename to ") { sc.cur.path = clean_path(line[10u64..].clone()); sc.cur.change = .Renamed }
+    else if line.starts_with("Binary files ") { apply_binary(mut sc, line) }
+    else if line.starts_with("GIT binary patch") { sc.cur.binary = true }
+}
+
+priv fn handle_old_header(mut sc: DiffScan, line: str) {
+    let raw = line[4u64..].clone()
+    if raw == "/dev/null" { sc.cur.change = .New; return }
+    let p = clean_path(raw)
+    if p.is_empty() { return }
+    sc.cur.old_path = p.clone()
+    if sc.cur.path.is_empty() { sc.cur.path = p }
+}
+
+priv fn handle_new_header(mut sc: DiffScan, line: str) {
+    let raw = line[4u64..].clone()
+    if raw == "/dev/null" { sc.cur.change = .Deleted } else {
+        let p = clean_path(raw)
+        if !p.is_empty() { sc.cur.path = p }
+    }
+    sc.saw_plus = true
+}
+
+priv fn scan_one(mut sc: DiffScan, lines: [str], i: u64) {
+    let line = lines[i].clone()
+    if sc.in_hunk { scan_hunk_line(mut sc, line); return }
+    let next_plus = i + 1u64 < lines.len && lines[i + 1u64].starts_with("+++ ")
+    if line.starts_with("diff --git ") {
+        let (old, new) = git_paths(line)
+        start_file(mut sc, new, old, true)
+        return
+    }
+    if line.starts_with("--- ") && next_plus && !(sc.has && sc.from_git && !sc.saw_plus) {
+        start_file(mut sc, "", "", false)
+    }
+    if line.starts_with("--- ") && sc.has { handle_old_header(mut sc, line); return }
+    if line.starts_with("+++ ") && sc.has { handle_new_header(mut sc, line); return }
+    if line.starts_with("@@") {
+        if sc.has && parse_hunk_head(line) is .Some(h) { start_hunk(mut sc, h) }
+        return
+    }
+    handle_meta(mut sc, line)
+}
+
+/// Splits unified diff text into files, hunks and lines with their old and new line numbers.
+pub fn diff_files(text: str) -> Vec<DiffFile> {
+    let lines = std.text.lines(text)
+    let sc = DiffScan { files: [], cur: empty_file() }
+    let i: u64 = 0u64
+    while i < lines.len() {
+        scan_one(mut sc, lines, i)
+        i += 1u64
+    }
+    flush_file(mut sc)
+    sc.files
+}
+
+priv fn file_lines(f: DiffFile) -> u64 {
+    let n: u64 = 0u64
+    for h in f.hunks { n += h.lines.len() }
+    n
+}
+
+priv fn total_lines(files: [DiffFile]) -> u64 {
+    let n: u64 = 0u64
+    for f in files { n += file_lines(f) }
+    n
+}
+
+priv fn file_note(f: DiffFile) -> str {
+    if f.binary {
+        match f.change {
+            .New => "new binary file"
+            .Deleted => "deleted binary file"
+            .Renamed => "renamed from ${f.old_path}, binary"
+            _ => "binary file"
+        }
+    } else {
+        match f.change {
+            .New => "new file"
+            .Deleted => "deleted file"
+            .Renamed => "renamed from ${f.old_path}"
+            _ => ""
+        }
+    }
+}
+
+priv fn draw_file_head(f: DiffFile, mut v: ui.View<Msg>) {
+    let path_st = ink(mut v, text(), 12.0, ui.FACE_MONO)
+    let quiet = quiet_ink(mut v)
+    let add_st = ink(mut v, moss(), 12.0, ui.FACE_MONO)
+    let rem_st = ink(mut v, coral(), 12.0, ui.FACE_MONO)
+    v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Start }) { mut v =>
+        v.col("label", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text_box("path", f.path.clone(), .Fill, .Hug, path_st)
+            let note = file_note(f.clone())
+            if !note.is_empty() { v.text_box("note", note, .Fill, .Hug, quiet) }
+        }
+        v.row("counts", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+            v.text("added", "+${f.added}", add_st)
+            v.text("removed", "-${f.removed}", rem_st)
+        }
+    }
+}
+
+priv fn draw_line_parts(l: DiffLine, mut v: ui.View<Msg>) {
+    let num = if l.kind is .Removed {
+        if l.old_no > 0u64 { "${l.old_no}" } else { "" }
+    } else {
+        if l.new_no > 0u64 { "${l.new_no}" } else { "" }
+    }
+    let sign = match l.kind { .Added => "+", .Removed => "-", _ => " " }
+    let sign_color = match l.kind { .Added => moss(), .Removed => coral(), _ => muted() }
+    let num_st = v.style(ui.Style { color: .Some(muted().with_alpha(0.7)), font: ui.Font.aligned(12.0, ui.FACE_MONO, ui.TextAlign.Right) })
+    let sign_st = ink(mut v, sign_color, 12.0, ui.FACE_MONO)
+    let text_st = ink(mut v, text(), 12.0, ui.FACE_MONO)
+    v.text_box("num", num, .Fixed { pt: 40.0 }, .Hug, num_st)
+    v.text_box("sign", sign, .Fixed { pt: 12.0 }, .Hug, sign_st)
+    v.text_box("text", l.text.clone(), .Fill, .Hug, text_st)
+}
+
+priv fn draw_hunk(h: DiffHunk, take: u64, mut v: ui.View<Msg>) {
+    if h.note.is_empty() { v.spacer("gap", .Fill, .Fixed { pt: 10.0 }) } else {
+        let quiet = quiet_ink(mut v)
+        v.text_box("hunk", h.note.clone(), .Fill, .Hug, quiet)
+    }
+    for li in 0..take {
+        let l = h.lines[li].clone()
+        let row_st = match l.kind {
+            .Added => v.style(ui.Style { bg: .Some(tint(moss(), 0.12)) })
+            .Removed => v.style(ui.Style { bg: .Some(tint(coral(), 0.12)) })
+            _ => ui.StyleId.none()
+        }
+        v.row_ix(li, ui.Box { w: .Fill, h: .Hug, min_h: 19.0, gap: 0.0, align: .Start, style: row_st }) { mut v =>
+            draw_line_parts(l, mut v)
+        }
+    }
+}
+
+priv fn draw_file(f: DiffFile, take: u64, mut v: ui.View<Msg>) {
+    v.spacer("above", .Fill, .Fixed { pt: 18.0 })
+    draw_file_head(f, mut v)
+    let drawn: u64 = 0u64
+    for hi in 0..f.hunks.len() {
+        if drawn >= take { break }
+        let h = f.hunks[hi].clone()
+        let htake = std.num.min<u64>(take - drawn, h.lines.len())
+        v.col_ix(hi, ui.Box { h: .Hug, gap: 0.0 }) { mut v =>
+            draw_hunk(h, htake, mut v)
+        }
+        drawn += htake
+    }
+}
+
+/// Draws the diff in a scroll with at most 5,000 lines and notes how many are left out.
+priv fn draw_diff(text: str, mut v: ui.View<Msg>) {
+    let files = diff_files(text)
+    let total = total_lines(files)
+    let quiet = quiet_ink(mut v)
+    v.scroll("diff", ui.Box { h: .Fill, min_h: PANE_MIN_H, gap: 0.0 }) { mut v =>
+        if files.is_empty() {
+            v.text_box("empty", "No changes yet.", .Fill, .Hug, quiet)
+        } else {
+            let drawn: u64 = 0u64
+            for fi in 0..files.len() {
+                if drawn >= MAX_DIFF_LINES { break }
+                let f = files[fi].clone()
+                let n = file_lines(f)
+                let take = std.num.min<u64>(MAX_DIFF_LINES - drawn, n)
+                v.col_ix(fi, ui.Box { h: .Hug, gap: 0.0 }) { mut v =>
+                    draw_file(f, take, mut v)
+                }
+                drawn += take
+            }
+        }
+    }
+    if total > MAX_DIFF_LINES {
+        let hidden = total - MAX_DIFF_LINES
+        let note = if hidden == 1u64 { "1 more line is not shown." } else { "$hidden more lines are not shown." }
+        v.text_box("more", note, .Fill, .Hug, quiet)
+    }
+}
+
+/// The warning shown when a change edits or deletes tests, with the file names in a scroll.
+priv fn draw_weakened(tests: Vec<str>, mut v: ui.View<Msg>) {
+    let n = tests.len()
+    let summary = if n == 1u64 {
+        "1 changed test file. This change edits or deletes tests."
+    } else {
+        "$n changed test files. This change edits or deletes tests."
+    }
+    let box_st = v.style(ui.Style { bg: .Some(tint(gold(), 0.10)), radius: 10.0, pad: ui.Insets.all(12.0) })
+    let body = body_ink(mut v)
+    let mono = ink(mut v, text(), 12.0, ui.FACE_MONO)
+    v.col("weakened", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: box_st }) { mut v =>
+        v.row("content", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start }) { mut v =>
+            v.system_symbol("icon", "exclamationmark.triangle.fill", 18.0, 13.0, 1u8, .Color { color: gold() })
+            v.decorative()
+            v.text_box("message", summary, .Fill, .Hug, body)
+        }
+        v.scroll("weakened_files", ui.Box { w: .Fill, h: .Hug, max_h: 72.0, gap: 1.0 }) { mut v =>
+            for i in 0..tests.len() {
+                v.item_styled(i, tests[i].clone(), mono)
+            }
+        }
+    }
+}
