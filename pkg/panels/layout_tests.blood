@@ -1,0 +1,344 @@
+/// Layout arithmetic: repairing a layout, arranging it, and every action on it.
+namespace hades.panels
+
+priv fn near(a: f32, b: f32) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= 0.05 } else { d <= 0.05 }
+}
+
+priv fn rect_near(r: Rect, x: f32, y: f32, w: f32, h: f32) -> bool {
+    near(r.x, x) && near(r.y, y) && near(r.w, w) && near(r.h, h)
+}
+
+priv fn all_tools() -> Vec<Tool> {
+    [.Spec, .Change, .Files, .Terminal, .Browser, .Tests, .History]
+}
+
+priv fn count_tool(l: Layout, t: Tool) -> u64 {
+    let n: u64 = 0
+    for g in l.groups {
+        for x in g.tools {
+            if x == t { n += 1 }
+        }
+    }
+    n
+}
+
+priv fn is_whole(l: Layout) -> bool {
+    if l.groups.len() == 0 || l.groups.len() > 2 { return false }
+    for t in all_tools() {
+        if count_tool(l, t) != 1 { return false }
+    }
+    let total: u64 = 0
+    for g in l.groups { total += g.tools.len() }
+    total == 7 && l.groups.len() > 0 && l.groups[0].tools.len() > 0 && (l.groups.len() < 2 || l.groups[1].tools.len() > 0)
+}
+
+priv fn check_repair(l: Layout) {
+    let r = repaired(l)
+    assert is_whole(r)
+    assert r.side.is_finite() && r.side >= 220.0 && r.side <= 480.0
+    assert r.dock.is_finite() && r.dock >= 0.2 && r.dock <= 0.8
+    for g in r.groups {
+        assert g.open == g.tools[0] || g.tools.contains(g.open)
+        assert g.share.is_finite() && g.share > 0.0
+    }
+    assert repaired(r) == r
+}
+
+test "at 1080 points everything open has its least size" {
+    let a = arrange(Layout { side: 220.0 }, 1080.0, 660.0)
+    assert a.side.w == 220.0 && a.middle.w >= 420.0 && a.docks[0].w >= 360.0
+    assert a.middle.x == 220.0 && a.docks[0].x == a.middle.x + a.middle.w
+    assert a.docks[0].x + a.docks[0].w == 1080.0 && a.docks[0].h == 660.0
+}
+
+test "the standard layout opens Spec in one group of all seven tools" {
+    let l = standard()
+    assert l.side == 268.0 && !l.side_folded && l.dock == 0.46 && l.dock_open && l.filled == .None
+    assert l.groups.len() == 1 && l.groups[0].open == .Spec && l.groups[0].share == 1.0
+    assert l.groups[0].tools == all_tools()
+    assert l.shows(.Spec) && !l.shows(.Change)
+    assert repaired(l) == l
+}
+
+test "at the hand sizes the three parts touch, fill the window and stay inside it" {
+    let sizes: Vec<(f32, f32)> = [(1080.0, 660.0), (1360.0, 820.0), (2560.0, 1360.0), (700.0, 400.0), (0.0, 0.0)]
+    for (w, h) in sizes {
+        let l = standard()
+        let a = arrange(l, w, h)
+        let eps: f32 = 0.05
+        assert a.side_shown || (a.side.w == 0.0 && a.side.h == 0.0)
+        if a.side_shown { assert rect_near(a.side, 0.0, 0.0, l.side, h) }
+        let end = if a.side_shown { a.side.w } else { 0.0 }
+        assert rect_near(a.middle, end, 0.0, a.middle.w, h)
+        end += a.middle.w
+        if a.dock_shown {
+            assert a.docks.len() == 1
+            assert rect_near(a.docks[0], end, 0.0, a.docks[0].w, h)
+            assert near(a.docks[0].x + a.docks[0].w, w)
+        } else {
+            assert a.docks.len() == 0
+            assert near(end, w)
+        }
+        assert a.middle.x >= -eps && a.middle.y >= -eps && a.middle.x + a.middle.w <= w + eps && a.middle.y + a.middle.h <= h + eps
+        if w == 1080.0 {
+            assert a.side_shown && a.dock_shown && near(a.side.w, 268.0) && a.middle.w >= 420.0 && a.docks[0].w >= 360.0
+        }
+        if w == 700.0 {
+            assert !a.side_shown && !a.dock_shown && near(a.middle.w, 700.0) && near(a.middle.h, 400.0)
+        }
+        if w == 0.0 {
+            assert !a.side_shown && !a.dock_shown && a.middle.w == 0.0 && a.middle.h == 0.0
+        }
+    }
+}
+
+test "bad sizes count as zero and the sidebar and dock give way in order" {
+    let l = standard()
+    let inf = arrange(l, std.f32.INFINITY, std.f32.NAN)
+    assert inf.middle.h == 0.0 && inf.middle.w == 0.0 && inf.docks.len() == 0 && !inf.side_shown && !inf.dock_shown
+    let neg = arrange(l, -10.0, -5.0)
+    assert neg.middle.w == 0.0 && neg.middle.h == 0.0 && !neg.side_shown && !neg.dock_shown
+    let folded = arrange(Layout { side_folded: true, ..l.clone() }, 1080.0, 660.0)
+    assert !folded.side_shown && folded.middle.x == 0.0 && folded.docks[0].x == folded.middle.w
+    let closed = arrange(Layout { dock_open: false, ..l.clone() }, 1080.0, 660.0)
+    assert closed.side_shown && !closed.dock_shown && closed.docks.len() == 0 && near(closed.middle.w, 1080.0 - closed.side.w)
+    // At 900 the sidebar hides first so the dock stays; at 700 the dock hides too.
+    let narrow = arrange(l, 900.0, 600.0)
+    assert !narrow.side_shown && narrow.dock_shown && narrow.middle.w >= 420.0 && narrow.docks[0].w >= 360.0
+    let closed_small = arrange(Layout { dock_open: false, ..l.clone() }, 500.0, 400.0)
+    assert !closed_small.side_shown && closed_small.middle.w == 500.0
+    // The saved layout did not change when the window was too small.
+    assert l.side_folded == false && l.dock_open && l.side == 268.0
+}
+
+test "two groups split the dock height by share and their rectangles touch" {
+    let l = standard()
+    let two = put(l.clone(), .Browser, 1, 0)
+    assert two.groups.len() == 2 && two.groups[0].tools.len() == 6 && two.groups[1].tools == [.Browser]
+    let a = arrange(two.clone(), 1360.0, 820.0)
+    assert a.docks.len() == 2 && a.docks[0].x == a.docks[1].x && a.docks[0].w == a.docks[1].w
+    assert near(a.docks[0].y, 0.0) && near(a.docks[0].h, 410.0)
+    assert near(a.docks[1].y, 410.0) && near(a.docks[1].h, 410.0)
+    let sized = resize_groups(two.clone(), 820.0, 200.0)
+    let b = arrange(sized.clone(), 1360.0, 820.0)
+    assert near(b.docks[0].h, 200.0) && near(b.docks[1].h, 620.0)
+    assert b.docks[0].y + b.docks[0].h == b.docks[1].y
+    let low = resize_groups(two.clone(), 820.0, -50.0)
+    let c = arrange(low, 1360.0, 820.0)
+    assert c.docks[0].h > 0.0 && c.docks[1].h > 0.0 && near(c.docks[0].h + c.docks[1].h, 820.0)
+    let high = resize_groups(two, 820.0, 5000.0)
+    let d = arrange(high, 1360.0, 820.0)
+    assert d.docks[0].h > 0.0 && d.docks[1].h > 0.0 && near(d.docks[0].h + d.docks[1].h, 820.0)
+}
+
+test "filled fills the whole area with one rectangle and nothing else shows" {
+    let l = fill(standard(), .Change)
+    assert l.filled == .Some(.Change)
+    let a = arrange(l.clone(), 1080.0, 660.0)
+    assert a.docks.len() == 1 && rect_near(a.docks[0], 0.0, 0.0, 1080.0, 660.0)
+    assert a.middle == Rect {} && a.side == Rect {} && !a.side_shown
+    assert l.shows(.Change) && !l.shows(.Spec)
+    assert fill(l, .Change).filled == .None
+}
+
+test "repair keeps each tool once, fills gaps, joins extra groups and fixes numbers" {
+    let broken = Layout {
+        side: 100.0,
+        dock: 0.95,
+        groups: [
+            Group { tools: [.Change, .Spec, .Change], open: .Files, share: 0.0 },
+            Group { tools: [.Change, .Tests], open: .Tests, share: 2.0 },
+            Group { tools: [.Files, .Terminal], open: .Terminal, share: -1.0 },
+        ]
+    }
+    let r = repaired(broken)
+    assert is_whole(r)
+    assert r.side == 268.0 && r.dock == 0.46
+    assert r.groups.len() == 2
+    assert r.groups[0].tools == [.Change, .Spec]
+    assert r.groups[0].open == .Change // Files was absent, so the first tool is open
+    assert r.groups[0].share == 1.0
+    assert r.groups[1].tools == [.Tests, .Files, .Terminal, .Browser, .History]
+    assert r.groups[1].open == .Tests && r.groups[1].share == 2.0
+    assert repaired(r) == r
+    let empty = repaired(Layout { groups: [] })
+    assert is_whole(empty) && empty.groups[0].tools == all_tools() && empty.groups[0].open == .Spec
+    let only_dupes = repaired(Layout {
+        groups: [Group { tools: [.Tests, .Tests], open: .History, share: 1.0 }]
+    })
+    assert is_whole(only_dupes) && only_dupes.groups[0].tools[0] == .Tests
+    assert only_dupes.groups[0].open == .Tests
+    assert only_dupes.groups[0].tools[1] != .Tests
+    check_repair(Layout { side: std.f32.NAN, dock: std.f32.INFINITY, groups: [] })
+    check_repair(Layout { side: 481.0, dock: 0.1, groups: [Group { tools: [.Spec], open: .Spec, share: std.f32.NAN }] })
+    check_repair(Layout { side: 219.9, dock: 0.81, groups: [] })
+    assert repaired(Layout { side: 480.0, dock: 0.8, groups: standard().groups }) == Layout { side: 480.0, dock: 0.8, groups: standard().groups }
+    assert repaired(Layout { side: 220.0, dock: 0.2, groups: standard().groups }) == Layout { side: 220.0, dock: 0.2, groups: standard().groups }
+}
+
+test "opening a tool opens the dock, picks its group and leaves another tool filled" {
+    let closed = Layout { dock_open: false, groups: [Group { tools: all_tools(), open: .Change, share: 1.0 }], filled: .None, ..standard() }
+    let o = open(closed, .History)
+    assert o.dock_open && o.groups[0].open == .History
+    let filled_other = Layout { filled: .Some(.Spec), ..standard() }
+    let kept = open(filled_other, .Files)
+    assert kept.filled == .Some(.Spec) && kept.groups[0].open == .Files
+    assert toggle_dock(standard()).dock_open == false
+    assert toggle_dock(toggle_dock(standard())) == standard()
+    assert toggle_side(standard()).side_folded && toggle_side(toggle_side(standard())) == standard()
+    let two = put(standard(), .Tests, 1, 0)
+    let picked = open(two, .Tests)
+    assert picked.groups[1].open == .Tests && picked.groups[0].open == .Spec
+}
+
+test "put places a tool before a place, makes a second group below and drops an empty group" {
+    let l = standard()
+    let moved = put(l.clone(), .Spec, 0, 3)
+    assert moved.groups.len() == 1 && moved.groups[0].tools == [.Change, .Files, .Spec, .Terminal, .Browser, .Tests, .History]
+    assert moved.groups[0].open == .Spec
+    let same = put(l.clone(), .Spec, 0, 0)
+    assert same.groups[0].tools == l.groups[0].tools
+    let second = put(l.clone(), .Browser, 1, 0)
+    assert second.groups.len() == 2 && second.groups[1].tools == [.Browser] && second.groups[1].open == .Browser
+    assert second.groups[0].tools == [.Spec, .Change, .Files, .Terminal, .Tests, .History]
+    let back = put(second.clone(), .Browser, 0, 1)
+    assert back.groups.len() == 1 && back.groups[0].tools == [.Spec, .Browser, .Change, .Files, .Terminal, .Tests, .History]
+    assert back.groups[0].open == .Browser
+    let one = put(l.clone(), .Change, 0, 5)
+    assert one.groups[0].tools == [.Spec, .Files, .Terminal, .Browser, .Change, .Tests, .History]
+    // Putting the only tool of the second group back removes that group.
+    let lone = put(second, .Browser, 0, 0)
+    assert lone.groups.len() == 1
+    // A third group cannot be made; its tools join the second.
+    let many = put(standard(), .Tests, 1, 0)
+    let again = put(many, .History, 5, 0)
+    assert again.groups.len() == 2 && again.groups[1].tools.contains(.History)
+    assert is_whole(again) && repaired(again) == again
+}
+
+test "resizing the sidebar and dock stops at the least sizes" {
+    let l = standard()
+    let wide = resize_side(l.clone(), 1360.0, 400.0)
+    assert wide.side == 400.0
+    assert resize_side(l.clone(), 1360.0, 100.0).side == 220.0
+    assert resize_side(l.clone(), 1360.0, 999.0).side == 480.0
+    let narrow = resize_side(l.clone(), 1080.0, 400.0)
+    let a = arrange(narrow.clone(), 1080.0, 660.0)
+    assert narrow.side < 400.0 && a.side_shown && a.middle.w >= 420.0 && a.docks[0].w >= 360.0
+    assert resize_side(l.clone(), 1360.0, std.f32.NAN) == l
+    let d = resize_dock(l.clone(), 1360.0, 700.0)
+    let ar = arrange(d.clone(), 1360.0, 660.0)
+    assert near(ar.docks[0].w, 660.0) && near(ar.middle.x + ar.middle.w, 700.0)
+    let clamped = resize_dock(l.clone(), 1080.0, 900.0)
+    let ac = arrange(clamped, 1080.0, 660.0)
+    assert ac.middle.w >= 420.0 && ac.docks[0].w >= 360.0
+    assert resize_dock(l.clone(), 1360.0, std.f32.INFINITY) == l
+    assert resize_groups(l.clone(), 660.0, 200.0) == l
+}
+
+test "a layout goes to JSON and back unchanged" {
+    let l = resize_groups(put(standard(), .Terminal, 1, 0), 820.0, 220.0)
+    let l = Layout { side: 300.0, side_folded: true, dock: 0.3, dock_open: false, filled: .Some(.Browser), ..l }
+    let text = std.json.encode(l.clone())
+    let back = std.json.decode<Layout>(text) ?? standard()
+    assert back == l
+}
+
+@derive(Copy)
+priv struct Roll { pub state: u64 }
+
+@overflow(wrap)
+priv fn Roll.next(mut r: Roll) -> u64 {
+    r.state = r.state * 6364136223846793005u64 + 1442695040888963407u64
+    r.state
+}
+
+priv fn Roll.below(mut r: Roll, n: u64) -> u64 { r.next() % n }
+
+priv fn Roll.coord(mut r: Roll, lo: f32, hi: f32) -> f32 {
+    let u = r.next() % 10001
+    lo + (hi - lo) * (u.to_f32() / 10000.0)
+}
+
+priv fn tool_at(i: u64) -> Tool {
+    match i % 7 {
+        0 => .Spec
+        1 => .Change
+        2 => .Files
+        3 => .Terminal
+        4 => .Browser
+        5 => .Tests
+        _ => .History
+    }
+}
+
+priv fn check_arranged(l: Layout, a: Arranged, w: f32, h: f32) {
+    let eps: f32 = 0.05
+    if l.filled is .Some(_) {
+        assert a.docks.len() == 1 && a.middle == Rect {} && a.side == Rect {} && !a.side_shown
+        assert rect_near(a.docks[0], 0.0, 0.0, w, h)
+        return
+    }
+    assert a.middle.y == 0.0 && a.middle.h == h
+    if a.side_shown {
+        assert a.side.x == 0.0 && a.side.y == 0.0 && a.side.h == h && a.side.w >= 220.0 - eps
+        assert near(a.middle.x, a.side.w)
+    } else {
+        assert a.side == Rect {} && a.middle.x == 0.0
+    }
+    let end = a.middle.x + a.middle.w
+    assert a.middle.x >= -eps && end <= w + eps
+    if a.dock_shown {
+        assert a.docks.len() == l.groups.len() && a.docks.len() > 0
+        let x = a.docks[0].x
+        assert near(x, end)
+        let y: f32 = 0.0
+        for i in 0..a.docks.len() {
+            let r = a.docks[i]
+            assert r.w >= 0.0 && r.h >= 0.0 && near(r.x, x) && near(r.w, w - x)
+            assert near(r.y, y)
+            assert r.x >= -eps && r.x + r.w <= w + eps && r.y >= -eps && r.y + r.h <= h + eps
+            y += r.h
+        }
+        assert near(y, h)
+        assert near(x + a.docks[0].w, w)
+    } else {
+        assert a.docks.len() == 0 && near(end, w)
+    }
+}
+
+priv fn random_action(l: Layout, w: f32, h: f32, mut r: Roll) -> Layout {
+    let t = tool_at(r.below(7))
+    match r.below(9) {
+        0 => open(l, t)
+        1 => toggle_dock(l)
+        2 => toggle_side(l)
+        3 => fill(l, t)
+        4 => put(l, t, r.below(l.groups.len() + 1), r.below(8))
+        5 => resize_side(l, w, r.coord(0.0, w))
+        6 => resize_dock(l, w, r.coord(0.0, w))
+        7 => resize_groups(l, h, r.coord(0.0, h))
+        _ => open(fill(l, t), tool_at(r.below(7)))
+    }
+}
+
+test "any order: 300 fixed seeds of 40 actions keep the tools whole and the rectangles inside" {
+    let total: u64 = 0
+    for seed in 0..300u64 {
+        let r = Roll { state: seed * 2u64 + 1u64 }
+        let w = 700.0 + (r.next() % 1861).to_f32()
+        let h = 400.0 + (r.next() % 1001).to_f32()
+        let cursor = standard()
+        for _ in 0..40u64 {
+            cursor = random_action(cursor, w, h, mut r)
+            assert is_whole(cursor)
+            assert repaired(cursor) == cursor
+            let a = arrange(cursor, w, h)
+            check_arranged(cursor, a, w, h)
+            total += 1
+        }
+    }
+    assert total == 12000
+}

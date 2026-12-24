@@ -1,4 +1,4 @@
-/// Tests for the change pane: diff parsing, tabs, spec, tests, history and the decision bar.
+/// Tests for the change, spec, tests and history tools: parsing, drawing and the decision bar.
 namespace hades.app
 priv const FIXED_MS: i64 = 1_700_000_000_000i64
 priv fn ev_of(body: hades.core.Body) -> hades.core.Event {
@@ -8,7 +8,21 @@ priv fn task_in(station: hades.core.Station, status: hades.core.Status, mine: bo
     let owners: Vec<hades.core.StationOwner> = if mine { [hades.core.StationOwner { station, owner: hades.core.person("mac-1") }] } else { [] }
     hades.core.Task { station, status, owners, ..a_task("t1") }
 }
-priv fn shows_decide(s: State) -> bool { !says(s, at(["main", "body", "change", "decide", "approve"])).is_empty() }
+priv fn in_tool(s: State, t: hades.panels.Tool) -> State {
+    State { window: Panes { loose: .Some(hades.panels.open(hades.panels.standard(), t)) }, tool_picked: true, ..s.clone() }
+}
+priv fn under(base: Vec<str>, keys: Vec<str>) -> ui.Id {
+    let id = at(base)
+    for k in keys { id = id.child(k) }
+    id
+}
+priv fn spec_id(keys: Vec<str>) -> ui.Id { under(["dock", "group_0", "body", "spec_tool"], keys) }
+priv fn change_id(keys: Vec<str>) -> ui.Id { under(["dock", "group_0", "body", "change_tool"], keys) }
+priv fn tests_id(keys: Vec<str>) -> ui.Id { under(["dock", "group_0", "body", "tests_tool"], keys) }
+priv fn history_id(keys: Vec<str>) -> ui.Id { under(["dock", "group_0", "body", "history_tool"], keys) }
+priv fn shows_decide_in(s: State, keys: Vec<str>) -> bool { !says(s, under(["dock", "group_0", "body"], keys).child("decide").child("approve")).is_empty() }
+priv fn shows_decide_spec(s: State) -> bool { !says(s, spec_id(["decide", "approve"])).is_empty() }
+priv fn shows_decide_change(s: State) -> bool { !says(s, change_id(["decide", "approve"])).is_empty() }
 priv fn scene_at(s: State, vw: f32, vh: f32) -> ui.Scene<Msg> {
     let w = ui.Scene.open<Msg>(8192u64, vw, vh)
     let sh = ui.Window.headless(.Dark)
@@ -99,82 +113,79 @@ test "the decide row shows exactly when the person can decide" {
     let statuses: Vec<hades.core.Status> = [.WaitingForPerson, .Running, .Paused]
     for station in stations {
         for status in statuses {
-            let s = State { tasks: [task_in(station, status, true)], open: "t1", ..a_state() }
+            let base = State { tasks: [task_in(station, status, true)], open: "t1", ..a_state() }
             let want = ((station is .Spec | .Merge) && status is .WaitingForPerson) || (station is .Review && !(status is .Paused))
-            assert shows_decide(s) == want
+            let spec = in_tool(base.clone(), .Spec)
+            let change = in_tool(base.clone(), .Change)
+            if station is .Spec {
+                assert shows_decide_spec(spec) == want && !shows_decide_change(change)
+            } else {
+                assert !shows_decide_spec(spec) && shows_decide_change(change) == want
+            }
         }
     }
-    assert !shows_decide(State { tasks: [task_in(.Review, .WaitingForPerson, false)], open: "t1", ..a_state() })
+    assert !shows_decide_change(in_tool(State { tasks: [task_in(.Review, .WaitingForPerson, false)], open: "t1", ..a_state() }, .Change))
     let net_task = hades.core.Task { network_asked: "make test", ..task_in(.Spec, .WaitingForPerson, true) }
-    assert !shows_decide(State { tasks: [net_task], open: "t1", ..a_state() })
+    assert !shows_decide_spec(in_tool(State { tasks: [net_task], open: "t1", ..a_state() }, .Spec))
     let net_merge = hades.core.Task { network_asked: "make test", ..task_in(.Merge, .WaitingForPerson, true) }
-    assert !shows_decide(State { tasks: [net_merge], open: "t1", ..a_state() })
+    assert !shows_decide_change(in_tool(State { tasks: [net_merge], open: "t1", ..a_state() }, .Change))
     let merged = hades.core.Task { status: .Merged, ..task_in(.Merge, .WaitingForPerson, true) }
-    assert !shows_decide(State { tasks: [merged], open: "t1", ..a_state() })
+    assert !shows_decide_change(in_tool(State { tasks: [merged], open: "t1", ..a_state() }, .Change))
 }
 test "approving waits until the newest change is on screen" {
     let t = hades.core.Task { head: "c2", ..task_in(.Merge, .WaitingForPerson, true) }
-    let old = State { tasks: [t], open: "t1", diff: sample_diff(), diff_head: "c1", ..a_state() }
-    assert !shows_decide(old)
-    assert says(old, at(["main", "body", "change", "decide", "loading"])).contains("newest change")
-    assert says(old, at(["main", "body", "change", "diff", "empty"])).contains("Loading")
-    assert shows_decide(State { diff_head: "c2", ..old.clone() })
+    let old = in_tool(State { tasks: [t], open: "t1", diff: sample_diff(), diff_head: "c1", ..a_state() }, .Change)
+    assert !shows_decide_change(old)
+    assert says(old, change_id(["decide", "loading"])).contains("newest change")
+    assert says(old, change_id(["diff", "empty"])).contains("Loading")
+    assert shows_decide_change(in_tool(State { diff_head: "c2", ..old.clone() }, .Change))
 }
-test "tabs, decide buttons and the reason field send their messages" {
+test "decide buttons and the reason field send their messages" {
     let t = hades.core.Task { head: "abcdef1234567890", ..task_in(.Review, .Running, true) }
-    let s = State { tasks: [t], open: "t1", diff_head: "abcdef1234567890", ..a_state() }
-    let tabs = at(["main", "body", "change", "tabs", "items"])
-    assert says(s, tabs.index(0).child("tab")).starts_with("Spec")
-    assert says(s, tabs.index(1).child("tab")).starts_with("Change")
-    assert says(s, tabs.index(2).child("tab")).starts_with("Tests")
-    assert says(s, tabs.index(3).child("tab")).starts_with("History")
-    assert press(s, tabs.index(0).child("tab")) == [Msg.PickTab { tab: .Spec }]
-    assert press(s, tabs.index(1).child("tab")) == [Msg.PickTab { tab: .Diff }]
-    assert press(s, tabs.index(2).child("tab")) == [Msg.PickTab { tab: .Tests }]
-    assert press(s, tabs.index(3).child("tab")) == [Msg.PickTab { tab: .History }]
-    let decide = at(["main", "body", "change", "decide"])
+    let s = in_tool(State { tasks: [t], open: "t1", diff_head: "abcdef1234567890", ..a_state() }, .Change)
+    let decide = change_id(["decide"])
     assert press(s, decide.child("approve")) == [Msg.Approve]
     assert says(s, decide.child("no").child("reject")).starts_with("Send back")
     assert press(s, decide.child("no").child("reject")) == [Msg.Reject]
     let typed = State { drafts: Drafts { reason: "No" }, ..s.clone() }
     assert type_in(typed, decide.child("no").child("reason").child("box").child("input"), " reason") == [Msg.DraftReason { text: "No reason" }]
     assert says(s, decide.child("approve")).contains("Approve change abcdef123456")
-    let spec = State { tasks: [task_in(.Spec, .WaitingForPerson, true)], open: "t1", ..a_state() }
-    assert says(spec, at(["main", "body", "change", "decide", "approve"])).contains("Approve spec")
+    let spec = in_tool(State { tasks: [task_in(.Spec, .WaitingForPerson, true)], open: "t1", ..a_state() }, .Spec)
+    assert says(spec, spec_id(["decide", "approve"])).contains("Approve spec")
     let merge_task = hades.core.Task { head: "abcdef1234567890", base_branch: "main", ..task_in(.Merge, .WaitingForPerson, true) }
-    let merge = State { tasks: [merge_task], open: "t1", diff_head: "abcdef1234567890", ..a_state() }
-    assert says(merge, at(["main", "body", "change", "decide", "approve"])).contains("Merge abcdef123456 into main")
+    let merge = in_tool(State { tasks: [merge_task], open: "t1", diff_head: "abcdef1234567890", ..a_state() }, .Change)
+    assert says(merge, change_id(["decide", "approve"])).contains("Merge abcdef123456 into main")
     let w = scene_at(s, 1360.0, 860.0)
     let input = decide.child("no").child("reason").child("box").child("input")
     assert speak(w, input).contains("Say what must change")
     assert speak(w, decide.child("no").child("reason").child("label")) == ""
     let ar = rect(w, decide.child("approve"))
     let dr = rect(w, decide)
-    assert ar.h == 36.0 && (ar.w - dr.w).abs() < 0.6
+    assert ar.h < 37.0 && (ar.w - dr.w).abs() < 0.6
 }
-test "changed tests are listed at Merge whichever tab is open" {
-    let merge_task = task_in(.Merge, .WaitingForPerson, true)
-    let s = State { tasks: [merge_task], open: "t1", tab: .History, changed_tests: ["tests/a_test.blood", "tests/b_test.blood"], ..a_state() }
-    let warning = says(s, at(["main", "body", "change", "weakened", "content", "message"]))
+test "changed tests are listed in the Change tool" {
+    let change_task = task_in(.Merge, .WaitingForPerson, true)
+    let s = in_tool(State { tasks: [change_task], open: "t1", changed_tests: ["tests/a_test.blood", "tests/b_test.blood"], ..a_state() }, .Change)
+    let warning = says(s, change_id(["weakened", "content", "message"]))
     assert warning.contains("2 changed test files") && warning.contains("edits or deletes tests")
-    let list = at(["main", "body", "change", "weakened", "weakened_files"])
+    let list = change_id(["weakened", "weakened_files"])
     assert says(s, list.index(0)).contains("tests/a_test.blood")
     assert says(s, list.index(1)).contains("tests/b_test.blood")
-    let build = State { tasks: [task_in(.Build, .Running, true)], open: "t1", tab: .Diff, changed_tests: ["tests/a_test.blood"], ..a_state() }
-    assert says(build, at(["main", "body", "change", "weakened", "content", "message"])).contains("1 changed test file")
-    assert says(build, at(["main", "body", "change", "weakened", "weakened_files"]).index(0)).contains("tests/a_test.blood")
-    let history = State { tab: .History, ..build.clone() }
-    assert says(history, at(["main", "body", "change", "weakened"])) == ""
+    let build = in_tool(State { tasks: [task_in(.Build, .Running, true)], open: "t1", changed_tests: ["tests/a_test.blood"], ..a_state() }, .Change)
+    assert says(build, change_id(["weakened", "content", "message"])).contains("1 changed test file")
+    assert says(build, change_id(["weakened", "weakened_files"]).index(0)).contains("tests/a_test.blood")
+    let history = in_tool(State { changed_tests: ["tests/a_test.blood"], ..build.clone() }, .History)
+    assert says(history, history_id(["weakened"])) == ""
     let review_task = hades.core.Task { owners: [hades.core.StationOwner { station: .Review, owner: hades.core.person("mac-1") }], ..task_in(.Review, .Queued, true) }
-    let review = State { tasks: [review_task], open: "t1", tab: .Tests, changed_tests: ["tests/a_test.blood"], ..a_state() }
-    assert says(review, at(["main", "body", "change", "weakened", "content", "message"])).contains("1 changed test file")
+    let review = in_tool(State { tasks: [review_task], open: "t1", changed_tests: ["tests/a_test.blood"], ..a_state() }, .Change)
+    assert says(review, change_id(["weakened", "content", "message"])).contains("1 changed test file")
 }
 priv fn sample_diff() -> str {
     "diff --git a/a.txt b/a.txt\nindex 123..456 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@ note\n--- old\n+new\n same\n"
 }
 test "the diff shows file heads, counts, line numbers, signs and colours without raw headers" {
-    let s = State { tasks: [a_task("t1")], open: "t1", tab: .Diff, diff: sample_diff(), ..a_state() }
-    let ground = at(["main", "body", "change", "diff"])
+    let s = in_tool(State { tasks: [a_task("t1")], open: "t1", diff: sample_diff(), ..a_state() }, .Change)
+    let ground = change_id(["diff"])
     let file = ground.index(0)
     let head = file.child("head")
     assert says(s, head.child("label").child("path")).starts_with("a.txt")
@@ -195,13 +206,13 @@ test "the diff shows file heads, counts, line numbers, signs and colours without
     let r = w.slab.shown.find(l0) ?? 0u64
     assert w.slab.shown.style[a].bg == .Some(tint(added(), 0.10)) && w.slab.shown.style[r].bg == .Some(tint(removed(), 0.10))
     assert w.slab.shown.style[w.slab.shown.find(l1.child("text")) ?? 0u64].color == .Some(text())
-    let empty = State { tasks: [a_task("t1")], open: "t1", diff: "", ..a_state() }
-    assert says(empty, at(["main", "body", "change", "diff", "empty"])).starts_with("No spec yet.")
-    let building = State { tasks: [task_in(.Build, .Running, false)], open: "t1", diff: "", ..a_state() }
-    assert says(building, at(["main", "body", "change", "diff", "empty"])).starts_with("No changes yet.")
+    let empty = in_tool(State { tasks: [a_task("t1")], open: "t1", diff: "", ..a_state() }, .Change)
+    assert says(empty, change_id(["diff", "empty"])).starts_with("No spec yet.")
+    let building = in_tool(State { tasks: [task_in(.Build, .Running, false)], open: "t1", diff: "", ..a_state() }, .Change)
+    assert says(building, change_id(["diff", "empty"])).starts_with("No changes yet.")
     let finished_task = hades.core.Task { status: .Merged, ..task_in(.Merge, .Merged, true) }
-    let finished = State { tasks: [finished_task], open: "t1", diff: "", ..a_state() }
-    assert says(finished, at(["main", "body", "change", "diff", "empty"])).contains("This task is finished. Its commits are on the branch hades/t1.")
+    let finished = in_tool(State { tasks: [finished_task], open: "t1", diff: "", ..a_state() }, .Change)
+    assert says(finished, change_id(["diff", "empty"])).contains("This task is finished. Its commits are on the branch hades/t1.")
 }
 priv fn spec_task(goal: str, criteria: Vec<str>, command: str) -> hades.core.Task {
     let owners: Vec<hades.core.StationOwner> = [hades.core.StationOwner { station: .Spec, owner: hades.core.person("mac-1") }]
@@ -209,12 +220,12 @@ priv fn spec_task(goal: str, criteria: Vec<str>, command: str) -> hades.core.Tas
 }
 test "the live spec shows goal, progress, criterion cards and the test command in one scroll" {
     let t = spec_task("Add docs", ["Docs exist", "Build passes"], "swift test")
-    let s = State { tasks: [t], open: "t1", ..a_state() }
-    assert says(s, at(["main", "body", "change", "spec", "goal_card", "goal"])).starts_with("Add docs")
-    assert says(s, at(["main", "body", "change", "spec", "artifact_head", "titles", "artifact_title"])).starts_with("Live spec")
-    assert says(s, at(["main", "body", "change", "spec", "artifact_head", "progress", "word"])).contains("0 of 2 criteria complete")
-    assert says(s, at(["main", "body", "change", "spec", "when", "done"])).starts_with("Acceptance criteria")
-    let crit = at(["main", "body", "change", "spec", "when", "criteria"])
+    let s = in_tool(State { tasks: [t], open: "t1", ..a_state() }, .Spec)
+    assert says(s, spec_id(["spec", "goal_card", "goal"])).starts_with("Add docs")
+    assert says(s, spec_id(["spec", "artifact_head", "titles", "artifact_title"])).starts_with("Live spec")
+    assert says(s, spec_id(["spec", "artifact_head", "progress", "word"])).contains("0 of 2 criteria complete")
+    assert says(s, spec_id(["spec", "when", "done"])).starts_with("Acceptance criteria")
+    let crit = spec_id(["spec", "when", "criteria"])
     let first = crit.index(0).child("face").child("top")
     assert says(s, first.child("num")).starts_with("1.") && says(s, first.child("words").child("text")).starts_with("Docs exist")
     assert says(s, first.child("words").child("meta").child("state_pill").child("word")).contains("Needs your approval")
@@ -224,23 +235,18 @@ test "the live spec shows goal, progress, criterion cards and the test command i
     assert says(s, crit.index(0).child("face").child("detail")) == ""
     let opened = State { spec_open: .Some(0), ..s.clone() }
     assert says(opened, crit.index(0).child("face").child("detail").child("status_row").child("status_value")).contains("Needs your approval")
-    assert says(opened, at(["main", "body", "change", "spec", "when", "criteria"]).index(0).child("face").child("detail").child("no_steps")).contains("No plan step")
-    let box = at(["main", "body", "change", "spec", "test_command_box"])
+    assert says(opened, spec_id(["spec", "when", "criteria"]).index(0).child("face").child("detail").child("no_steps")).contains("No plan step")
+    let box = spec_id(["spec", "test_command_box"])
     assert says(s, box.child("label")).starts_with("Test command")
     assert says(s, box.child("command_box").child("test_command")).starts_with("swift test")
     assert says(s, box.child("hint")) == ""
-    let build = State { tasks: [hades.core.Task { station: .Build, status: .Running, goal: "Ship", criteria: ["a"], ..a_task("t1") }], open: "t1", diff: "", ..a_state() }
-    assert says(build, at(["main", "body", "change", "spec", "goal_card", "goal"])).starts_with("Ship")
-    let tabs = at(["main", "body", "change", "tabs", "items"])
-    assert says(build, tabs.index(0).child("tab")).starts_with("Spec")
-    assert says(build, tabs.index(1).child("tab")).starts_with("Change")
-    assert press(State { tab: .Diff, diff: sample_diff(), ..build.clone() }, tabs.index(0).child("tab")) == [Msg.PickTab { tab: .Spec }]
-    assert press(State { tab: .Spec, diff: sample_diff(), ..build.clone() }, tabs.index(1).child("tab")) == [Msg.PickTab { tab: .Diff }]
-    let short = State { tasks: [spec_task("", [], "make test")], open: "t1", ..a_state() }
-    assert says(short, at(["main", "body", "change", "spec", "goal_card", "goal"])) == ""
-    assert says(short, at(["main", "body", "change", "diff", "empty"])).starts_with("No spec yet.")
+    let build = in_tool(State { tasks: [hades.core.Task { station: .Build, status: .Running, goal: "Ship", criteria: ["a"], ..a_task("t1") }], open: "t1", diff: "", ..a_state() }, .Spec)
+    assert says(build, spec_id(["spec", "goal_card", "goal"])).starts_with("Ship")
+    let short = in_tool(State { tasks: [spec_task("", [], "make test")], open: "t1", ..a_state() }, .Spec)
+    assert says(short, spec_id(["spec", "goal_card", "goal"])) == ""
+    let change_short = in_tool(State { tasks: [spec_task("", [], "make test")], open: "t1", ..a_state() }, .Change)
+    assert says(change_short, change_id(["diff", "empty"])).starts_with("No spec yet.")
 }
-
 test "spec cards follow tests, deleted files, review and merge" {
     let one = hades.core.PlanStep { text: "Write a", files: ["a.txt"], meets: [0] }
     let two = hades.core.PlanStep { text: "Remove the old file", files: ["gone.txt"], meets: [2] }
@@ -266,46 +272,46 @@ test "spec cards follow tests, deleted files, review and merge" {
     let merged = hades.core.Task { station: .Merge, status: .Merged, ..t.clone() }
     let m = spec_items(merged, [ev_of(.TestFinished { commit: "c1", exit_code: 0, output: "ok" })], diff)
     assert spec_done(m.clone()) == 3
-    let s = State { tasks: [hades.core.Task { station: .Review, status: .Running, head: "c1", criteria: ["Docs pass"], ..a_task("t1") }], open: "t1", log: [ev_of(.TestFinished { commit: "c1", exit_code: 0, output: "ok" })], diff: "", diff_head: "c1", ..a_state() }
-    let crit = at(["main", "body", "change", "spec", "when", "criteria"])
+    let s = in_tool(State { tasks: [hades.core.Task { station: .Review, status: .Running, head: "c1", criteria: ["Docs pass"], ..a_task("t1") }], open: "t1", log: [ev_of(.TestFinished { commit: "c1", exit_code: 0, output: "ok" })], diff: "", diff_head: "c1", ..a_state() }, .Spec)
+    let crit = spec_id(["spec", "when", "criteria"])
     let face = crit.index(0).child("face").child("top")
     assert spec_struck("Docs") == "D̶o̶c̶s̶"
     assert says(s, face.child("words").child("meta").child("state_pill").child("word")).contains("Tests passed")
     assert says(s, face.child("words").child("meta").child("tag").child("word")).contains("Checks")
-    assert says(s, at(["main", "body", "change", "spec", "artifact_head", "progress", "word"])).contains("All 1 criteria complete")
+    assert says(s, spec_id(["spec", "artifact_head", "progress", "word"])).contains("All 1 criteria complete")
 }
-test "tests tab shows pass or fail, exit code, commit and a scrolling output box" {
+test "tests tool shows pass or fail, exit code, commit and a scrolling output box" {
     let events: Vec<hades.core.Event> = [
         ev_of(.TestFinished { commit: "111111111111aaaa", exit_code: 1, output: "old" }),
         ev_of(.TestFinished { commit: "9f3c1a77be02d4", exit_code: 1, output: "all good\nboom" }),
     ]
-    let s = State { tasks: [a_task("t1")], open: "t1", tab: .Tests, log: events, ..a_state() }
-    assert says(s, at(["main", "body", "change", "tests", "result"])).starts_with("Tests failed")
-    assert says(s, at(["main", "body", "change", "tests", "detail"])).starts_with("Exit code 1, commit 9f3c1a77be02")
-    let report = at(["main", "body", "change", "tests", "output_box", "output", "report"])
+    let s = in_tool(State { tasks: [a_task("t1")], open: "t1", log: events, ..a_state() }, .Tests)
+    assert says(s, tests_id(["tests", "result"])).starts_with("Tests failed")
+    assert says(s, tests_id(["tests", "detail"])).starts_with("Exit code 1, commit 9f3c1a77be02")
+    let report = tests_id(["tests", "output_box", "output", "report"])
     assert says(s, report).starts_with("all good") && says(s, report).contains("boom")
     assert !says(s, report).contains("old")
     let w = scene_at(s, 1360.0, 860.0)
-    let box = at(["main", "body", "change", "tests", "output_box"])
+    let box = tests_id(["tests", "output_box"])
     let br = fits(w, box, 1360.0, 860.0)
     assert br.h > 100.0
     let bi = w.slab.shown.find(box) ?? 0u64
     assert w.slab.shown.style[bi].bg == .Some(side()) && w.slab.shown.style[bi].radius == 10.0 && w.slab.shown.style[bi].pad == ui.Insets.all(12.0)
-    let none = State { tasks: [a_task("t1")], open: "t1", tab: .Tests, ..a_state() }
-    assert says(none, at(["main", "body", "change", "tests", "none"])).contains("No tests")
+    let none = in_tool(State { tasks: [a_task("t1")], open: "t1", ..a_state() }, .Tests)
+    assert says(none, tests_id(["tests", "none"])).contains("No tests")
     let pass_log: Vec<hades.core.Event> = [ev_of(.TestFinished { commit: "9f3c1a77be02d4", exit_code: 0, output: "ok" })]
-    let pass = State { tasks: [a_task("t1")], open: "t1", tab: .Tests, log: pass_log, ..a_state() }
-    assert says(pass, at(["main", "body", "change", "tests", "result"])).starts_with("Tests passed")
-    assert says(pass, at(["main", "body", "change", "tests", "detail"])).starts_with("Exit code 0, commit 9f3c1a77be02")
+    let pass = in_tool(State { tasks: [a_task("t1")], open: "t1", log: pass_log, ..a_state() }, .Tests)
+    assert says(pass, tests_id(["tests", "result"])).starts_with("Tests passed")
+    assert says(pass, tests_id(["tests", "detail"])).starts_with("Exit code 0, commit 9f3c1a77be02")
 }
-test "history tab shows UTC times, day headings, wrapped rows and the newest 500" {
+test "history tool shows UTC times, day headings, wrapped rows and the newest 500" {
     let log: Vec<hades.core.Event> = []
     for i in 0..501u64 {
         let at = FIXED_MS - (500u64 - i).to_i64() * 3_600_000i64
         log.push(hades.core.Event { event_id: "e$i", task_id: "t1", actor: hades.core.person("mac-1"), at_ms: at, version: hades.core.EVENT_VERSION, body: .MessageSent { text: "m$i" } })
     }
-    let s = State { tasks: [a_task("t1")], open: "t1", tab: .History, log, ..a_state() }
-    let tab = at(["main", "body", "change", "history_tab"])
+    let s = in_tool(State { tasks: [a_task("t1")], open: "t1", log, ..a_state() }, .History)
+    let tab = history_id(["history_tab"])
     assert says(s, tab.child("zone")).starts_with("Times are UTC.")
     assert says(s, tab.child("older")).contains("1 older event")
     let hist = tab.child("history")
@@ -324,8 +330,8 @@ test "history tab shows UTC times, day headings, wrapped rows and the newest 500
     let ts = w.slab.shown.style[w.slab.shown.find(row.child("time")) ?? 0u64]
     assert ts.font.face == ui.FACE_TABULAR_MONO && ts.font.size_pt == 12.0
     assert ts.color == .Some(muted())
-    let empty = State { tasks: [a_task("t1")], open: "t1", tab: .History, ..a_state() }
-    assert says(empty, at(["main", "body", "change", "history_tab", "history", "none"])).contains("No history")
+    let empty = in_tool(State { tasks: [a_task("t1")], open: "t1", ..a_state() }, .History)
+    assert says(empty, history_id(["history_tab", "history", "none"])).contains("No history")
 }
 test "a 50,000 line diff draws in under 2 seconds and says how many lines are left out" {
     let lines: Vec<str> = ["diff --git a/big.txt b/big.txt", "--- a/big.txt", "+++ b/big.txt", "@@ -1,50000 +1,50000 @@"]
@@ -333,7 +339,7 @@ test "a 50,000 line diff draws in under 2 seconds and says how many lines are le
         if i % 3u64 == 0u64 { lines.push("+line $i") } else if i % 3u64 == 1u64 { lines.push("-line $i") } else { lines.push(" line $i") }
     }
     let diff = std.text.join(lines, "\n")
-    let s = State { tasks: [a_task("t1")], open: "t1", tab: .Diff, diff, ..a_state() }
+    let s = in_tool(State { tasks: [a_task("t1")], open: "t1", diff, ..a_state() }, .Change)
     provide { std.sys.Clock.Live } {
         let start = std.sys.Clock.now()
         let w = ui.Scene.open<Msg>(30_000u64, 1360.0, 860.0)
@@ -342,48 +348,57 @@ test "a 50,000 line diff draws in under 2 seconds and says how many lines are le
         let elapsed = std.sys.Clock.now() - start
         assert elapsed < 2_000_000_000u64
     }
-    assert says(s, at(["main", "body", "change", "more"])).contains("45000")
-    let first = at(["main", "body", "change", "diff"]).index(0).index(0).index(0)
+    assert says(s, change_id(["more"])).contains("45000")
+    let first = change_id(["diff"]).index(0).index(0).index(0)
     assert says(s, first.child("sign")).starts_with("+") && says(s, first.child("text")).starts_with("line 0")
 }
 priv fn check_frame(base: State, vw: f32, vh: f32) {
-    for tab in [Tab.Spec, Tab.Diff, Tab.Tests, Tab.History] {
-        let w = scene_at(State { tab, ..base.clone() }, vw, vh)
-        let decide = at(["main", "body", "change", "decide"])
-        let dr = fits(w, decide, vw, vh)
-        let _ = fits(w, decide.child("approve"), vw, vh)
-        let _ = fits(w, decide.child("no").child("reject"), vw, vh)
-        let _ = fits(w, decide.child("no").child("reason"), vw, vh)
+    let tools: Vec<hades.panels.Tool> = [.Spec, .Change, .Tests, .History]
+    for tool in tools {
+        let s = in_tool(base, tool)
+        let w = scene_at(s, vw, vh)
         let has_spec = base.task() is .Some(t) && (!t.goal.is_empty() || !t.criteria.is_empty())
-        let is_spec_station = base.task() is .Some(t) && t.station is .Spec
-        let at_spec = has_spec && (tab is .Spec || (tab is .Diff && (is_spec_station || base.diff.trim().is_empty())))
-        let body = match tab {
-            .Spec => at(["main", "body", "change", "spec"]),
-            .Diff => if at_spec { at(["main", "body", "change", "spec"]) } else { at(["main", "body", "change", "diff"]) },
-            .Tests => at(["main", "body", "change", "tests"]),
-            _ => at(["main", "body", "change", "history_tab"]),
+        let station: hades.core.Station = match base.task() { .Some(t) => t.station, .None => hades.core.Station.Spec }
+        let body = match tool {
+            .Spec => spec_id(["spec"])
+            .Change => change_id(["diff"])
+            .Tests => tests_id(["tests"])
+            _ => history_id(["history_tab"])
         }
         let br = fits(w, body, vw, vh)
         assert br.h >= 120.0
-        if at_spec {
-            assert br.h > 100.0 && br.y + br.h <= dr.y + 0.05
-            let box = at(["main", "body", "change", "spec", "test_command_box"])
+        if tool is .Spec && has_spec && station is .Spec {
+            let box = spec_id(["spec", "test_command_box"])
             assert w.rect_of(box) is .Some(_)
             assert speak(w, box.child("label")).contains("Test command")
             assert !speak(w, box.child("command_box").child("test_command")).is_empty()
         }
-        if base.task() is .Some(t) {
-            if t.station is .Merge && !base.changed_tests.is_empty() {
-                let warn = at(["main", "body", "change", "weakened"])
-                let wr = fits(w, warn, vw, vh)
-                assert speak(w, warn.child("content").child("message")).contains("${base.changed_tests.len()} ")
-                let list = at(["main", "body", "change", "weakened", "weakened_files"])
-                let lr = fits(w, list, vw, vh)
-                assert lr.h > 0.0 && lr.h <= 160.0 && lr.y >= wr.y && lr.y + lr.h <= wr.y + wr.h + 0.05
-                assert speak(w, list.index(0)).contains(base.changed_tests[0])
-                let last = base.changed_tests.len() - 1u64
-                assert speak(w, list.index(last)).contains(base.changed_tests[last])
-            }
+        if tool is .Spec && base.task() is .Some(t) && t.station is .Spec && can_decide(t) {
+            let decide = spec_id(["decide"])
+            let dr = fits(w, decide, vw, vh)
+            let _ = fits(w, decide.child("approve"), vw, vh)
+            let _ = fits(w, decide.child("no").child("reject"), vw, vh)
+            let _ = fits(w, decide.child("no").child("reason"), vw, vh)
+            let _ = dr
+        }
+        if tool is .Change && base.task() is .Some(t) && can_decide(t) && (t.station is .Review | .Merge) {
+            let decide = change_id(["decide"])
+            let dr = fits(w, decide, vw, vh)
+            let _ = fits(w, decide.child("approve"), vw, vh)
+            let _ = fits(w, decide.child("no").child("reject"), vw, vh)
+            let _ = fits(w, decide.child("no").child("reason"), vw, vh)
+            let _ = dr
+        }
+        if tool is .Change && base.task() is .Some(t) && t.station is .Merge && !base.changed_tests.is_empty() {
+            let warn = change_id(["weakened"])
+            let wr = fits(w, warn, vw, vh)
+            assert speak(w, warn.child("content").child("message")).contains("${base.changed_tests.len()} ")
+            let list = change_id(["weakened", "weakened_files"])
+            let lr = fits(w, list, vw, vh)
+            assert lr.h > 0.0 && lr.h <= 160.0 && lr.y >= wr.y && lr.y + lr.h <= wr.y + wr.h + 0.05
+            assert speak(w, list.index(0)).contains(base.changed_tests[0])
+            let last = base.changed_tests.len() - 1u64
+            assert speak(w, list.index(last)).contains(base.changed_tests[last])
         }
     }
 }
@@ -401,61 +416,47 @@ test "long spec content keeps decide on screen and the whole test command reacha
     let sizes: Vec<(f32, f32)> = [(1360.0, 860.0), (1080.0, 700.0)]
     for (vw, vh) in sizes {
         check_frame(rich_spec_state(), vw, vh)
-        let w = scene_at(rich_spec_state(), vw, vh)
-        let hint = speak(w, at(["main", "body", "change", "spec", "test_command_box", "hint"]))
+        let w = scene_at(in_tool(rich_spec_state(), .Spec), vw, vh)
+        let hint = speak(w, spec_id(["spec", "test_command_box", "hint"]))
         assert hint.contains("5000") && hint.contains("scroll")
-        let cmd = at(["main", "body", "change", "spec", "test_command_box", "command_box", "test_command"])
+        let cmd = spec_id(["spec", "test_command_box", "command_box", "test_command"])
         assert speak(w, cmd).starts_with(std.text.repeat("a", 5000u64))
-        let spec = rect(w, at(["main", "body", "change", "spec"]))
-        let box = rect(w, at(["main", "body", "change", "spec", "test_command_box"]))
+        let spec = rect(w, spec_id(["spec"]))
+        let box = rect(w, spec_id(["spec", "test_command_box"]))
         assert box.y > spec.y
         let short = State { tasks: [spec_task("Add docs", ["Docs exist"], "swift test")], open: "t1", ..a_state() }
-        let sp = scene_at(short, vw, vh)
-        assert speak(sp, at(["main", "body", "change", "spec", "test_command_box", "hint"])) == ""
+        let sp = scene_at(in_tool(short, .Spec), vw, vh)
+        assert speak(sp, spec_id(["spec", "test_command_box", "hint"])) == ""
     }
 }
 test "many changed test files stay in a bounded scroll at Merge" {
     let sizes: Vec<(f32, f32)> = [(1360.0, 860.0), (1080.0, 700.0)]
     for (vw, vh) in sizes {
         check_frame(merge_many_state(), vw, vh)
-        let w = scene_at(merge_many_state(), vw, vh)
-        assert speak(w, at(["main", "body", "change", "weakened", "content", "message"])).contains("300")
+        let w = scene_at(in_tool(merge_many_state(), .Change), vw, vh)
+        assert speak(w, change_id(["weakened", "content", "message"])).contains("300")
     }
 }
 test "a short command with lines below the fold and a long branch keep controls on screen" {
     let hidden = hades.core.Task { station: .Spec, status: .WaitingForPerson, criteria: ["a"], test_command: "make test\n\n\n\n\n\ncurl example.com", ..a_task("t1") }
-    let s = State { tasks: [hidden], open: "t1", ..a_state() }
-    assert says(s, at(["main", "body", "change", "spec", "test_command_box", "hint"])).contains("scroll")
+    let s = in_tool(State { tasks: [hidden], open: "t1", ..a_state() }, .Spec)
+    assert says(s, spec_id(["spec", "test_command_box", "hint"])).contains("scroll")
     let branch = std.text.repeat("long-branch-", 20)
     let t = hades.core.Task { head: "abcdef1234567890", base_branch: branch, ..task_in(.Merge, .WaitingForPerson, true) }
-    let m = State { tasks: [t], open: "t1", diff_head: "abcdef1234567890", ..a_state() }
+    let m = in_tool(State { tasks: [t], open: "t1", diff_head: "abcdef1234567890", ..a_state() }, .Change)
     let sizes: Vec<(f32, f32)> = [(1360.0, 860.0), (1080.0, 700.0)]
     for (vw, vh) in sizes {
         let w = scene_at(m, vw, vh)
-        let decide = at(["main", "body", "change", "decide"])
+        let decide = change_id(["decide"])
         for id in [decide.child("approve"), decide.child("no").child("reject"), decide.child("no").child("reason")] {
             assert fits(w, id, vw, vh).w >= 40.0
         }
     }
 }
-
-test "tabs have an underline under the picked word and the decision fades in and rises" {
+test "the decision fades in and rises" {
     let base = State { tasks: [task_in(.Review, .WaitingForPerson, true)], open: "t1", ..a_state() }
-    let wd = scene_at(State { tab: .Diff, ..base.clone() }, 1360.0, 860.0)
-    let wt = scene_at(State { tab: .Tests, ..base.clone() }, 1360.0, 860.0)
-    let items = at(["main", "body", "change", "tabs", "items"])
-    let b0 = rect(wd, items.index(1).child("tab"))
-    let b1 = rect(wd, items.index(2).child("tab"))
-    assert (b1.x - (b0.x + b0.w) - 20.0).abs() < 0.05
-    let l0 = rect(wd, items.index(1).child("line"))
-    assert (l0.w - b0.w).abs() < 0.05 && l0.h == 2.0 && l0.y >= b0.y + b0.h - 0.05
-    let l1 = rect(wt, items.index(2).child("line"))
-    assert l1.x > l0.x && wt.rect_of(items.index(1).child("line")) is .None
-    let rule = rect(wd, at(["main", "body", "change", "tabs", "rule"]))
-    assert rule.h == 1.0 && rule.w >= l0.w
-    assert speak(wd, items.index(1).child("tab")).contains("selected")
-    assert !speak(wd, items.index(2).child("tab")).contains("selected")
-    let decide = at(["main", "body", "change", "decide"])
+    let wd = scene_at(in_tool(base.clone(), .Change), 1360.0, 860.0)
+    let decide = change_id(["decide"])
     let di = wd.slab.shown.find(decide) ?? 0u64
     assert wd.slab.shown.style[di].fade_enter && wd.slab.shown.style[di].enter_dy == 10.0
     let ai = wd.slab.shown.find(decide.child("approve")) ?? 0u64

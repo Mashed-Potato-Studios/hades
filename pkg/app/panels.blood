@@ -1,47 +1,42 @@
-/// What messages do to the panel layout, and to the projects whose layouts they are.
+/// What messages do to the dock layout, and to the projects whose layouts they are.
 namespace hades.app
 
 /// Ticks of a tenth of a second between the last change of a layout and saving it.
 priv const KEEP_AFTER: u64 = 5
-/// How far one press of the keyboard moves a gap.
+/// How far one press of the keyboard moves a border.
 pub const KEY_STEP: f32 = 40.0
 
-/// Everything the person can do to panels and project tabs. `w` and `h` are the size the panels share.
+/// Everything the person can do to the dock and project tabs.
 @derive(Eq, Show)
 pub enum PanelMsg {
-    Show { kind: hades.panels.Kind }
-    Close { kind: hades.panels.Kind }
-    Fold { kind: hades.panels.Kind }
-    Fill { kind: hades.panels.Kind }
-    Step { kind: hades.panels.Kind, way: hades.panels.Way }
-    Resize { gap: hades.panels.Gap, to: f32, w: f32, h: f32 }
-    Grow { kind: hades.panels.Kind, by: f32, w: f32, h: f32 }
-    /// Moves a gap from the keyboard: `to` is where its middle goes.
-    Nudge { gap: hades.panels.Gap, to: f32, w: f32, h: f32 }
+    OpenTool { tool: hades.panels.Tool }
+    ToggleDock
+    ToggleSide
+    FillTool { tool: hades.panels.Tool }
+    /// Puts `tool` into group `group` before place `at`.
+    PutTool { tool: hades.panels.Tool, group: u64, at: u64 }
+    ResizeSide { w: f32, to: f32 }
+    ResizeDock { w: f32, to: f32 }
+    ResizeGroups { h: f32, to: f32 }
     ResizeDone
-    Turn
-    Standard
-    OpenMenu { kind: hades.panels.Kind }
-    OpenPanels
+    OpenMenu { tool: hades.panels.Tool }
     CloseMenu
-    Drag { kind: hades.panels.Kind, x: f32, y: f32 }
-    Drop { w: f32, h: f32 }
+    DragTool { tool: hades.panels.Tool, x: f32, y: f32 }
     DropNowhere
     ShowProject { repo: str }
     CloseProject { repo: str }
     ConfirmClose
     KeepOpen
-    SideTabs { on: bool }
     ScrollTabs { by: i64 }
 }
 
 /// The menu that is open over the window.
 @derive(Copy, Eq, Show)
-pub enum PanelMenu { Closed, Panels, Panel { kind: hades.panels.Kind } }
+pub enum PanelMenu { Closed, Tool { tool: hades.panels.Tool } }
 
-/// A panel being dragged, and where the pointer is among the panels.
+/// A dock tab being dragged, and where the pointer is.
 @derive(Copy, Eq, Show)
-pub struct Dragged { pub kind: hades.panels.Kind, pub x: f32, pub y: f32 }
+pub struct Dragged { pub tool: hades.panels.Tool, pub x: f32, pub y: f32 }
 
 @derive(Eq, Show)
 pub struct Panes {
@@ -74,7 +69,29 @@ pub fn State.layout(s: State) -> hades.panels.Layout {
     }
 }
 
-priv fn State.set_layout(mut s: State, l: hades.panels.Layout) {
+/// The tool the dock shows on its own while the person has not picked one for this task.
+pub fn auto_tool(s: State) -> hades.panels.Tool {
+    let .Some(t) = s.task() else { return .Spec }
+    if t.station is .Spec | .Plan { return .Spec }
+    if s.work_files > 0u64 || !s.diff.trim().is_empty() { return .Change }
+    .Spec
+}
+
+/// The layout as the dock shows it: with the automatic tool while the person has not picked one.
+pub fn State.visible_layout(s: State) -> hades.panels.Layout {
+    let l = s.layout()
+    if s.tool_picked { return l }
+    let t = auto_tool(s)
+    let groups: Vec<hades.panels.Group> = []
+    for g in l.groups {
+        if g.tools.contains(t) {
+            groups.push(hades.panels.Group { open: t, ..g.clone() })
+        } else { groups.push(g.clone()) }
+    }
+    hades.panels.Layout { groups, ..l }
+}
+
+pub fn State.set_layout(mut s: State, l: hades.panels.Layout) {
     if l == s.layout() { return }
     if s.places.now() is .None {
         s.window.loose = .Some(l.clone())
@@ -114,16 +131,6 @@ pub fn State.tick(mut s: State) -> Vec<Command> {
 pub fn State.shown_tasks(s: State) -> Vec<hades.core.Task> {
     if s.places.now() is .None { return s.tasks.clone() }
     [t.clone() for t in s.tasks if t.repo == s.places.open]
-}
-
-/// The panel of the agent who works at a station. Hades tests and the person merges.
-pub fn agent_of(station: hades.core.Station) -> Option<hades.panels.Kind> {
-    match station { .Spec | .Plan => .Some(.Planner), .Build => .Some(.Builder), .Review => .Some(.Reviewer), .Test | .Merge => .None }
-}
-
-pub fn State.follow_station(mut s: State) {
-    let .Some(t) = s.task() else { return }
-    if agent_of(t.station) is .Some(agent) { s.set_layout(hades.panels.follow(s.layout(), agent)) }
 }
 
 /// Takes the desk's project list. Only the window changes layouts after they first load.
@@ -186,72 +193,62 @@ priv fn State.close_project(mut s: State, repo: str) -> Vec<Command> {
     out
 }
 
-/// Changes the layout for one of the panel messages.
-priv fn State.arrange_panels(mut s: State, m: PanelMsg) {
-    let l = s.layout()
-    let next = match m {
-        .Show { kind } => hades.panels.show(l, kind)
-        .Close { kind } => hades.panels.close(l, kind)
-        .Fold { kind } => hades.panels.fold(l, kind)
-        .Fill { kind } => hades.panels.fill(l, kind)
-        .Step { kind, way } => hades.panels.step(l, kind, way)
-        .Grow { kind, by, w, h } => hades.panels.grow(l, w, h, kind, by)
-        .Resize { gap, to, w, h } | .Nudge { gap, to, w, h } => hades.panels.resize(l, w, h, gap, to)
-        .Drop { w, h } => dropped(l, s.window.drag, w, h)
-        .Turn => hades.panels.turn(l)
-        .Standard => hades.panels.standard()
-        _ => l
-    }
-    s.set_layout(next)
-}
-
-priv fn dropped(l: hades.panels.Layout, drag: Option<Dragged>, w: f32, h: f32) -> hades.panels.Layout {
-    let .Some(d) = drag else { return l.clone() }
-    match hades.panels.spot_at(l, w, h, d.x, d.y, d.kind) {
-        .Some(spot) => hades.panels.put(l, d.kind, spot)
-        .None => l.clone()
+priv fn State.change_dock(mut s: State, m: PanelMsg) {
+    s.window.drag = .None
+    s.window.menu = .Closed
+    match m {
+        .OpenTool { tool } => {
+            s.tool_picked = true
+            s.set_layout(hades.panels.open(s.layout(), tool))
+            s.screen = .Line
+        }
+        .ToggleDock => s.set_layout(hades.panels.toggle_dock(s.layout())),
+        .ToggleSide => s.set_layout(hades.panels.toggle_side(s.layout())),
+        .FillTool { tool } => {
+            s.tool_picked = true
+            s.set_layout(hades.panels.fill(s.layout(), tool))
+        }
+        .PutTool { tool, group, at } => {
+            s.tool_picked = true
+            s.set_layout(hades.panels.put(s.layout(), tool, group, at))
+        }
+        .ResizeSide { w, to } => s.set_layout(hades.panels.resize_side(s.layout(), w, to)),
+        .ResizeDock { w, to } => s.set_layout(hades.panels.resize_dock(s.layout(), w, to)),
+        .ResizeGroups { h, to } => s.set_layout(hades.panels.resize_groups(s.layout(), h, to)),
+        _ => {}
     }
 }
 
 pub fn State.panel(mut s: State, m: PanelMsg) -> Vec<Command> {
     match m {
-        .ShowProject { repo } => return s.show_project(repo)
+        .ShowProject { repo } => s.show_project(repo),
         .CloseProject { repo } => {
-            if !s.can_hide_project(repo) { return [] }
-            if s.running_in(repo) == 0 { return s.close_project(repo) }
-            s.window.ask_close = repo.clone()
+            if !s.can_hide_project(repo) { [] }
+            else if s.running_in(repo) == 0 { s.close_project(repo) }
+            else { s.window.ask_close = repo.clone(); [] }
         }
-        .ConfirmClose => return s.close_project(s.window.ask_close.clone())
-        .KeepOpen => s.window.ask_close = ""
-        .SideTabs { on } => {
-            s.places = Workspaces { side_tabs: on, ..s.places.clone() }
-            s.window.first_tab = 0
-            s.window.menu = .Closed
-            return [.SideTabs { on }]
-        }
+        .ConfirmClose => s.close_project(s.window.ask_close.clone()),
+        .KeepOpen => { s.window.ask_close = ""; [] }
         .ScrollTabs { by } => {
             let at = s.window.first_tab.to_i64() + by
             s.window.first_tab = if at < 0 { 0 } else { at.to_u64() }
+            []
         }
-        .OpenMenu { kind } => s.window.menu = .Panel { kind }
-        .OpenPanels => s.window.menu = .Panels
-        .CloseMenu => s.window.menu = .Closed
-        .Drag { kind, x, y } => {
+        .OpenMenu { tool } => { s.window.menu = .Tool { tool }; [] }
+        .CloseMenu => { s.window.menu = .Closed; [] }
+        .DragTool { tool, x, y } => {
             s.window.menu = .Closed
-            s.window.drag = .Some(Dragged { kind, x, y })
+            s.window.drag = .Some(Dragged { tool, x, y })
+            []
         }
-        .DropNowhere => s.window.drag = .None
-        .ResizeDone => s.window.resizing = false
-        _ => {
-            if m is .Resize { .. } { s.window.resizing = true }
-            s.arrange_panels(m)
+        .DropNowhere => {
             s.window.drag = .None
-            s.window.menu = .Closed
-            // Showing a panel from the panels menu leaves the settings or the new task form.
-            if m is .Show { .. } | .Standard { s.screen = .Line }
+            s.window.resizing = false
+            []
         }
+        .ResizeDone => { s.window.resizing = false; [] }
+        _ => { s.change_dock(m); [] }
     }
-    []
 }
 
 /// Notes where the panels were laid out. Says whether that changed.
@@ -266,24 +263,4 @@ pub fn State.measure(mut s: State, w: ui.Scene<Msg>) -> bool {
     s.window.top = top_tall.0
     s.window.tall = top_tall.1
     changed
-}
-
-/// The stations an agent's panel tells about.
-priv fn stations_of(agent: hades.panels.Kind, at: hades.core.Station) -> bool {
-    match agent {
-        .Planner => at is .Spec | .Plan
-        .Reviewer => at is .Review | .Merge
-        _ => at is .Build | .Test
-    }
-}
-
-/// The part of the log written while the task was at one of the agent's stations, the person's words too.
-pub fn entries_of(log: Vec<hades.core.Event>, agent: hades.panels.Kind) -> Vec<hades.core.Event> {
-    let at: hades.core.Station = .Spec
-    let out: Vec<hades.core.Event> = []
-    for e in log {
-        if e.body is .StationStarted(st) { at = st }
-        if stations_of(agent, at) { out.push(e.clone()) }
-    }
-    out
 }

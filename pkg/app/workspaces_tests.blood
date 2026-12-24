@@ -29,28 +29,64 @@ test "projects load as they were saved, and a broken file is moved aside, not lo
     }
 }
 
-test "a visit keeps the layouts, hidden projects and side tabs of the others, and unhides the one opened" {
-    let tests = hades.panels.show(hades.panels.standard(), .Tests)
+test "a visit keeps the layouts and hidden projects of the others, and unhides the one opened" {
+    let tests = hades.panels.open(hades.panels.standard(), .Tests)
     let ws = (Workspaces {}).visit("/a", "", "").visit("/b", "", "").keep_layout("/a", tests).hide("/a")
-    let again = Workspaces { side_tabs: true, ..ws }.visit("/c", "", "")
-    assert again.side_tabs && again.list[0].hidden && again.list[0].layout == tests
+    let again = (Workspaces { side_tabs: true, ..ws }).visit("/c", "", "")
+    assert again.list[0].hidden && again.list[0].layout == tests
     let back = again.visit("/a", "", "")
     assert !back.list[0].hidden && back.list[0].layout == tests && back.open == "/a"
     assert (Workspaces {}).visit("/a", "", "").visit("/b", "", "").hide("/b").open == "/a"
 }
 
-test "an old file of projects loads with the standard layout, and a broken layout is repaired when read" {
+const OLD_LAYOUT: str = "{\"columns\":[{\"panels\":[{\"kind\":\"Tasks\",\"share\":1.0}],\"share\":1.0,\"fixed\":270.25,\"folded\":false},{\"panels\":[{\"kind\":\"Builder\",\"share\":1.0}],\"share\":1.0,\"fixed\":0.0,\"folded\":false},{\"panels\":[{\"kind\":\"Change\",\"share\":1.0}],\"share\":1.0,\"fixed\":0.0,\"folded\":false}],\"rows\":false,\"used\":[\"Tasks\",\"Reviewer\",\"Change\"],\"full\":null}"
+
+test "an old layout file loads every project and takes the Tasks column width as the sidebar" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-old-layout")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let text = "{\"open\":\"/a\",\"side_tabs\":true,\"list\":[{\"repo\":\"/a\",\"branch\":\"dev\",\"task\":\"t1\",\"hidden\":false,\"layout\":$OLD_LAYOUT},{\"repo\":\"/b\",\"branch\":\"release\",\"task\":\"t2\",\"hidden\":true,\"layout\":{\"columns\":[{\"panels\":[{\"kind\":\"Tasks\",\"share\":1.0}],\"share\":1.0,\"fixed\":300.0,\"folded\":false}],\"rows\":false,\"used\":[\"Tasks\"],\"full\":null}}]}"
+        std.sys.Fs.write_atomic("$dir/workspaces.json", text)?
+        let (ws, said) = load_workspaces(dir)?
+        assert said == "" && ws.open == "/a" && ws.list.len() == 2 && ws.side_tabs
+        assert ws.list[0].branch == "dev" && ws.list[0].task == "t1" && !ws.list[0].hidden
+        assert ws.list[0].layout.side == 270.25 && ws.list[0].layout.filled == .None
+        assert ws.list[0].layout.groups.len() == 1 && ws.list[0].layout.groups[0].tools.len() == 7
+        assert ws.list[1].branch == "release" && ws.list[1].task == "t2" && ws.list[1].hidden
+        assert ws.list[1].layout.side == 300.0
+        assert std.sys.Fs.exists("$dir/workspaces.json")? && !std.sys.Fs.exists("$dir/workspaces.json.broken")?
+    }
+}
+
+test "an old layout with a full panel loads as that tool filling the window" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-old-full")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let layout = std.text.replace(OLD_LAYOUT, "\"full\":null", "\"full\":\"Change\"")
+        let text = "{\"open\":\"/a\",\"list\":[{\"repo\":\"/a\",\"branch\":\"main\",\"task\":\"\",\"layout\":$layout}]}"
+        std.sys.Fs.write_atomic("$dir/workspaces.json", text)?
+        let (ws, said) = load_workspaces(dir)?
+        assert said == "" && ws.list.len() == 1
+        assert ws.list[0].layout.side == 270.25 && ws.list[0].layout.filled == .Some(.Change)
+        assert std.sys.Fs.exists("$dir/workspaces.json")? && !std.sys.Fs.exists("$dir/workspaces.json.broken")?
+    }
+}
+
+test "a new layout saves and loads, and a broken layout is repaired when read" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.with_prefix("hades-layouts")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let dir = tmp.path()
-        std.sys.Fs.write_atomic("$dir/workspaces.json", "{\"open\":\"/a\",\"list\":[{\"repo\":\"/a\",\"branch\":\"main\",\"task\":\"\"}]}")?
-        let (old, said) = load_workspaces(dir)?
-        assert said == "" && !old.side_tabs && !old.list[0].hidden && old.list[0].layout == hades.panels.standard()
-        let empty = hades.panels.Layout { columns: [] }
-        let ws = old.keep_layout("/a", empty)
+        let shaped = hades.panels.resize_groups(hades.panels.put(hades.panels.standard(), .Browser, 1, 0), 800.0, 260.0)
+        let ws = (Workspaces {}).visit("/a", "", "").keep_layout("/a", shaped.clone())
         save_workspaces(dir, ws)?
         assert load_workspaces(dir)? == (ws.clone(), "")
-        assert (State { places: ws, ..a_state() }).layout() == hades.panels.standard()
+        let broken = ws.keep_layout("/a", hades.panels.Layout { side: 100.0, groups: [] })
+        save_workspaces(dir, broken)?
+        let (got, said) = load_workspaces(dir)?
+        assert said == "" && got.list[0].layout == hades.panels.standard()
+        assert (State { places: got, ..a_state() }).layout() == hades.panels.standard()
     }
 }
