@@ -1,0 +1,167 @@
+/// The short list of chosen models and the services they come from.
+namespace hades.app
+
+priv const RECORD: str = "{\"client_id\":\"oaiapp_1\",\"sub\":\"maya\",\"email\":\"maya@example.com\",\"host_id\":\"urn:uuid:x\",\"id_token\":\"id-1\",\"access_token\":\"access-secret-1\",\"refresh_token\":\"refresh-secret-1\",\"ends_s\":4000000000}"
+
+priv fn md_config(move providers: Vec<Provider>) -> Config { Config { providers: move providers, ..default_config("mac-1") } }
+priv fn md_server(id: str, url: str) -> Provider { Provider { id: id.clone(), api: .OpenAi, base_url: url.clone() } }
+priv fn md_plan() -> Provider { Provider { id: "chatgpt", api: .Responses, base_url: "https://api.openai.com/v1" } }
+priv fn md_router() -> Provider { md_server("openrouter", "https://openrouter.ai/api/v1") }
+priv fn md_model(provider: str, id: str) -> PickedModel { PickedModel { provider: provider.clone(), id: id.clone(), name: id.clone() } }
+priv fn md_role(provider: str, model: str) -> RoleModel { RoleModel { provider: provider.clone(), model: model.clone(), instructions: "Be careful." } }
+
+priv fn md_refused(c: Config) -> str {
+    try { check_config(c)?; "" } catch { BadConfig.Field(why) => why.clone() }
+}
+
+test "a service is known from how and where it is spoken to" {
+    let table: Vec<(hades.connect.Service, str, hades.engine.Api, str, str)> = [
+        (.OpenRouter, "openrouter", .OpenAi, "https://openrouter.ai/api/v1", "OpenRouter"),
+        (.ChatGpt, "chatgpt", .Responses, "https://api.openai.com/v1", "ChatGPT plan"),
+        (.OpenCodeGo, "opencode-go", .OpenAi, "https://opencode.ai/inference/go/openai/v1", "OpenCode Go"),
+        (.OpenCode, "opencode", .OpenAi, "https://opencode.ai/inference/openai/v1", "OpenCode"),
+        (.Claude, "claude", .Claude, "https://api.anthropic.com", "Claude"),
+    ]
+    for (service, id, api, url, name) in table {
+        let p = service_provider(service, "ignored", default_config("mac-1"))
+        assert p == Provider { id: id.clone(), api, base_url: url.clone() }
+        assert service_of(p) == service && service_name(p) == name
+    }
+    // The same address spoken to as OpenAI's own is somebody's server, not the plan.
+    let other = md_server("server", "https://api.openai.com/v1")
+    assert service_of(other) == .Own && service_name(other) == "api.openai.com/v1"
+    assert service_name(md_server("server", "http://localhost:11434/v1")) == "localhost:11434/v1"
+}
+
+test "a saved service keeps its provider, and a new one gets a free name" {
+    let saved = md_config([md_server("mine", "https://openrouter.ai/api/v1"), md_server("server", "http://localhost:1/v1")])
+    assert service_provider(.OpenRouter, "", saved).id == "mine"
+    assert service_provider(.Own, " http://localhost:1/v1 ", saved).id == "server"
+    assert service_provider(.Own, "http://localhost:2/v1", saved) == md_server("server-2", "http://localhost:2/v1")
+    let taken = md_config([md_server("claude", "https://other.example"), md_server("claude-2", "https://more.example")])
+    assert service_provider(.Claude, "", taken).id == "claude-3"
+    // The plan's name is the name of its record in the key storage, so it never changes.
+    let squatted = md_config([md_server("chatgpt", "https://squat.example")])
+    assert service_provider(.ChatGpt, "", squatted).id == "chatgpt"
+    assert chatgpt_taken(squatted) && !chatgpt_taken(md_config([md_plan()])) && !chatgpt_taken(saved)
+}
+
+test "a model in use is added to the list once, and running it again changes nothing" {
+    let c = Config { planner: md_role("openrouter", "a/one"), builder: md_role("openrouter", "a/one"), reviewer: md_role("openrouter", "a/two"), ..md_config([md_router()]) }
+    let made = with_used_models(c)
+    assert made.models == [md_model("openrouter", "a/one"), md_model("openrouter", "a/two")]
+    assert with_used_models(made) == made && md_refused(made) == ""
+    // What could not be in the list stays with its agent, and the file still loads.
+    let odd = Config { planner: md_role("openrouter", "llama 3"), builder: md_role("gone", "m"), ..md_config([md_router()]) }
+    assert with_used_models(odd).models.len() == 0
+    let long = Config { planner: md_role("openrouter", "m".repeat(150)), ..md_config([md_router()]) }
+    assert with_used_models(long).models[0].name.len() <= 120 && md_refused(Config { builder: md_role("", ""), reviewer: md_role("", ""), ..with_used_models(long) }) == ""
+}
+
+test "a new model is listed once and goes to every agent that cannot work yet" {
+    let base = Config { skip_model: true, ..md_config([md_router(), md_server("local", "http://localhost:1/v1")]) }
+    let first = add_model(base, md_model("openrouter", "a/one"), ["openrouter"])
+    assert first.models == [md_model("openrouter", "a/one")] && !first.skip_model
+    for r in [Role.Planner, Role.Builder, Role.Reviewer] { assert first.role(r).provider == "openrouter" && first.role(r).model == "a/one" }
+    let second = add_model(first, md_model("local", "qwen"), ["openrouter"])
+    assert second.planner.model == "a/one" && second.models.len() == 2
+    assert add_model(second, md_model("local", "qwen"), ["openrouter"]) == second
+    // Without the key nobody can work, so the next model takes their place.
+    let third = add_model(second, md_model("local", "other"), [])
+    assert third.planner.model == "other"
+}
+
+test "using a model keeps the instructions, and a model in use cannot be removed" {
+    let base = Config { planner: md_role("openrouter", "a/one"), models: [md_model("openrouter", "a/one"), md_model("openrouter", "a/two")], ..md_config([md_router()]) }
+    let used = use_model(base, .Builder, md_model("openrouter", "a/two"))
+    assert used.builder.model == "a/two" && used.builder.instructions == "" && used.planner == base.planner
+    assert use_model(base, .Planner, md_model("openrouter", "a/two")).planner == md_role("openrouter", "a/two")
+    assert use_model(base, .Planner, md_model("openrouter", "a/unlisted")) == base
+    assert users_of(used, md_model("openrouter", "a/two")) == [.Builder]
+    assert remove_model(used, md_model("openrouter", "a/two")) == used
+    assert remove_model(base, md_model("openrouter", "a/two")).models == [md_model("openrouter", "a/one")]
+}
+
+test "removing a service takes its models, and leaves their agents without one" {
+    let c = Config {
+        planner: md_role("openrouter", "a/one"), builder: md_role("local", "qwen"), reviewer: md_role("openrouter", "a/one")
+        models: [md_model("openrouter", "a/one"), md_model("local", "qwen")], ..md_config([md_router(), md_server("local", "http://localhost:1/v1")])
+    }
+    assert users_of_service(c, "openrouter") == [.Planner, .Reviewer]
+    let less = remove_service(c, "openrouter")
+    assert less.providers == [md_server("local", "http://localhost:1/v1")] && less.models == [md_model("local", "qwen")]
+    assert less.planner == RoleModel { provider: "", model: "", instructions: "Be careful." } && less.reviewer.model == ""
+    assert less.builder == c.builder && md_refused(less) == ""
+    assert role_words([.Planner]) == "Planner" && role_words([.Planner, .Reviewer]) == "Planner and Reviewer"
+    assert role_words([.Planner, .Builder, .Reviewer]) == "Planner, Builder and Reviewer"
+}
+
+test "adding a service replaces the one of the same name" {
+    let c = add_service(md_config([md_router()]), md_server("local", "http://localhost:1/v1"))
+    assert c.providers.len() == 2
+    assert add_service(c, md_router()) == c
+}
+
+test "the list of models is checked too" {
+    let good = Config { models: [md_model("openrouter", "a/one")], ..md_config([md_router()]) }
+    assert md_refused(good) == ""
+    for bad in [
+        md_model("gone", "a/one"), md_model("openrouter", ""), md_model("openrouter", "a b"), md_model("openrouter", "a\"b"),
+        md_model("openrouter", "a\\b"), md_model("openrouter", "a\nb"), md_model("openrouter", "m".repeat(201)),
+        PickedModel { provider: "openrouter", id: "ok", name: "" }, PickedModel { provider: "openrouter", id: "ok", name: "n".repeat(121) },
+        PickedModel { provider: "openrouter", id: "ok", name: "a\nb" },
+    ] { assert md_refused(Config { models: [bad.clone()], ..good.clone() }) != "" }
+    let many: Vec<PickedModel> = []
+    for i in 0..200u64 { many.push(md_model("openrouter", "m$i")) }
+    assert md_refused(Config { models: many.clone(), ..good.clone() }) == ""
+    many.push(md_model("openrouter", "one-more"))
+    assert md_refused(Config { models: many, ..good.clone() }) != ""
+}
+
+test "old settings files load, with the models their agents use in the list" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-old-models")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let role = "{\"provider\":\"My Server\",\"model\":\"qwen\",\"instructions\":\"\"}"
+        let empty = "{\"provider\":\"\",\"model\":\"\",\"instructions\":\"\"}"
+        let head = "{\"device\":\"mac-1\",\"providers\":[{\"id\":\"old-one\",\"api\":\"OpenAi\",\"base_url\":\"https://api.openai.com/v1\"}],\"planner\":"
+        let used = "{\"provider\":\"old-one\",\"model\":\"gpt-x\",\"instructions\":\"Hi\"}"
+        let old = "$head$used,\"builder\":$empty,\"reviewer\":$empty,\"turns\":60,\"tokens\":1000000,\"command_minutes\":10,\"toolchains\":[]}"
+        std.sys.Fs.write_atomic(std.path.join(tmp.path(), "settings.json"), old)?
+        let c = load_config(tmp.path())?
+        assert c.models == [md_model("old-one", "gpt-x")] && c.planner.instructions == "Hi"
+        assert load_config(tmp.path())? == c
+        // A provider with an odd name is refused as it always was.
+        let odd = old.replace("old-one", "My Server")
+        std.sys.Fs.write_atomic(std.path.join(tmp.path(), "settings.json"), odd)?
+        let why = try { let _ = load_config(tmp.path())?; "" } catch { BadConfig.Field(w) => w.clone(), _ => ? }
+        assert why.contains("lowercase") && role.contains("My Server")
+    }
+}
+
+priv fn md_held(account: str) -> str needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    std.text.from_utf8_lossy(ui.desktop.CredentialHost.get("hades", account)?.view_of())
+}
+
+test "the ChatGPT record is never read as a key, handed to the engine, overwritten or deleted" {
+    provide { ui.desktop.CredentialHost.Memory } {
+        ui.desktop.CredentialHost.set("hades", "chatgpt", RECORD)?
+        // Both as the plan and as a server somebody gave the same name.
+        for p in [md_plan(), md_server("chatgpt", "https://squat.example")] {
+            let c = Config { planner: md_role("chatgpt", "gpt-x"), models: [md_model("chatgpt", "gpt-x")], ..md_config([p.clone()]) }
+            let s = engine_settings(c)?
+            assert s.keys.len() == 0
+            for a in s.agents { assert a.model.key == "" }
+            forget_key("chatgpt")?
+            assert md_held("chatgpt")? == RECORD
+            let refused = try { store_key("chatgpt", "sk-test-0123456789")?; false } catch { BadConfig.Field(_) => true, _ => ? }
+            assert refused && md_held("chatgpt")? == RECORD
+        }
+        let plan = Config { planner: md_role("chatgpt", "gpt-x"), ..md_config([md_plan()]) }
+        assert keys_held(plan)? == ["chatgpt"] && role_works(plan, .Planner, keys_held(plan)?)
+        assert engine_settings(plan)?.agents.len() == 1
+        assert keys_held(md_config([md_server("chatgpt", "https://squat.example")]))?.len() == 0
+        ui.desktop.CredentialHost.delete("hades", "chatgpt")?
+        assert keys_held(plan)?.len() == 0
+    }
+}

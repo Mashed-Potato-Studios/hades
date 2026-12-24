@@ -105,6 +105,7 @@ pub fn check_config(c: Config) fails { BadConfig } {
         }
     }
     for r in [Role.Planner, Role.Builder, Role.Reviewer] { cfg_check_role(c, r)? }
+    check_models(c)?
     let turns_rule = "Turns per session must be a whole number from 1 to 1000."
     let tokens_rule = "Tokens per task must be a whole number from 1000 to 100,000,000."
     let minutes_rule = "Minutes per command must be a whole number from 1 to 120."
@@ -150,7 +151,7 @@ pub fn load_config(dir: str) -> Config needs { std.sys.Fs, std.sys.Clock } fails
     try { check_config(c)? } catch {
         BadConfig.Field(why) => fail BadConfig.Field("The settings file at $path has a problem: $why")
     }
-    c
+    with_used_models(c)
 }
 
 /// Checks a config and writes it to `settings.json` in `dir` atomically.
@@ -165,6 +166,7 @@ pub fn save_config(dir: str, c: Config) needs { std.sys.Fs } fails { std.sys.IoE
 /// Stores a provider's key, refusing keys that are short or hard to redact.
 pub fn store_key(provider: str, key: str) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError, BadConfig } {
     check_key(key)?
+    if cfg_holds_record(provider)? { fail BadConfig.Field("The name chatgpt is kept for the ChatGPT plan.") }
     ui.desktop.CredentialHost.set("hades", provider, key)?
 }
 
@@ -224,6 +226,7 @@ pub fn with_model(c: Config, p: Provider, model: str, keys: Vec<str>) -> Config 
 
 /// Deletes a provider's stored key; a missing key is fine.
 pub fn forget_key(provider: str) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    if cfg_holds_record(provider)? { return }
     let removed = try {
         ui.desktop.CredentialHost.delete("hades", provider)?
         true
@@ -250,32 +253,49 @@ pub fn forget_lost_keys(old: Config, new: Config) -> Vec<str> needs { ui.desktop
     lost
 }
 
-/// The IDs of the config's providers that have a stored key.
+/// What the key storage holds under `account`, or `None` if there is nothing.
+priv fn cfg_entry(account: str) -> Option<str> needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    try { .Some(std.text.from_utf8_lossy(ui.desktop.CredentialHost.get("hades", account)?.view_of())) } catch {
+        ui.desktop.CredentialError.NotFound => .None
+        _ => ?
+    }
+}
+
+priv fn cfg_is_key(text: str) -> bool { try { check_key(text)?; true } catch { BadConfig.Field(_) => false } }
+
+/// Whether `account` holds the ChatGPT sign-in, which is not a key and belongs to `hades.connect` alone.
+/// A key has no quotes and the record has, so the two cannot be taken for each other.
+priv fn cfg_holds_record(account: str) -> bool needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    if account != CHATGPT_ID { return false }
+    if cfg_entry(account)? is .Some(t) { !cfg_is_key(t) } else { false }
+}
+
+/// The key stored for a provider of this name. The ChatGPT record is never given out as one.
+priv fn cfg_stored_key(account: str) -> Option<str> needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    let .Some(text) = cfg_entry(account)? else { return .None }
+    if account == CHATGPT_ID && !cfg_is_key(text) { return .None }
+    .Some(text)
+}
+
+/// The IDs of the config's providers that have a stored key, and the ChatGPT plan's if somebody is signed in.
 pub fn keys_held(c: Config) -> Vec<str> needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
     let out: Vec<str> = []
     for p in c.providers {
-        let found = try {
-            let _ = ui.desktop.CredentialHost.get("hades", p.id)?
-            true
-        } catch {
-            ui.desktop.CredentialError.NotFound => false
-            _ => ?
-        }
-        if found { out.push(p.id.clone()) }
+        let held = if service_of(p) is .ChatGpt { hades.connect.chatgpt_plan()? is .Some(_) } else { cfg_stored_key(p.id)? is .Some(_) }
+        if held { out.push(p.id.clone()) }
     }
     out
 }
 
-/// Plain http is only allowed for servers on this Mac, and those may work without a key.
+/// Plain http is only allowed for servers on this computer, and those may work without a key.
 priv fn cfg_needs_no_key(p: Provider) -> bool { p.base_url.starts_with("http://") && cfg_address_ok(p.base_url) }
 
+/// The key a request starts with. The ChatGPT plan's is empty: `hades.connect` puts its token in just
+/// before each request.
 priv fn cfg_key_for(p: Provider) -> Option<str> needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
-    let got: Option<Vec<u8>> = try { .Some(ui.desktop.CredentialHost.get("hades", p.id)?) } catch {
-        ui.desktop.CredentialError.NotFound => .None
-        _ => ?
-    }
-    match got {
-        .Some(bytes) => .Some(std.text.from_utf8_lossy(bytes.view_of())),
+    if service_of(p) is .ChatGpt { return .Some("") }
+    match cfg_stored_key(p.id)? {
+        .Some(k) => .Some(k.clone()),
         .None => if cfg_needs_no_key(p) { .Some("") } else { .None }
     }
 }
