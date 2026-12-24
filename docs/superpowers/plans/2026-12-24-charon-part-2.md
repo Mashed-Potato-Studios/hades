@@ -237,13 +237,13 @@ pub fn pages<Msg>(mut v: ui.View<Msg>, a: charon.client.Auth, w: Words, l: Look,
 
 ### Task 4: Screens
 
-- [ ] `pages.blood` (the frame, the closing and the question), `devices.blood`, `team.blood`, `join.blood` do section 7 of the design. Copy the way `account.blood` covers the window, closes with Escape and draws its panel. The panel is 460 wide, at most the window's height less 80, and its content scrolls when it is longer.
-- [ ] Only colours and type of `Look`, only sentences of `Words`. Red (`alert`) is for problems and for nothing else. No icon without a name for screen readers.
-- [ ] A control is drawn only if `charon.core.may` allows it. While `offline`, controls that change something are not drawn, and the page says why. While `busy` they stay and wait, so the page does not jump.
-- [ ] Ages are words: "Active now" for this device, else "Last used today", "yesterday", "5 days ago". Invites: "Ends today", "in 5 days". They come from `shown.now_ms`.
-- [ ] `team_ui_tests.blood` in the manner of `ui_tests.blood`: what each control sends and says, for each role; that every sentence is there; that at 900 x 600 nothing leaves the window, with 1 and with 40 members (`Scene.rect_of`).
-- [ ] New scenes in `pictures.blood`: `devices`, `team`, `teamadmin`, `teammember`, `manymembers`, `invitelink`, `newteam`, `join`, `invitation`, `sure`, `refused`, `offlineteam`.
-- [ ] Commit: `feat: add Charon's screens for teams and devices`
+- [x] `pages.blood` (the frame, the closing and the question), `devices.blood`, `team.blood`, `join.blood` do section 7 of the design. Copy the way `account.blood` covers the window, closes with Escape and draws its panel. The panel is 460 wide, at most the window's height less 80, and its content scrolls when it is longer.
+- [x] Only colours and type of `Look`, only sentences of `Words`. Red (`alert`) is for problems and for nothing else. No icon without a name for screen readers.
+- [x] A control is drawn only if `charon.core.may` allows it. While `offline`, controls that change something are not drawn, and the page says why. While `busy` they stay and wait, so the page does not jump.
+- [x] Ages are words: "Active now" for this device, else "Last used today", "yesterday", "5 days ago". Invites: "Ends today", "in 5 days". They come from `shown.now_ms`.
+- [x] `team_ui_tests.blood` in the manner of `ui_tests.blood`: what each control sends and says, for each role; that every sentence is there; that at 900 x 600 nothing leaves the window, with 1 and with 40 members (`Scene.rect_of`).
+- [x] New scenes in `pictures.blood`: `devices`, `team`, `teamadmin`, `teammember`, `manymembers`, `invitelink`, `newteam`, `join`, `invitation`, `sure`, `refused`, `offlineteam`.
+- [x] Commit: `feat: add Charon's screens for teams and devices`
 
 ### Task 5: Join and Hades
 
@@ -255,5 +255,6 @@ pub fn pages<Msg>(mut v: ui.View<Msg>, a: charon.client.Auth, w: Words, l: Look,
 ### Task 6: Reviews
 
 - [x] Two people who accept one invite at the same moment, on two real connections to one database file, leave one new member. Task 2 only tested one after the other.
+- [ ] Small things the reviews of tasks 3 and 4 left: a page that closes while the browser fails to reopen keeps its old link until the wait ends; a name or address cut with an ellipsis should still be read out whole; the account menu says "Switch or manage" to a person with no team.
 - [ ] A security review and a code review, then fixes with a test for each fault, then every test without cache, lint, `charon/check.sh`, the pictures and the start cases.
 - [ ] Tick this plan, write what was not verified, and merge into `main` if the user agrees.
