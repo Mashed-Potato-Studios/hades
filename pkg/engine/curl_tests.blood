@@ -1,0 +1,122 @@
+/// The real `curl` against a small server on this Mac.
+namespace hades.engine
+
+/// Answers by path, and writes what it was sent to `seen`. Quits when `d` is deleted.
+priv const SERVER: str = r#"
+import http.server, os, sys, time
+d = sys.argv[1]
+n = {}
+claude = open(d + "/claude.txt", "rb").read()
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def out(self, code, body, *headers):
+        self.send_response(code)
+        for k, v in headers: self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        kind = self.path.split("/")[1]
+        n[kind] = n.get(kind, 0) + 1
+        with open(d + "/seen", "a") as f: f.write(kind + "\n")
+        with open(d + "/last", "w") as f: f.write(self.path + "\n" + str(self.headers) + body.decode())
+        if kind == "flaky" and n[kind] == 1: return self.out(529, b'{"error":{"message":"busy"}}', ("Retry-After", "0"))
+        if kind == "flaky" and n[kind] == 2: return self.out(200, claude[:900])
+        if kind == "denied": return self.out(401, b'{"error":{"message":"bad key"}}')
+        if kind == "moved": return self.out(302, b"", ("Location", "/ok/v1/messages"))
+        if kind == "later": return self.out(429, b'{"error":{"message":"slow down."}}', ("Retry-After", "9999"))
+        if kind == "slow":
+            self.out(200, claude[:900])
+            return time.sleep(10)
+        self.out(200, claude)
+class S(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    timeout = 1
+s = S(("127.0.0.1", 0), H)
+with open(d + "/port.tmp", "w") as f: f.write(str(s.server_port))
+os.rename(d + "/port.tmp", d + "/port")
+end = time.time() + 60
+while os.path.exists(d) and time.time() < end: s.handle_request()
+"#
+
+/// Starts the server and returns its address. It stops when the folder is deleted.
+priv fn start_server(dir: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.write_text("$dir/server.py", SERVER)?
+    std.sys.write_text("$dir/claude.txt", CLAUDE_REPLY)?
+    let spec = RunSpec { program: "/bin/sh", args: ["-c", "/usr/bin/python3 -I \"$$1/server.py\" \"$$1\" >/dev/null 2>&1 </dev/null &", "sh", dir.clone()], env: ["PATH=/usr/bin:/bin"] }
+    let _ = run_streaming(spec) { _ => true }?
+    for _ in 0..200 {
+        if std.sys.Fs.exists("$dir/port")? { return "http://127.0.0.1:${std.sys.Fs.read_text("$dir/port")?}" }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: "$dir/port" }
+}
+
+priv fn hello(base: str, kind: str) -> ModelRef { ModelRef { api: .Claude, base_url: "$base/$kind", model: "m", key: "sk-secret-1" } }
+
+priv fn hi() -> Request { Request { system: "s", tools: [], turns: [.User("Hi")] } }
+
+/// The error from asking, as text, or "" if there was a reply.
+priv fn error_of(m: ModelRef) -> str needs { Model } fails { std.sys.IoError } {
+    try {
+        let _ = Model.ask(m, hi(), { _ => () }, { => true })?
+        ""
+    } catch {
+        ModelError.Rejected { status, detail } => "rejected $status $detail"
+        ModelError.Unavailable(detail) => "unavailable $detail"
+        ModelError.BadSetup(_) => "bad setup"
+        ModelError.Stopped => "stopped"
+        _ => ?
+    }
+}
+
+test "curl talks to a provider, tries again when that helps, and keeps the key private" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-curl")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.resolve(tmp.path())?
+        let base = start_server(dir)?
+        provide { Model.Curl("$dir/requests") } {
+            let shown = ""
+            let restarts: u64 = 0
+            let r = Model.ask(hello(base, "flaky"), hi(), { x =>
+                match x {
+                    .Text(t) => shown.push(t)
+                    .Restarted => {
+                        restarts += 1
+                        shown = ""
+                    }
+                }
+            }, { => true })?
+            assert r.text == "Héllo 🩸" && shown == r.text && restarts == 2
+            let last = std.sys.Fs.read_text("$dir/last")?
+            assert last.contains("x-api-key: sk-secret-1") && last.contains("\"content\":\"Hi\"")
+            assert !std.sys.Fs.exists("$dir/requests/request.json")?
+            assert error_of(hello(base, "denied"))? == "rejected 401 bad key (status 401)"
+            assert error_of(hello(base, "moved"))?.starts_with("rejected 302")
+            assert error_of(hello(base, "later"))?.starts_with("unavailable slow down.")
+            let polls: u64 = 0
+            let stopped = try { let _ = Model.ask(hello(base, "slow"), hi(), { _ => () }, { =>
+                polls += 1
+                polls < 5
+            })?; false } catch { ModelError.Stopped => true, _ => ? }
+            assert stopped
+            // One request each, except the flaky one.
+            assert std.sys.Fs.read_text("$dir/seen")? == "flaky\nflaky\nflaky\ndenied\nmoved\nlater\nslow\n"
+        }
+    }
+}
+
+test "unsafe addresses and keys are refused before anything is sent" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-curl")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Model.Curl(tmp.path()) } {
+            for url in ["http://example.com", "http://localhost.evil.com", "http://127.0.0.1@evil.com", "http://localhost:x@evil.com", "file:///etc/passwd", "https://x\"\nurl = \"http://y", "ftp://x"] {
+                assert error_of(ModelRef { base_url: url.clone(), ..hello("", "") })? == "bad setup"
+            }
+            assert error_of(ModelRef { base_url: "https://x", key: "a\"\noutput = \"/tmp/x", ..hello("", "") })? == "bad setup"
+        }
+    }
+}

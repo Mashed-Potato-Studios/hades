@@ -1,0 +1,207 @@
+/// Sends requests to providers through `/usr/bin/curl`, so certificates are checked by macOS.
+namespace hades.engine
+
+/// Waits before each new try, unless the provider names a time.
+priv const RETRY_WAITS_S: [u64; 4] = [1, 2, 4, 8]
+
+/// Longer than this and the person should decide, not a silent wait.
+priv const LONGEST_WAIT_S: u64 = 300
+
+priv const ERROR_BODY_LIMIT: u64 = 65_536
+
+/// Plain `http` only reaches this Mac. The rest keeps the address from ending its own quotes.
+priv fn check_setup(m: ModelRef) fails { ModelError } {
+    for text in [m.base_url.clone(), m.key.clone()] {
+        let bytes: [u8] = text
+        for b in bytes {
+            if b <= ' ' || b > '~' || b == '"' || b == '\\' { fail .BadSetup("The address or key holds a space, quote or other character that is not allowed.") }
+        }
+    }
+    // `http://localhost:x@example.com` goes to example.com.
+    if m.base_url.contains("@") { fail .BadSetup("The address must not hold an @.") }
+    if m.base_url.starts_with("https://") { return }
+    if !m.base_url.starts_with("http://") { fail .BadSetup("The address must start with https://") }
+    let rest = m.base_url[7..]
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        if rest == host || rest.starts_with("$host:") || rest.starts_with("$host/") { return }
+    }
+    fail .BadSetup("Plain http is only allowed for this Mac. Use https://")
+}
+
+/// Everything secret goes here, on standard input, where other programs cannot see it.
+priv fn curl_config(m: ModelRef, body_path: str) -> str {
+    let lines: Vec<str> = match m.api {
+        .Claude => ["url = \"${m.base_url}/v1/messages\"", "header = \"x-api-key: ${m.key}\"", "header = \"anthropic-version: 2023-06-01\""]
+        .OpenAi => ["url = \"${m.base_url}/chat/completions\"", "header = \"Authorization: Bearer ${m.key}\""]
+    }
+    lines.push("header = \"Content-Type: application/json\"")
+    lines.push("header = \"Expect:\"")
+    lines.push("data-binary = ${quote("@$body_path")}")
+    std.text.join(lines, "\n")
+}
+
+/// The status line and the headers that matter, read before the body.
+priv struct Head { buf: std.bytes.Bytes, status: u64, retry_after_s: Option<u64>, never_retry: bool }
+
+/// Returns the first bytes of the body once the headers are complete.
+priv fn Head.push(mut h: Head, xs: [u8]) -> Option<Vec<u8>> {
+    for i in 0..xs.len() {
+        h.buf.push_byte(xs[i])
+        let n = h.buf.len()
+        if n < 4 || !(h.buf.view_of()[n - 4..] == b"\r\n\r\n") { continue }
+        h.read(std.text.from_utf8_lossy(h.buf.view_of()))
+        h.buf.clear()
+        // 1xx answers come before the real one.
+        if h.status >= 200 { return .Some([b for b in xs[i + 1..]]) }
+    }
+    .None
+}
+
+priv fn Head.read(mut h: Head, text: str) {
+    let lines = text.lines()
+    let words = lines[0].split(" ")
+    h.status = if words.len() > 1 { std.text.parse_u64(words[1]) ?? 0 } else { 0 }
+    for l in lines {
+        let low = std.text.lower(l)
+        if low.starts_with("retry-after:") { h.retry_after_s = .Some(std.text.parse_u64(low[12..].trim()) ?? LONGEST_WAIT_S + 1) }
+        if low.starts_with("x-should-retry:") && low.contains("false") { h.never_retry = true }
+    }
+}
+
+/// Reads either provider's stream.
+priv struct Reader { api: Api, sse: Sse, claude: ClaudeStream, openai: OpenAiStream }
+
+priv fn Reader.push(mut r: Reader, xs: [u8]) -> str fails { StreamError } {
+    let shown = ""
+    for data in r.sse.push(xs) {
+        shown.push(match r.api { .Claude => r.claude.push(data)?, .OpenAi => r.openai.push(data)? })
+    }
+    shown
+}
+
+priv fn Reader.finish(r: Reader) -> Reply fails { StreamError } {
+    match r.api { .Claude => r.claude.finish()?, .OpenAi => r.openai.finish()? }
+}
+
+priv enum Attempt {
+    Got { reply: Reply }
+    Again { detail: str, wait_s: Option<u64> }
+    Never { status: u64, detail: str }
+    Stopped
+}
+
+@derive(std.Json)
+priv struct ProblemText { message: str = "" }
+
+@derive(std.Json)
+priv struct ProblemBody { error: Option<ProblemText> }
+
+/// The provider's own words, or the start of whatever it sent.
+priv fn problem_of(status: u64, body: str) -> str {
+    let nothing = ProblemBody { error: .None }
+    let parsed = std.json.decode<ProblemBody>(body) ?? nothing
+    if parsed.error is .Some(p) { if !p.message.is_empty() { return "${p.message} (status $status)" } }
+    "Status $status: ${body.trim()}"
+}
+
+priv fn judge(h: Head, body: str) -> Attempt {
+    let detail = problem_of(h.status, body)
+    let busy = h.status == 408 || h.status == 409 || h.status == 429 || h.status >= 500
+    if busy && !h.never_retry { .Again { detail, wait_s: h.retry_after_s } } else { .Never { status: h.status, detail } }
+}
+
+priv fn curl_problem(end: RunEnd) -> Attempt {
+    match end {
+        .Exited(60) => .Never { status: 0, detail: "The provider's certificate could not be verified." }
+        .Exited(6) => .Again { detail: "The provider's address could not be found.", wait_s: .None }
+        .Exited(7) => .Again { detail: "The provider could not be reached.", wait_s: .None }
+        _ => .Again { detail: "The connection failed ($end).", wait_s: .None }
+    }
+}
+
+priv fn attempt(m: ModelRef, body_path: str, on_text: LiveText -> (), keep_going: () -> bool) -> Attempt needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let head = Head { buf: std.bytes.Bytes.new(), status: 0, retry_after_s: .None, never_retry: false }
+    let reader = Reader { api: m.api, sse: new_sse(), claude: new_claude_stream(), openai: new_openai_stream() }
+    let other = std.bytes.Bytes.new()
+    let broke: Option<StreamError> = .None
+    let spec = RunSpec {
+        program: "/usr/bin/curl", drop_stderr: true, stdin: curl_config(m, body_path)
+        // `-q` must be first. Two silent minutes mean the connection is dead.
+        args: ["-q", "-s", "-N", "-i", "--suppress-connect-headers", "--proto", "=http,https", "--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "120", "-K", "-"]
+        env: ["PATH=/usr/bin:/bin", "HOME=/var/empty"]
+    }
+    let end = run_streaming(spec) { xs =>
+        let body: Vec<u8> = if head.status >= 200 { [b for b in xs] } else { head.push(xs) ?? [] }
+        if head.status == 200 {
+            broke = try {
+                let shown = reader.push(body)?
+                if !shown.is_empty() { on_text(.Text(shown)) }
+                .None
+            } catch { e => .Some(e) }
+        } else if other.len() < ERROR_BODY_LIMIT { other.push_bytes(body) }
+        broke is .None && keep_going()
+    }?
+    if broke is .Some(.Refused(d)) { return .Never { status: 200, detail: d.clone() } }
+    if broke is .Some(.BrokeOff(d)) { return .Again { detail: d.clone(), wait_s: .None } }
+    if end is .Stopped { return .Stopped }
+    if head.status == 0 { return curl_problem(end) }
+    if head.status != 200 { return judge(head, std.text.from_utf8_lossy(other.view_of())) }
+    try { .Got(reader.finish()?) } catch { StreamError.BrokeOff(d) | StreamError.Refused(d) => .Again { detail: d, wait_s: .None } }
+}
+
+/// Waits, still listening for a stop. Returns `false` if there was one.
+priv fn wait_for(seconds: u64, keep_going: () -> bool) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000
+    while std.sys.Clock.now() < until {
+        if !keep_going() { return false }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    true
+}
+
+/// Writes the request where only this macOS account can read it.
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// `dir` holds the request while it is sent. Agents' commands must not be able to read it.
+pub layer Model.Curl(dir: str): Model needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    fn ask(m: ModelRef, r: Request, on_text: LiveText -> (), keep_going: () -> bool) -> Reply fails { ModelError, std.sys.IoError } {
+        check_setup(m)?
+        std.sys.Fs.make_dir_all(dir)?
+        // ponytail: one fixed name, because one session runs at a time. It also clears up after a crash.
+        let path = "$dir/request.json"
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        write_private(path, match m.api { .Claude => claude_body(m, r), .OpenAi => openai_body(m, r) })?
+        defer std.sys.Fs.remove(path)?
+        let detail = ""
+        for i in 0..RETRY_WAITS_S.len() + 1 {
+            match attempt(m, path, on_text, keep_going)? {
+                .Got(reply) => return reply.clone()
+                .Stopped => fail .Stopped
+                .Never { status, detail: d } => fail .Rejected { status, detail: d.clone() }
+                .Again { detail: d, wait_s } => {
+                    detail = d.clone()
+                    if i == RETRY_WAITS_S.len() { break }
+                    let wait = wait_s ?? RETRY_WAITS_S[i]
+                    if wait > LONGEST_WAIT_S { fail .Unavailable("${d} It asked for a long wait before trying again.") }
+                    on_text(.Restarted)
+                    if !wait_for(wait, keep_going) { fail .Stopped }
+                }
+            }
+        }
+        fail .Unavailable(detail)
+    }
+}
+
+/// Whether the model uses tools when told to. Asked once, when the person adds a model.
+pub fn can_use_tools(m: ModelRef) -> bool needs { Model } fails { ModelError, std.sys.IoError } {
+    let r = Request {
+        system: "You test a connection.", turns: [.User("Call the `ready` tool now.")]
+        tools: [ToolSpec { name: "ready", description: "Says that you are ready.", schema: "{\"type\":\"object\",\"properties\":{}}" }]
+    }
+    let reply = Model.ask(m, r, { _ => () }, { => true })?
+    reply.calls.any { c => c.name == "ready" }
+}
