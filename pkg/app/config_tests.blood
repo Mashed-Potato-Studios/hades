@@ -1,0 +1,289 @@
+/// Settings and keys: checking, saving, loading and handing models to the engine.
+namespace hades.app
+
+bundle ConfigRig = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, ui.desktop.CredentialHost.Memory }
+
+priv const TEST_KEY: str = "sk-test-0123456789"
+
+priv fn cfg_provider(id: str, url: str) -> Provider {
+    Provider { id: id.clone(), api: .Claude, base_url: url.clone() }
+}
+
+priv fn cfg_api_provider(id: str, api: hades.engine.Api, url: str) -> Provider {
+    Provider { id: id.clone(), api, base_url: url.clone() }
+}
+
+priv fn cfg_role(provider_id: str, model: str) -> RoleModel {
+    RoleModel { provider: provider_id.clone(), model: model.clone(), instructions: "Be careful." }
+}
+
+priv fn cfg_file(dir: str) -> str { std.path.join(dir, "settings.json") }
+
+priv fn cfg_good() -> Config {
+    let p = cfg_provider("p1", "https://api.example.com")
+    let r = cfg_role("p1", "model-a")
+    Config { providers: [p], planner: r.clone(), builder: r.clone(), reviewer: cfg_role("", ""), toolchains: ["/usr/local/bin"], ..default_config("mac-1") }
+}
+
+priv fn cfg_url(url: str) -> Config {
+    Config { providers: [cfg_provider("p1", url)], ..default_config("mac-1") }
+}
+
+priv fn cfg_id(id: str) -> Config {
+    Config { providers: [cfg_provider(id, "https://api.example.com")], ..default_config("mac-1") }
+}
+
+priv fn cfg_role_cfg(r: Role, rm: RoleModel) -> Config {
+    let base = Config { providers: [cfg_provider("p1", "https://api.example.com")], ..default_config("mac-1") }
+    match r {
+        .Planner => Config { planner: rm.clone(), ..base.clone() }
+        .Builder => Config { builder: rm.clone(), ..base.clone() }
+        .Reviewer => Config { reviewer: rm.clone(), ..base.clone() }
+    }
+}
+
+priv fn cfg_draft(turns: str, tokens: str, minutes: str, toolchains: str) -> SettingsDraft {
+    SettingsDraft { config: default_config("mac-1"), turns: turns.clone(), tokens: tokens.clone(), command_minutes: minutes.clone(), toolchains: toolchains.clone() }
+}
+
+priv fn cfg_refused(c: Config) -> str {
+    try { check_config(c)?; "" } catch { BadConfig.Field(why) => why.clone() }
+}
+
+priv fn cfg_draft_refused(d: SettingsDraft) -> str {
+    try { let _ = config_from(d)?; "" } catch { BadConfig.Field(why) => why.clone() }
+}
+
+test "a saved config loads back equal, and a new folder keeps one device name" {
+    provide { ConfigRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-config")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.join(tmp, "saved")?
+        std.sys.Fs.make_dir_all(dir)?
+        let want = cfg_good()
+        save_config(dir, want)?
+        assert load_config(dir)? == want
+        assert load_config(dir)? == want
+        let fresh = std.r#test.TempDir.join(tmp, "fresh")?
+        std.sys.Fs.make_dir_all(fresh)?
+        let a = load_config(fresh)?
+        let b = load_config(fresh)?
+        assert a == b && a.device.starts_with("mac-") && a.device.len() > 4
+    }
+}
+
+test "a broken settings file fails, names the file and stays byte for byte" {
+    provide { ConfigRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-config")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = cfg_file(dir)
+        std.sys.write_text(path, "{ this is not settings")?
+        let before = std.sys.Fs.read(path)?
+        let why = try { let _ = load_config(dir)?; "" } catch {
+            BadConfig.Field(w) => w.clone()
+            _ => ?
+        }
+        assert !why.is_empty() && why.contains("settings.json")
+        assert std.sys.Fs.exists(path)?
+        assert std.sys.Fs.read(path)? == before
+    }
+}
+
+test "saving checks the config first and loading checks what it reads" {
+    provide { ConfigRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-config")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let bad = Config { device: "", ..default_config("mac-1") }
+        let refused = try { save_config(dir, bad)?; false } catch { BadConfig.Field(_) => true, _ => ? }
+        assert refused && !std.sys.Fs.exists(cfg_file(dir))?
+        std.sys.write_text(cfg_file(dir), std.json.encode<Config>(Config { device: "", ..default_config("mac-1") }))?
+        let failed = try { let _ = load_config(dir)?; false } catch { BadConfig.Field(w) => w.contains("settings.json"), _ => ? }
+        assert failed
+    }
+}
+
+test "config_from checks the three number limits and whole numbers" {
+    let low = config_from(cfg_draft("1", "1000", "1", ""))?
+    assert low.turns == 1 && low.tokens == 1000 && low.command_minutes == 1
+    let high = config_from(cfg_draft("1000", "100000000", "120", ""))?
+    assert high.turns == 1000 && high.tokens == 100000000 && high.command_minutes == 120
+    let refused: Vec<SettingsDraft> = [
+        cfg_draft("0", "1000", "1", ""),
+        cfg_draft("1001", "1000", "1", ""),
+        cfg_draft("1", "999", "1", ""),
+        cfg_draft("1", "100000001", "1", ""),
+        cfg_draft("1", "1000", "0", ""),
+        cfg_draft("1", "1000", "121", ""),
+        cfg_draft("1.5", "1000", "1", ""),
+        cfg_draft("ten", "1000", "1", ""),
+        cfg_draft("1", "", "1", ""),
+        cfg_draft("1", "1000", "-1", ""),
+    ]
+    for d in refused { assert !cfg_draft_refused(d).is_empty() }
+}
+
+test "toolchains must be absolute paths without quotes, backslashes or line breaks" {
+    let c = config_from(cfg_draft("60", "1000000", "10", " /a, /b/c "))?
+    assert c.toolchains == ["/a", "/b/c"]
+    let bad: Vec<str> = ["a", "/a\"b", "/a\\b", "/a\nb", "/a\rb"]
+    for text in bad { assert !cfg_draft_refused(cfg_draft("60", "1000000", "10", text)).is_empty() }
+}
+
+test "provider IDs are short lowercase names, and no two are the same" {
+    assert cfg_refused(cfg_id("a")).is_empty()
+    assert cfg_refused(cfg_id("my-provider-09")).is_empty()
+    assert cfg_refused(cfg_id("a".repeat(64))).is_empty()
+    let bad: Vec<str> = ["", "Upper", "with_underscore", "with space", "a.b", "a".repeat(65)]
+    for id in bad { assert !cfg_refused(cfg_id(id)).is_empty() }
+    let twice = Config { providers: [cfg_provider("p1", "https://a.example"), cfg_provider("p1", "https://b.example")], ..default_config("mac-1") }
+    assert !cfg_refused(twice).is_empty()
+}
+
+test "addresses use https, or http only on this Mac, and end without a slash" {
+    let ok: Vec<str> = [
+        "https://api.anthropic.com",
+        "https://example.com/v1",
+        "http://localhost",
+        "http://localhost:8080/v1",
+        "http://127.0.0.1:11434",
+        "http://[::1]:1234/v1",
+    ]
+    for url in ok { assert cfg_refused(cfg_url(url)).is_empty() }
+    let bad: Vec<str> = [
+        "http://localhost:x@example.com",
+        "http://localhost.example.com",
+        "http://example.com",
+        "http://localhost/",
+        "https://example.com/",
+        "https://user@example.com",
+        "https://example.com/a b",
+        "https://example.com/a\"b",
+        "https://example.com/a'b",
+        "https://example.com/a\\b",
+        "https://example.com/a\nb",
+        "http://127.0.0.1.example.com",
+        "http://[::1]x",
+        "ftp://example.com",
+    ]
+    for url in bad { assert !cfg_refused(cfg_url(url)).is_empty() }
+}
+
+test "a role is either empty or names an existing provider and a real model" {
+    for r in [Role.Planner, Role.Builder, Role.Reviewer] {
+        assert cfg_refused(cfg_role_cfg(r, cfg_role("p1", "m"))).is_empty()
+        assert cfg_refused(cfg_role_cfg(r, cfg_role("", ""))).is_empty()
+        assert !cfg_refused(cfg_role_cfg(r, cfg_role("nope", "m"))).is_empty()
+        assert !cfg_refused(cfg_role_cfg(r, cfg_role("p1", "   "))).is_empty()
+        assert !cfg_refused(cfg_role_cfg(r, cfg_role("p1", ""))).is_empty()
+        assert !cfg_refused(cfg_role_cfg(r, cfg_role("", "m"))).is_empty()
+    }
+}
+
+test "check_config enforces limits, a device and toolchains on a whole config" {
+    let c = cfg_good()
+    assert cfg_refused(c).is_empty()
+    assert cfg_refused(Config { turns: 1000, tokens: 100000000, command_minutes: 120, ..c.clone() }).is_empty()
+    assert !cfg_refused(Config { device: "", ..c.clone() }).is_empty()
+    assert !cfg_refused(Config { turns: 0, ..c.clone() }).is_empty()
+    assert !cfg_refused(Config { turns: 1001, ..c.clone() }).is_empty()
+    assert !cfg_refused(Config { tokens: 999, ..c.clone() }).is_empty()
+    assert !cfg_refused(Config { tokens: 100000001, ..c.clone() }).is_empty()
+    assert !cfg_refused(Config { command_minutes: 0, ..c.clone() }).is_empty()
+    assert !cfg_refused(Config { command_minutes: 121, ..c.clone() }).is_empty()
+    assert cfg_refused(Config { toolchains: ["/opt/tools"], ..c.clone() }).is_empty()
+    assert !cfg_refused(Config { toolchains: ["relative"], ..c.clone() }).is_empty()
+    assert !cfg_refused(Config { toolchains: ["/a\"b"], ..c.clone() }).is_empty()
+}
+
+test "store_key keeps good keys and refuses short or unsafe ones without saying the key" {
+    provide { ui.desktop.CredentialHost.Memory } {
+        let short_bad = try { store_key("p1", "short")?; "" } catch {
+            BadConfig.Field(why) => why.clone()
+            _ => ?
+        }
+        assert !short_bad.is_empty() && !short_bad.contains("short")
+        let breakout = "sk-abcde\nfghijkl"
+        let line_bad = try { store_key("p1", breakout)?; "" } catch {
+            BadConfig.Field(why) => why.clone()
+            _ => ?
+        }
+        assert !line_bad.is_empty() && !line_bad.contains(breakout) && !line_bad.contains("sk-abcde")
+        let quote_bad = try { store_key("p1", "sk-abcde\"fghijkl")?; "" } catch {
+            BadConfig.Field(why) => why.clone()
+            _ => ?
+        }
+        assert !quote_bad.is_empty() && !quote_bad.contains("sk-abcde")
+        let slash_bad = try { store_key("p1", "sk-abcde\\fghijkl")?; "" } catch {
+            BadConfig.Field(why) => why.clone()
+            _ => ?
+        }
+        assert !slash_bad.is_empty() && !slash_bad.contains("sk-abcde")
+        store_key("p1", TEST_KEY)?
+        let bytes = ui.desktop.CredentialHost.get("hades", "p1")?
+        assert std.text.from_utf8_lossy(bytes.view_of()) == TEST_KEY
+        assert ui.desktop.MemoryCredentialCtrl.contains("hades", "p1")
+        assert !ui.desktop.MemoryCredentialCtrl.contains("other", "p1")
+        store_key("p2", "!~!~!~!~")?
+        assert ui.desktop.MemoryCredentialCtrl.contains("hades", "p2")
+    }
+}
+
+test "keys_held follows the keychain, and forgetting a missing key is fine" {
+    provide { ui.desktop.CredentialHost.Memory } {
+        let c = Config { providers: [cfg_provider("p1", "https://a.example"), cfg_provider("p2", "https://b.example")], ..default_config("mac-1") }
+        store_key("p1", TEST_KEY)?
+        assert keys_held(c)? == ["p1"]
+        forget_key("p2")?
+        forget_key("p1")?
+        assert keys_held(c)?.len() == 0
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        let refused = try { let _ = keys_held(c)?; false } catch { ui.desktop.CredentialError.AccessDenied => true, _ => ? }
+        assert refused
+    }
+}
+
+test "engine_settings leaves out roles without a key and keeps a local model without one" {
+    provide { ui.desktop.CredentialHost.Memory } {
+        let c = Config {
+            providers: [
+                cfg_api_provider("p1", .Claude, "https://api.anthropic.com"),
+                cfg_api_provider("local", .OpenAi, "http://localhost:11434/v1"),
+                cfg_api_provider("dead", .OpenAi, "https://api.openai.com/v1"),
+            ],
+            planner: RoleModel { provider: "p1", model: "claude-x", instructions: "Plan it." },
+            builder: RoleModel { provider: "local", model: "qwen", instructions: "Build it." },
+            reviewer: RoleModel { provider: "dead", model: "gpt", instructions: "Review it." },
+            turns: 12,
+            tokens: 50000,
+            command_minutes: 3,
+            toolchains: ["/opt/tools"],
+            ..default_config("mac-1")
+        }
+        store_key("p1", TEST_KEY)?
+        let s = engine_settings(c)?
+        assert s.limits.turns == 12 && s.limits.tokens == 50000
+        assert s.limits.command_ns == 3_000_000_000
+        assert s.toolchains == ["/opt/tools"]
+        assert s.agents.len() == 2
+        assert s.agents[0].id == "planner" && s.agents[0].instructions == "Plan it."
+        assert s.agents[0].model.api is .Claude && s.agents[0].model.base_url == "https://api.anthropic.com"
+        assert s.agents[0].model.model == "claude-x" && s.agents[0].model.key == TEST_KEY
+        assert s.agents[1].id == "builder" && s.agents[1].instructions == "Build it."
+        assert s.agents[1].model.api is .OpenAi && s.agents[1].model.base_url == "http://localhost:11434/v1"
+        assert s.agents[1].model.model == "qwen" && s.agents[1].model.key == ""
+    }
+}
+
+test "the settings file never holds a stored key" {
+    provide { ConfigRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-config")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        store_key("p1", TEST_KEY)?
+        save_config(dir, cfg_good())?
+        let text = std.sys.Fs.read_text(cfg_file(dir))?
+        assert !text.contains(TEST_KEY) && !text.contains("sk-test")
+    }
+}

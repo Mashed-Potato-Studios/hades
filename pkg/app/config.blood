@@ -1,46 +1,234 @@
 /// The person's settings: checking them, saving them, and handing them to the engine with keys.
 namespace hades.app
 
+/// A setting that cannot be used, with a sentence that says what to fix.
 pub enum BadConfig { Field { why: str } }
 
+/// A fresh set of settings for a new install, with no providers or roles yet.
 pub fn default_config(device: str) -> Config {
     let none = RoleModel { provider: "", model: "", instructions: "" }
     Config { device: device.clone(), providers: [], planner: none.clone(), builder: none.clone(), reviewer: none.clone(), turns: 60, tokens: 1_000_000, command_minutes: 10, toolchains: [] }
 }
 
+/// Settings as text for the window's form fields.
 pub fn draft_of(c: Config) -> SettingsDraft {
     SettingsDraft { config: c.clone(), turns: "${c.turns}", tokens: "${c.tokens}", command_minutes: "${c.command_minutes}", toolchains: std.text.join(c.toolchains, ", ") }
 }
 
+priv fn cfg_number(text: str, low: u64, high: u64, sentence: str) -> u64 fails { BadConfig } {
+    let n = try { std.text.parse_u64(text)? } catch { _ => fail BadConfig.Field(sentence.clone()) }
+    if n < low || n > high { fail BadConfig.Field(sentence.clone()) }
+    n
+}
+
+priv fn cfg_provider_id_ok(id: str) -> bool {
+    if id.len() < 1 || id.len() > 64 { return false }
+    let bs: [u8] = id
+    for b in bs {
+        let small = b >= 97 && b <= 122
+        let digit = b >= 48 && b <= 57
+        if !(small || digit || b == 45) { return false }
+    }
+    true
+}
+
+/// Printable ASCII except spaces, quotes, backslashes and `@`.
+priv fn cfg_address_chars_ok(url: str) -> bool {
+    let bs: [u8] = url
+    for b in bs {
+        if b < 33 || b > 126 || b == 34 || b == 39 || b == 64 || b == 92 { return false }
+    }
+    true
+}
+
+priv fn cfg_local_http(rest: str) -> bool {
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        if rest == host || rest.starts_with("$host:") || rest.starts_with("$host/") { return true }
+    }
+    false
+}
+
+priv fn cfg_address_ok(url: str) -> bool {
+    if url.is_empty() || url.ends_with("/") || !cfg_address_chars_ok(url) { return false }
+    if url.starts_with("https://") { return true }
+    if !url.starts_with("http://") { return false }
+    cfg_local_http(url[7..])
+}
+
+priv fn cfg_toolchain_ok(t: str) -> bool {
+    if !t.starts_with("/") { return false }
+    let bs: [u8] = t
+    for b in bs {
+        if b == 34 || b == 92 || b == 10 || b == 13 { return false }
+    }
+    true
+}
+
+priv fn cfg_provider_exists(c: Config, id: str) -> bool {
+    for p in c.providers { if p.id == id { return true } }
+    false
+}
+
+priv fn cfg_check_role(c: Config, r: Role) fails { BadConfig } {
+    let rm = c.role(r)
+    if rm.provider.is_empty() && rm.model.is_empty() { return }
+    let who = role_name(r)
+    if rm.provider.is_empty() { fail BadConfig.Field("The $who role needs a provider name, or leave it empty.") }
+    if !cfg_provider_exists(c, rm.provider) { fail BadConfig.Field("The $who role names a provider that does not exist.") }
+    if rm.model.trim().is_empty() { fail BadConfig.Field("The $who role needs a model name.") }
+}
+
+/// Checks every rule in a config, failing with a sentence that says what to fix.
+pub fn check_config(c: Config) fails { BadConfig } {
+    for i in 0..c.providers.len() {
+        let p = c.providers[i].clone()
+        if !cfg_provider_id_ok(p.id) {
+            fail BadConfig.Field("A provider name must be 1 to 64 lowercase letters, digits or dashes: \"${p.id}\".")
+        }
+        for j in 0..i {
+            if c.providers[j].id == p.id { fail BadConfig.Field("Two providers have the same name: ${p.id}.") }
+        }
+        if !cfg_address_ok(p.base_url) {
+            fail BadConfig.Field("The address for ${p.id} must use https:// (plain http:// only for this Mac) and must not end with a slash.")
+        }
+    }
+    for r in [Role.Planner, Role.Builder, Role.Reviewer] { cfg_check_role(c, r)? }
+    let turns_rule = "Turns per session must be a whole number from 1 to 1000."
+    let tokens_rule = "Tokens per task must be a whole number from 1000 to 100,000,000."
+    let minutes_rule = "Minutes per command must be a whole number from 1 to 120."
+    let _ = cfg_number("${c.turns}", 1, 1000, turns_rule)?
+    let _ = cfg_number("${c.tokens}", 1000, 100_000_000, tokens_rule)?
+    let _ = cfg_number("${c.command_minutes}", 1, 120, minutes_rule)?
+    if c.device.is_empty() { fail BadConfig.Field("This Mac needs a device name.") }
+    for t in c.toolchains {
+        if !cfg_toolchain_ok(t) {
+            fail BadConfig.Field("Toolchain folders must start with / and hold no quotes, backslashes or line breaks.")
+        }
+    }
+}
+
+/// Turns typed settings into a config, or fails with a sentence that says what to fix.
 pub fn config_from(d: SettingsDraft) -> Config fails { BadConfig } {
-    if d.turns.is_empty() { fail BadConfig.Field("Stub") }
-    d.config.clone()
+    let turns = cfg_number(d.turns, 1, 1000, "Turns per session must be a whole number from 1 to 1000.")?
+    let tokens = cfg_number(d.tokens, 1000, 100_000_000, "Tokens per task must be a whole number from 1000 to 100,000,000.")?
+    let minutes = cfg_number(d.command_minutes, 1, 120, "Minutes per command must be a whole number from 1 to 120.")?
+    let toolchains = split_list(d.toolchains)
+    let c = Config { turns, tokens, command_minutes: minutes, toolchains, ..d.config.clone() }
+    check_config(c)?
+    c
 }
 
+/// Reads `settings.json` from `dir`, making a named default first if it does not exist yet.
 pub fn load_config(dir: str) -> Config needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, BadConfig } {
-    let _ = std.sys.Fs.exists(dir)?
-    if dir.is_empty() { fail BadConfig.Field("Stub") }
-    default_config("mac-${std.sys.Clock.wall().ns}")
+    let path = std.path.join(dir, "settings.json")
+    if !std.sys.Fs.exists(path)? {
+        let c = default_config("mac-${std.sys.Clock.wall().ns}")
+        save_config(dir, c)?
+        return c
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => fail BadConfig.Field("The settings file at $path is not valid text. Fix it or move it away.")
+        _ => ?
+    }
+    let c = try { std.json.decode<Config>(text)? } catch {
+        std.json.Bad { .. } => fail BadConfig.Field("The settings file at $path cannot be read. Fix it or move it away.")
+    }
+    try { check_config(c)? } catch {
+        BadConfig.Field(why) => fail BadConfig.Field("The settings file at $path has a problem: $why")
+    }
+    c
 }
 
+/// Checks a config and writes it to `settings.json` in `dir` atomically.
 pub fn save_config(dir: str, c: Config) needs { std.sys.Fs } fails { std.sys.IoError, BadConfig } {
-    if c.device.is_empty() { fail BadConfig.Field("Stub") }
-    let _ = std.sys.Fs.exists(dir)?
+    check_config(c)?
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.join(dir, "settings.json")
+    let text = std.json.encode<Config>(c)
+    std.sys.Fs.write_atomic(path, text)?
 }
 
+/// Stores a provider's key in the Keychain, refusing keys that are short or hard to redact.
 pub fn store_key(provider: str, key: str) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError, BadConfig } {
-    if key.is_empty() { fail BadConfig.Field("Stub") }
+    if key.len() < 8 { fail BadConfig.Field("A key needs at least 8 characters.") }
+    let bs: [u8] = key
+    for b in bs {
+        if b < 33 || b > 126 || b == 34 || b == 92 {
+            fail BadConfig.Field("A key can only hold printable characters other than quotes and backslashes.")
+        }
+    }
     ui.desktop.CredentialHost.set("hades", provider, key)?
 }
 
+/// Deletes a provider's key from the Keychain; a missing key is fine.
 pub fn forget_key(provider: str) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
-    ui.desktop.CredentialHost.delete("hades", provider)?
+    let removed = try {
+        ui.desktop.CredentialHost.delete("hades", provider)?
+        true
+    } catch {
+        ui.desktop.CredentialError.NotFound => false
+        _ => ?
+    }
+    if !removed { return }
 }
 
+/// The IDs of the config's providers that have a key in the Keychain.
 pub fn keys_held(c: Config) -> Vec<str> needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
-    [p.id.clone() for p in c.providers]
+    let out: Vec<str> = []
+    for p in c.providers {
+        let found = try {
+            let _ = ui.desktop.CredentialHost.get("hades", p.id)?
+            true
+        } catch {
+            ui.desktop.CredentialError.NotFound => false
+            _ => ?
+        }
+        if found { out.push(p.id.clone()) }
+    }
+    out
 }
 
+priv fn cfg_key_for(p: Provider) -> Option<str> needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    let got: Option<Vec<u8>> = try { .Some(ui.desktop.CredentialHost.get("hades", p.id)?) } catch {
+        ui.desktop.CredentialError.NotFound => .None
+        _ => ?
+    }
+    match got {
+        .Some(bytes) => .Some(std.text.from_utf8_lossy(bytes.view_of())),
+        .None => if p.base_url.starts_with("http://") && cfg_address_ok(p.base_url) { .Some("") } else { .None }
+    }
+}
+
+priv fn cfg_agent_for(c: Config, r: Role) -> Option<hades.engine.Agent> needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    let rm = c.role(r)
+    if rm.provider.is_empty() || rm.model.trim().is_empty() { return .None }
+    let at: Option<u64> = .None
+    for i in 0..c.providers.len() {
+        if c.providers[i].id == rm.provider { at = .Some(i); break }
+    }
+    let .Some(i) = at else { return .None }
+    let p = c.providers[i].clone()
+    let key = match cfg_key_for(p)? {
+        .Some(k) => k,
+        .None => return .None
+    }
+    .Some(hades.engine.Agent {
+        id: role_id(r),
+        model: hades.engine.ModelRef { api: p.api, base_url: p.base_url.clone(), model: rm.model.clone(), key },
+        instructions: rm.instructions.clone(),
+    })
+}
+
+/// The engine's settings, built from the roles that are set up and have a usable key.
 pub fn engine_settings(c: Config) -> hades.engine.Settings needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
-    hades.engine.Settings { agents: [], toolchains: c.toolchains.clone() }
+    let agents: Vec<hades.engine.Agent> = []
+    for r in [Role.Planner, Role.Builder, Role.Reviewer] {
+        let made = cfg_agent_for(c, r)?
+        if made is .Some(a) { agents.push(a) }
+    }
+    hades.engine.Settings {
+        agents,
+        toolchains: c.toolchains.clone(),
+        limits: hades.engine.Limits { turns: c.turns, tokens: c.tokens, command_ns: c.command_minutes * 1_000_000_000 },
+    }
 }
