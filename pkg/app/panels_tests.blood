@@ -1,0 +1,120 @@
+/// What messages do to the panel layout and to projects, and what is saved of it.
+namespace hades.app
+
+priv fn two_projects() -> State {
+    let places = (Workspaces {}).visit("/a", "main", "t1").visit("/b", "main", "t2").visit("/a", "", "")
+    let t1 = hades.core.Task { repo: "/a", ..a_task("t1") }
+    let t2 = hades.core.Task { repo: "/b", ..a_task("t2") }
+    State { places, tasks: [t1, t2], open: "t1", ..a_state() }
+}
+
+priv fn panel(mut s: State, m: PanelMsg) -> Vec<Command> { update(mut s, .Panel(m.clone())) }
+
+priv fn after_ticks(mut s: State, n: u64) -> Vec<Command> {
+    let out: Vec<Command> = []
+    for _ in 0..n { for c in update(mut s, .Tick) { out.push(c.clone()) } }
+    out
+}
+
+test "every panel action changes the layout of the project on show only" {
+    let actions: Vec<PanelMsg> = [
+        .Show { kind: .Tests }, .Close { kind: .Change }, .Fold { kind: .Change }, .Fill { kind: .Change },
+        .Step { kind: .Change, way: .Left }, .Turn,
+        .Resize { gap: .Along { at: 1 }, to: 600.0, w: 1360.0, h: 600.0 }, .Grow { kind: .Builder, by: 40.0, w: 1360.0, h: 600.0 },
+    ]
+    for a in actions {
+        let s = two_projects()
+        let _ = panel(mut s, a)
+        assert s.layout() != hades.panels.standard()
+        assert s.places.list[1].layout == hades.panels.standard()
+        let _ = panel(mut s, .Standard)
+        assert s.layout() == hades.panels.standard()
+    }
+}
+
+test "without a project the layout is kept in the window and nothing is saved" {
+    let s = a_state()
+    let _ = panel(mut s, .Show { kind: .Tests })
+    assert s.layout().has(.Tests) && after_ticks(mut s, 10).len() == 0
+}
+
+test "the layout is saved half a second after the last change, once" {
+    let s = two_projects()
+    let _ = panel(mut s, .Show { kind: .Tests })
+    assert after_ticks(mut s, 4).len() == 0
+    let _ = panel(mut s, .Show { kind: .History })
+    assert after_ticks(mut s, 4).len() == 0
+    assert after_ticks(mut s, 1) == [.KeepLayout { repo: "/a", layout: s.layout() }]
+    assert after_ticks(mut s, 10).len() == 0
+}
+
+test "a change that changes nothing is not saved" {
+    let s = two_projects()
+    let _ = panel(mut s, .Close { kind: .History })
+    assert after_ticks(mut s, 10).len() == 0
+}
+
+test "changing the project saves at once, brings back its layout and opens its last task" {
+    let s = two_projects()
+    let _ = panel(mut s, .Show { kind: .Tests })
+    let mine = s.layout()
+    assert panel(mut s, .ShowProject { repo: "/b" }) == [.KeepLayout { repo: "/a", layout: mine.clone() }, .ShowProject { repo: "/b" }, .Open { task: "t2" }]
+    assert s.places.open == "/b" && s.open == "t2" && s.layout() == hades.panels.standard()
+    assert s.new_task.repo == "/b"
+    assert panel(mut s, .ShowProject { repo: "/a" }) == [.ShowProject { repo: "/a" }, .Open { task: "t1" }]
+    assert s.layout() == mine
+}
+
+test "the task list holds the tasks of the project on show" {
+    let s = two_projects()
+    assert [t.id.clone() for t in s.shown_tasks()] == ["t1"]
+    assert [t.id.clone() for t in (State { places: Workspaces {}, ..s.clone() }).shown_tasks()] == ["t1", "t2"]
+}
+
+test "news of the projects does not undo a layout that is not saved yet" {
+    let s = two_projects()
+    let stale = s.places.clone()
+    let _ = panel(mut s, .Show { kind: .Tests })
+    take_news(mut s, .Places { places: stale })
+    assert s.layout().has(.Tests)
+}
+
+test "news of another project on show opens its last task" {
+    let s = two_projects()
+    take_news(mut s, .Places { places: s.places.visit("/b", "", "") })
+    assert s.open == "t2" && after_ticks(mut s, 1) == [.Open { task: "t2" }]
+}
+
+test "closing a project with running tasks asks first, and the last one cannot go" {
+    let s = two_projects()
+    s.tasks[1] = hades.core.Task { status: .Running, ..s.tasks[1].clone() }
+    assert panel(mut s, .CloseProject { repo: "/b" }).len() == 0 && s.window.ask_close == "/b"
+    assert panel(mut s, .KeepOpen).len() == 0 && s.window.ask_close == "" && s.places.visible().len() == 2
+    let _ = panel(mut s, .CloseProject { repo: "/b" })
+    assert panel(mut s, .ConfirmClose) == [.HideProject { repo: "/b" }]
+    assert s.places.visible().len() == 1 && s.places.list[1].hidden
+    assert panel(mut s, .CloseProject { repo: "/a" }).len() == 0 && !s.places.list[0].hidden
+}
+
+test "closing the project on show shows the other one" {
+    let s = two_projects()
+    let out = panel(mut s, .CloseProject { repo: "/a" })
+    assert out == [.ShowProject { repo: "/b" }, .Open { task: "t2" }, .HideProject { repo: "/a" }]
+    assert s.places.open == "/b" && s.places.list[0].hidden
+}
+
+test "tabs can stand at the side, and the choice is saved" {
+    let s = two_projects()
+    assert panel(mut s, .SideTabs { on: true }) == [.SideTabs { on: true }] && s.places.side_tabs
+}
+
+test "a panel follows the task to another agent's station" {
+    let s = two_projects()
+    let _ = update(mut s, .OpenTask { id: "t1" })
+    let moved = hades.core.Task { station: .Build, repo: "/a", ..a_task("t1") }
+    take_news(mut s, .TaskChanged { task: moved.clone(), added: [] })
+    take_news(mut s, .TaskChanged { task: hades.core.Task { station: .Review, ..moved.clone() }, added: [] })
+    assert s.layout().has(.Reviewer) && !s.layout().has(.Builder)
+    take_news(mut s, .TaskChanged { task: hades.core.Task { station: .Test, ..moved.clone() }, added: [] })
+    assert s.layout().has(.Reviewer)
+}
