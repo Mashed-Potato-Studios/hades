@@ -83,14 +83,6 @@ priv fn agent_for(s: hades.core.Station) -> hades.core.Actor {
     hades.core.agent(match s { .Spec | .Plan => "planner", .Review => "reviewer", _ => "builder" })
 }
 
-/// Reads the clipboard. The key goes from there to the Keychain and nowhere else.
-priv fn paste_key(provider: str) needs { std.sys.Process, std.sys.Clock, ui.desktop.CredentialHost } fails { std.sys.IoError, ui.desktop.CredentialError, BadConfig } {
-    let raw = std.bytes.Bytes.new()
-    let spec = hades.engine.RunSpec { program: "/usr/bin/pbpaste", args: [], timeout_ns: 5_000_000_000 }
-    let _ = hades.engine.run_streaming(spec, { out => raw.push_bytes(out); raw.len() < 100_000 })?
-    store_key(provider, std.text.from_utf8_lossy(raw.view_of()).trim())?
-}
-
 priv fn Desk.setup(d: Desk, w: Wires) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
     tell(w, .Setup { config: d.config.clone(), keys: keys_held(d.config)? })
 }
@@ -206,11 +198,11 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
             let more = if lost.is_empty() { "" } else { " Keys deleted because the provider is gone or has a new address: ${std.text.join(lost, ", ")}." }
             tell(w, .Notice("Settings saved.$more"))
         }
-        .PasteKey { provider } => {
-            if !(d.config.providers.any { p => p.id == provider }) { fail BadConfig.Field("Save the provider $provider before pasting its key.") }
-            paste_key(provider)?
+        .SaveKey { provider, key } => {
+            let .Some(saved) = d.config.providers.find { p => p.id == provider } else { fail BadConfig.Field("Save the provider $provider before pasting its key.") }
+            keep_key(saved, key.text)?
             d.keys_changed(w)?
-            tell(w, .Notice("The key for $provider is in your Keychain."))
+            tell(w, .Notice("The key for $provider is saved."))
         }
         .ForgetKey { provider } => {
             forget_key(provider)?
@@ -224,12 +216,12 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
             .Model => d.adopt(w, Config { skip_model: true, ..d.config.clone() })?
             .Project => d.adopt(w, Config { skip_project: true, ..d.config.clone() })?
         }
-        .ConnectModel { provider, model, with_key } => {
+        .ConnectModel { provider, model, key } => {
             // Everything typed is checked before the key is stored under the provider's name.
             check_config(with_model(d.config, provider, model, []))?
             // A key left under a name that was never saved may be meant for another server.
             if !(d.config.providers.any { p => p.id == provider.id }) { forget_key(provider.id)? }
-            if with_key { paste_key(provider.id)? }
+            if !key.text.is_empty() { keep_key(provider, key.text)? }
             give(w, .Connect { provider: provider.clone(), model: model.clone() })
         }
         .KeepModel { provider, model } => d.adopt(w, with_model(d.config, provider, model, keys_held(d.config)?))?
@@ -290,10 +282,10 @@ priv fn Desk.explain(mut d: Desk, w: Wires, c: Command) needs { Desking } fails 
         std.sys.IoError { kind, path } => tell(w, .Problem("$path: $kind"))
         hades.engine.GitError.Failed { command, detail } => tell(w, .Problem("git $command: $detail"))
         BadConfig.Field(why) => tell(w, .Problem(why.clone()))
-        ui.desktop.CredentialError.NotFound => tell(w, .Problem("There is no such key in the Keychain."))
+        ui.desktop.CredentialError.NotFound => tell(w, .Problem("There is no such stored key."))
         ui.desktop.CredentialError.AccessDenied => tell(w, .Problem("macOS did not allow Hades to use the Keychain."))
         ui.desktop.CredentialError.InvalidKey | ui.desktop.CredentialError.InvalidSecret => tell(w, .Problem("That name or key cannot be stored."))
-        ui.desktop.CredentialError.Unsupported | ui.desktop.CredentialError.Failed => tell(w, .Problem("The Keychain did not work."))
+        ui.desktop.CredentialError.Unsupported | ui.desktop.CredentialError.Failed => tell(w, .Problem("The key could not be stored or read."))
         _ => ?
     }
 }

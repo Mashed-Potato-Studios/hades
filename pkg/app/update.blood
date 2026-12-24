@@ -120,15 +120,33 @@ priv fn State.role_is_saved(s: State, role: Role) -> bool {
     typed == saved.role(role) && now == then
 }
 
+/// Sends the key typed for `provider` and forgets it.
+priv fn State.save_key(mut s: State, provider: str) -> Vec<Command> {
+    let key = if s.key_draft.provider == provider { s.key_draft.key.text.trim().clone() } else { "" }
+    if key.is_empty() {
+        s.problem = "Paste your key first."
+        return []
+    }
+    s.key_draft = KeyDraft {}
+    [.SaveKey { provider: provider.clone(), key: Secret { text: key } }]
+}
+
 priv fn State.change_settings(mut s: State, msg: Msg) -> Vec<Command> {
     match msg {
         .AddProvider { maker } => {
+            s.key_draft = KeyDraft {}
             let n: u64 = 1
             while (s.settings.config.providers.any { p => p.id == "provider-$n" }) { n += 1 }
             s.settings.config.providers.push(Provider { id: "provider-$n", api: maker_api(maker), base_url: maker_address(maker) })
         }
-        .DraftProvider { at, provider } => if at < s.settings.config.providers.len() { s.settings.config.providers[at] = provider.clone() }
-        .DropProvider { at } => s.settings.config.providers = without(s.settings.config.providers, at)
+        .DraftProvider { at, provider } => if at < s.settings.config.providers.len() {
+            s.key_draft = KeyDraft {}
+            s.settings.config.providers[at] = provider.clone()
+        }
+        .DropProvider { at } => {
+            s.key_draft = KeyDraft {}
+            s.settings.config.providers = without(s.settings.config.providers, at)
+        }
         .DraftRole { role, model } => match role {
             .Planner => s.settings.config.planner = model.clone()
             .Builder => s.settings.config.builder = model.clone()
@@ -140,7 +158,8 @@ priv fn State.change_settings(mut s: State, msg: Msg) -> Vec<Command> {
         .DraftTokens { text } => s.settings.tokens = text.clone()
         .DraftMinutes { text } => s.settings.command_minutes = text.clone()
         .DraftToolchains { text } => s.settings.toolchains = text.clone()
-        .PasteKey { provider } => return [.PasteKey { provider: provider.clone() }]
+        .DraftKey { provider, key } => s.key_draft = KeyDraft { provider: provider.clone(), key: key.clone() }
+        .SaveKey { provider } => return s.save_key(provider)
         .ForgetKey { provider } => return [.ForgetKey { provider: provider.clone() }]
         .CheckRole { role } => {
             if !s.role_is_saved(role) {
@@ -179,6 +198,13 @@ priv fn State.create_task(mut s: State) -> Vec<Command> {
 
 /// Applies one message and returns what the desk thread must do about it.
 pub fn update(mut s: State, msg: Msg) -> Vec<Command> {
+    let commands = s.apply(msg)
+    // A key typed in Settings does not outlive the screen, however it was left.
+    if !(s.screen is .Settings) { s.key_draft = KeyDraft {} }
+    commands
+}
+
+priv fn State.apply(mut s: State, msg: Msg) -> Vec<Command> {
     match msg {
         .Tick => s.go_on()
         .Dismiss => { s.notice = ""; s.problem = ""; [] }
@@ -207,11 +233,11 @@ pub fn update(mut s: State, msg: Msg) -> Vec<Command> {
         }
         .SendMessage | .PauseTask | .ResumeTask | .TakeOver | .HandBack | .FinishBuild | .TryAgain | .AllowNetwork
         | .RefuseNetwork | .SetLocalNetwork { .. } | .Approve | .Reject | .SubmitSpec | .SubmitPlan => s.about_task(msg)
-        .SaveYou | .PickMaker { .. } | .DraftAddress { .. } | .DraftModel { .. } | .ConnectModel { .. } | .SkipStep | .ShowStep { .. } => s.setup(msg)
+        .SaveYou | .PickMaker { .. } | .DraftAddress { .. } | .DraftModel { .. } | .DraftModelKey { .. } | .ConnectModel | .SkipStep | .ShowStep { .. } => s.setup(msg)
         // `main.blood` has done these already.
         .ChooseFolder | .ShowFile | .Quit | .Auth(_) => []
         .AddProvider { .. } | .DraftName { .. } | .PickColor { .. } | .DraftProvider { .. } | .DropProvider { .. } | .DraftRole { .. } | .DraftTurns { .. } | .DraftTokens { .. }
-        | .DraftMinutes { .. } | .DraftToolchains { .. } | .PasteKey { .. } | .ForgetKey { .. } | .CheckRole { .. } | .SaveSettings => s.change_settings(msg)
+        | .DraftMinutes { .. } | .DraftToolchains { .. } | .DraftKey { .. } | .SaveKey { .. } | .ForgetKey { .. } | .CheckRole { .. } | .SaveSettings => s.change_settings(msg)
         _ => s.draft_task(msg)
     }
 }
@@ -231,6 +257,7 @@ pub fn take_news(mut s: State, news: News) {
     match news {
         .Setup { config, keys } => {
             s.settings = draft_of(config)
+            s.key_draft = KeyDraft {}
             s.saved = .Some(config.clone())
             s.keys = keys.clone()
             s.checking = false
