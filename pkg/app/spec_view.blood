@@ -1,0 +1,374 @@
+/// The live spec: each acceptance criterion as a card that shows its state, impact and linked steps.
+namespace hades.app
+
+priv const TEST_COMMAND_LONG: u64 = 120u64
+priv const TEST_COMMAND_LINES: u64 = 3u64
+
+/// How far one criterion has got.
+@derive(Copy, Eq, Show)
+pub enum SpecState { Pending, Active, Done, NeedsWork }
+
+/// What kind of change a criterion asks for.
+@derive(Copy, Eq, Show)
+pub enum SpecTag { Standard, Required, Checks, Large, Breaking }
+
+/// One criterion with everything the window knows about it.
+@derive(Eq, Show)
+pub struct SpecItem {
+    pub text: str
+    pub state: SpecState
+    pub status: str
+    pub tag: SpecTag
+    pub steps: Vec<str>
+    pub files: Vec<str>
+    pub changed: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct SpecVerdict { pub state: SpecState, pub words: str }
+
+@derive(Copy, Eq, Show)
+priv struct SpecTest { passed: bool }
+
+priv fn spec_has(low: str, words: Vec<str>) -> bool {
+    for w in words { if low.contains(w) { return true } }
+    false
+}
+
+priv fn spec_tag_of(text: str, broken: bool, large: bool) -> SpecTag {
+    let low = std.text.lower(text)
+    if broken || spec_has(low, ["remove", "delete", "rename", "replace", "drop", "breaking", "migrate", "redesign", "rewrite", "deprecate"]) {
+        return .Breaking
+    }
+    if large { return .Large }
+    if spec_has(low, ["test", "pass", "build", "verify", "check", "lint", "compile"]) { return .Checks }
+    if spec_has(low, ["must", "required", "require", "cannot", "never", "need", "essential", "always"]) { return .Required }
+    .Standard
+}
+
+priv fn spec_trim_path(p: str) -> str {
+    if p.starts_with("./") { p[2..].clone() } else { p.clone() }
+}
+
+priv fn spec_file_hit(step_file: str, path: str) -> bool {
+    let a = spec_trim_path(step_file)
+    let b = spec_trim_path(path)
+    if a.is_empty() || b.is_empty() { return false }
+    if a == b { return true }
+    if a.ends_with("/") { return b.starts_with(a) }
+    a.ends_with("/$b") || b.ends_with("/$a")
+}
+
+priv fn spec_linked_steps(t: hades.core.Task, at: u64) -> (Vec<str>, Vec<str>) {
+    let steps: Vec<str> = []
+    let files: Vec<str> = []
+    for s in t.steps {
+        if s.meets.contains(at) {
+            steps.push(s.text.clone())
+            for f in s.files { if !files.contains(f) { files.push(f.clone()) } }
+        }
+    }
+    (steps, files)
+}
+
+priv fn spec_latest_test(head: str, log: Vec<hades.core.Event>) -> Option<SpecTest> {
+    if head.is_empty() { return .None }
+    let found: Option<SpecTest> = .None
+    for e in log {
+        if e.body is .TestFinished { commit, exit_code, .. } && commit == head {
+            found = .Some(SpecTest { passed: exit_code == 0 })
+        }
+    }
+    found
+}
+
+priv fn spec_has_late_rejection(log: Vec<hades.core.Event>) -> bool {
+    let commit_at: i64 = -1
+    let reject_at: i64 = -1
+    for i in 0..log.len() {
+        match log[i].body {
+            .Committed { .. } => commit_at = i.to_i64()
+            .Rejected { station, .. } => if station is .Review { reject_at = i.to_i64() }
+            _ => {}
+        }
+    }
+    reject_at > commit_at
+}
+
+priv fn spec_short(text: str, max: u64) -> str {
+    let flat = std.text.trim(std.text.replace(std.text.replace(text, "\r", " "), "\n", " "))
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < flat.len && n < max {
+        at = std.text.next_grapheme(flat, at)
+        n += 1
+    }
+    if at >= flat.len { return flat }
+    let out = flat[0..at].clone()
+    out.push("…")
+    out
+}
+
+priv fn spec_verdict(t: hades.core.Task, log: Vec<hades.core.Event>, touched: bool) -> SpecVerdict {
+    if t.status is .Cancelled { return SpecVerdict { state: .Pending, words: "Cancelled" } }
+    if t.status is .Merged { return SpecVerdict { state: .Done, words: "Merged" } }
+    let run = spec_latest_test(t.head.clone(), log.clone())
+    let passed = run is .Some(r) && r.passed
+    let stale_fail = run is .Some(r) && !r.passed
+    if t.station is .Merge {
+        return if passed { SpecVerdict { state: .Done, words: "Tests passed, ready to merge" } }
+        else { SpecVerdict { state: .Active, words: "Merging" } }
+    }
+    if t.station is .Review {
+        return if passed { SpecVerdict { state: .Done, words: "Tests passed, in review" } }
+        else { SpecVerdict { state: .Active, words: "In review" } }
+    }
+    if t.station is .Test { return SpecVerdict { state: .Active, words: "Testing" } }
+    if t.station is .Build {
+        if t.status is .Paused {
+            if t.last_reason.contains("Stopped by you") { return SpecVerdict { state: .Pending, words: "Paused" } }
+            return SpecVerdict { state: .NeedsWork, words: "Paused: ${spec_short(t.last_reason, 56)}" }
+        }
+        if spec_has_late_rejection(log) { return SpecVerdict { state: .NeedsWork, words: "Review asked for changes" } }
+        if stale_fail { return SpecVerdict { state: .NeedsWork, words: "Tests failed" } }
+        if touched { return SpecVerdict { state: .Active, words: "In progress" } }
+        return SpecVerdict { state: .Pending, words: "Waiting for the builder" }
+    }
+    if t.station is .Spec && t.status is .WaitingForPerson { return SpecVerdict { state: .Pending, words: "Needs your approval" } }
+    if t.status is .Paused {
+        if t.last_reason.contains("Stopped by you") { return SpecVerdict { state: .Pending, words: "Paused" } }
+        return SpecVerdict { state: .NeedsWork, words: "Paused: ${spec_short(t.last_reason, 56)}" }
+    }
+    if t.status is .Running | .Queued {
+        return SpecVerdict { state: .Active, words: if t.station is .Spec { "Drafting" } else { "Planning" } }
+    }
+    SpecVerdict { state: .Pending, words: "Drafted" }
+}
+
+/// Every acceptance criterion with its live state, tag, linked steps and changed files.
+pub fn spec_items(t: hades.core.Task, log: Vec<hades.core.Event>, diff: str) -> Vec<SpecItem> {
+    let diffs = diff_files(diff)
+    let many_files = diffs.len() > 6
+    let out: Vec<SpecItem> = []
+    for i in 0..t.criteria.len() {
+        let (steps, files) = spec_linked_steps(t, i)
+        let changed: Vec<str> = []
+        let breaking_file = false
+        let large = false
+        for d in diffs {
+            if (files.any { f => spec_file_hit(f, d.path.clone()) }) {
+                changed.push(d.path.clone())
+                match d.change {
+                    .Deleted | .Renamed => breaking_file = true
+                    _ => {}
+                }
+                if d.added + d.removed >= 120 { large = true }
+            }
+        }
+        let tag = spec_tag_of(t.criteria[i].clone(), breaking_file, large || (many_files && !changed.is_empty()))
+        let verdict = spec_verdict(t, log, !changed.is_empty())
+        out.push(SpecItem {
+            text: t.criteria[i].clone(), state: verdict.state, status: verdict.words, tag
+            steps, files, changed,
+        })
+    }
+    out
+}
+
+pub fn spec_done(items: Vec<SpecItem>) -> u64 {
+    let n: u64 = 0
+    for item in items { if item.state is .Done { n += 1 } }
+    n
+}
+
+pub fn spec_tag_words(tag: SpecTag) -> str {
+    match tag {
+        .Standard => "Acceptance"
+        .Required => "Required"
+        .Checks => "Checks"
+        .Large => "Large change"
+        .Breaking => "Breaking change"
+    }
+}
+
+priv fn spec_tag_color(tag: SpecTag) -> ui.Color {
+    match tag {
+        .Standard => muted()
+        .Required => required()
+        .Checks => added()
+        .Large => changed()
+        .Breaking => bright()
+    }
+}
+
+priv fn spec_state_color(state: SpecState) -> ui.Color {
+    match state {
+        .Pending => muted()
+        .Active => required()
+        .Done => added()
+        .NeedsWork => bright()
+    }
+}
+
+priv fn spec_state_symbol(state: SpecState) -> str {
+    match state {
+        .Pending => "circle"
+        .Active => "clock"
+        .Done => "checkmark.circle.fill"
+        .NeedsWork => "exclamationmark.triangle.fill"
+    }
+}
+
+/// Puts U+0336 after every grapheme so a completed criterion is visually crossed out.
+priv fn spec_struck(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len {
+        let next = std.text.next_grapheme(text, at)
+        out.push(text[at..next].clone())
+        out.push("̶")
+        at = next
+    }
+    out
+}
+
+priv fn spec_pill(key: str, words: str, color: ui.Color, mut v: ui.View<Msg>) {
+    if words.is_empty() { return }
+    let style = v.style(ui.Style {
+        bg: .Some(tint(color, 0.16)), border_w: 1.0, border: .Some(color.with_alpha(0.55))
+        radius: 99.0, pad: ui.Insets.xy(7.0, 2.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: style }) { mut v =>
+        v.text("word", words, ink(mut v, color, 10.5, ui.FACE_SEMIBOLD))
+    }
+}
+
+priv fn spec_detail(item: SpecItem, at: u64, mut v: ui.View<Msg>) {
+    let quiet = quiet_ink(mut v)
+    let body = body_ink(mut v)
+    let mono = ink(mut v, text(), 11.5, ui.FACE_MONO)
+    let rule = v.style(ui.Style { bg: .Some(edge()), pad: ui.Insets { top: 8.0, bottom: 2.0 } })
+    v.col("detail", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: rule }) { mut v =>
+        v.row("status_row", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("status_label", "Status", quiet)
+            v.text_box("status_value", item.status.clone(), .Fill, .Hug, body)
+        }
+        if item.steps.len() > 0 {
+            v.text("steps_label", "Plan steps", quiet)
+            for j in 0..item.steps.len() {
+                v.row_ix(j, ui.Box { h: .Hug, gap: 6.0, align: .Start }) { mut v =>
+                    v.text("bullet", "•", quiet)
+                    v.text_box("step", item.steps[j].clone(), .Fill, .Hug, body)
+                }
+            }
+        } else {
+            v.text_box("no_steps", "No plan step covers this criterion yet.", .Fill, .Hug, quiet)
+        }
+        if item.files.len() > 0 {
+            v.text_box("files", "Files: ${std.text.join(item.files, ", ")}", .Fill, .Hug, mono)
+        }
+        if item.changed.len() > 0 {
+            v.text_box("changed", "Changed: ${std.text.join(item.changed, ", ")}", .Fill, .Hug, mono)
+        }
+        v.text("hint", "Select this card again to close it.", quiet)
+        let _ = at
+    }
+}
+
+priv fn spec_card(item: SpecItem, at: u64, open: bool, mut v: ui.View<Msg>) {
+    let color = spec_state_color(item.state)
+    let fill = match item.state {
+        .Pending => side()
+        .Active => tint(required(), 0.06)
+        .Done => tint(added(), 0.06)
+        .NeedsWork => tint(bright(), 0.08)
+    }
+    let border = match item.state {
+        .Pending => edge()
+        .Active => required().with_alpha(0.45)
+        .Done => added().with_alpha(0.40)
+        .NeedsWork => bright().with_alpha(0.65)
+    }
+    let hit = v.style(ui.Style {
+        bg: .Some(fill), hover_bg: .Some(raised()), pressed_bg: .Some(side())
+        border_w: 1.0, border: .Some(border), hover_border: .Some(color.with_alpha(0.75))
+        radius: 10.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8), animate: true
+    })
+    let face_st = v.style(ui.Style { blocks_input: false, pad: ui.Insets.xy(12.0, 10.0) })
+    let label = "${item.status}: ${item.text}"
+    let text_color = if item.state is .Done { muted() } else { text() }
+    let text_style = ink(mut v, text_color, 13.0, ui.FACE_REGULAR)
+    let shown_text = if item.state is .Done { spec_struck(item.text) } else { item.text.clone() }
+    v.stack_ix(at, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.button_box("toggle", label, .Fill, .Fill, hit, .ToggleSpecItem { at })
+        v.describe(if open { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.col("face", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: face_st }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Start }) { mut v =>
+                v.system_symbol("mark", spec_state_symbol(item.state), 16.0, 13.0, 1u8, ui.IconTint.Color { color })
+                v.text("num", "${at + 1u64}.", ink(mut v, muted(), 12.0, ui.FACE_TABULAR_MONO))
+                v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                    v.text_box("text", shown_text, .Fill, .Hug, text_style)
+                    v.row("meta", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        spec_pill("state_pill", item.status.clone(), color, mut v)
+                        spec_pill("tag", spec_tag_words(item.tag), spec_tag_color(item.tag), mut v)
+                        if item.steps.len() > 0 {
+                            v.text("steps", if item.steps.len() == 1 { "1 step" } else { "${item.steps.len()} steps" }, quiet_ink(mut v))
+                        }
+                        v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
+                        v.text("chevron", if open { "⌃" } else { "⌄" }, quiet_ink(mut v))
+                    }
+                }
+            }
+            if open { spec_detail(item, at, mut v) }
+        }
+    }
+}
+
+priv fn draw_spec_head(items: Vec<SpecItem>, mut v: ui.View<Msg>) {
+    let done = spec_done(items)
+    let total = items.len()
+    let words = if total == 0 { "No criteria yet" } else if done == total { "All ${total} criteria complete" } else { "${done} of ${total} criteria complete" }
+    let color = if total > 0 && done == total { added() } else { required() }
+    let title = title_ink(mut v, 16.0)
+    let quiet = quiet_ink(mut v)
+    v.row("artifact_head", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            v.text("artifact_title", "Live spec", title)
+            v.text("artifact_note", "Each card follows the task from approval to merge.", quiet)
+        }
+        spec_pill("progress", words, color, mut v)
+    }
+}
+
+pub fn draw_spec_summary(s: State, t: hades.core.Task, mut v: ui.View<Msg>) {
+    let items = spec_items(t, s.log, s.diff)
+    let goal_st = ink(mut v, text(), 17.0, ui.FACE_REGULAR)
+    let quiet = quiet_ink(mut v)
+    let mono = ink(mut v, text(), 12.0, ui.FACE_MONO)
+    let box_st = v.style(ui.Style { bg: .Some(side()), border_w: 1.0, border: .Some(edge()), radius: 10.0, pad: ui.Insets.all(12.0) })
+    let goal_box = v.style(ui.Style { bg: .Some(side()), border_w: 1.0, border: .Some(edge()), radius: 10.0, pad: ui.Insets.all(12.0) })
+    v.scroll("spec", ui.Box { h: .Fill, min_h: PANE_MIN_H, gap: 10.0 }) { mut v =>
+        draw_spec_head(items, mut v)
+        v.col("goal_card", ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: goal_box }) { mut v =>
+            v.text("goal_label", "Goal", quiet)
+            if !t.goal.is_empty() { v.text_box("goal", t.goal.clone(), .Fill, .Hug, goal_st) }
+        }
+        v.col("when", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            v.text("done", "Acceptance criteria", quiet)
+            v.col("criteria", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                for i in 0..items.len() {
+                    spec_card(items[i].clone(), i, s.spec_open == .Some(i), mut v)
+                }
+            }
+        }
+        let chars = t.test_command.char_count()
+        let long = chars > TEST_COMMAND_LONG || std.text.lines(t.test_command).len() > TEST_COMMAND_LINES
+        v.col("test_command_box", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("label", "Test command", quiet)
+            v.col("command_box", ui.Box { w: .Fill, h: .Hug, style: box_st }) { mut v =>
+                v.text_box("test_command", t.test_command.clone(), .Fill, .Hug, mono)
+            }
+            if long { v.text_box("hint", "It has $chars characters; scroll to read the whole test command.", .Fill, .Hug, quiet) }
+        }
+    }
+}
