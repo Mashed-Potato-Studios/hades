@@ -120,7 +120,7 @@ priv fn Worker.open_again(k: Worker, w: Wires, url: str) needs { Browser } {
 }
 
 /// Goes through the browser and returns the code it brought back, or why there is none.
-priv fn Worker.ask_browser(k: Worker, w: Wires, way: str, secret: str) -> std.Result<Caught, Trouble> needs { Working } fails { std.sys.IoError, std.os.Errno } {
+priv fn Worker.ask_browser(k: Worker, w: Wires, way: str, secret: str, later: Later) -> std.Result<Caught, Trouble> needs { Working } fails { std.sys.IoError, std.os.Errno } {
     let state = charon.core.new_secret()?
     let listener = http.listen(0)?
     defer { std.sys.Net.close(move listener) ?? () }
@@ -131,7 +131,7 @@ priv fn Worker.ask_browser(k: Worker, w: Wires, way: str, secret: str) -> std.Re
     if !url.starts_with("${k.set.server}/v1/go/") { return .Err(.NoServer) }
     try { Browser.open(url)? } catch { BrowserError.Failed => return .Err(.NoBrowser) }
     let until = std.sys.Clock.now() + (charon.core.ATTEMPT_MS * 1_000_000).to_u64()
-    .Ok(wait_at_door(listener, k.set.app, state, until, w, { => k.open_again(w, url) })?)
+    .Ok(wait_at_door(listener, k.set.app, state, until, w, later, { => k.open_again(w, url) })?)
 }
 
 /// Takes the result of a finished sign-in.
@@ -155,15 +155,30 @@ priv fn Worker.settle(mut k: Worker, way: str, e: charon.api.Entry) needs { ui.d
     }
 }
 
+priv fn Worker.person_id(k: Worker) -> str { if k.shown.me is .Some(me) { me.person.id.clone() } else { "" } }
+
 /// One sign-in from start to end. Returns `false` if the app is closing.
 pub fn Worker.sign_in(mut k: Worker, w: Wires, way: str) -> bool needs { Working } {
+    let later = new_later()
+    defer drop_later(move later)
+    let before = k.person_id()
+    let on = k.through_browser(w, way, later)
+    if on {
+        // What one person asked for is not done for another. Forgetting what the pages said is safe for anyone.
+        let same = k.person_id() == before
+        for ask in kept_wishes(later) { if same || ask is .Clear { k.team_ask(ask) } }
+    }
+    on
+}
+
+priv fn Worker.through_browser(mut k: Worker, w: Wires, way: str, later: Later) -> bool needs { Working } {
     k.shown.waiting = way.clone()
     k.shown.trouble = .None
     k.tell(w)
     let on = true
     let failed: Option<Trouble> = try {
         let secret = charon.core.new_secret()?
-        match k.ask_browser(w, way, secret)? {
+        match k.ask_browser(w, way, secret, later)? {
             .Err(t) => .Some(t.clone())
             .Ok(.Code { code }) => {
                 let entry = try k.api().enter(charon.api.Enter { code: code.clone(), secret })

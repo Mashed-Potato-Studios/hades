@@ -1,0 +1,206 @@
+/// A stand-in for the accounts server, and what the tests of teams and devices share.
+namespace charon.client
+
+/// 43 characters, as `charon.core.is_secret` wants them.
+priv const SECRET: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ"
+
+/// What the stand-in answers from, and what it was asked. `bad` pairs a call with why it is refused.
+struct Script { teams: Vec<charon.core.Mine>, calls: Vec<str>, bad: Vec<(str, charon.api.Problem)>, enters: str }
+struct Stand { cell: std.sync.Shared<std.sync.Mutex<Script>> }
+
+priv fn mine(id: str, name: str, role: charon.core.Role) -> charon.core.Mine { charon.core.Mine { team: charon.core.Team { id: id.clone(), name: name.clone() }, role } }
+
+/// Maya owns `t1` and is a member of `t2`.
+priv fn new_stand() -> Stand { Stand { cell: std.sync.Shared.new_mutex<Script>(Script { teams: [mine("t1", "Tide", .Owner), mine("t2", "Reef", .Member)], calls: [], bad: [], enters: "p1" }) } }
+
+priv fn drop_stand(move s: Stand) {
+    let Stand { cell } = move s
+    std.sync.Shared.release_mutex(move cell)
+}
+
+fn Stand.teams_now(s: Stand) -> Vec<charon.core.Mine> { std.sync.Shared.with_mutex(s.cell, |mut c: Script| -> Vec<charon.core.Mine> { c.teams.clone() }) }
+fn Stand.put_teams(s: Stand, teams: Vec<charon.core.Mine>) { std.sync.Shared.with_mutex(s.cell, |mut c: Script| -> () { c.teams = teams.clone() }) }
+fn Stand.refuse(s: Stand, call: str, why: charon.api.Problem) { std.sync.Shared.with_mutex(s.cell, |mut c: Script| -> () { c.bad.push((call.clone(), why)) }) }
+fn Stand.relent(s: Stand) { std.sync.Shared.with_mutex(s.cell, |mut c: Script| -> () { c.bad = [] }) }
+
+/// Who the next sign-in turns out to be.
+fn Stand.enter_as(s: Stand, id: str) { std.sync.Shared.with_mutex(s.cell, |mut c: Script| -> () { c.enters = id.clone() }) }
+fn Stand.entering(s: Stand) -> str { std.sync.Shared.with_mutex(s.cell, |mut c: Script| -> str { c.enters.clone() }) }
+
+/// The calls since the last time this was asked.
+fn Stand.heard(s: Stand) -> str {
+    std.sync.Shared.with_mutex(s.cell, |mut c: Script| -> str {
+        let out = std.text.join(c.calls, "; ")
+        c.calls = []
+        out
+    })
+}
+
+/// Writes the call down, and refuses it if the test said so or the session is not Maya's.
+fn Stand.hit(s: Stand, session: Option<str>, call: str) fails { charon.api.Problem } {
+    let why = std.sync.Shared.with_mutex(s.cell, |mut c: Script| -> Option<charon.api.Problem> {
+        c.calls.push(call.clone())
+        for (bad, why) in c.bad { if bad == call { return .Some(why) } }
+        .None
+    })
+    if why is .Some(p) { fail p }
+    if session != .Some(charon.api.bearer("tok")) { fail .NotSignedIn }
+}
+
+fn Stand.one(s: Stand, id: str) -> charon.core.Mine fails { charon.api.Problem } {
+    let list = s.teams_now()
+    let .Some(found) = list.find({ m => m.team.id == id }) else { fail charon.api.Problem.NotThere }
+    found.clone()
+}
+
+fn Stand.view(s: Stand, id: str) -> charon.core.TeamView fails { charon.api.Problem } {
+    let me = charon.core.Member { person: charon.core.Person { id: "p1", name: "Maya" }, role: s.one(id)?.role, since_ms: 1 }
+    charon.core.TeamView { mine: s.one(id)?, members: [me], invites: [] }
+}
+
+fn Stand.drop_team(s: Stand, id: str) { s.put_teams(s.teams_now().filter({ m => m.team.id != id })) }
+
+fn Stand.add_team(s: Stand, team: charon.core.Mine) -> charon.core.Mine {
+    let list = s.teams_now()
+    list.push(team.clone())
+    s.put_teams(list)
+    team.clone()
+}
+
+priv fn rank(r: charon.core.Role) -> str {
+    match r { .Owner => "Owner", .Admin => "Admin", .Member => "Member" }
+}
+
+/// What a change does to the person's own entry.
+priv fn changed(m: charon.core.Mine, c: charon.api.Change) -> charon.core.Mine {
+    match c {
+        .Rename { name } => charon.core.Mine { team: charon.core.Team { id: m.team.id.clone(), name: name.clone() }, role: m.role }
+        .HandOver { .. } => charon.core.Mine { team: m.team.clone(), role: .Admin }
+        _ => m.clone()
+    }
+}
+
+priv fn said(c: charon.api.Change) -> str {
+    match c {
+        .Rename { name } => "rename $name"
+        .SetRole { person, role } => "role $person ${rank(role)}"
+        .HandOver { person } => "hand $person"
+        .Remove { person } => "remove $person"
+        .DropInvite { invite } => "drop $invite"
+    }
+}
+
+priv layer StandIn(s: Stand): charon.api.Accounts {
+    fn ways() -> charon.api.Ways { charon.api.Ways { list: [] } }
+    fn begin(session: Option<str>, b: charon.api.Begin) -> charon.api.Begun fails { charon.api.Problem } { charon.api.Begun { url: "$HOME/v1/go/${b.port}/${b.state}" } }
+    fn go(id: str) -> http.Response { http.Response.empty(404) }
+    fn answer(way: str, code: Option<str>, state: Option<str>, error: Option<str>, browser: Option<str>) -> http.Response { http.Response.empty(404) }
+    fn enter(e: charon.api.Enter) -> charon.api.Entry fails { charon.api.Problem } {
+        charon.api.Entry.In { token: "tok", me: charon.api.Me { person: charon.core.Person { id: s.entering(), name: "Maya" }, ways: [] } }
+    }
+    fn me(session: Option<str>) -> charon.api.Me fails { charon.api.Problem } {
+        s.hit(session, "me")?
+        charon.api.Me { person: charon.core.Person { id: "p1", name: "Maya" }, ways: [] }
+    }
+    fn leave(session: Option<str>) fails { charon.api.Problem } { s.hit(session, "sign out")? }
+    fn devices(session: Option<str>) -> charon.api.Devices fails { charon.api.Problem } {
+        s.hit(session, "devices")?
+        charon.api.Devices { list: [device("d1", true), device("d2", false)] }
+    }
+    fn end_device(session: Option<str>, id: str) fails { charon.api.Problem } { s.hit(session, "end $id")? }
+    fn teams(session: Option<str>) -> charon.api.Teams fails { charon.api.Problem } {
+        s.hit(session, "teams")?
+        charon.api.Teams { list: s.teams_now() }
+    }
+    fn make_team(session: Option<str>, t: charon.api.NewTeam) -> charon.core.Mine fails { charon.api.Problem } {
+        s.hit(session, "make ${t.name}")?
+        s.add_team(mine("t3", t.name, .Owner))
+    }
+    fn team(session: Option<str>, id: str) -> charon.core.TeamView fails { charon.api.Problem } {
+        s.hit(session, "team $id")?
+        s.view(id)?
+    }
+    fn change_team(session: Option<str>, id: str, c: charon.api.Change) -> charon.core.TeamView fails { charon.api.Problem } {
+        s.hit(session, "change $id ${said(c)}")?
+        let now = changed(s.one(id)?, c)
+        s.put_teams(s.teams_now().map(|m| -> charon.core.Mine { if m.team.id == id { now.clone() } else { m.clone() } }))
+        s.view(id)?
+    }
+    fn delete_team(session: Option<str>, id: str) fails { charon.api.Problem } {
+        s.hit(session, "delete $id")?
+        s.drop_team(id)
+    }
+    fn leave_team(session: Option<str>, id: str) fails { charon.api.Problem } {
+        s.hit(session, "leave $id")?
+        s.drop_team(id)
+    }
+    fn invite(session: Option<str>, id: str, i: charon.api.NewInvite) -> charon.api.Invited fails { charon.api.Problem } {
+        s.hit(session, "invite $id ${rank(i.role)}")?
+        charon.api.Invited { link: charon.core.invite_link(HOME, SECRET), until_ms: 9 }
+    }
+    fn look_at_invite(session: Option<str>, i: charon.api.InviteSecret) -> charon.core.Invitation fails { charon.api.Problem } {
+        s.hit(session, "look ${i.secret}")?
+        charon.core.Invitation { team: "Kelp", by: "Tomás", role: .Member }
+    }
+    fn accept_invite(session: Option<str>, i: charon.api.InviteSecret) -> charon.core.Mine fails { charon.api.Problem } {
+        s.hit(session, "accept ${i.secret}")?
+        s.add_team(mine("t4", "Kelp", .Member))
+    }
+    fn join(secret: str) -> http.Response { http.Response.empty(404) }
+}
+
+priv fn device(id: str, here: bool) -> charon.core.Device { charon.core.Device { id: id.clone(), name: "Mac", here, begun_ms: 1, used_ms: 2 } }
+
+/// A clipboard that writes down what it got.
+priv layer Clip(got: std.sync.Channel<str>): Clipboard { fn put(text: str) fails { ClipboardError } { let _ = got.try_send(text.clone()) } }
+priv layer FullClip: Clipboard { fn put(_text: str) fails { ClipboardError } { fail .Failed } }
+
+/// Keeps a session in the Keychain, as an earlier sign-in would have.
+priv fn signed_in(entry: str) needs { ui.desktop.CredentialHost } {
+    ui.desktop.CredentialHost.set("Fernway sign-in", HOME, entry) catch { _ => assert false }
+}
+
+priv const PART_ONE: str = "{\"token\":\"tok\",\"me\":null,\"last_way\":\"google\"}"
+
+priv fn team_in(k: Worker) -> str { if k.shown.team is .Some(v) { v.mine.team.id.clone() } else { "" } }
+priv fn names(k: Worker) -> str {
+    let out: Vec<str> = []
+    for m in k.shown.teams { out.push("${m.team.name}:${rank(m.role)}") }
+    std.text.join(out, ",")
+}
+priv fn kept_team() -> str needs { ui.desktop.CredentialHost } { let (kept, _) = load_kept(set()); kept.team.clone() }
+
+/// A signed-in worker that has been to the server once, with what it asked forgotten.
+priv fn begun(s: Stand) -> Worker needs { http.Call, ui.desktop.CredentialHost } {
+    signed_in(PART_ONE)
+    let k = start()
+    let _ = s.heard()
+    k
+}
+
+priv fn refused(mut k: Worker, ask: TeamAsk, why: Refusal) -> bool needs { Working } {
+    k.shown.busy = true
+    k.team_ask(ask)
+    !k.shown.busy && k.shown.refusal == .Some(why)
+}
+
+priv fn done(mut k: Worker, ask: TeamAsk) -> bool needs { Working } {
+    k.shown.busy = true
+    k.team_ask(ask)
+    !k.shown.busy && k.shown.refusal is .None
+}
+
+/// Comes back from the stand-in's sign-in, a moment late so that the thread hears the window first.
+priv layer Returns: Browser needs { std.sys.Process } {
+    fn open(url: str) fails { BrowserError } {
+        let rest = url["$HOME/v1/go/".len()..].clone()
+        let parts = rest.split("/")
+        let cmd = std.sys.command("/bin/sh")
+        let back = "http://127.0.0.1:${parts[0]}/?state=${parts[1]}&code=$SECRET"
+        for a in ["-c", "(sleep 0.5; /usr/bin/curl -q -s -m 5 -o /dev/null \"$$1\") >/dev/null 2>&1 &", "sh", back.clone()] { std.sys.arg(mut cmd, a) }
+        let _ = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } => fail BrowserError.Failed, std.sys.Nonzero { .. } => fail BrowserError.Failed }
+    }
+}
+
+/// What the window asks while the browser is open.
+priv fn ask_later(w: Wires, ask: TeamAsk) { let _ = w.asks.try_send(.Team(ask.clone())) }
