@@ -1,0 +1,87 @@
+namespace charon.server
+
+priv const NOW: i64 = 1_800_000_000_000
+
+priv fn token(claims: str) -> str { "e30.${std.enc.base64_str(claims, .UrlNoPad)}.sig" }
+
+priv fn claims(iss: str, aud: str, nonce: str, exp: str, more: str) -> str {
+    "{\"iss\":\"$iss\",\"aud\":\"$aud\",\"nonce\":\"$nonce\",\"exp\":$exp,\"sub\":\"g1\",\"name\":\"Maya\",\"email\":\"maya@example.com\"$more}"
+}
+
+priv fn read(token: str) -> str {
+    let made = try { profile_from_token(google(), ["https://accounts.google.com", "accounts.google.com"], token, "app-1", "n1", NOW)? } catch { ProfileError.Bad { why } => return why.clone() }
+    "${made.subject} ${made.name} ${made.email} ${made.verified}"
+}
+
+test "an identity token is only used if it is for this app, this sign-in and this moment" {
+    let good = "accounts.google.com"
+    assert read(token(claims(good, "app-1", "n1", "1800000001", ",\"email_verified\":true"))) == "g1 Maya maya@example.com true"
+    assert read(token(claims("https://$good", "app-1", "n1", "1800000001", ",\"email_verified\":\"true\""))) == "g1 Maya maya@example.com true"
+    assert read(token(claims(good, "app-1", "n1", "1800000001", ""))) == "g1 Maya maya@example.com false"
+    assert read(token(claims("evil.example", "app-1", "n1", "1800000001", ""))).contains("someone else")
+    assert read(token(claims(good, "app-2", "n1", "1800000001", ""))).contains("another app")
+    assert read(token(claims(good, "app-1", "n1", "1800000001", ",\"azp\":\"app-2\""))).contains("another app")
+    assert read(token(claims(good, "app-1", "n2", "1800000001", ""))).contains("another sign-in")
+    assert read(token(claims(good, "app-1", "", "1800000001", ""))).contains("another sign-in")
+    assert read(token(claims(good, "app-1", "n1", "1800000000", ""))).contains("too old")
+    assert read(token(claims(good, "app-1", "n1", "\"soon\"", ""))).contains("too old")
+}
+
+test "a broken identity token is refused" {
+    assert read("").contains("not complete")
+    assert read("a.b").contains("not complete")
+    assert read("a.b.c.d").contains("not complete")
+    assert read("a.!!!.c").contains("cannot be read")
+    assert read(token("hello")).contains("not JSON")
+    assert read(token("{\"iss\":\"accounts.google.com\",\"aud\":\"app-1\",\"nonce\":\"n1\",\"exp\":1800000001}")).contains("which account")
+}
+
+test "a list of audiences is refused, because only one app may be meant" {
+    assert read(token("{\"iss\":\"accounts.google.com\",\"aud\":[\"app-1\",\"app-2\"],\"nonce\":\"n1\",\"exp\":1800000001,\"sub\":\"g1\"}")).contains("another app")
+}
+
+test "GitHub's number, and its login name when there is no other" {
+    let v = std.json.Value.parse("{\"id\":9007199254740993,\"login\":\"maya\",\"name\":null,\"email\":\"unchecked@example.com\",\"avatar_url\":\"https://a.example/1\"}")?
+    let p = profile_of(github(), v)?
+    assert p.subject == "9007199254740993" && p.name == "maya" && !p.verified && p.picture == "https://a.example/1"
+}
+
+test "only GitHub's main and verified address is used" {
+    assert main_email(std.json.Value.parse("[{\"email\":\"a@x.example\",\"primary\":false,\"verified\":true},{\"email\":\"b@x.example\",\"primary\":true,\"verified\":true}]")?) == "b@x.example"
+    assert main_email(std.json.Value.parse("[{\"email\":\"b@x.example\",\"primary\":true,\"verified\":false}]")?) == ""
+    assert main_email(std.json.Value.parse("{\"message\":\"no\"}")?) == ""
+}
+
+priv fn why_not(k: std.Result<AppKeys, KeyError>) -> str {
+    match k { .Ok(_) => "ok", .Err(.Missing) => "missing", .Err(.Unusable { why }) => why.clone() }
+}
+
+priv const LINES: str = "# notes\nCHARON_GOOGLE_ID=id-1\nCHARON_GOOGLE_SECRET=s3cret\nCHARON_GITHUB_ID=only\nCHARON_X_Y_ID=a b\nCHARON_X_Y_SECRET=s3cret\n"
+
+priv fn write_with(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, LINES)?
+}
+
+test "keys come from a private file, and a fault never shows them" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "/tmp/charon-keys-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer std.sys.Fs.remove_tree(dir) ?? ()
+        write_with("$dir/open", 0o644)?
+        write_with("$dir/private", 0o600)?
+        provide { KeysFromFile("$dir/none") } { assert why_not(try Keys.of("google")) == "missing" }
+        provide { KeysFromFile("$dir/open") } {
+            let shown = why_not(try Keys.of("google"))
+            assert shown.contains("chmod 600") && !shown.contains("s3cret")
+        }
+        provide { KeysFromFile("$dir/private") } {
+            let keys = Keys.of("google")?
+            assert keys.id == "id-1" && keys.secret == "s3cret"
+            assert why_not(try Keys.of("github")).contains("Only one")
+            assert why_not(try Keys.of("x-y")).contains("a space")
+            assert why_not(try Keys.of("gitlab")) == "missing"
+        }
+    }
+}

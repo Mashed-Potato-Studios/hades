@@ -1,0 +1,77 @@
+namespace charon.core
+
+test "fingerprints and challenges match the published examples" {
+    // RFC 6234, "abc".
+    assert fingerprint("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    // RFC 7636, appendix B.
+    assert challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "a secret is 32 random bytes in 43 characters" {
+    provide { std.sys.Random.Live } {
+        let a = new_secret()?
+        let b = new_secret()?
+        assert is_secret(a) && is_secret(b) && a != b
+    }
+    assert !is_secret("")
+    assert !is_secret("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjX")
+    assert !is_secret("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjX'")
+    assert !is_secret("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXkk")
+}
+
+priv fn allowed(address: str) -> bool {
+    try { check_address(address)?; true } catch { BadAddress.Refused { .. } => false }
+}
+
+test "only https, or plain http to this Mac, is an address" {
+    for good in ["https://accounts.example.com", "https://accounts.example.com:8443", "http://localhost:4400", "http://127.0.0.1:4400", "http://localhost"] {
+        assert allowed(good)
+    }
+    for bad in [
+        "", "accounts.example.com", "ftp://localhost", "http://example.com", "http://localhost.evil.example", "http://localhost:4400@evil.example",
+        "http://127.0.0.1.evil.example", "HTTP://example.com", "https://", "https://a b", "https://user@example.com", "https://example.com/?x=1",
+        "https://example.com/#x", "https://example.com/", "https://example.com\n", "https://exa\"mple.com", "http://localhost:port", "http://localhost:",
+        "https://:443", "http://localhost:99999", "https://example.com\\@evil.example"
+    ] { assert !allowed(bad) }
+}
+
+test "local_port reads the port of an address on this Mac" {
+    assert local_port("http://localhost:4400") == .Some(4400)
+    assert local_port("http://127.0.0.1:81") == .Some(81)
+    assert local_port("http://localhost") == .Some(80)
+    assert local_port("https://accounts.example.com:81") is .None
+}
+
+test "the browser is only ever sent back to this Mac" {
+    assert return_url(51000, "s1", "c1", "") == .Some("http://127.0.0.1:51000/?state=s1&code=c1")
+    assert return_url(51000, "s 1&code=x", "", "cancelled") == .Some("http://127.0.0.1:51000/?state=s%201%26code%3Dx&problem=cancelled")
+    assert return_url(80, "s", "c", "") is .None
+    assert return_url(0, "s", "c", "") is .None
+}
+
+priv fn said(name: str, email: str, picture: str) -> Profile {
+    clean_profile(Profile { way: "google", subject: "1", name: name.clone(), email: email.clone(), verified: true, picture: picture.clone() })
+}
+
+test "what a provider says is cleaned before it is kept" {
+    let long = std.text.repeat("x", 500)
+    let p = clean_profile(Profile { way: "google", subject: "1", name: "  Maya\n\tOdunsi ", email: " Maya@Example.COM ", verified: true, picture: "javascript:alert(1)" })
+    assert p.name == "Maya Odunsi"
+    assert p.email == "maya@example.com"
+    assert p.picture == ""
+    assert said(long.clone(), "a@b.example", "").name.len() == 80
+    assert said("Maya", "${long}@b.example", "").email == ""
+    assert said("Maya", "a@b.example", "https://a.example/${std.text.repeat("x", 2_500)}").picture == ""
+    assert said("Maya", "a@b.example", "https://a.example/p.png").picture == "https://a.example/p.png"
+    assert said("", "maya@b.example", "").name == "maya"
+    assert said("", "", "").name == "Someone"
+    assert !said("Maya", "not an address", "").verified
+    // Right-to-left marks could make one name look like another.
+    assert said("Maya${std.text.from_scalar(0x202E)}x", "", "").name == "Mayax"
+}
+
+test "time limits are over at the limit, and also when the clock went back" {
+    assert !is_over(1_000, 60_000, 60_999)
+    assert is_over(1_000, 60_000, 61_000)
+    assert is_over(100_000, 60_000, 1_000)
+}

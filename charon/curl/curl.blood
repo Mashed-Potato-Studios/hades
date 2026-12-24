@@ -1,0 +1,178 @@
+/// The layer behind Blood's typed HTTP clients that sends each request with `/usr/bin/curl`.
+///
+/// Blood's own TLS is unaudited, so nothing secret may pass through it. `curl` checks certificates
+/// with the system's own code. Requests to this Mac may use plain `http`.
+namespace charon.curl
+
+/// `-q` must be first: it keeps `curl` from reading the person's own settings.
+priv const ARGS: [str; 10] = ["-q", "-s", "-i", "-g", "--suppress-connect-headers", "--proto", "=http,https", "--connect-timeout", "10", "-K-"]
+
+/// The head of an answer is not part of the limit a caller sets for the body.
+priv const HEAD_ROOM: u64 = 65_536
+priv const POLL_NS: u64 = 50_000_000
+priv const SECOND_NS: u64 = 1_000_000_000
+
+priv struct Answer { status: u16, headers: Vec<(str, str)>, body: Vec<u8> }
+
+/// The one answer that is being read. `gen` tells its handle from older ones.
+priv struct Held { cap: http.BodyMintCap, gen: u32, body: Vec<u8>, at: u64 }
+
+/// One value in curl's settings, inside double quotes. The backslash goes first, or it would escape the others.
+priv fn push_quoted(mut out: str, text: str) {
+    out.push("\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}\"")
+}
+
+priv fn push_setting(mut out: str, name: str, value: str) {
+    out.push("$name = ")
+    push_quoted(mut out, value)
+    out.push("\n")
+}
+
+priv fn bad_request(r: http.ClientRequest, move kind: http.RequestError) -> http.ClientError {
+    http.ClientError.Request { method: r.method, url: r.url.clone(), kind }
+}
+
+/// The scheme, host and port must be ones Charon allows. The rest may hold no spaces or quotes.
+priv fn check_url(r: http.ClientRequest) fails { http.ClientError } {
+    let start: u64 = if r.url.starts_with("https://") { 8 } else { 7 }
+    let bytes: [u8] = r.url
+    let end = start
+    while end < bytes.len && bytes[end] != '/' && bytes[end] != '?' && bytes[end] != '#' { end += 1 }
+    let fine = r.url.len() > start && charon.core.is_plain(r.url) && (try { charon.core.check_address(r.url[0..end])?; true } catch { charon.core.BadAddress.Refused { .. } => false })
+    if !fine { fail bad_request(r, .InvalidUrl { detail: "The address is not allowed." }) }
+}
+
+/// Everything about the request, for curl's standard input, where other programs cannot see it.
+priv fn settings(r: http.ClientRequest) -> str fails { http.ClientError } {
+    check_url(r)?
+    let out = ""
+    push_setting(mut out, "url", r.url)
+    push_setting(mut out, "request", http.method_name(r.method))
+    push_setting(mut out, "max-time", "${(r.timeout.total_ms + 999) / 1000}")
+    let has_type = r.headers.contains("Content-Type")
+    for h in r.headers.entries() { push_setting(mut out, "header", "${h.name}: ${std.text.from_utf8_lossy(h.value)}") }
+    push_setting(mut out, "header", "Expect:")
+    let (kind, body): (str, str) = match r.body {
+        .Empty => ("", "")
+        .Json { data } => ("application/json", data.clone())
+        .Text { data } => ("text/plain; charset=utf-8", data.clone())
+        .Bytes { data } => ("application/octet-stream", std.text.from_utf8_lossy(data))
+    }
+    if body.contains("\0") { fail bad_request(r, .Transport { detail: "The body holds a zero byte." }) }
+    if !(r.body is .Empty) {
+        if !has_type { push_setting(mut out, "header", "Content-Type: $kind") }
+        // `data-raw`, because `data` would read a file when the body starts with an @.
+        push_setting(mut out, "data-raw", body)
+    }
+    out
+}
+
+/// Splits what `curl -i` wrote. Interim answers such as `100 Continue` come first and are dropped.
+priv fn read_answer(all: [u8]) -> Option<Answer> {
+    let from: u64 = 0
+    loop {
+        let end = from
+        while end + 4 <= all.len && !(all[end..end + 4] == b"\r\n\r\n") { end += 1 }
+        if end + 4 > all.len { return .None }
+        let lines = std.text.from_utf8_lossy(all[from..end]).split("\r\n")
+        let words = lines[0].split(" ")
+        if !lines[0].starts_with("HTTP/") || words.len() < 2 { return .None }
+        let status = std.text.parse_u64(words[1]) ?? 0
+        if status < 100 || status > 999 { return .None }
+        from = end + 4
+        if status < 200 { continue }
+        let headers: Vec<(str, str)> = []
+        for l in lines[1..] {
+            let colon = l.find(":") ?? 0
+            if colon > 0 { headers.push((l[0..colon].clone(), l[colon + 1..].trim().clone())) }
+        }
+        return .Some(Answer { status: status.to_u16(), headers, body: [b for b in all[from..]] })
+    }
+}
+
+/// What went wrong, from curl's exit code. It never repeats the address, which may hold a secret.
+priv fn curl_problem(code: u8) -> http.RequestError {
+    match code {
+        6 => .Dns { host: "", detail: "The server's name could not be found." }
+        7 => .Connect { detail: "The server could not be reached." }
+        28 => .Timeout { phase: .Total }
+        35 | 51 | 53 | 54 | 58 | 59 | 60 | 77 | 80 | 83 | 90 | 91 => .Tls { kind: .Handshake, detail: "The server's certificate could not be verified." }
+        _ => .Transport { detail: "The connection failed ($code)." }
+    }
+}
+
+/// Runs curl and returns all it wrote, at most `limit` bytes. `None` means that there was more.
+priv fn run_curl(input: str, limit: u64, timeout_ns: u64) -> (Option<Vec<u8>>, u8) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    for a in ARGS { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=/var/empty"])
+    let opts = std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(cmd, opts)?
+    defer child.abort()
+    child.write_all(input)?
+    child.close_stdin()
+    let until = std.sys.Clock.now() + timeout_ns
+    let all = std.bytes.Bytes.new()
+    loop {
+        let n: Option<u64> = try { .Some(child.read_stdout_within(mut all, POLL_NS)?) } catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .TimedOut) || std.sys.Clock.now() > until { fail std.sys.IoError { kind, path } }
+                .None
+            }
+        }
+        if n == .Some(0) { break }
+        if all.len() > limit { return (.None, 0) }
+    }
+    let ended = child.wait_within(SECOND_NS)?
+    let code: u8 = if ended is .Some(.Code { code }) { code } else { 1 }
+    (.Some([b for b in all.view_of()]), code)
+}
+
+priv fn send(r: http.ClientRequest) -> Answer needs { std.sys.Process, std.sys.Clock } fails { http.ClientError } {
+    let input = settings(r)?
+    // curl ends by itself at `max-time`. This limit only matters if it does not.
+    let (all, code) = try { run_curl(input, r.max_response_bytes + HEAD_ROOM, r.timeout.total_ms * 1_000_000 + 5 * SECOND_NS)? } catch {
+        std.sys.IoError { .. } => fail bad_request(r, .Transport { detail: "curl could not be run." })
+    }
+    let .Some(bytes) = all else { fail bad_request(r, .BodyRead { detail: "The answer is too long." }) }
+    if code != 0 { fail bad_request(r, curl_problem(code)) }
+    let .Some(answer) = read_answer(bytes) else { fail bad_request(r, .Transport { detail: "The server's answer could not be read." }) }
+    answer
+}
+
+// ponytail: one answer at a time. Opening a second one ends the first, which every caller has read by then.
+pub layer Curl: http.Call needs { std.sys.Process, std.sys.Clock } {
+    let held: std.sync.Mutex<Held> = std.sync.Mutex.new(Held { cap: http.next_client_issuer(), gen: 0, body: [], at: 0 })
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let answer = send(req)?
+        let headers = http.ClientHeaders.new()
+        // A header Blood cannot hold is left out. No caller here depends on one.
+        for (name, value) in answer.headers { headers.append(name, value) ?? () }
+        let status = answer.status
+        let handle = std.sync.Mutex.with(held, |mut h: Held| -> http.BodyHandle {
+            h.gen += 1
+            h.body = answer.body.clone()
+            h.at = 0
+            http.BodyHandle.mint(h.cap, 0, h.gen)
+        })
+        http.OpenedResponse.new(status, move headers, move handle)
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let part: Option<http.ClientBodyChunk> = std.sync.Mutex.with(held, |mut h: Held| -> Option<http.ClientBodyChunk> {
+            if !(http.BodyHandle.parts(h.cap, handle) == .Some((0u32, h.gen))) { return .None }
+            let end = std.num.min<u64>(h.body.len(), h.at + max_bytes)
+            let data: Vec<u8> = [b for b in h.body[h.at..end]]
+            h.at = end
+            .Some(http.ClientBodyChunk { data, done: end == h.body.len() })
+        })
+        let .Some(chunk) = part else { fail http.invalid_body_handle_error(.Get, "", "The answer is already closed.") }
+        chunk
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        std.sync.Mutex.with(held, |mut h: Held| -> () { h.body = [] })
+        let _ = http.BodyHandle.unpack(std.sync.Mutex.with(held, |mut h: Held| -> http.BodyMintCap { h.cap }), move handle)
+    }
+}

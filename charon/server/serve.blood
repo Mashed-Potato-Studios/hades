@@ -1,0 +1,49 @@
+/// Starts the accounts server.
+namespace charon.server
+
+/// Why the server does not start, in words for the person who runs it.
+@derive(Eq, Show)
+pub enum StartError { Refused { why: str } }
+
+/// Checks everything that could make a server unsafe or useless before it opens a port.
+pub fn check_settings(s: Settings) fails { StartError } {
+    try { charon.core.check_address(s.address)? } catch { charon.core.BadAddress.Refused { why } => fail StartError.Refused(why) }
+    if s.providers.is_empty() { fail .Refused("The settings name no provider.") }
+    let here = charon.core.local_port(s.address) is .Some(_)
+    for p in s.providers {
+        let asks: Vec<str> = match p.profile { .IdToken { .. } => [], .Fetch { user_url, emails_url } => [user_url.clone(), emails_url.clone()] }
+        asks.push(p.authorize_url.clone())
+        asks.push(p.token_url.clone())
+        // This also keeps the pretend provider away from a server that others can reach.
+        for url in asks { if !url.is_empty() && !url.starts_with("https://") && !here { fail .Refused("${p.way.name} is reached over plain http. That is only allowed while the server is on this machine.") } }
+    }
+}
+
+/// The names of the providers that have keys. Keys that cannot be used stop the start.
+priv fn names_ready(s: Settings) -> Vec<str> needs { Keys } fails { StartError } {
+    let out: Vec<str> = []
+    for p in s.providers {
+        let keys = try Keys.of(p.way.id)
+        match keys {
+            .Ok(_) => out.push(p.way.name.clone())
+            .Err(.Missing) => {}
+            .Err(.Unusable { why }) => fail .Refused("The keys for ${p.way.name} cannot be used. $why")
+        }
+    }
+    if out.is_empty() {
+        let (id, secret) = key_names(s.providers[0].way.id)
+        fail .Refused("No provider has keys yet. Register this server with one and set $id and $secret.")
+    }
+    out
+}
+
+/// Serves until the process ends. It only listens on this machine: a web server that does HTTPS, such as
+/// Caddy, belongs in front of it before anyone else can reach it. `port` matters only behind such a server.
+pub fn serve(s: Settings, port: u16 = 4400) needs { Serving, std.sys.Net, std.sys.Poll } fails { StartError, sql.Error, std.sys.IoError, http.RouteConflict } {
+    check_settings(s)?
+    let names = names_ready(s)?
+    open_store()?
+    let at = charon.core.local_port(s.address) ?? port
+    std.sys.Stdio.eprintln("charon: ready at ${s.address}, sign in with ${std.text.join(names, " or ")}")
+    provide { Live(s), charon.api.Accounts.App } { http.serve(at)? }
+}

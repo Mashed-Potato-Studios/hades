@@ -1,0 +1,118 @@
+/// Who a person can sign in with. A provider is data, so a project can add its own without changing Charon.
+namespace charon.server
+
+/// Where a provider says who the person is.
+@derive(Eq, Show)
+pub enum ProfileFrom {
+    /// In the signed identity token that comes with the answer (OpenID Connect).
+    IdToken { issuers: Vec<str> }
+    /// At an address that is asked afterwards. `emails_url` answers with a list of addresses.
+    Fetch { user_url: str, emails_url: str }
+}
+
+/// The names a provider's JSON uses. `spare_name` is used when `name` is empty.
+@derive(Eq, Show)
+pub struct Fields {
+    pub subject: str = "sub"
+    pub name: str = "name"
+    pub spare_name: str = ""
+    pub email: str = "email"
+    pub verified: str = "email_verified"
+    pub picture: str = "picture"
+}
+
+@derive(Eq, Show)
+pub struct Provider {
+    pub way: charon.core.Way
+    pub authorize_url: str
+    pub token_url: str
+    pub scope: str
+    pub profile: ProfileFrom
+    pub fields: Fields = Fields {}
+}
+
+pub fn google() -> Provider {
+    Provider {
+        way: charon.core.Way { id: "google", name: "Google" }
+        authorize_url: "https://accounts.google.com/o/oauth2/v2/auth"
+        token_url: "https://oauth2.googleapis.com/token"
+        scope: "openid email profile"
+        profile: .IdToken { issuers: ["https://accounts.google.com", "accounts.google.com"] }
+    }
+}
+
+pub fn github() -> Provider {
+    Provider {
+        way: charon.core.Way { id: "github", name: "GitHub" }
+        authorize_url: "https://github.com/login/oauth/authorize"
+        token_url: "https://github.com/login/oauth/access_token"
+        scope: "read:user user:email"
+        profile: .Fetch { user_url: "https://api.github.com/user", emails_url: "https://api.github.com/user/emails" }
+        fields: Fields { subject: "id", spare_name: "login", picture: "avatar_url" }
+    }
+}
+
+/// What the provider gave this server when it was registered there.
+@derive(Eq)
+pub struct AppKeys { pub id: str, pub secret: str }
+
+/// `why` may be shown. It never holds any part of a key.
+@derive(Eq, Show)
+pub enum KeyError { Missing, Unusable { why: str } }
+
+/// Where the keys for each provider come from.
+pub service Keys {
+    fn of(way: str) -> AppKeys fails { KeyError };
+}
+
+/// `CHARON_GOOGLE_ID` and `CHARON_GOOGLE_SECRET` for `google`.
+priv fn key_names(way: str) -> (str, str) {
+    let up = std.text.upper(way).replace("-", "_")
+    ("CHARON_${up}_ID", "CHARON_${up}_SECRET")
+}
+
+priv fn keys_from(id: str, secret: str) -> AppKeys fails { KeyError } {
+    if id.is_empty() && secret.is_empty() { fail .Missing }
+    if id.is_empty() || secret.is_empty() { fail .Unusable("Only one of the ID and the secret is set.") }
+    if !charon.core.is_plain(id) || !charon.core.is_plain(secret) { fail .Unusable("The ID or the secret holds a space or a quote.") }
+    AppKeys { id: id.clone(), secret: secret.clone() }
+}
+
+pub layer KeysFromEnv: Keys needs { std.sys.Env } {
+    fn of(way: str) -> AppKeys fails { KeyError } {
+        let (id, secret) = key_names(way)
+        keys_from(std.sys.Env.var(id) ?? "", std.sys.Env.var(secret) ?? "")?
+    }
+}
+
+/// The value of `name` in lines such as `NAME=value`. Lines that start with `#` are notes.
+priv fn value_in(text: str, name: str) -> str {
+    for l in text.lines() {
+        let line = l.trim()
+        if line.starts_with("$name=") { return line[name.len() + 1..].trim().clone() }
+    }
+    ""
+}
+
+/// Reads the same names from a file. Refuses one that other people on this machine can read.
+pub layer KeysFromFile(path: str): Keys needs { std.sys.Fs } {
+    fn of(way: str) -> AppKeys fails { KeyError } {
+        let text = try {
+            if !std.sys.Fs.exists(path)? { fail KeyError.Missing }
+            // The last six bits are what the group and everyone else may do.
+            if std.sys.Fs.stat(path)?.mode & 0o077 != 0 { fail KeyError.Unusable("Other people can open $path. Run: chmod 600 \"$path\"") }
+            std.sys.Fs.read_text(path)?
+        } catch {
+            KeyError.Missing => fail KeyError.Missing
+            KeyError.Unusable { why } => fail KeyError.Unusable(why)
+            _ => fail KeyError.Unusable("$path could not be read.")
+        }
+        let (id, secret) = key_names(way)
+        keys_from(value_in(text, id), value_in(text, secret))?
+    }
+}
+
+/// Fixed keys, for tests and for the pretend provider.
+pub layer KeysFixed(keys: AppKeys): Keys {
+    fn of(_way: str) -> AppKeys fails { KeyError } { keys.clone() }
+}

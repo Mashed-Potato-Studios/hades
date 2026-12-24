@@ -1,0 +1,117 @@
+/// The pretend provider. It answers like Google and like GitHub, for people who do not exist.
+///
+/// It proves nothing about anybody, so an accounts server may only use it on its own machine:
+/// `charon.server.serve` refuses an address for it anywhere else.
+namespace charon.testing
+
+/// Somebody the pretend provider knows.
+@derive(Eq, Show)
+pub struct Pretender { pub key: str, pub name: str, pub email: str, pub verified: bool = true }
+
+pub fn people() -> Vec<Pretender> {
+    [
+        Pretender { key: "maya", name: "Maya Odunsi", email: "maya@example.com" }
+        Pretender { key: "tomas", name: "Tomás Reyes", email: "tomas@example.com" }
+        // Has not confirmed the address, which is Maya's.
+        Pretender { key: "eve", name: "Eve", email: "maya@example.com", verified: false }
+    ]
+}
+
+/// Google's data with the pretend provider's addresses.
+pub fn pretend_google(base: str) -> charon.server.Provider {
+    charon.server.Provider { authorize_url: "$base/google/authorize", token_url: "$base/google/token", profile: .IdToken { issuers: ["pretend"] }, ..charon.server.google() }
+}
+
+/// GitHub's data with the pretend provider's addresses.
+pub fn pretend_github(base: str) -> charon.server.Provider {
+    charon.server.Provider {
+        authorize_url: "$base/github/authorize", token_url: "$base/github/token"
+        profile: .Fetch { user_url: "$base/github/user", emails_url: "$base/github/emails" }, ..charon.server.github()
+    }
+}
+
+/// What the browser brings to the provider's page.
+@derive(http.Query, Eq, Show)
+pub struct Asked { pub client_id: str, pub redirect_uri: str, pub state: str, pub nonce: str = "", pub code_challenge: str = "" }
+
+/// Everything the pretend provider has to remember is inside the code itself.
+@derive(std.Json)
+priv struct Code { who: str, client: str, to: str, nonce: str, challenge: str }
+
+@derive(http.Query)
+pub struct TokenForm { pub code: str, pub redirect_uri: str, pub client_id: str, pub client_secret: str, pub code_verifier: str }
+
+priv fn packed<T: std.Json>(value: T) -> str { std.enc.base64_str(std.json.encode(value), .UrlNoPad) }
+
+priv fn unpacked(code: str) -> Option<Code> {
+    let bytes = std.enc.base64_decode_vec(code, .UrlNoPad) ?? []
+    try { .Some(std.json.decode<Code>(std.text.from_utf8_lossy(bytes))?) } catch { _ => .None }
+}
+
+/// Where the browser goes after `who` agreed, or stopped if `who` is empty.
+pub fn answer_url(a: Asked, who: str) -> str {
+    let out = "${a.redirect_uri}?state="
+    std.enc.push_percent(mut out, a.state, .Component)
+    if who.is_empty() { return "$out&error=access_denied" }
+    "$out&code=${packed(Code { who: who.clone(), client: a.client_id.clone(), to: a.redirect_uri.clone(), nonce: a.nonce.clone(), challenge: a.code_challenge.clone() })}"
+}
+
+@derive(http.Api)
+pub service PretendCalls {
+    @http.get(path: "/{way}/authorize", public: true)
+    @http.query_struct(a)
+    fn authorize(way: str, a: Asked) -> http.Response
+
+    @http.post(path: "/{way}/token", public: true)
+    @http.form(f)
+    fn token(way: str, f: TokenForm) -> http.Response
+
+    @http.get(path: "/github/user")
+    @http.headers(session: "Authorization")
+    fn user(session: str) -> http.Response
+
+    @http.get(path: "/github/emails")
+    @http.headers(session: "Authorization")
+    fn emails(session: str) -> http.Response
+}
+
+priv fn json(move text: str) -> http.Response { http.Response.text(200, move text).with_content_type("application/json") }
+
+priv fn find(list: Vec<Pretender>, key: str) -> Option<Pretender> { list.find { p => p.key == key } }
+
+/// A number for each person, as GitHub has.
+priv fn number_of(p: Pretender) -> u64 { p.key.len() * 1000 + p.name.len() }
+
+/// The page a person sees instead of the provider's own.
+priv fn choose_page(a: Asked, way: str, list: Vec<Pretender>) -> http.Response {
+    let out = "<!doctype html><meta charset=\"utf-8\"><title>Pretend $way</title><style>:root{color-scheme:light dark}body{font:16px/1.5 system-ui;max-width:26rem;margin:18vh auto 0;padding:0 24px}a{display:block;border:1px solid;border-radius:8px;padding:10px 14px;margin:8px 0;color:inherit;text-decoration:none}</style><h1>Pretend $way</h1><p>This is not $way. Nobody here exists.</p>"
+    for p in list { out.push("<a href=\"${answer_url(a, p.key).replace("&", "&amp;").replace("\"", "&quot;")}\">Continue as ${p.name}</a>") }
+    out.push("<a href=\"${answer_url(a, "").replace("&", "&amp;").replace("\"", "&quot;")}\">Cancel</a>")
+    http.Response.text(200, move out).with_content_type("text/html; charset=utf-8")
+}
+
+/// `keys` are the ones the accounts server must present.
+pub layer Pretend(list: Vec<Pretender>, keys: charon.server.AppKeys): PretendCalls needs { std.sys.Clock } {
+    fn authorize(way: str, a: Asked) -> http.Response { choose_page(a, way, list) }
+
+    fn token(way: str, f: TokenForm) -> http.Response {
+        let .Some(c) = unpacked(f.code) else { return http.Response.status(400) }
+        let fine = f.client_id == keys.id && f.client_secret == keys.secret && c.client == f.client_id && c.to == f.redirect_uri && c.challenge == charon.core.challenge(f.code_verifier)
+        if !fine { return http.Response.status(400) }
+        let .Some(p) = find(list, c.who) else { return http.Response.status(400) }
+        if way != "google" { return json("{\"access_token\":\"pretend-${p.key}\",\"token_type\":\"bearer\"}") }
+        let ends = std.sys.Clock.wall().ns / 1_000_000_000 + 600
+        let claims = "{\"iss\":\"pretend\",\"aud\":\"${c.client}\",\"nonce\":\"${c.nonce}\",\"exp\":$ends,\"sub\":\"g-${p.key}\",\"name\":\"${p.name}\",\"email\":\"${p.email}\",\"email_verified\":${p.verified}}"
+        json("{\"access_token\":\"unused\",\"id_token\":\"e30.${std.enc.base64_str(claims, .UrlNoPad)}.pretend\"}")
+    }
+
+    fn user(session: str) -> http.Response {
+        let .Some(p) = find(list, session.replace("Bearer pretend-", "")) else { return http.Response.status(401) }
+        json("{\"id\":${number_of(p)},\"login\":\"${p.key}\",\"name\":\"${p.name}\",\"email\":\"${p.email}\",\"avatar_url\":\"\"}")
+    }
+
+    fn emails(session: str) -> http.Response {
+        let .Some(p) = find(list, session.replace("Bearer pretend-", "")) else { return http.Response.status(401) }
+        json("[{\"email\":\"${p.email}\",\"primary\":true,\"verified\":${p.verified}}]")
+    }
+}

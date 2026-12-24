@@ -1,0 +1,116 @@
+/// The calls of an accounts server.
+///
+/// An app uses `ways`, `begin`, `enter`, `me` and `leave`. The person's browser uses `go` and `answer`.
+/// `docs` in the design explain the order; the short form is: `begin` gives an address, the browser opens
+/// it and comes back to the app with a code, and `enter` trades that code for a session token.
+namespace charon.api
+
+/// Starts one sign-in. `challenge` is the fingerprint of a secret that only the app knows until `enter`.
+@derive(Eq, std.Json)
+pub struct Begin {
+    pub way: str
+    pub challenge: str
+    /// The port on the person's own machine where the app waits for the browser.
+    pub port: u16
+    /// Comes back with the code, so the app can tell its own answer from a stranger's.
+    pub state: str
+    /// How this machine is named in the list of signed-in devices.
+    pub device: str
+}
+
+/// The address the person's browser has to open.
+@derive(Eq, std.Json)
+pub struct Begun { pub url: str }
+
+/// The code the browser brought back, with the secret behind `Begin.challenge`.
+@derive(Eq, std.Json)
+pub struct Enter { pub code: str, pub secret: str }
+
+/// How a sign-in ended. Nothing about a person is saved for the last three.
+@derive(Eq, std.Json)
+pub enum Entry {
+    In { token: str, me: Me }
+    /// The person was signed in already and can now also use this provider.
+    Connected { me: Me }
+    /// Somebody has this email address with another provider. They sign in there first, then connect this one.
+    KnownEmail { ways: Vec<charon.core.Way> }
+    /// The account at the provider belongs to someone else here.
+    Taken
+    /// This server does not let the person in.
+    Refused { why: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Me { pub person: charon.core.Person, pub ways: Vec<charon.core.Way> }
+
+@derive(Eq, Show, std.Json)
+pub struct Ways { pub list: Vec<charon.core.Way> }
+
+/// Why a call was refused. The caller learns only the status code.
+@derive(Copy, Eq, Show)
+pub enum Problem {
+    /// Something in the request cannot be right.
+    Wrong
+    NotSignedIn
+    /// Unknown, used or too old. A stranger must not learn which.
+    Over
+    TooMany
+    /// The server's own fault. Its log says more.
+    Broken
+}
+
+impl http.Status for Problem {
+    fn status(e: Self) -> u16 {
+        match e { .Wrong => 400, .NotSignedIn => 401, .Over => 410, .TooMany => 429, .Broken => 500 }
+    }
+}
+
+@derive(http.Api)
+@http.api(summary: "Charon accounts server")
+pub service Accounts {
+    /// The providers a person can sign in with here.
+    @http.get(path: "/v1/ways", public: true)
+    fn ways() -> Ways
+
+    /// Starts a sign-in. With a session, it connects another provider to the person instead.
+    @http.post(path: "/v1/attempts", public: true)
+    @http.headers(session: "Authorization")
+    @http.body(b)
+    fn begin(session: Option<str>, b: Begin) -> Begun fails { Problem }
+
+    /// The browser starts here and is sent on to the provider.
+    @http.get(path: "/v1/go/{id}", public: true)
+    fn go(id: str) -> http.Response
+
+    /// The provider sends the browser here, and it is sent back to the app.
+    @http.get(path: "/v1/answer/{way}", public: true)
+    @http.query_params(code: "code", state: "state", error: "error")
+    @http.cookies(browser: "charon")
+    fn answer(way: str, code: Option<str>, state: Option<str>, error: Option<str>, browser: Option<str>) -> http.Response
+
+    /// Trades the browser's code for a session.
+    @http.post(path: "/v1/session", public: true)
+    @http.body(e)
+    fn enter(e: Enter) -> Entry fails { Problem }
+
+    /// Who the session belongs to.
+    @http.get(path: "/v1/me")
+    @http.headers(session: "Authorization")
+    fn me(session: Option<str>) -> Me fails { Problem }
+
+    /// Signs out.
+    @http.delete(path: "/v1/session")
+    @http.headers(session: "Authorization")
+    fn leave(session: Option<str>) fails { Problem }
+}
+
+/// How a session token is sent.
+pub fn bearer(token: str) -> str { "Bearer $token" }
+
+/// The token in an `Authorization` header.
+pub fn token_of(session: Option<str>) -> Option<str> {
+    let .Some(text) = session else { return .None }
+    if !text.starts_with("Bearer ") { return .None }
+    let token = text[7..].clone()
+    if charon.core.is_secret(token) { .Some(token) } else { .None }
+}

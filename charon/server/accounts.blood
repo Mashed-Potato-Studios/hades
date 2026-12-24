@@ -1,0 +1,220 @@
+/// What the server does for each call.
+namespace charon.server
+
+/// More sign-ins than this under way at once means that something is wrong.
+// ponytail: one limit for everybody. A limit for each address comes with the public server, which knows real addresses.
+pub const MOST_ATTEMPTS: i64 = 200
+priv const DEVICE_LONGEST: u64 = 80
+priv const COOKIE: str = "charon"
+
+@derive(Eq, Show)
+pub struct Settings {
+    /// Where browsers reach this server, without a slash at the end: `http://localhost:4400`.
+    pub address: str
+    pub providers: Vec<Provider>
+}
+
+/// Who may have an account. `Some(why)` turns a new person away with that reason.
+pub service Gate default OpenGate {
+    fn refuses(p: charon.core.Profile) -> Option<str>;
+}
+
+pub layer OpenGate: Gate { fn refuses(_p: charon.core.Profile) -> Option<str> { .None } }
+
+bundle Serving = { sql.Db, http.Call, Keys, Gate, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Writes what went wrong for the person who runs the server. `what` must not hold a secret.
+priv fn complain(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("charon: $what") }
+
+/// Without random bytes nothing may go on, just as without the database.
+priv fn secret() -> str needs { std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    try { charon.core.new_secret()? } catch { _ => {
+        complain("the operating system gave no random bytes")
+        fail sql.Error.Internal
+    } }
+}
+
+priv fn Settings.find(s: Settings, way: str) -> Option<Provider> { s.providers.find { p => p.way.id == way } }
+
+priv fn Settings.return_to(s: Settings, way: str) -> str { "${s.address}/v1/answer/$way" }
+
+/// The buttons for `ids`, in the order of the settings.
+priv fn Settings.named(s: Settings, ids: Vec<str>) -> Vec<charon.core.Way> {
+    [p.way.clone() for p in s.providers if ids.any { i => i == p.way.id }]
+}
+
+priv fn ready_ways(s: Settings) -> Vec<charon.core.Way> needs { Keys } {
+    [p.way.clone() for p in s.providers if (try Keys.of(p.way.id)) is .Ok(_)]
+}
+
+priv fn me_of(s: Settings, person_id: str) -> Option<charon.api.Me> needs { sql.Db } fails { sql.Error } {
+    let .Some(who) = person(person_id)? else { return .None }
+    .Some(charon.api.Me { person: who, ways: s.named(ways_of(person_id)?) })
+}
+
+priv fn begin_attempt(s: Settings, session: Option<str>, b: charon.api.Begin) -> std.Result<charon.api.Begun, charon.api.Problem> needs { Serving } fails { sql.Error } {
+    let now = now_ms()
+    let known = s.find(b.way) is .Some(_) && (try Keys.of(b.way)) is .Ok(_)
+    // A challenge is a fingerprint in the same 43 characters as a secret.
+    if !known || !charon.core.is_secret(b.challenge) || !charon.core.is_secret(b.state) || b.port < 1024 { return .Err(.Wrong) }
+    let person_id = ""
+    if session is .Some(_) {
+        let .Some(token) = charon.api.token_of(session) else { return .Err(.NotSignedIn) }
+        let .Some(owner) = session_owner(token, now)? else { return .Err(.NotSignedIn) }
+        person_id = owner
+    }
+    forget_old(now)?
+    if attempt_count()? >= MOST_ATTEMPTS { return .Err(.TooMany) }
+    let id = secret()?
+    let device = charon.core.one_line(b.device, DEVICE_LONGEST)
+    add_attempt(charon.core.fingerprint(id), charon.api.Begin { way: b.way.clone(), challenge: b.challenge.clone(), port: b.port, state: b.state.clone(), device }, person_id, now)?
+    .Ok(charon.api.Begun { url: "${s.address}/v1/go/$id" })
+}
+
+priv fn send_browser_on(s: Settings, id: str) -> http.Response needs { Serving } fails { sql.Error } {
+    let trip = Trip { state: secret()?, browser: secret()?, nonce: secret()?, verifier: secret()? }
+    let .Some(way) = send_off(charon.core.fingerprint(id), trip, now_ms())? else { return charon.api.over_page() }
+    let .Some(p) = s.find(way) else { return charon.api.over_page() }
+    let .Ok(keys) = try Keys.of(way) else { return charon.api.over_page() }
+    // `Lax` is needed: the provider's own page sends the browser back here.
+    let options = http.CookieOptions { secure: s.address.starts_with("https://"), path: "/v1/answer", max_age: .Some((charon.core.ATTEMPT_MS / 1000).to_u64()) }
+    let cookie = http.Cookie.format(COOKIE, trip.browser, options) ?? ""
+    charon.api.redirect(provider_url(p, keys.id, s.return_to(way), trip.state, trip.nonce, trip.verifier)).with_header("Set-Cookie", cookie)
+}
+
+priv fn back_to_app(a: Attempt, code: str, problem: str) -> http.Response {
+    match charon.core.return_url(a.port.to_u16(), a.app_state, code, problem) {
+        .Some(url) => charon.api.redirect(url)
+        .None => charon.api.over_page()
+    }
+}
+
+/// The provider's answer: a code to trade, or word that the person stopped.
+priv struct Answer { way: str, code: str, state: str, browser: str }
+
+priv fn take_answer(s: Settings, x: Answer) -> http.Response needs { Serving } fails { sql.Error } {
+    if !charon.core.is_secret(x.state) || !charon.core.is_secret(x.browser) { return charon.api.over_page() }
+    let .Some(a) = claim_answer(x.way, x.state, x.browser, now_ms())? else { return charon.api.over_page() }
+    if x.code.is_empty() {
+        drop_attempt(a.print)?
+        return back_to_app(a, "", "cancelled")
+    }
+    let .Some(p) = s.find(x.way) else { return charon.api.over_page() }
+    let .Ok(keys) = try Keys.of(x.way) else { return charon.api.over_page() }
+    let learned = try learn_profile(p, keys, Exchange { code: x.code.clone(), verifier: a.verifier.clone(), nonce: a.nonce.clone(), return_to: s.return_to(x.way) }, now_ms())
+    match learned {
+        .Ok(profile) => {
+            let code = secret()?
+            keep_answer(a.print, code, profile, now_ms())?
+            back_to_app(a, code, "")
+        }
+        .Err(.Bad { why }) => {
+            complain("${p.way.name}: $why")
+            drop_attempt(a.print)?
+            back_to_app(a, "", "provider")
+        }
+    }
+}
+
+/// Connects the profile to the person who asked for it.
+priv fn connect(s: Settings, p: charon.core.Profile, person_id: str, now: i64) -> std.Result<charon.api.Entry, charon.api.Problem> needs { sql.Db } fails { sql.Error } {
+    let owner = owner_of(p.way, p.subject)?
+    if owner is .Some(o) && o != person_id { return .Ok(.Taken) }
+    if owner is .None {
+        add_identity(p, person_id, now)?
+        note("connected", person_id, p.way, now)?
+    }
+    let .Some(me) = me_of(s, person_id)? else { return .Err(.Over) }
+    .Ok(.Connected { me })
+}
+
+/// Finds or adds the person, and starts a session.
+priv fn let_in(s: Settings, p: charon.core.Profile, a: Attempt, now: i64) -> std.Result<charon.api.Entry, charon.api.Problem> needs { sql.Db, Gate, std.sys.Random, std.sys.Stdio } fails { sql.Error } {
+    let person_id = owner_of(p.way, p.subject)? ?? ""
+    if person_id.is_empty() {
+        // An address the provider did not check proves nothing, so it is neither used nor kept.
+        let email = if p.verified { p.email.clone() } else { "" }
+        // Joining the two silently would hand the account to whoever holds the address at one provider.
+        if person_with_email(email)? is .Some(other) { return .Ok(.KnownEmail { ways: s.named(ways_of(other)?) }) }
+        if Gate.refuses(p) is .Some(why) {
+            note("refused", "", p.way, now)?
+            return .Ok(.Refused { why })
+        }
+        person_id = secret()?[0..22].clone()
+        add_person(charon.core.Person { id: person_id.clone(), name: p.name.clone(), email, picture: p.picture.clone() }, now)?
+        add_identity(p, person_id, now)?
+        note("joined", person_id, p.way, now)?
+    }
+    let token = secret()?
+    add_session(token, person_id, a.device, now)?
+    note("signed-in", person_id, p.way, now)?
+    let .Some(me) = me_of(s, person_id)? else { return .Err(.Over) }
+    .Ok(.In { token, me })
+}
+
+priv fn settle(s: Settings, e: charon.api.Enter) -> std.Result<charon.api.Entry, charon.api.Problem> needs { Serving } fails { sql.Error } {
+    if !charon.core.is_secret(e.code) || !charon.core.is_secret(e.secret) { return .Err(.Wrong) }
+    let now = now_ms()
+    // Outside the transaction: a wrong secret must still use the code up.
+    let .Some(a) = take_code(e.code)? else { return .Err(.Over) }
+    if charon.core.is_over(a.code_ms, charon.core.CODE_MS, now) || !charon.core.same(charon.core.challenge(e.secret), a.challenge) { return .Err(.Over) }
+    let profile = try { std.json.decode<charon.core.Profile>(a.profile)? } catch { _ => return .Err(.Broken) }
+    sql.tx_write(|mut tx: sql.Tx| -> std.Result<charon.api.Entry, charon.api.Problem> {
+        provide { sql.InTx(tx.id()) } {
+            if a.person_id.is_empty() { let_in(s, profile, a, now)? } else { connect(s, profile, a.person_id, now)? }
+        }
+    })?
+}
+
+priv fn session_person(session: Option<str>) -> std.Result<str, charon.api.Problem> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(token) = charon.api.token_of(session) else { return .Err(.NotSignedIn) }
+    let .Some(owner) = session_owner(token, now_ms())? else { return .Err(.NotSignedIn) }
+    .Ok(owner)
+}
+
+priv fn who_is(s: Settings, session: Option<str>) -> std.Result<charon.api.Me, charon.api.Problem> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Ok(id) = session_person(session)? else { return .Err(.NotSignedIn) }
+    let .Some(me) = me_of(s, id)? else { return .Err(.NotSignedIn) }
+    .Ok(me)
+}
+
+/// Answers the calls of `charon.api.Accounts` from the database.
+pub layer Live(s: Settings): charon.api.Accounts needs { Serving } {
+    fn ways() -> charon.api.Ways { charon.api.Ways { list: ready_ways(s) } }
+
+    fn begin(session: Option<str>, b: charon.api.Begin) -> charon.api.Begun fails { charon.api.Problem } {
+        (try { begin_attempt(s, session, b)? } catch { e => .Err(broken("begin", "$e")) })?
+    }
+
+    fn go(id: str) -> http.Response {
+        try { send_browser_on(s, id)? } catch { e => { let _ = broken("go", "$e"); charon.api.over_page() } }
+    }
+
+    fn answer(way: str, code: Option<str>, state: Option<str>, error: Option<str>, browser: Option<str>) -> http.Response {
+        let x = Answer { way: way.clone(), code: if error is .Some(_) { "" } else { text_or_empty(code) }, state: text_or_empty(state), browser: text_or_empty(browser) }
+        try { take_answer(s, x)? } catch { e => { let _ = broken("answer", "$e"); charon.api.over_page() } }
+    }
+
+    fn enter(e: charon.api.Enter) -> charon.api.Entry fails { charon.api.Problem } {
+        (try { settle(s, e)? } catch { e => .Err(broken("session", "$e")) })?
+    }
+
+    fn me(session: Option<str>) -> charon.api.Me fails { charon.api.Problem } {
+        (try { who_is(s, session)? } catch { e => .Err(broken("me", "$e")) })?
+    }
+
+    fn leave(session: Option<str>) fails { charon.api.Problem } {
+        let .Some(token) = charon.api.token_of(session) else { fail .NotSignedIn }
+        try { if end_session(token)? is .Some(who) { note("signed-out", who, "", now_ms())? } } catch { e => fail broken("leave", "$e") }
+    }
+}
+
+priv fn text_or_empty(text: Option<str>) -> str { if text is .Some(t) { t.clone() } else { "" } }
+
+/// Database errors name no values, so they are safe to write down.
+priv fn broken(call: str, why: str) -> charon.api.Problem needs { std.sys.Stdio } {
+    complain("$call failed: $why")
+    .Broken
+}

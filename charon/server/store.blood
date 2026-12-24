@@ -1,0 +1,180 @@
+/// What the accounts server keeps. Every secret in here is a fingerprint, so a stolen file signs nobody in.
+namespace charon.server
+
+priv const SCHEMA: str = """
+    CREATE TABLE IF NOT EXISTS people(
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        email TEXT NOT NULL,
+        picture TEXT NOT NULL,
+        joined_ms BIGINT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS people_by_email ON people(email) WHERE email <> '';
+    CREATE TABLE IF NOT EXISTS identities(
+        way TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        person_id TEXT NOT NULL,
+        added_ms BIGINT NOT NULL,
+        PRIMARY KEY(way, subject)
+    );
+    CREATE INDEX IF NOT EXISTS identities_by_person ON identities(person_id);
+    CREATE TABLE IF NOT EXISTS sessions(
+        print TEXT PRIMARY KEY,
+        person_id TEXT NOT NULL,
+        device TEXT NOT NULL,
+        begun_ms BIGINT NOT NULL,
+        used_ms BIGINT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS attempts(
+        print TEXT PRIMARY KEY,
+        way TEXT NOT NULL,
+        challenge TEXT NOT NULL,
+        port BIGINT NOT NULL,
+        app_state TEXT NOT NULL,
+        device TEXT NOT NULL,
+        person_id TEXT NOT NULL,
+        begun_ms BIGINT NOT NULL,
+        browser_print TEXT NOT NULL,
+        state_print TEXT NOT NULL,
+        verifier TEXT NOT NULL,
+        nonce TEXT NOT NULL,
+        code_print TEXT NOT NULL,
+        code_ms BIGINT NOT NULL,
+        profile TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS events(
+        at_ms BIGINT NOT NULL,
+        kind TEXT NOT NULL,
+        person_id TEXT NOT NULL,
+        way TEXT NOT NULL
+    );
+    """
+
+/// One sign-in that is under way.
+@derive(sql.Row)
+priv struct Attempt {
+    print: str
+    way: str
+    challenge: str
+    port: i64
+    app_state: str
+    device: str
+    /// Who is connecting another provider, or empty for a sign-in.
+    person_id: str
+    begun_ms: i64
+    /// Kept as it is, because it has to be sent to the provider. The row is gone within minutes.
+    verifier: str
+    nonce: str
+    code_ms: i64
+    profile: str
+}
+
+@derive(sql.Row)
+priv struct PersonRow { id: str, name: str, email: str, picture: str }
+
+@derive(sql.Row)
+priv struct SessionRow { person_id: str, used_ms: i64 }
+
+pub fn open_store() needs { sql.Db } fails { sql.Error } { sql.exec_script(SCHEMA)? }
+
+priv const ATTEMPT_COLUMNS: str = "print, way, challenge, port, app_state, device, person_id, begun_ms, verifier, nonce, code_ms, profile"
+
+/// Removes what is over. Called when a sign-in starts, so nothing runs in the background.
+priv fn forget_old(now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM attempts WHERE begun_ms <= ${now - charon.core.ATTEMPT_MS} OR begun_ms > ${now + charon.core.ATTEMPT_MS}".exec()?
+    let _ = sql"DELETE FROM sessions WHERE used_ms <= ${now - charon.core.SESSION_MS}".exec()?
+}
+
+priv fn attempt_count() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM attempts".scalar<i64>()? }
+
+priv fn add_attempt(print: str, b: charon.api.Begin, person_id: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO attempts(print, way, challenge, port, app_state, device, person_id, begun_ms, browser_print, state_print, verifier, nonce, code_print, code_ms, profile)
+        VALUES($print, ${b.way}, ${b.challenge}, ${b.port.to_i64()}, ${b.state}, ${b.device}, $person_id, $now, '', '', '', '', '', 0, '')".exec()?
+}
+
+/// The secrets of one trip to the provider and back.
+priv struct Trip { state: str, browser: str, nonce: str, verifier: str }
+
+/// Ties the attempt to the browser that just arrived. A later arrival takes its place, until one has answered.
+priv fn send_off(print: str, t: Trip, now: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE attempts SET browser_print = ${charon.core.fingerprint(t.browser)}, state_print = ${charon.core.fingerprint(t.state)}, verifier = ${t.verifier}, nonce = ${t.nonce}
+        WHERE print = $print AND code_print = '' AND profile = '' AND begun_ms > ${now - charon.core.ATTEMPT_MS} RETURNING way".scalar_opt<str>()?
+}
+
+/// The attempt this answer belongs to, once. The state, the browser and the provider must all be the ones it left with.
+priv fn claim_answer(way: str, state: str, browser: str, now: i64) -> Option<Attempt> needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE attempts SET state_print = '', profile = '-' WHERE state_print = ${charon.core.fingerprint(state)} AND browser_print = ${charon.core.fingerprint(browser)}
+        AND way = $way AND begun_ms > ${now - charon.core.ATTEMPT_MS} RETURNING ${sql.frag(ATTEMPT_COLUMNS)}".returning_opt<Attempt>()?
+}
+
+priv fn keep_answer(print: str, code: str, profile: charon.core.Profile, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE attempts SET code_print = ${charon.core.fingerprint(code)}, code_ms = $now, profile = ${std.json.encode(profile)}, verifier = '', nonce = '' WHERE print = $print".exec()?
+}
+
+priv fn drop_attempt(print: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM attempts WHERE print = $print".exec()?
+}
+
+/// Takes the attempt out for good, also when the rest of the call turns out to be wrong.
+priv fn take_code(code: str) -> Option<Attempt> needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM attempts WHERE code_print = ${charon.core.fingerprint(code)} RETURNING ${sql.frag(ATTEMPT_COLUMNS)}".returning_opt<Attempt>()?
+}
+
+priv fn owner_of(way: str, subject: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT person_id FROM identities WHERE way = $way AND subject = $subject".scalar_opt<str>()?
+}
+
+priv fn person_with_email(email: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if email.is_empty() { return .None }
+    sql"SELECT id FROM people WHERE email = $email".scalar_opt<str>()?
+}
+
+priv fn person(id: str) -> Option<charon.core.Person> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT id, name, email, picture FROM people WHERE id = $id".query_opt<PersonRow>()?
+    match row {
+        .Some(r) => .Some(charon.core.Person { id: r.id.clone(), name: r.name.clone(), email: r.email.clone(), picture: r.picture.clone() })
+        .None => .None
+    }
+}
+
+@derive(sql.Row)
+priv struct WayRow { way: str }
+
+priv fn ways_of(person_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT way FROM identities WHERE person_id = $person_id ORDER BY added_ms, way".query_as<WayRow>()?
+    [r.way.clone() for r in rows]
+}
+
+priv fn add_person(p: charon.core.Person, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO people(id, name, email, picture, joined_ms) VALUES(${p.id}, ${p.name}, ${p.email}, ${p.picture}, $now)".exec()?
+}
+
+priv fn add_identity(p: charon.core.Profile, person_id: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO identities(way, subject, person_id, added_ms) VALUES(${p.way}, ${p.subject}, $person_id, $now)".exec()?
+}
+
+priv fn add_session(token: str, person_id: str, device: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO sessions(print, person_id, device, begun_ms, used_ms) VALUES(${charon.core.fingerprint(token)}, $person_id, $device, $now, $now)".exec()?
+}
+
+/// Times of use are kept to the hour, so that looking a session up rarely writes.
+priv const USED_STEP_MS: i64 = 3_600_000
+
+/// Whose session this is, if it is still good.
+priv fn session_owner(token: str, now: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let print = charon.core.fingerprint(token)
+    let .Some(s) = sql"SELECT person_id, used_ms FROM sessions WHERE print = $print".query_opt<SessionRow>()? else { return .None }
+    if charon.core.is_over(s.used_ms, charon.core.SESSION_MS, now) { return .None }
+    if charon.core.is_over(s.used_ms, USED_STEP_MS, now) { let _ = sql"UPDATE sessions SET used_ms = $now WHERE print = $print".exec()? }
+    .Some(s.person_id.clone())
+}
+
+/// Ends a session and says whose it was.
+priv fn end_session(token: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM sessions WHERE print = ${charon.core.fingerprint(token)} RETURNING person_id".scalar_opt<str>()?
+}
+
+/// Who did what, and when. Nothing in it is secret.
+priv fn note(kind: str, person_id: str, way: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO events(at_ms, kind, person_id, way) VALUES($now, $kind, $person_id, $way)".exec()?
+}

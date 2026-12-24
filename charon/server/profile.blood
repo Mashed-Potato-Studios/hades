@@ -1,0 +1,128 @@
+/// Turns what a provider answers into a profile.
+namespace charon.server
+
+/// Why the provider's answer cannot be used. The detail is for the server's log and holds no secret.
+@derive(Eq, Show)
+pub enum ProfileError { Bad { why: str } }
+
+priv fn field(v: std.json.Value, name: str) -> str {
+    if name.is_empty() { return "" }
+    match v.get(name) ?? .Null {
+        .Str { value } => value.clone()
+        // GitHub's IDs are numbers. Their text stays exact.
+        .Number { value } => std.json.Value.Number { value: value.clone() }.encode()
+        .Bool { value } => if value { "true" } else { "false" }
+        _ => ""
+    }
+}
+
+priv fn parse(text: str) -> std.json.Value fails { ProfileError } {
+    try { std.json.Value.parse(text)? } catch { _ => fail ProfileError.Bad("The provider's answer is not JSON.") }
+}
+
+priv fn profile_of(p: Provider, v: std.json.Value) -> charon.core.Profile fails { ProfileError } {
+    let f = p.fields.clone()
+    let subject = field(v, f.subject)
+    if subject.is_empty() { fail .Bad("The provider did not say which account it is.") }
+    let name = field(v, f.name)
+    charon.core.Profile {
+        way: p.way.id.clone(), subject
+        name: if name.trim().is_empty() { field(v, f.spare_name) } else { name }
+        email: field(v, f.email), verified: field(v, f.verified) == "true", picture: field(v, f.picture)
+    }
+}
+
+/// Reads an identity token that came straight from the provider over a checked connection. OpenID Connect
+/// (Core 3.1.3.7, point 6) allows that connection to stand in for the signature, which Blood cannot check yet.
+/// A token from anywhere else must never be given to this function.
+pub fn profile_from_token(p: Provider, issuers: Vec<str>, token: str, client: str, nonce: str, now_ms: i64) -> charon.core.Profile fails { ProfileError } {
+    let parts = token.split(".")
+    if parts.len() != 3 { fail .Bad("The identity token is not complete.") }
+    let bytes = try { std.enc.base64_decode_vec(parts[1], .UrlNoPad)? } catch { _ => fail ProfileError.Bad("The identity token cannot be read.") }
+    let v = parse(std.text.from_utf8_lossy(bytes))?
+    let issuer = field(v, "iss")
+    if !(issuers.any { i => i == issuer }) { fail .Bad("The identity token comes from someone else.") }
+    if field(v, "aud") != client { fail .Bad("The identity token is for another app.") }
+    let party = field(v, "azp")
+    if !party.is_empty() && party != client { fail .Bad("The identity token was given to another app.") }
+    let ends = std.text.parse_u64(field(v, "exp")) ?? 0
+    if ends.to_i64() * 1000 <= now_ms { fail .Bad("The identity token is too old.") }
+    if nonce.is_empty() || !charon.core.same(field(v, "nonce"), nonce) { fail .Bad("The identity token belongs to another sign-in.") }
+    profile_of(p, v)?
+}
+
+/// The address the provider calls the main one, if it was verified. Any other is not used.
+priv fn main_email(list: std.json.Value) -> str {
+    match list {
+        .List { items } => {
+            for i in 0..items.len() {
+                let one = items.get(i).clone()
+                if field(one, "primary") == "true" && field(one, "verified") == "true" { return field(one, "email") }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+priv fn ask(url: str, token: str) -> str needs { http.Call } fails { ProfileError } {
+    let answer = try {
+        let r = http.ClientRequest.get(url).with_header("Accept", "application/json")?.with_header("User-Agent", "charon")?.with_bearer(token)?
+        http.Call.execute(r)?
+    } catch { _ => fail ProfileError.Bad("The provider could not be reached for the profile.") }
+    if answer.status != 200 { fail .Bad("The provider refused to give the profile (${answer.status}).") }
+    std.text.from_utf8_lossy(answer.body)
+}
+
+priv fn fetch_profile(p: Provider, user_url: str, emails_url: str, token: str) -> charon.core.Profile needs { http.Call } fails { ProfileError } {
+    let who = profile_of(p, parse(ask(user_url, token)?)?)?
+    if emails_url.is_empty() { return who }
+    // The address in the profile itself may never have been checked.
+    let email = main_email(parse(ask(emails_url, token)?)?)
+    charon.core.Profile { verified: !email.is_empty(), email, ..who }
+}
+
+priv fn form(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for (name, value) in pairs {
+        out.push(if out.is_empty() { "$name=" } else { "&$name=" })
+        std.enc.push_percent(mut out, value, .Component)
+    }
+    out
+}
+
+/// What one sign-in needs to finish at the provider.
+pub struct Exchange { pub code: str, pub verifier: str, pub nonce: str, pub return_to: str }
+
+/// Trades the provider's code for its token, learns who the person is, and forgets the token.
+pub fn learn_profile(p: Provider, keys: AppKeys, x: Exchange, now_ms: i64) -> charon.core.Profile needs { http.Call } fails { ProfileError } {
+    let body = form([
+        ("grant_type", "authorization_code"), ("code", x.code.clone()), ("redirect_uri", x.return_to.clone()),
+        ("client_id", keys.id.clone()), ("client_secret", keys.secret.clone()), ("code_verifier", x.verifier.clone()),
+    ])
+    let answer = try {
+        let r = http.ClientRequest.post(p.token_url).with_header("Accept", "application/json")?.with_header("Content-Type", "application/x-www-form-urlencoded")?
+        http.Call.execute(http.ClientRequest { body: .Text { data: body }, ..r })?
+    } catch { _ => fail ProfileError.Bad("The provider could not be reached.") }
+    if answer.status != 200 { fail .Bad("The provider refused the sign-in (${answer.status}).") }
+    let v = parse(std.text.from_utf8_lossy(answer.body))?
+    let who = match p.profile {
+        .IdToken { issuers } => profile_from_token(p, issuers.clone(), field(v, "id_token"), keys.id, x.nonce, now_ms)?
+        .Fetch { user_url, emails_url } => {
+            let token = field(v, "access_token")
+            // GitHub answers a refused code with status 200 and an `error` field.
+            if token.is_empty() || !charon.core.is_plain(token) { fail .Bad("The provider refused the sign-in.") }
+            fetch_profile(p, user_url, emails_url, token)?
+        }
+    }
+    charon.core.clean_profile(who)
+}
+
+/// The provider's own page, where the person signs in.
+pub fn provider_url(p: Provider, client: str, return_to: str, state: str, nonce: str, verifier: str) -> str {
+    let pairs = form([
+        ("client_id", client.clone()), ("redirect_uri", return_to.clone()), ("response_type", "code"), ("scope", p.scope.clone()),
+        ("state", state.clone()), ("nonce", nonce.clone()), ("code_challenge", charon.core.challenge(verifier)), ("code_challenge_method", "S256"),
+    ])
+    "${p.authorize_url}?$pairs"
+}

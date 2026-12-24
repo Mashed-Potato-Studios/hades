@@ -1,0 +1,363 @@
+/// The accounts server from the outside: every call goes through real HTTP messages, but no network.
+namespace charon.testing
+
+priv const HOME: str = "http://localhost:4400"
+priv const PORT: u16 = 51_000
+
+bundle World = { http.Call, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random }
+
+priv fn app_keys() -> charon.server.AppKeys { charon.server.AppKeys { id: "app-1", secret: "provider-s3cret" } }
+
+priv fn settings() -> charon.server.Settings {
+    charon.server.Settings { address: HOME, providers: [pretend_google("http://localhost:4401"), pretend_github("http://localhost:4401")] }
+}
+
+priv layer NoMaya: charon.server.Gate { fn refuses(p: charon.core.Profile) -> Option<str> { if p.email.starts_with("maya") { .Some("Ask the owner.") } else { .None } } }
+
+priv fn api() -> charon.api.Accounts.Client { charon.api.Accounts.Client { base: HOME } }
+
+/// The app's side of one sign-in.
+priv struct Try { secret: str, state: str, url: str }
+
+priv fn begin(way: str, token: str) -> Try needs { http.Call, std.sys.Random } fails { http.ClientError, std.os.Errno } {
+    let secret = charon.core.new_secret()?
+    let state = charon.core.new_secret()?
+    let session: Option<str> = if token.is_empty() { .None } else { .Some(charon.api.bearer(token)) }
+    let begun = api().begin(session, charon.api.Begin { way: way.clone(), challenge: charon.core.challenge(secret), port: PORT, state: state.clone(), device: "Test Mac" })?
+    Try { secret, state, url: begun.url.clone() }
+}
+
+/// The browser's side, up to the address on this Mac it ends at.
+priv fn browse(mut tab: Tab, t: Try, who: str) -> str needs { http.Call } fails { http.ClientError } {
+    let provider = tab.visit(t.url)?
+    assert provider.status == 302
+    let back = tab.visit(agree(provider.to, who))?
+    assert back.status == 302
+    assert back.to.starts_with("http://127.0.0.1:51000/?state=")
+    assert query_of(back.to, "state") == t.state
+    back.to.clone()
+}
+
+priv fn enter(code: str, secret: str) -> charon.api.Entry needs { http.Call } fails { http.ClientError } {
+    api().enter(charon.api.Enter { code: code.clone(), secret: secret.clone() })?
+}
+
+priv fn sign_in(way: str, who: str, token: str) -> charon.api.Entry needs { World } fails { http.ClientError, std.os.Errno } {
+    let t = begin(way, token)?
+    let tab = Tab {}
+    enter(query_of(browse(mut tab, t, who)?, "code"), t.secret)?
+}
+
+priv fn token_in(e: charon.api.Entry) -> str { match e { .In { token, .. } => token.clone(), _ => "" } }
+priv fn person_in(e: charon.api.Entry) -> str { match e { .In { me, .. } | .Connected { me } => me.person.id.clone(), _ => "" } }
+
+/// The status a call was refused with, or 200.
+priv fn code_of<T>(r: std.Result<T, http.ClientError>) -> u16 {
+    match r { .Ok(_) => 200, .Err(.Response { status, .. }) => status, .Err(_) => 0 }
+}
+
+priv fn me_status(token: str) -> u16 needs { http.Call } { code_of(try api().me(.Some(charon.api.bearer(token)))) }
+
+priv fn begin_status(token: str) -> u16 needs { http.Call, std.sys.Random } {
+    try { let _ = begin("google", token)?; 200 } catch { http.ClientError.Response { status, .. } => status, _ => 0 }
+}
+
+priv fn count(table: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>()? }
+
+priv fn wait(ms: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.Duration { ns: ms * 1_000_000 }) }
+
+test "a new person signs in with either provider, and is the same person next time" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            assert api().ways()?.list == [charon.core.Way { id: "google", name: "Google" }, charon.core.Way { id: "github", name: "GitHub" }]
+            let first = sign_in("google", "maya", "")?
+            let me = api().me(.Some(charon.api.bearer(token_in(first))))?
+            assert me.person.name == "Maya Odunsi" && me.person.email == "maya@example.com"
+            assert me.ways == [charon.core.Way { id: "google", name: "Google" }]
+            let again = sign_in("google", "maya", "")?
+            assert person_in(again) == person_in(first) && token_in(again) != token_in(first)
+            let other = sign_in("github", "tomas", "")?
+            assert person_in(other) != person_in(first) && !person_in(other).is_empty()
+            assert count("people")? == 2 && count("sessions")? == 3 && count("attempts")? == 0
+        }
+    }
+}
+
+test "a signed-in person connects a second provider and can then use both" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let first = sign_in("google", "maya", "")?
+            let joined = sign_in("github", "maya", token_in(first))?
+            assert joined is .Connected { .. } && person_in(joined) == person_in(first)
+            assert person_in(sign_in("github", "maya", "")?) == person_in(first)
+            // Doing it again changes nothing.
+            assert sign_in("github", "maya", token_in(first))? is .Connected { .. }
+            assert count("identities")? == 2 && count("people")? == 1
+        }
+    }
+}
+
+test "a known address with a new provider is asked to use the first one" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let _ = sign_in("google", "maya", "")?
+            match sign_in("github", "maya", "")? {
+                .KnownEmail { ways } => assert ways == [charon.core.Way { id: "google", name: "Google" }]
+                _ => assert false
+            }
+            assert count("identities")? == 1 && count("people")? == 1 && count("sessions")? == 1
+        }
+    }
+}
+
+test "an address the provider did not check opens nobody's account and is not kept" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let maya = sign_in("github", "maya", "")?
+            for way in ["google", "github"] {
+                let eve = sign_in(way, "eve", "")?
+                assert !person_in(eve).is_empty() && person_in(eve) != person_in(maya)
+                assert api().me(.Some(charon.api.bearer(token_in(eve))))?.person.email == ""
+            }
+        }
+    }
+}
+
+test "a provider account that belongs to someone else cannot be connected" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let maya = sign_in("google", "maya", "")?
+            let _ = sign_in("github", "tomas", "")?
+            assert sign_in("github", "tomas", token_in(maya))? is .Taken
+            assert api().me(.Some(charon.api.bearer(token_in(maya))))?.ways.len() == 1
+        }
+    }
+}
+
+test "a person the server does not let in is not saved" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), NoMaya, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            match sign_in("google", "maya", "")? { .Refused { why } => assert why == "Ask the owner.", _ => assert false }
+            assert count("people")? == 0 && count("identities")? == 0 && count("sessions")? == 0
+            assert sign_in("google", "tomas", "")? is .In { .. }
+        }
+    }
+}
+
+test "stopping at the provider goes back to the app" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let t = begin("google", "")?
+            let tab = Tab {}
+            let back = browse(mut tab, t, "")?
+            assert query_of(back, "problem") == "cancelled" && query_of(back, "code") == ""
+            assert count("attempts")? == 0
+        }
+    }
+}
+
+test "signing out ends the session at once, and only that one" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let one = token_in(sign_in("google", "maya", "")?)
+            let two = token_in(sign_in("google", "maya", "")?)
+            let _ = api().leave(.Some(charon.api.bearer(one)))?
+            assert me_status(one) == 401 && me_status(two) == 200
+            assert me_status("") == 401 && me_status("x") == 401 && me_status(charon.core.new_secret()?) == 401
+        }
+    }
+}
+
+test "attack: a code works once, and a wrong secret uses it up" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let t = begin("google", "")?
+            let tab = Tab {}
+            let code = query_of(browse(mut tab, t, "maya")?, "code")
+            assert code_of(try enter(code, charon.core.new_secret()?)) == 410
+            assert code_of(try enter(code, t.secret)) == 410
+            let t2 = begin("google", "")?
+            let code2 = query_of(browse(mut tab, t2, "maya")?, "code")
+            assert enter(code2, t2.secret)? is .In { .. }
+            assert code_of(try enter(code2, t2.secret)) == 410
+            assert count("sessions")? == 1
+        }
+    }
+}
+
+test "attack: another browser cannot finish the sign-in, or use its answer twice" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let t = begin("google", "")?
+            let mine = Tab {}
+            let provider = mine.visit(t.url)?
+            let answer = agree(provider.to, "eve")
+            let stranger = Tab {}
+            assert stranger.visit(answer)?.status == 410
+            stranger.cookie = "charon=${charon.core.new_secret()?}"
+            assert stranger.visit(answer)?.status == 410
+            assert mine.visit(answer)?.status == 302
+            assert mine.visit(answer)?.status == 410
+        }
+    }
+}
+
+test "attack: opening the link again ends the first browser's trip" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let t = begin("google", "")?
+            let first = Tab {}
+            let old = agree(first.visit(t.url)?.to, "eve")
+            let second = Tab {}
+            let new = agree(second.visit(t.url)?.to, "maya")
+            assert first.visit(old)?.status == 410
+            let back = second.visit(new)?
+            // Once a browser has answered, the link is dead.
+            assert first.visit(t.url)?.status == 410
+            assert enter(query_of(back.to, "code"), t.secret)? is .In { .. }
+        }
+    }
+}
+
+test "attack: a made-up state, another provider's answer, and a made-up link" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let t = begin("google", "")?
+            let tab = Tab {}
+            let answer = agree(tab.visit(t.url)?.to, "maya")
+            assert tab.visit("$HOME/v1/answer/google?state=${charon.core.new_secret()?}&code=x")?.status == 410
+            assert tab.visit("$HOME/v1/answer/google?code=x")?.status == 410
+            assert tab.visit(answer.replace("/answer/google", "/answer/github"))?.status == 410
+            assert tab.visit("$HOME/v1/go/${charon.core.new_secret()?}")?.status == 410
+            assert tab.visit("$HOME/v1/go/%27%20OR%201=1")?.status == 410
+            assert tab.visit(answer)?.status == 302
+        }
+    }
+}
+
+test "attack: late answers, late codes and unused sessions are over" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let t = begin("google", "")?
+            let tab = Tab {}
+            let answer = agree(tab.visit(t.url)?.to, "maya")
+            wait(charon.core.ATTEMPT_MS)
+            assert tab.visit(answer)?.status == 410
+            assert tab.visit(t.url)?.status == 410
+            let t2 = begin("google", "")?
+            let code = query_of(browse(mut tab, t2, "maya")?, "code")
+            wait(charon.core.CODE_MS)
+            assert code_of(try enter(code, t2.secret)) == 410
+            let token = token_in(sign_in("google", "maya", "")?)
+            wait(charon.core.SESSION_MS - 1)
+            assert me_status(token) == 200
+            wait(charon.core.SESSION_MS - 1)
+            assert me_status(token) == 200
+            wait(charon.core.SESSION_MS)
+            assert me_status(token) == 401
+            assert begin_status(token) == 401
+        }
+    }
+}
+
+test "attack: requests that cannot be right are refused" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let good = charon.api.Begin { way: "google", challenge: charon.core.new_secret()?, port: PORT, state: charon.core.new_secret()?, device: "Mac" }
+            assert code_of(try api().begin(.None, charon.api.Begin { port: 80, ..good.clone() })) == 400
+            assert code_of(try api().begin(.None, charon.api.Begin { way: "gitlab", ..good.clone() })) == 400
+            assert code_of(try api().begin(.None, charon.api.Begin { challenge: "short", ..good.clone() })) == 400
+            assert code_of(try api().begin(.None, charon.api.Begin { state: "http://evil.example", ..good.clone() })) == 400
+            assert code_of(try api().begin(.Some("Basic abc"), good)) == 401
+            assert code_of(try enter("", "")) == 400
+        }
+    }
+}
+
+test "attack: only so many sign-ins at once, until they are over" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            for _ in 0..charon.server.MOST_ATTEMPTS { let _ = begin("google", "")? }
+            assert begin_status("") == 429
+            wait(charon.core.ATTEMPT_MS)
+            assert begin_status("") == 200
+        }
+    }
+}
+
+test "attack: a link someone sent connects nothing without their app" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            // Eve starts to connect a provider to her own account and sends Maya the link.
+            let eve = sign_in("google", "eve", "")?
+            let t = begin("github", token_in(eve))?
+            let mayas = Tab {}
+            let _ = browse(mut mayas, t, "maya")?
+            // Maya's browser brought the code to Maya's Mac, where nobody knows Eve's secret.
+            assert count("identities")? == 1
+            assert person_in(sign_in("github", "maya", "")?) != person_in(eve)
+        }
+    }
+}
+
+test "nothing secret is stored, shown or passed on" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let t = begin("google", "")?
+            let tab = Tab {}
+            let back = browse(mut tab, t, "maya")?
+            let code = query_of(back, "code")
+            let kept = everything()?
+            let token = token_in(enter(code, t.secret)?)
+            kept.push(everything()?)
+            for secret in [code.clone(), t.secret.clone(), token.clone(), t.url[t.url.len() - 43..].clone(), tab.cookie.replace("charon=", ""), "provider-s3cret"] {
+                assert secret.len() > 10 && !kept.contains(secret)
+            }
+            assert !back.contains(t.secret) && !back.contains("maya")
+        }
+    }
+}
+
+test "a broken database refuses the call and the next one still works" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let token = token_in(sign_in("google", "maya", "")?)
+            sql.exec_script("ALTER TABLE sessions RENAME TO away")?
+            assert me_status(token) == 500 && code_of(try enter(charon.core.new_secret()?, charon.core.new_secret()?)) == 410
+            sql.exec_script("ALTER TABLE away RENAME TO sessions")?
+            assert me_status(token) == 200
+        }
+    }
+}
+
+@derive(sql.Row)
+priv struct Line { text: str }
+
+/// Every row of every table, as text.
+priv fn everything() -> str needs { sql.Db } fails { sql.Error } {
+    let out = ""
+    for q in [
+        "SELECT id || name || email || picture AS text FROM people", "SELECT way || subject || person_id AS text FROM identities"
+        "SELECT print || person_id || device AS text FROM sessions", "SELECT kind || person_id || way AS text FROM events"
+        "SELECT print || way || challenge || app_state || device || person_id || browser_print || state_print || verifier || nonce || code_print || profile AS text FROM attempts"
+    ] { for l in sql.query_as<Line>(q, [])? { out.push("${l.text}\n") } }
+    out
+}
