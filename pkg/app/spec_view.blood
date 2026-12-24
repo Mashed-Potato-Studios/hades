@@ -109,19 +109,35 @@ priv fn spec_short(text: str, max: u64) -> str {
     out
 }
 
+/// Whether the newest review approval names `head` and no review rejection came after it.
+priv fn spec_review_approved(head: str, log: Vec<hades.core.Event>) -> bool {
+    if head.is_empty() { return false }
+    let latest: Option<(i64, str)> = .None
+    let rejected_at: i64 = -1
+    for i in 0..log.len() {
+        match log[i].body {
+            .Approved { station, commit } => if station is .Review { latest = .Some((i.to_i64(), commit.clone())) }
+            .Rejected { station, .. } => if station is .Review { rejected_at = i.to_i64() }
+            _ => {}
+        }
+    }
+    if latest is .Some(ok) { ok.0 > rejected_at && ok.1 == head } else { false }
+}
+
 priv fn spec_verdict(t: hades.core.Task, log: Vec<hades.core.Event>, touched: bool) -> SpecVerdict {
     if t.status is .Cancelled { return SpecVerdict { state: .Pending, words: "Cancelled" } }
     if t.status is .Merged { return SpecVerdict { state: .Done, words: "Merged" } }
-    let run = spec_latest_test(t.head.clone(), log.clone())
+    let run = spec_latest_test(t.head, log)
     let passed = run is .Some(r) && r.passed
     let stale_fail = run is .Some(r) && !r.passed
+    let approved = spec_review_approved(t.head, log)
     if t.station is .Merge {
-        return if passed { SpecVerdict { state: .Done, words: "Tests passed, ready to merge" } }
-        else { SpecVerdict { state: .Active, words: "Merging" } }
+        if approved { return SpecVerdict { state: .Done, words: if passed { "Tests passed, ready to merge" } else { "Approved, ready to merge" } } }
+        return SpecVerdict { state: .Active, words: if passed { "Tests passed, waiting for review" } else { "Merging" } }
     }
     if t.station is .Review {
-        return if passed { SpecVerdict { state: .Done, words: "Tests passed, in review" } }
-        else { SpecVerdict { state: .Active, words: "In review" } }
+        if approved { return SpecVerdict { state: .Done, words: "Approved" } }
+        return if passed { SpecVerdict { state: .Active, words: "Tests passed, in review" } } else { SpecVerdict { state: .Active, words: "In review" } }
     }
     if t.station is .Test { return SpecVerdict { state: .Active, words: "Testing" } }
     if t.station is .Build {
@@ -324,10 +340,19 @@ priv fn spec_card(item: SpecItem, at: u64, open: bool, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_spec_head(items: Vec<SpecItem>, mut v: ui.View<Msg>) {
+priv fn spec_progress(t: hades.core.Task, items: Vec<SpecItem>, log: Vec<hades.core.Event>) -> str {
     let done = spec_done(items)
     let total = items.len()
-    let words = if total == 0 { "No criteria yet" } else if done == total { "All ${total} criteria complete" } else { "${done} of ${total} criteria complete" }
+    if total == 0 { return "No criteria yet" }
+    if done == total { return "All ${total} criteria complete" }
+    let run = spec_latest_test(t.head, log)
+    if t.station is .Review && run is .Some(r) && r.passed { return "Tests pass, review is running" }
+    "${done} of ${total} criteria complete"
+}
+
+priv fn draw_spec_head(items: Vec<SpecItem>, words: str, mut v: ui.View<Msg>) {
+    let done = spec_done(items)
+    let total = items.len()
     let color = if total > 0 && done == total { added() } else { required() }
     let title = title_ink(mut v, 16.0)
     let quiet = quiet_ink(mut v)
@@ -348,7 +373,7 @@ pub fn draw_spec_summary(s: State, t: hades.core.Task, mut v: ui.View<Msg>) {
     let box_st = v.style(ui.Style { bg: .Some(side()), border_w: 1.0, border: .Some(edge()), radius: 10.0, pad: ui.Insets.all(12.0) })
     let goal_box = v.style(ui.Style { bg: .Some(side()), border_w: 1.0, border: .Some(edge()), radius: 10.0, pad: ui.Insets.all(12.0) })
     v.scroll("spec", ui.Box { h: .Fill, min_h: PANE_MIN_H, gap: 10.0 }) { mut v =>
-        draw_spec_head(items, mut v)
+        draw_spec_head(items, spec_progress(t, items, s.log), mut v)
         v.col("goal_card", ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: goal_box }) { mut v =>
             v.text("goal_label", "Goal", quiet)
             if !t.goal.is_empty() { v.text_box("goal", t.goal.clone(), .Fill, .Hug, goal_st) }
