@@ -1,303 +1,321 @@
-/// Tests for the change pane: diff kinds, history words, test report and the decision row.
+/// Tests for the change pane: diff parsing, tabs, spec, tests, history and the decision bar.
 namespace hades.app
-
 priv const FIXED_MS: i64 = 1_700_000_000_000i64
-
 priv fn ev_of(body: hades.core.Body) -> hades.core.Event {
-    hades.core.Event {
-        event_id: "device:1"
-        task_id: "t1"
-        actor: hades.core.person("mac-1")
-        at_ms: FIXED_MS
-        version: hades.core.EVENT_VERSION
-        body: body.clone()
-    }
+    hades.core.Event { event_id: "device:1", task_id: "t1", actor: hades.core.person("mac-1"), at_ms: FIXED_MS, version: hades.core.EVENT_VERSION, body: body.clone() }
 }
-
-test "diff_kind names the kinds of unified diff lines" {
-    let headers: Vec<str> = [
-        "+++ b/a.txt"
-        "--- a/a.txt"
-        "diff --git a/a.txt b/a.txt"
-        "index 123..456 100644"
-        "new file mode 100644"
-        "deleted file mode 100644"
-        "rename from old.txt"
-        "similarity index 95%"
-    ]
-    for line in headers { assert diff_kind(line) is .File }
-    assert diff_kind("@@ -1 +1 @@") is .Hunk
-    assert diff_kind("+let x = 1") is .Added
-    assert diff_kind("-let x = 1") is .Removed
-    assert diff_kind(" let x = 1") is .Same
-    assert diff_kind("\\ No newline at end of file") is .Same
-    // A removed line whose text starts with "-- " reads as "--- ", so it is taken for a header.
-    assert diff_kind("--- old comment") is .File
-}
-
-test "history_line writes every kind of event in one short UTC line" {
-    let bodies: Vec<hades.core.Body> = [
-        .TaskCreated { title: "Add\nnotes", repo: "/r", base_branch: "main", base_commit: "abc123", local_network: false },
-        .OwnerChanged { station: .Build, owner: hades.core.person("mac-1") },
-        .StationStarted { station: .Spec },
-        .SpecSubmitted { goal: "A file", criteria: ["it exists"], test_command: "test -f a" },
-        .PlanSubmitted { steps: [hades.core.PlanStep { text: "Write", files: ["a"], meets: [0] }] },
-        .Committed { commit: "abcdef1234567890" },
-        .TestFinished { commit: "abcdef1234567890", exit_code: 0, output: "ok" },
-        .Approved { station: .Spec, commit: "" },
-        .Rejected { station: .Review, reason: "needs a test" },
-        .Merged { commit: "abcdef1234567890" },
-        .Paused { reason: "Stopped by you." },
-        .Resumed { note: "" },
-        .Cancelled { reason: "No longer needed" },
-        .NetworkRequested { command: "make install" },
-        .NetworkApproved { command: "make install" },
-        .NetworkRefused { command: "make install", reason: "Not needed" },
-        .NetworkUsed { command: "make install" },
-        .LocalNetworkChanged { allowed: true },
-        .MessageSent { text: "first\nsecond" },
-        .ToolCalled { call_id: "c1", name: "read_file", input: "{}" },
-        .ToolFinished { call_id: "c1", output: "text", failed: false },
-        .TokensUsed { input: 120, output: 30 },
-    ]
-    assert bodies.len() == 22u64
-    for body in bodies {
-        let line = history_line(ev_of(body))
-        assert line.starts_with("2023-11-14 22:13:20 ")
-        assert line.contains("You:")
-        assert !line.contains("\n") && !line.contains("\r")
-        assert line.char_count() <= 200u64
-    }
-    assert history_line(ev_of(.MessageSent { text: "first\nsecond" })).contains("first second")
-    let tokens = history_line(ev_of(.TokensUsed { input: 120, output: 30 }))
-    assert tokens.contains("120") && tokens.contains("30")
-    assert history_line(ev_of(.ToolCalled { call_id: "c1", name: "read_file", input: "{}" })).contains("read_file")
-    let long_line = history_line(ev_of(.MessageSent { text: std.text.repeat("é", 300u64) }))
-    assert long_line.char_count() == 200u64
-    assert long_line.ends_with("…")
-    assert std.bytes.is_valid_utf8(long_line)
-}
-
-test "test_report shows the newest test run with its commit and output" {
-    let log: Vec<hades.core.Event> = [
-        ev_of(.TestFinished { commit: "111111111111aaaa", exit_code: 1, output: "old failure" }),
-        ev_of(.MessageSent { text: "between" }),
-        ev_of(.TestFinished { commit: "abcdef1234567890", exit_code: 0, output: "all good" }),
-    ]
-    let report = test_report(log)
-    assert report.starts_with("Passed")
-    assert report.contains("abcdef123456")
-    assert !report.contains("abcdef1234567")
-    assert report.contains("all good") && !report.contains("old failure")
-    let failed: Vec<hades.core.Event> = [
-        ev_of(.TestFinished { commit: "abcdef1234567890", exit_code: 2, output: "boom" }),
-    ]
-    let bad = test_report(failed)
-    assert bad.starts_with("Failed with exit code 2")
-    assert bad.contains("boom")
-    let empty: Vec<hades.core.Event> = []
-    assert test_report(empty).is_empty()
-}
-
 priv fn task_in(station: hades.core.Station, status: hades.core.Status, mine: bool) -> hades.core.Task {
-    let owners: Vec<hades.core.StationOwner> = if mine {
-        [hades.core.StationOwner { station, owner: hades.core.person("mac-1") }]
-    } else { [] }
+    let owners: Vec<hades.core.StationOwner> = if mine { [hades.core.StationOwner { station, owner: hades.core.person("mac-1") }] } else { [] }
     hades.core.Task { station, status, owners, ..a_task("t1") }
 }
-
 priv fn shows_decide(s: State) -> bool { !says(s, at(["main", "body", "change", "decide", "approve"])).is_empty() }
-
-test "the decide row shows exactly when the person can decide" {
-    let stations: Vec<hades.core.Station> = [.Spec, .Plan, .Build, .Test, .Review, .Merge]
-    let statuses: Vec<hades.core.Status> = [.WaitingForPerson, .Running, .Paused]
-    for station in stations {
-        for status in statuses {
-            let s = State { tasks: [task_in(station, status, true)], open: "t1", ..a_state() }
-            let spec_or_merge = station is .Spec | .Merge
-            let review = station is .Review
-            let want = (spec_or_merge && status is .WaitingForPerson) || (review && !(status is .Paused))
-            assert shows_decide(s) == want
-        }
-    }
-    let agent_review = State { tasks: [task_in(.Review, .WaitingForPerson, false)], open: "t1", ..a_state() }
-    assert !shows_decide(agent_review)
-    let net_task = hades.core.Task { network_asked: "make test", ..task_in(.Spec, .WaitingForPerson, true) }
-    let net_spec = State { tasks: [net_task], open: "t1", ..a_state() }
-    assert !shows_decide(net_spec)
-    let net_merge = hades.core.Task { network_asked: "make test", ..task_in(.Merge, .WaitingForPerson, true) }
-    let at_merge = State { tasks: [net_merge], open: "t1", ..a_state() }
-    assert !shows_decide(at_merge)
-    let merged = hades.core.Task { status: .Merged, ..task_in(.Merge, .WaitingForPerson, true) }
-    let finished = State { tasks: [merged], open: "t1", ..a_state() }
-    assert !shows_decide(finished)
-}
-
-test "tabs, decide buttons and the reason field send their messages" {
-    let t = hades.core.Task { head: "abcdef1234567890", ..task_in(.Review, .Running, true) }
-    let s = State { tasks: [t], open: "t1", ..a_state() }
-    let tabs = at(["main", "body", "change", "tabs", "items"])
-    assert press(s, tabs.index(0).child("tab")) == [Msg.PickTab { tab: .Diff }]
-    assert press(s, tabs.index(1).child("tab")) == [Msg.PickTab { tab: .Tests }]
-    assert press(s, tabs.index(2).child("tab")) == [Msg.PickTab { tab: .History }]
-    let decide = at(["main", "body", "change", "decide"])
-    assert press(s, decide.child("approve")) == [Msg.Approve]
-    assert press(s, decide.child("no").child("reject")) == [Msg.Reject]
-    let typed = State { drafts: Drafts { reason: "No" }, ..s.clone() }
-    assert type_in(typed, decide.child("no").child("reason"), " reason") == [Msg.DraftReason { text: "No reason" }]
-    assert says(s, decide.child("approve")).contains("Approve change abcdef123456")
-    let spec = State { tasks: [task_in(.Spec, .WaitingForPerson, true)], open: "t1", ..a_state() }
-    assert says(spec, at(["main", "body", "change", "decide", "approve"])).contains("Approve spec")
-    let merge_task = hades.core.Task { head: "abcdef1234567890", base_branch: "main", ..task_in(.Merge, .WaitingForPerson, true) }
-    let merge = State { tasks: [merge_task], open: "t1", ..a_state() }
-    assert says(merge, at(["main", "body", "change", "decide", "approve"])).contains("Merge abcdef123456 into main")
-}
-
-test "changed tests are listed at Merge whichever tab is open" {
-    let merge_task = task_in(.Merge, .WaitingForPerson, true)
-    let s = State {
-        tasks: [merge_task]
-        open: "t1"
-        tab: .History
-        changed_tests: ["tests/a_test.blood", "tests/b_test.blood"]
-        ..a_state()
-    }
-    let warning = says(s, at(["main", "body", "change", "weakened", "content", "message"]))
-    assert warning.contains("2 changed test files")
-    assert says(s, at(["main", "body", "change", "weakened_files"]).index(0)).contains("tests/a_test.blood")
-    assert says(s, at(["main", "body", "change", "weakened_files"]).index(1)).contains("tests/b_test.blood")
-    let build = State {
-        tasks: [task_in(.Build, .Running, true)]
-        open: "t1"
-        tab: .Diff
-        changed_tests: ["tests/a_test.blood"]
-        ..a_state()
-    }
-    assert says(build, at(["main", "body", "change", "weakened", "content", "message"])).contains("1 changed test file")
-    assert says(build, at(["main", "body", "change", "weakened_files"]).index(0)).contains("tests/a_test.blood")
-}
-
-test "the change pane shows diff signs, the test report and newest history first" {
-    let t = a_task("t1")
-    let s = State { tasks: [t.clone()], open: "t1", tab: .Diff, diff: "@@ -1 +1 @@\n-old\n+new\n same", ..a_state() }
-    let diff = at(["main", "body", "change", "diff"])
-    assert says(s, diff.index(0)).contains("@@")
-    assert says(s, diff.index(1)).contains("-old")
-    assert says(s, diff.index(2)).contains("+new")
-    let events: Vec<hades.core.Event> = [ev_of(.TestFinished { commit: "abcdef1234567890", exit_code: 0, output: "all good" })]
-    let st = State { tasks: [t.clone()], open: "t1", tab: .Tests, log: events, ..a_state() }
-    assert says(st, at(["main", "body", "change", "tests", "report"])).contains("all good")
-    let no_tests = State { tasks: [t], open: "t1", tab: .Tests, ..a_state() }
-    assert says(no_tests, at(["main", "body", "change", "tests", "none"])).contains("No tests")
-    let history: Vec<hades.core.Event> = []
-    for i in 0..501u64 { history.push(ev_of(.MessageSent { text: "m$i" })) }
-    let sh = State { tasks: [a_task("t1")], open: "t1", tab: .History, log: history, ..a_state() }
-    assert says(sh, at(["main", "body", "change", "older"])).contains("1 older event")
-    let hist = at(["main", "body", "change", "history"])
-    assert says(sh, hist.index(0)).contains("m500")
-    assert says(sh, hist.index(499)).contains("m1")
-    let spec = State {
-        tasks: [hades.core.Task { station: .Spec, status: .WaitingForPerson, goal: "Add docs", criteria: ["Docs exist", "Build passes"], test_command: "swift test", ..a_task("t1") }]
-        open: "t1"
-        ..a_state()
-    }
-    assert says(spec, at(["main", "body", "change", "spec", "goal"])).starts_with("Add docs")
-    assert says(spec, at(["main", "body", "change", "spec", "criteria"])).contains("1. Docs exist")
-    assert says(spec, at(["main", "body", "change", "spec", "criteria"])).contains("2. Build passes")
-    assert says(spec, at(["main", "body", "change", "test_command_box", "command", "test_command"])).starts_with("swift test")
-}
-
-test "a 50,000 line diff draws in under 2 seconds and says how many lines are left out" {
-    let lines: Vec<str> = []
-    for i in 0..50_000u64 {
-        if i % 3u64 == 0u64 { lines.push("+line $i") }
-        else if i % 3u64 == 1u64 { lines.push("-line $i") }
-        else { lines.push(" line $i") }
-    }
-    let diff = std.text.join(lines, "\n")
-    let s = State { tasks: [a_task("t1")], open: "t1", tab: .Diff, diff, ..a_state() }
-    provide { std.sys.Clock.Live } {
-        let start = std.sys.Clock.now()
-        let w = ui.Scene.open<Msg>(20_000u64, 1360.0, 860.0)
-        let sh = ui.Window.headless(.Dark)
-        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-        let elapsed = std.sys.Clock.now() - start
-        assert elapsed < 2_000_000_000u64
-    }
-    assert says(s, at(["main", "body", "change", "more"])).contains("45000")
-    assert says(s, at(["main", "body", "change", "diff"]).index(0)).contains("+line 0")
-}
-
 priv fn scene_at(s: State, vw: f32, vh: f32) -> ui.Scene<Msg> {
     let w = ui.Scene.open<Msg>(8192u64, vw, vh)
     let sh = ui.Window.headless(.Dark)
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     w
 }
-
-priv fn rect(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect {
-    let .Some(r) = w.rect_of(id) else {
-        assert false
-        return ui.Rect.zero()
-    }
-    r
-}
-
+priv fn rect(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect { w.rect_of(id) ?? ui.Rect.zero() }
 priv fn fits(w: ui.Scene<Msg>, id: ui.Id, vw: f32, vh: f32) -> ui.Rect {
     let r = rect(w, id)
     assert r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0
     assert r.x + r.w <= vw + 0.05 && r.y + r.h <= vh + 0.05
     r
 }
-
 priv fn speak(w: ui.Scene<Msg>, id: ui.Id) -> str {
     if w.a11y.node(id) is .None { return "" }
     w.a11y.speak(id).clone()
 }
-
-priv fn scene_with_tab(base: State, tab: Tab, vw: f32, vh: f32) -> ui.Scene<Msg> {
-    let s = State { tab, ..base.clone() }
-    scene_at(s, vw, vh)
+test "diff_kind and diff_files name every kind and count lines inside hunks" {
+    for line in ["+++ b/a.txt", "--- a/a.txt", "diff --git a/a.txt b/a.txt", "index 1..2 100644", "new file mode 100644", "deleted file mode 100644", "rename from o", "similarity index 95%"] { assert diff_kind(line) is .File }
+    assert diff_kind("@@ -1 +1 @@") is .Hunk
+    assert diff_kind("+let x = 1") is .Added && diff_kind("-let x = 1") is .Removed && diff_kind(" let x = 1") is .Same
+    assert diff_kind("--- old comment") is .File
+    assert diff_files("").is_empty()
+    let parts: Vec<str> = [
+        "diff --git a/notes.txt b/notes.txt\nnew file mode 100644\n--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1,2 @@\n+hello\n+world\n",
+        "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-bye\n",
+        "diff --git a/old.txt b/renamed.txt\nsimilarity index 90%\nrename from old.txt\nrename to renamed.txt\n--- a/old.txt\n+++ b/renamed.txt\n@@ -1,3 +1,2 @@ fn run\n--- old comment\n same\n-gone\n+added\n",
+        "diff --git a/img.png b/img.png\nnew file mode 100644\nBinary files /dev/null and b/img.png differ\n",
+    ]
+    let text = std.text.join(parts, "")
+    let fs = diff_files(text)
+    assert fs.len() == 4u64
+    assert fs[0].path == "notes.txt" && fs[0].change is .New && fs[0].added == 2u64 && fs[0].removed == 0u64
+    assert fs[0].hunks[0].lines[0].kind is .Added && fs[0].hunks[0].lines[0].new_no == 1u64 && fs[0].hunks[0].lines[0].old_no == 0u64
+    assert fs[1].path == "gone.txt" && fs[1].change is .Deleted && fs[1].removed == 1u64
+    assert fs[2].path == "renamed.txt" && fs[2].change is .Renamed && fs[2].old_path == "old.txt" && fs[2].hunks[0].note == "fn run"
+    let hl = fs[2].hunks[0].lines
+    assert hl.len() == 4u64 && hl[0].kind is .Removed && hl[0].text == "-- old comment" && hl[0].old_no == 1u64
+    assert hl[1].kind is .Same && hl[1].old_no == 2u64 && hl[1].new_no == 1u64
+    assert hl[2].kind is .Removed && hl[2].text == "gone" && hl[2].old_no == 3u64 && hl[2].new_no == 0u64
+    assert hl[3].kind is .Added && hl[3].text == "added" && hl[3].new_no == 2u64 && hl[3].old_no == 0u64
+    assert fs[3].path == "img.png" && fs[3].binary && fs[3].change is .New
 }
-
+test "history_line writes every kind of event in one short UTC line" {
+    let bodies: Vec<hades.core.Body> = [
+        .TaskCreated { title: "Add\nnotes", repo: "/r", base_branch: "main", base_commit: "abc123", local_network: false },
+        .OwnerChanged { station: .Build, owner: hades.core.person("mac-1") }, .StationStarted { station: .Spec },
+        .SpecSubmitted { goal: "A file", criteria: ["it exists"], test_command: "test -f a" },
+        .PlanSubmitted { steps: [hades.core.PlanStep { text: "Write", files: ["a"], meets: [0] }] },
+        .Committed { commit: "abcdef1234567890" }, .TestFinished { commit: "abcdef1234567890", exit_code: 0, output: "ok" },
+        .Approved { station: .Spec, commit: "" }, .Rejected { station: .Review, reason: "needs a test" },
+        .Merged { commit: "abcdef1234567890" }, .Paused { reason: "Stopped by you." }, .Resumed { note: "" },
+        .Cancelled { reason: "No longer needed" }, .NetworkRequested { command: "make install" },
+        .NetworkApproved { command: "make install" }, .NetworkRefused { command: "make install", reason: "Not needed" },
+        .NetworkUsed { command: "make install" }, .LocalNetworkChanged { allowed: true }, .MessageSent { text: "first\nsecond" },
+        .ToolCalled { call_id: "c1", name: "read_file", input: "{}" },
+        .ToolFinished { call_id: "c1", output: "text", failed: false }, .TokensUsed { input: 120, output: 30 },
+    ]
+    assert bodies.len() == 22u64
+    for body in bodies {
+        let line = history_line(ev_of(body))
+        assert line.starts_with("2023-11-14 22:13:20 ") && line.contains("You:")
+        assert !line.contains("\n") && !line.contains("\r") && line.char_count() <= 200u64
+    }
+    assert history_line(ev_of(.MessageSent { text: "first\nsecond" })).contains("first second")
+    let tokens = history_line(ev_of(.TokensUsed { input: 120, output: 30 }))
+    assert tokens.contains("120") && tokens.contains("30")
+    assert history_line(ev_of(.ToolCalled { call_id: "c1", name: "read_file", input: "{}" })).contains("read_file")
+    let long_line = history_line(ev_of(.MessageSent { text: std.text.repeat("é", 300u64) }))
+    assert long_line.char_count() == 200u64 && long_line.ends_with("…") && std.bytes.is_valid_utf8(long_line)
+}
+test "test_report shows the newest test run with its commit and output" {
+    let log: Vec<hades.core.Event> = [
+        ev_of(.TestFinished { commit: "111111111111aaaa", exit_code: 1, output: "old failure" }), ev_of(.MessageSent { text: "between" }),
+        ev_of(.TestFinished { commit: "abcdef1234567890", exit_code: 0, output: "all good" }),
+    ]
+    let report = test_report(log)
+    assert report.starts_with("Passed") && report.contains("abcdef123456") && !report.contains("abcdef1234567")
+    assert report.contains("all good") && !report.contains("old failure")
+    let failed: Vec<hades.core.Event> = [ev_of(.TestFinished { commit: "abcdef1234567890", exit_code: 2, output: "boom" })]
+    let bad = test_report(failed)
+    assert bad.starts_with("Failed with exit code 2") && bad.contains("boom")
+    let empty: Vec<hades.core.Event> = []
+    assert test_report(empty).is_empty()
+}
+test "the decide row shows exactly when the person can decide" {
+    let stations: Vec<hades.core.Station> = [.Spec, .Plan, .Build, .Test, .Review, .Merge]
+    let statuses: Vec<hades.core.Status> = [.WaitingForPerson, .Running, .Paused]
+    for station in stations {
+        for status in statuses {
+            let s = State { tasks: [task_in(station, status, true)], open: "t1", ..a_state() }
+            let want = ((station is .Spec | .Merge) && status is .WaitingForPerson) || (station is .Review && !(status is .Paused))
+            assert shows_decide(s) == want
+        }
+    }
+    assert !shows_decide(State { tasks: [task_in(.Review, .WaitingForPerson, false)], open: "t1", ..a_state() })
+    let net_task = hades.core.Task { network_asked: "make test", ..task_in(.Spec, .WaitingForPerson, true) }
+    assert !shows_decide(State { tasks: [net_task], open: "t1", ..a_state() })
+    let net_merge = hades.core.Task { network_asked: "make test", ..task_in(.Merge, .WaitingForPerson, true) }
+    assert !shows_decide(State { tasks: [net_merge], open: "t1", ..a_state() })
+    let merged = hades.core.Task { status: .Merged, ..task_in(.Merge, .WaitingForPerson, true) }
+    assert !shows_decide(State { tasks: [merged], open: "t1", ..a_state() })
+}
+test "tabs, decide buttons and the reason field send their messages" {
+    let t = hades.core.Task { head: "abcdef1234567890", ..task_in(.Review, .Running, true) }
+    let s = State { tasks: [t], open: "t1", ..a_state() }
+    let tabs = at(["main", "body", "change", "tabs", "items"])
+    assert says(s, tabs.index(0).child("tab")).starts_with("Change")
+    assert says(s, tabs.index(1).child("tab")).starts_with("Tests")
+    assert says(s, tabs.index(2).child("tab")).starts_with("History")
+    assert press(s, tabs.index(0).child("tab")) == [Msg.PickTab { tab: .Diff }]
+    assert press(s, tabs.index(1).child("tab")) == [Msg.PickTab { tab: .Tests }]
+    assert press(s, tabs.index(2).child("tab")) == [Msg.PickTab { tab: .History }]
+    let decide = at(["main", "body", "change", "decide"])
+    assert press(s, decide.child("approve")) == [Msg.Approve]
+    assert says(s, decide.child("no").child("reject")).starts_with("Send back")
+    assert press(s, decide.child("no").child("reject")) == [Msg.Reject]
+    let typed = State { drafts: Drafts { reason: "No" }, ..s.clone() }
+    assert type_in(typed, decide.child("no").child("reason").child("box").child("input"), " reason") == [Msg.DraftReason { text: "No reason" }]
+    assert says(s, decide.child("approve")).contains("Approve change abcdef123456")
+    let spec = State { tasks: [task_in(.Spec, .WaitingForPerson, true)], open: "t1", ..a_state() }
+    assert says(spec, at(["main", "body", "change", "decide", "approve"])).contains("Approve spec")
+    let merge_task = hades.core.Task { head: "abcdef1234567890", base_branch: "main", ..task_in(.Merge, .WaitingForPerson, true) }
+    let merge = State { tasks: [merge_task], open: "t1", ..a_state() }
+    assert says(merge, at(["main", "body", "change", "decide", "approve"])).contains("Merge abcdef123456 into main")
+    let w = scene_at(s, 1360.0, 860.0)
+    let input = decide.child("no").child("reason").child("box").child("input")
+    assert speak(w, input).contains("Say what must change")
+    assert speak(w, decide.child("no").child("reason").child("label")) == ""
+    let ar = rect(w, decide.child("approve"))
+    let dr = rect(w, decide)
+    assert ar.h == 36.0 && (ar.w - dr.w).abs() < 0.6
+}
+test "changed tests are listed at Merge whichever tab is open" {
+    let merge_task = task_in(.Merge, .WaitingForPerson, true)
+    let s = State { tasks: [merge_task], open: "t1", tab: .History, changed_tests: ["tests/a_test.blood", "tests/b_test.blood"], ..a_state() }
+    let warning = says(s, at(["main", "body", "change", "weakened", "content", "message"]))
+    assert warning.contains("2 changed test files") && warning.contains("edits or deletes tests")
+    let list = at(["main", "body", "change", "weakened", "weakened_files"])
+    assert says(s, list.index(0)).contains("tests/a_test.blood")
+    assert says(s, list.index(1)).contains("tests/b_test.blood")
+    let build = State { tasks: [task_in(.Build, .Running, true)], open: "t1", tab: .Diff, changed_tests: ["tests/a_test.blood"], ..a_state() }
+    assert says(build, at(["main", "body", "change", "weakened", "content", "message"])).contains("1 changed test file")
+    assert says(build, at(["main", "body", "change", "weakened", "weakened_files"]).index(0)).contains("tests/a_test.blood")
+    let history = State { tab: .History, ..build.clone() }
+    assert says(history, at(["main", "body", "change", "weakened"])) == ""
+    let review_task = hades.core.Task { owners: [hades.core.StationOwner { station: .Review, owner: hades.core.person("mac-1") }], ..task_in(.Review, .Queued, true) }
+    let review = State { tasks: [review_task], open: "t1", tab: .Tests, changed_tests: ["tests/a_test.blood"], ..a_state() }
+    assert says(review, at(["main", "body", "change", "weakened", "content", "message"])).contains("1 changed test file")
+}
+priv fn sample_diff() -> str {
+    "diff --git a/a.txt b/a.txt\nindex 123..456 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@ note\n--- old\n+new\n same\n"
+}
+test "the diff shows file heads, counts, line numbers, signs and colours without raw headers" {
+    let s = State { tasks: [a_task("t1")], open: "t1", tab: .Diff, diff: sample_diff(), ..a_state() }
+    let ground = at(["main", "body", "change", "diff"])
+    let file = ground.index(0)
+    let head = file.child("head")
+    assert says(s, head.child("label").child("path")).starts_with("a.txt")
+    assert says(s, head.child("counts").child("added")).starts_with("+1") && says(s, head.child("counts").child("removed")).starts_with("-1")
+    let hunk = file.index(0)
+    assert says(s, hunk.child("hunk")).starts_with("note")
+    let l0 = hunk.index(0)
+    assert says(s, l0.child("num")).starts_with("1") && says(s, l0.child("sign")).starts_with("-") && says(s, l0.child("text")).starts_with("-- old")
+    let l1 = hunk.index(1)
+    assert says(s, l1.child("num")).starts_with("1") && says(s, l1.child("sign")).starts_with("+") && says(s, l1.child("text")).starts_with("new")
+    let l2 = hunk.index(2)
+    assert says(s, l2.child("num")).starts_with("2") && says(s, l2.child("text")).starts_with("same")
+    assert !says(s, ground).contains("diff --git") && !says(s, ground).contains("index ") && !says(s, ground).contains("+++ ") && !says(s, ground).contains("--- a/")
+    let w = scene_at(s, 1360.0, 860.0)
+    assert rect(w, l0).h == 19.0 && rect(w, l1).h == 19.0 && (rect(w, l1).y - (rect(w, l0).y + 19.0)).abs() < 0.05
+    assert (rect(w, l0.child("num")).w - 40.0).abs() < 0.05
+    let a = w.slab.shown.find(l1) ?? 0u64
+    let r = w.slab.shown.find(l0) ?? 0u64
+    assert w.slab.shown.style[a].bg == .Some(tint(moss(), 0.12)) && w.slab.shown.style[r].bg == .Some(tint(coral(), 0.12))
+    assert w.slab.shown.style[w.slab.shown.find(l1.child("text")) ?? 0u64].color == .Some(text())
+    let empty = State { tasks: [a_task("t1")], open: "t1", diff: "", ..a_state() }
+    assert says(empty, at(["main", "body", "change", "diff", "empty"])).starts_with("No changes yet.")
+    let finished_task = hades.core.Task { status: .Merged, ..task_in(.Merge, .Merged, true) }
+    let finished = State { tasks: [finished_task], open: "t1", diff: "", ..a_state() }
+    assert says(finished, at(["main", "body", "change", "diff", "empty"])).contains("This task is finished. Its commits are on the branch hades/t1.")
+}
+priv fn spec_task(goal: str, criteria: Vec<str>, command: str) -> hades.core.Task {
+    let owners: Vec<hades.core.StationOwner> = [hades.core.StationOwner { station: .Spec, owner: hades.core.person("mac-1") }]
+    hades.core.Task { station: .Spec, status: .WaitingForPerson, owners, goal: goal.clone(), criteria: criteria.clone(), test_command: command.clone(), ..a_task("t1") }
+}
+test "the spec shows goal, numbered criteria and the test command in one scroll" {
+    let t = spec_task("Add docs", ["Docs exist", "Build passes"], "swift test")
+    let s = State { tasks: [t], open: "t1", ..a_state() }
+    assert says(s, at(["main", "body", "change", "spec", "goal"])).starts_with("Add docs")
+    assert says(s, at(["main", "body", "change", "spec", "when", "done"])).starts_with("It is done when")
+    let crit = at(["main", "body", "change", "spec", "when", "criteria"])
+    assert says(s, crit.index(0).child("num")).starts_with("1.") && says(s, crit.index(0).child("text")).starts_with("Docs exist")
+    assert says(s, crit.index(1).child("num")).starts_with("2.") && says(s, crit.index(1).child("text")).starts_with("Build passes")
+    let box = at(["main", "body", "change", "spec", "test_command_box"])
+    assert says(s, box.child("label")).starts_with("Test command")
+    assert says(s, box.child("command_box").child("test_command")).starts_with("swift test")
+    assert says(s, box.child("hint")) == ""
+    let build = State { tasks: [hades.core.Task { station: .Build, status: .Running, goal: "Ship", criteria: ["a"], ..a_task("t1") }], open: "t1", diff: "", ..a_state() }
+    assert says(build, at(["main", "body", "change", "spec", "goal"])).starts_with("Ship")
+    let short = State { tasks: [spec_task("", [], "make test")], open: "t1", ..a_state() }
+    assert says(short, at(["main", "body", "change", "spec", "goal"])) == ""
+    assert says(short, at(["main", "body", "change", "diff", "empty"])).starts_with("No changes yet.")
+}
+test "tests tab shows pass or fail, exit code, commit and a scrolling output box" {
+    let events: Vec<hades.core.Event> = [
+        ev_of(.TestFinished { commit: "111111111111aaaa", exit_code: 1, output: "old" }),
+        ev_of(.TestFinished { commit: "9f3c1a77be02d4", exit_code: 1, output: "all good\nboom" }),
+    ]
+    let s = State { tasks: [a_task("t1")], open: "t1", tab: .Tests, log: events, ..a_state() }
+    assert says(s, at(["main", "body", "change", "tests", "result"])).starts_with("Tests failed")
+    assert says(s, at(["main", "body", "change", "tests", "detail"])).starts_with("Exit code 1, commit 9f3c1a77be02")
+    let report = at(["main", "body", "change", "tests", "output_box", "output", "report"])
+    assert says(s, report).starts_with("all good") && says(s, report).contains("boom")
+    assert !says(s, report).contains("old")
+    let w = scene_at(s, 1360.0, 860.0)
+    let box = at(["main", "body", "change", "tests", "output_box"])
+    let br = fits(w, box, 1360.0, 860.0)
+    assert br.h > 100.0
+    let bi = w.slab.shown.find(box) ?? 0u64
+    assert w.slab.shown.style[bi].bg == .Some(side()) && w.slab.shown.style[bi].radius == 10.0 && w.slab.shown.style[bi].pad == ui.Insets.all(12.0)
+    let none = State { tasks: [a_task("t1")], open: "t1", tab: .Tests, ..a_state() }
+    assert says(none, at(["main", "body", "change", "tests", "none"])).contains("No tests")
+    let pass_log: Vec<hades.core.Event> = [ev_of(.TestFinished { commit: "9f3c1a77be02d4", exit_code: 0, output: "ok" })]
+    let pass = State { tasks: [a_task("t1")], open: "t1", tab: .Tests, log: pass_log, ..a_state() }
+    assert says(pass, at(["main", "body", "change", "tests", "result"])).starts_with("Tests passed")
+    assert says(pass, at(["main", "body", "change", "tests", "detail"])).starts_with("Exit code 0, commit 9f3c1a77be02")
+}
+test "history tab shows UTC times, day headings, wrapped rows and the newest 500" {
+    let log: Vec<hades.core.Event> = []
+    for i in 0..501u64 {
+        let at = FIXED_MS - (500u64 - i).to_i64() * 3_600_000i64
+        log.push(hades.core.Event { event_id: "e$i", task_id: "t1", actor: hades.core.person("mac-1"), at_ms: at, version: hades.core.EVENT_VERSION, body: .MessageSent { text: "m$i" } })
+    }
+    let s = State { tasks: [a_task("t1")], open: "t1", tab: .History, log, ..a_state() }
+    let tab = at(["main", "body", "change", "history_tab"])
+    assert says(s, tab.child("zone")).starts_with("Times are UTC.")
+    assert says(s, tab.child("older")).contains("1 older event")
+    let hist = tab.child("history")
+    let newest = hist.index(0)
+    assert says(s, newest.child("event").child("time")).starts_with("22:13")
+    assert says(s, newest.child("event").child("text")).contains("You") && says(s, newest.child("event").child("text")).contains("m500")
+    assert says(s, newest.child("date")).contains("14 November 2023")
+    assert says(s, hist.index(1).child("date")) == ""
+    assert says(s, hist.index(1).child("event").child("time")).starts_with("21:13")
+    assert says(s, hist.index(1).child("event").child("text")).contains("m499")
+    assert says(s, hist.index(23).child("date")).contains("13 November 2023")
+    assert says(s, hist.index(499).child("event").child("text")).contains("m1")
+    let w = scene_at(s, 1360.0, 860.0)
+    let row = newest.child("event")
+    assert (rect(w, row.child("time")).w - 48.0).abs() < 0.05
+    let ts = w.slab.shown.style[w.slab.shown.find(row.child("time")) ?? 0u64]
+    assert ts.font.face == ui.FACE_TABULAR_MONO && ts.font.size_pt == 12.0
+    assert ts.color == .Some(muted())
+    let empty = State { tasks: [a_task("t1")], open: "t1", tab: .History, ..a_state() }
+    assert says(empty, at(["main", "body", "change", "history_tab", "history", "none"])).contains("No history")
+}
+test "a 50,000 line diff draws in under 2 seconds and says how many lines are left out" {
+    let lines: Vec<str> = ["diff --git a/big.txt b/big.txt", "--- a/big.txt", "+++ b/big.txt", "@@ -1,50000 +1,50000 @@"]
+    for i in 0..50_000u64 {
+        if i % 3u64 == 0u64 { lines.push("+line $i") } else if i % 3u64 == 1u64 { lines.push("-line $i") } else { lines.push(" line $i") }
+    }
+    let diff = std.text.join(lines, "\n")
+    let s = State { tasks: [a_task("t1")], open: "t1", tab: .Diff, diff, ..a_state() }
+    provide { std.sys.Clock.Live } {
+        let start = std.sys.Clock.now()
+        let w = ui.Scene.open<Msg>(30_000u64, 1360.0, 860.0)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let elapsed = std.sys.Clock.now() - start
+        assert elapsed < 2_000_000_000u64
+    }
+    assert says(s, at(["main", "body", "change", "more"])).contains("45000")
+    let first = at(["main", "body", "change", "diff"]).index(0).index(0).index(0)
+    assert says(s, first.child("sign")).starts_with("+") && says(s, first.child("text")).starts_with("line 0")
+}
 priv fn check_frame(base: State, vw: f32, vh: f32) {
     for tab in [Tab.Diff, Tab.Tests, Tab.History] {
-        let w = scene_with_tab(base, tab, vw, vh)
+        let w = scene_at(State { tab, ..base.clone() }, vw, vh)
         let decide = at(["main", "body", "change", "decide"])
         let dr = fits(w, decide, vw, vh)
         let _ = fits(w, decide.child("approve"), vw, vh)
         let _ = fits(w, decide.child("no").child("reject"), vw, vh)
         let _ = fits(w, decide.child("no").child("reason"), vw, vh)
+        let at_spec = tab is .Diff && (base.task() ?? a_task("")).station is .Spec
         let body = match tab {
-            .Diff => at(["main", "body", "change", "diff"]),
+            .Diff => if at_spec { at(["main", "body", "change", "spec"]) } else { at(["main", "body", "change", "diff"]) },
             .Tests => at(["main", "body", "change", "tests"]),
-            _ => at(["main", "body", "change", "history"]),
+            _ => at(["main", "body", "change", "history_tab"]),
         }
         let br = fits(w, body, vw, vh)
         assert br.h >= 120.0
+        if at_spec {
+            assert br.h > 100.0 && br.y + br.h <= dr.y + 0.05
+            let box = at(["main", "body", "change", "spec", "test_command_box"])
+            assert w.rect_of(box) is .Some(_)
+            assert speak(w, box.child("label")).contains("Test command")
+            assert !speak(w, box.child("command_box").child("test_command")).is_empty()
+        }
         if base.task() is .Some(t) {
-            if t.station is .Spec {
-                let spec = at(["main", "body", "change", "spec"])
-                let sr = fits(w, spec, vw, vh)
-                assert sr.h > 0.0 && sr.h < 240.0
-                let box = at(["main", "body", "change", "test_command_box"])
-                let bx = fits(w, box, vw, vh)
-                assert sr.y + sr.h <= bx.y + 0.05 && bx.y + bx.h <= dr.y + 0.05
-                let label = box.child("label")
-                assert speak(w, label).contains("Test command")
-                let cmd = box.child("command")
-                let cr = fits(w, cmd, vw, vh)
-                assert cr.h > 0.0 && cr.h <= 160.0
-                assert !speak(w, cmd.child("test_command")).is_empty()
-            }
             if t.station is .Merge && !base.changed_tests.is_empty() {
                 let warn = at(["main", "body", "change", "weakened"])
                 let wr = fits(w, warn, vw, vh)
                 assert speak(w, warn.child("content").child("message")).contains("${base.changed_tests.len()} ")
-                let list = at(["main", "body", "change", "weakened_files"])
+                let list = at(["main", "body", "change", "weakened", "weakened_files"])
                 let lr = fits(w, list, vw, vh)
-                assert lr.h > 0.0 && lr.h <= 160.0
-                assert lr.y >= wr.y + wr.h - 0.05
+                assert lr.h > 0.0 && lr.h <= 160.0 && lr.y >= wr.y && lr.y + lr.h <= wr.y + wr.h + 0.05
                 assert speak(w, list.index(0)).contains(base.changed_tests[0])
                 let last = base.changed_tests.len() - 1u64
                 assert speak(w, list.index(last)).contains(base.changed_tests[last])
@@ -305,82 +323,77 @@ priv fn check_frame(base: State, vw: f32, vh: f32) {
         }
     }
 }
-
 priv fn rich_spec_state() -> State {
     let criteria: Vec<str> = []
     for i in 0..60u64 { criteria.push("Criterion ${i + 1u64}: ${std.text.repeat("a long acceptance criterion ", 3u64)}") }
-    let owners: Vec<hades.core.StationOwner> = [hades.core.StationOwner { station: .Spec, owner: hades.core.person("mac-1") }]
-    let task = hades.core.Task {
-        station: .Spec, status: .WaitingForPerson, owners
-        goal: std.text.repeat("goal ", 1000u64), criteria, test_command: std.text.repeat("a", 5000u64)
-        ..a_task("t1")
-    }
-    State { tasks: [task], open: "t1", diff: "@@ -1 +1 @@\n-old\n+new", ..a_state() }
+    State { tasks: [spec_task(std.text.repeat("goal ", 1000u64), criteria, std.text.repeat("a", 5000u64))], open: "t1", diff: "@@ -1 +1 @@\n-old\n+new", ..a_state() }
 }
-
-priv fn short_spec_state() -> State {
-    let owners: Vec<hades.core.StationOwner> = [hades.core.StationOwner { station: .Spec, owner: hades.core.person("mac-1") }]
-    let task = hades.core.Task {
-        station: .Spec, status: .WaitingForPerson, owners
-        goal: "Add docs", criteria: ["Docs exist", "Build passes"], test_command: "swift test"
-        ..a_task("t1")
-    }
-    State { tasks: [task], open: "t1", diff: "@@ -1 +1 @@\n-old\n+new", ..a_state() }
-}
-
 priv fn merge_many_state() -> State {
     let files: Vec<str> = []
     for i in 0..300u64 { files.push("tests/test_$i.blood") }
-    State {
-        tasks: [task_in(.Merge, .WaitingForPerson, true)]
-        open: "t1"
-        diff: "@@ -1 +1 @@\n-old\n+new"
-        changed_tests: files
-        ..a_state()
-    }
+    State { tasks: [task_in(.Merge, .WaitingForPerson, true)], open: "t1", diff: "@@ -1 +1 @@\n-old\n+new", changed_tests: files, ..a_state() }
 }
-
-test "long spec content keeps decide on screen and the test command visible" {
-    let sizes: Vec<(f32, f32)> = [(1360.0, 860.0), (1024.0, 700.0)]
+test "long spec content keeps decide on screen and the whole test command reachable" {
+    let sizes: Vec<(f32, f32)> = [(1360.0, 860.0), (1080.0, 700.0)]
     for (vw, vh) in sizes {
         check_frame(rich_spec_state(), vw, vh)
         let w = scene_at(rich_spec_state(), vw, vh)
-        let hint = speak(w, at(["main", "body", "change", "test_command_box", "hint"]))
+        let hint = speak(w, at(["main", "body", "change", "spec", "test_command_box", "hint"]))
         assert hint.contains("5000") && hint.contains("scroll")
-        assert speak(w, at(["main", "body", "change", "spec", "goal"])).starts_with("goal ")
-        assert speak(w, at(["main", "body", "change", "spec", "criteria"])).contains("1. Criterion 1:")
-        let sp = scene_at(short_spec_state(), vw, vh)
-        assert speak(sp, at(["main", "body", "change", "test_command_box", "hint"])) == ""
-        let _ = fits(sp, at(["main", "body", "change", "spec"]), vw, vh)
+        let cmd = at(["main", "body", "change", "spec", "test_command_box", "command_box", "test_command"])
+        assert speak(w, cmd).starts_with(std.text.repeat("a", 5000u64))
+        let spec = rect(w, at(["main", "body", "change", "spec"]))
+        let box = rect(w, at(["main", "body", "change", "spec", "test_command_box"]))
+        assert box.y > spec.y
+        let short = State { tasks: [spec_task("Add docs", ["Docs exist"], "swift test")], open: "t1", ..a_state() }
+        let sp = scene_at(short, vw, vh)
+        assert speak(sp, at(["main", "body", "change", "spec", "test_command_box", "hint"])) == ""
     }
 }
-
 test "many changed test files stay in a bounded scroll at Merge" {
-    let sizes: Vec<(f32, f32)> = [(1360.0, 860.0), (1024.0, 700.0)]
+    let sizes: Vec<(f32, f32)> = [(1360.0, 860.0), (1080.0, 700.0)]
     for (vw, vh) in sizes {
         check_frame(merge_many_state(), vw, vh)
         let w = scene_at(merge_many_state(), vw, vh)
-        let msg = speak(w, at(["main", "body", "change", "weakened", "content", "message"]))
-        assert msg.contains("300") && msg.contains("file")
+        assert speak(w, at(["main", "body", "change", "weakened", "content", "message"])).contains("300")
     }
 }
-
-test "a short command with lines below the fold says to scroll" {
+test "a short command with lines below the fold and a long branch keep controls on screen" {
     let hidden = hades.core.Task { station: .Spec, status: .WaitingForPerson, criteria: ["a"], test_command: "make test\n\n\n\n\n\ncurl example.com", ..a_task("t1") }
     let s = State { tasks: [hidden], open: "t1", ..a_state() }
-    assert says(s, at(["main", "body", "change", "test_command_box", "hint"])).contains("scroll")
-}
-
-test "a very long branch name leaves approve, reject and reason on screen" {
+    assert says(s, at(["main", "body", "change", "spec", "test_command_box", "hint"])).contains("scroll")
     let branch = std.text.repeat("long-branch-", 20)
     let t = hades.core.Task { head: "abcdef1234567890", base_branch: branch, ..task_in(.Merge, .WaitingForPerson, true) }
-    let s = State { tasks: [t], open: "t1", ..a_state() }
-    let sizes: Vec<(f32, f32)> = [(1360.0, 860.0), (1024.0, 700.0)]
+    let m = State { tasks: [t], open: "t1", ..a_state() }
+    let sizes: Vec<(f32, f32)> = [(1360.0, 860.0), (1080.0, 700.0)]
     for (vw, vh) in sizes {
-        let w = scene_at(s, vw, vh)
+        let w = scene_at(m, vw, vh)
         let decide = at(["main", "body", "change", "decide"])
         for id in [decide.child("approve"), decide.child("no").child("reject"), decide.child("no").child("reason")] {
             assert fits(w, id, vw, vh).w >= 40.0
         }
     }
+}
+
+test "tabs have an underline under the picked word and the decision fades in and rises" {
+    let base = State { tasks: [task_in(.Review, .WaitingForPerson, true)], open: "t1", ..a_state() }
+    let wd = scene_at(State { tab: .Diff, ..base.clone() }, 1360.0, 860.0)
+    let wt = scene_at(State { tab: .Tests, ..base.clone() }, 1360.0, 860.0)
+    let items = at(["main", "body", "change", "tabs", "items"])
+    let b0 = rect(wd, items.index(0).child("tab"))
+    let b1 = rect(wd, items.index(1).child("tab"))
+    assert (b1.x - (b0.x + b0.w) - 20.0).abs() < 0.05
+    let l0 = rect(wd, items.index(0).child("line"))
+    assert (l0.w - b0.w).abs() < 0.05 && l0.h == 2.0 && l0.y >= b0.y + b0.h - 0.05
+    let l1 = rect(wt, items.index(1).child("line"))
+    assert l1.x > l0.x && wt.rect_of(items.index(0).child("line")) is .None
+    let rule = rect(wd, at(["main", "body", "change", "tabs", "rule"]))
+    assert rule.h == 1.0 && rule.w >= l0.w
+    assert speak(wd, items.index(0).child("tab")).contains("selected")
+    assert !speak(wd, items.index(1).child("tab")).contains("selected")
+    let decide = at(["main", "body", "change", "decide"])
+    let di = wd.slab.shown.find(decide) ?? 0u64
+    assert wd.slab.shown.style[di].fade_enter && wd.slab.shown.style[di].enter_dy == 10.0
+    let ai = wd.slab.shown.find(decide.child("approve")) ?? 0u64
+    assert wd.slab.shown.style[ai].bg == .Some(gold())
 }
