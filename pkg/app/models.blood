@@ -1,0 +1,193 @@
+/// The short list of chosen models and the services they come from: rules only, without system access.
+namespace hades.app
+
+/// The ChatGPT plan's provider is always called this, because its record in the key storage is.
+pub const CHATGPT_ID: str = "chatgpt"
+priv const MAX_MODELS: u64 = 200
+priv const MODEL_ID_MAX: u64 = 200
+priv const MODEL_NAME_MAX: u64 = 120
+
+/// Where a service is spoken to. A server of the person's own has no fixed address.
+pub fn service_address(s: hades.connect.Service) -> str {
+    match s {
+        .OpenRouter => "https://openrouter.ai/api/v1"
+        .ChatGpt => "https://api.openai.com/v1"
+        .OpenCodeGo => "https://opencode.ai/inference/go/openai/v1"
+        .OpenCode => "https://opencode.ai/inference/openai/v1"
+        .Claude => "https://api.anthropic.com"
+        .Own => ""
+    }
+}
+
+priv fn service_api(s: hades.connect.Service) -> hades.engine.Api {
+    match s { .ChatGpt => .Responses, .Claude => .Claude, .OpenRouter | .OpenCodeGo | .OpenCode | .Own => .OpenAi }
+}
+
+/// Which service a provider is, from how and where it is spoken to.
+pub fn service_of(p: Provider) -> hades.connect.Service {
+    for s in [hades.connect.Service.OpenRouter, .ChatGpt, .OpenCodeGo, .OpenCode, .Claude] {
+        if p.api == service_api(s) && p.base_url == service_address(s) { return s }
+    }
+    .Own
+}
+
+pub fn service_title(s: hades.connect.Service) -> str {
+    match s {
+        .OpenRouter => "OpenRouter", .ChatGpt => "ChatGPT plan", .OpenCodeGo => "OpenCode Go"
+        .OpenCode => "OpenCode", .Claude => "Claude", .Own => "Own server"
+    }
+}
+
+/// What a person calls this provider. Their own server is known by its address.
+pub fn service_name(p: Provider) -> str {
+    let s = service_of(p)
+    if !(s is .Own) { return service_title(s) }
+    let at = p.base_url.find("://") ?? p.base_url.len()
+    if at == p.base_url.len() { p.base_url.clone() } else { p.base_url[at + 3..].clone() }
+}
+
+/// The saved provider of this service, or of this address for a server of one's own. Otherwise a new one
+/// with a name nobody has.
+pub fn service_provider(s: hades.connect.Service, address: str, c: Config) -> Provider {
+    let url = if s is .Own { address.trim().clone() } else { service_address(s) }
+    for p in c.providers {
+        if (s is .Own && p.base_url == url) || (!(s is .Own) && service_of(p) == s) { return p.clone() }
+    }
+    let base = match s {
+        .OpenRouter => "openrouter", .ChatGpt => CHATGPT_ID, .OpenCodeGo => "opencode-go"
+        .OpenCode => "opencode", .Claude => "claude", .Own => "server"
+    }
+    let id: str = base.clone()
+    let n: u64 = 2
+    while !(s is .ChatGpt) && (c.providers.any { p => p.id == id }) { id = "$base-$n"; n += 1 }
+    Provider { id, api: service_api(s), base_url: url }
+}
+
+/// Whether another server has the name the ChatGPT plan needs.
+pub fn chatgpt_taken(c: Config) -> bool { c.providers.any { p => p.id == CHATGPT_ID && !(service_of(p) is .ChatGpt) } }
+
+priv fn model_id_ok(id: str) -> bool {
+    let n: u64 = 0
+    for c in std.text.chars(id) {
+        let u: u32 = c
+        if u <= 32 || (u >= 127 && u < 160) || u == '"' || u == '\\' { return false }
+        n += 1
+    }
+    n >= 1 && n <= MODEL_ID_MAX
+}
+
+priv fn model_name_ok(name: str) -> bool {
+    let n: u64 = 0
+    for c in std.text.chars(name) {
+        let u: u32 = c
+        if u < 32 || (u >= 127 && u < 160) { return false }
+        n += 1
+    }
+    n >= 1 && n <= MODEL_NAME_MAX
+}
+
+/// Checks the list of chosen models, failing with a sentence that says what to fix.
+pub fn check_models(c: Config) fails { BadConfig } {
+    if c.models.len() > MAX_MODELS { fail BadConfig.Field("There are too many models. Remove some: 200 is the most.") }
+    for m in c.models {
+        if !(c.providers.any { p => p.id == m.provider }) { fail BadConfig.Field("A model in the list belongs to a service that does not exist.") }
+        if !model_id_ok(m.id) { fail BadConfig.Field("A model's ID cannot be empty or hold spaces, quotes or line breaks.") }
+        if !model_name_ok(m.name) { fail BadConfig.Field("A model needs a name of 1 to 120 characters.") }
+    }
+}
+
+priv fn listed(models: Vec<PickedModel>, provider: str, id: str) -> bool { models.any { m => m.provider == provider && m.id == id } }
+
+priv fn with_role(c: Config, r: Role, rm: RoleModel) -> Config {
+    match r {
+        .Planner => Config { planner: rm.clone(), ..c.clone() }
+        .Builder => Config { builder: rm.clone(), ..c.clone() }
+        .Reviewer => Config { reviewer: rm.clone(), ..c.clone() }
+    }
+}
+
+pub const ROLES: [Role; 3] = [.Planner, .Builder, .Reviewer]
+
+/// Puts the models the agents use into the list, for settings from before there was one. One that the
+/// list would refuse stays with its agent only, so that the file still loads.
+pub fn with_used_models(c: Config) -> Config {
+    let models: Vec<PickedModel> = c.models.clone()
+    for r in ROLES {
+        let rm = c.role(r)
+        if listed(models, rm.provider, rm.model) || !model_id_ok(rm.model) || models.len() >= MAX_MODELS { continue }
+        if !(c.providers.any { p => p.id == rm.provider }) { continue }
+        models.push(PickedModel { provider: rm.provider.clone(), id: rm.model.clone(), name: charon.core.one_line(rm.model, MODEL_NAME_MAX) })
+    }
+    Config { models: move models, ..c.clone() }
+}
+
+/// Adds a provider, or puts it in the place of the one with its name.
+pub fn add_service(c: Config, p: Provider) -> Config {
+    let providers: Vec<Provider> = [if q.id == p.id { p.clone() } else { q.clone() } for q in c.providers]
+    if !(providers.any { q => q.id == p.id }) { providers.push(p.clone()) }
+    Config { providers: move providers, ..c.clone() }
+}
+
+/// Lists a model, once, and gives it to every agent that cannot work yet.
+pub fn add_model(c: Config, m: PickedModel, keys: Vec<str>) -> Config {
+    let models: Vec<PickedModel> = c.models.clone()
+    if !listed(models, m.provider, m.id) { models.push(m.clone()) }
+    let next = Config { models: move models, skip_model: false, ..c.clone() }
+    for r in ROLES {
+        if !role_works(next, r, keys) { next = with_role(next, r, RoleModel { provider: m.provider.clone(), model: m.id.clone(), instructions: next.role(r).instructions.clone() }) }
+    }
+    next
+}
+
+/// Gives an agent a listed model. Its instructions stay.
+pub fn use_model(c: Config, r: Role, m: PickedModel) -> Config {
+    if !listed(c.models, m.provider, m.id) { return c.clone() }
+    with_role(c, r, RoleModel { provider: m.provider.clone(), model: m.id.clone(), instructions: c.role(r).instructions.clone() })
+}
+
+/// The agents that use this model.
+pub fn users_of(c: Config, m: PickedModel) -> Vec<Role> {
+    let out: Vec<Role> = []
+    for r in ROLES { if c.role(r).provider == m.provider && c.role(r).model == m.id { out.push(r) } }
+    out
+}
+
+/// The agents that use a model of the service `id`.
+pub fn users_of_service(c: Config, id: str) -> Vec<Role> {
+    let out: Vec<Role> = []
+    for r in ROLES { if c.role(r).provider == id { out.push(r) } }
+    out
+}
+
+/// "Planner", "Planner and Builder", "Planner, Builder and Reviewer".
+pub fn role_words(roles: Vec<Role>) -> str {
+    let out = ""
+    for i in 0..roles.len() {
+        if i > 0 { out.push(if i + 1 == roles.len() { " and " } else { ", " }) }
+        out.push(role_name(roles[i]))
+    }
+    out
+}
+
+/// Takes a model off the list, unless an agent uses it.
+pub fn remove_model(c: Config, m: PickedModel) -> Config {
+    if users_of(c, m).len() > 0 { return c.clone() }
+    Config { models: [x.clone() for x in c.models if x.provider != m.provider || x.id != m.id], ..c.clone() }
+}
+
+/// Takes a service and its models away. Agents that used them have none afterwards.
+pub fn remove_service(c: Config, id: str) -> Config {
+    let next = Config { providers: [p.clone() for p in c.providers if p.id != id], models: [m.clone() for m in c.models if m.provider != id], ..c.clone() }
+    for r in users_of_service(c, id) { next = with_role(next, r, RoleModel { provider: "", model: "", instructions: c.role(r).instructions.clone() }) }
+    next
+}
+
+/// What **Save** writes: what is typed, but the services, the models and each agent's model as saved.
+/// Those are saved at once and never through the form.
+pub fn keep_saved_models(saved: Config, typed: Config) -> Config {
+    let roles: Vec<RoleModel> = [RoleModel { instructions: typed.role(r).instructions.clone(), ..saved.role(r) } for r in ROLES]
+    Config {
+        providers: saved.providers.clone(), models: saved.models.clone(), planner: roles[0].clone(), builder: roles[1].clone(), reviewer: roles[2].clone()
+        skip_sign_in: saved.skip_sign_in, skip_model: saved.skip_model, skip_project: saved.skip_project, ..typed.clone()
+    }
+}

@@ -23,7 +23,9 @@ pub fn State.wait(mut s: State, n: u64) -> Vec<Command> {
 /// Someone who chose to work without an account.
 priv fn past_sign_in() -> Config { Config { skip_sign_in: true, ..default_config("mac-1") } }
 priv fn named() -> Config { Config { name: SOMEONE, ..past_sign_in() } }
-priv fn modelled() -> Config { with_model(named(), Provider { id: "claude", api: .Claude, base_url: "https://api.anthropic.com" }, "m", []) }
+/// `c` with one service and one model of it, given to every agent that could not work.
+pub fn with_one(c: Config, p: Provider, model: str) -> Config { add_model(add_service(c, p), PickedModel { provider: p.id.clone(), id: model.clone(), name: model.clone() }, []) }
+priv fn modelled() -> Config { with_one(named(), Provider { id: "claude", api: .Claude, base_url: "https://api.anthropic.com" }, "m") }
 priv fn at_r() -> Workspaces { (Workspaces {}).visit("/r", "dev", "t1") }
 
 test "a new person is asked for a name, a model and a project, in that order" {
@@ -103,33 +105,46 @@ test "your name cannot be left for later" {
     assert update(mut s, .SkipStep).len() == 0
 }
 
-test "a model is sent once, and a failed check keeps the step and what was typed" {
+test "setup stays on the model while the browser is open, and leaves once Continue's check works" {
     let s = started(named(), [], Workspaces {}, [])
     let _ = s.wait(8)
-    let _ = update(mut s, .PickMaker { maker: .Other })
-    assert update(mut s, .ConnectModel).len() == 0 && s.problem.contains("model's name")
-    let _ = update(mut s, .DraftAddress { text: "http://localhost:1/v1" })
-    let _ = update(mut s, .DraftModel { text: " qwen " })
-    let p = Provider { id: "server", api: .OpenAi, base_url: "http://localhost:1/v1" }
-    assert update(mut s, .ConnectModel) == [.ConnectModel { provider: p, model: "qwen", key: Secret {} }]
-    assert s.checking && update(mut s, .ConnectModel).len() == 0 && update(mut s, .SkipStep).len() == 0
-    take_news(mut s, .Problem("The provider is not available"))
-    assert !s.checking && next_step(s) == .Some(.Model) && s.model_draft.url == "http://localhost:1/v1"
+    let p = Provider { id: "claude", api: .Claude, base_url: "https://api.anthropic.com" }
+    let _ = update(mut s, .PickService { service: .Claude })
+    let _ = update(mut s, .DraftKey { key: Secret { text: "sk-ant-made-up" } })
+    assert update(mut s, .ConnectKey) == [.Ask(.Connect { provider: p.clone(), key: Secret { text: "sk-ant-made-up" } })]
+    take_news(mut s, .Models { config: add_service(named(), p), keys: ["claude"] })
+    take_news(mut s, .Connected { provider: "claude" })
+    assert update(mut s, .Tick) == [.Ask(.List { provider: p })] && setup_step(s) == .Some(.Model)
+    assert update(mut s, .ContinueSetup).len() == 0
+    take_news(mut s, .Models { config: modelled(), keys: ["claude"] })
+    // It has a model now, but the step stays while the browser is open.
+    assert s.wait(3).len() == 0 && s.screen is .Setup && setup_step(s) == .Some(.Model)
+    assert update(mut s, .ContinueSetup) == [.CheckRole { role: .Planner }]
+    assert s.checking && update(mut s, .ContinueSetup).len() == 0 && update(mut s, .SkipStep).len() == 0
+    take_news(mut s, .Checked { role: .Planner, why: "" })
+    assert !s.checking && s.browsing == .None && setup_step(s) == .Some(.Project)
 }
 
-test "a server that is already saved keeps its name, and a new one never takes it" {
-    let known = Config { providers: [Provider { id: "claude", api: .Claude, base_url: "https://other.example" }], ..named() }
-    let s = started(known, [], Workspaces {}, [])
+test "after a failed check the reason is shown, and the next model added takes the failed one's place" {
+    let s = started(named(), [], Workspaces {}, [])
     let _ = s.wait(8)
-    let _ = update(mut s, .PickMaker { maker: .Claude })
-    let _ = update(mut s, .DraftModelKey { key: Secret { text: "sk-ant-made-up" } })
-    let sent = update(mut s, .ConnectModel)
-    assert sent.len() == 1 && sent[0] is .ConnectModel { provider, .. } && provider.id == "claude-2"
-    s.checking = false
-    let _ = update(mut s, .DraftAddress { text: "https://other.example" })
-    let _ = update(mut s, .DraftModelKey { key: Secret { text: "sk-ant-made-up" } })
-    let again = update(mut s, .ConnectModel)
-    assert again[0] is .ConnectModel { provider: same, .. } && same.id == "claude"
+    take_news(mut s, .Models { config: modelled(), keys: ["claude"] })
+    let _ = update(mut s, .Browse { provider: "claude" })
+    let _ = update(mut s, .ContinueSetup)
+    take_news(mut s, .Checked { role: .Planner, why: "The provider refused: no such model" })
+    assert !s.checking && s.problem.contains("no such model") && setup_step(s) == .Some(.Model)
+    let next = PickedModel { provider: "claude", id: "m2", name: "M Two" }
+    let sent = update(mut s, .AddModel { model: next.clone() })
+    assert sent == [Command.AddModel { model: next.clone() }, .UseModel { role: .Planner, model: next.clone() }, .UseModel { role: .Builder, model: next.clone() }, .UseModel { role: .Reviewer, model: next.clone() }]
+    assert update(mut s, .AddModel { model: next.clone() }).len() == 1
+}
+
+test "Skip for now during a browser sign-in cancels it" {
+    let s = started(named(), [], Workspaces {}, [])
+    let _ = s.wait(8)
+    assert update(mut s, .ConnectBrowser { service: .ChatGpt }) == [.Ask(.ChatGptInBrowser)]
+    assert update(mut s, .SkipStep) == [.Wish(.Cancel), .SkipStep { step: .Model }]
+    assert s.connecting == .None
 }
 
 test "a half-typed task keeps its project when another task is opened" {
@@ -150,30 +165,6 @@ test "a log that breaks during the splash is explained, and later it is shown as
     assert later.screen is .Line && later.problem.contains("log")
 }
 
-test "a pasted key never takes the place of a key that is already saved" {
-    let known = Config { providers: [Provider { id: "claude", api: .Claude, base_url: "https://api.anthropic.com" }], ..named() }
-    let s = started(known, ["claude"], Workspaces {}, [])
-    let _ = s.wait(8)
-    let _ = update(mut s, .PickMaker { maker: .Claude })
-    let _ = update(mut s, .DraftModelKey { key: Secret { text: "sk-ant-made-up" } })
-    assert update(mut s, .ConnectModel)[0] is .ConnectModel { provider, .. } && provider.id == "claude-2"
-    s.checking = false
-    // Without a new key, as for a server on this computer, the saved one is used.
-    let _ = update(mut s, .DraftAddress { text: "http://localhost:1/v1" })
-    let local = Provider { id: "claude", api: .Claude, base_url: "http://localhost:1/v1" }
-    s.saved = .Some(Config { providers: [local], ..known.clone() })
-    assert update(mut s, .ConnectModel)[0] is .ConnectModel { provider: same, .. } && same.id == "claude"
-}
-
-test "choosing the kind that is already chosen keeps what was typed" {
-    let s = started(named(), [], Workspaces {}, [])
-    let _ = s.wait(8)
-    let _ = update(mut s, .PickMaker { maker: .Other })
-    let _ = update(mut s, .DraftModel { text: "qwen" })
-    let _ = update(mut s, .PickMaker { maker: .Other })
-    assert s.model_draft.model == "qwen"
-}
-
 test "a check ends when the threads end" {
     let s = State { checking: true, ..started(named(), [], Workspaces {}, []) }
     let _ = s.wait(8)
@@ -181,14 +172,3 @@ test "a check ends when the threads end" {
     assert !s.checking && s.problem.contains("log")
 }
 
-test "OpenRouter comes first, with its address and a model filled in" {
-    let s = started(named(), [], Workspaces {}, [])
-    let _ = s.wait(8)
-    let p = Provider { id: "openrouter", api: .OpenAi, base_url: "https://openrouter.ai/api/v1" }
-    let _ = update(mut s, .DraftModelKey { key: Secret { text: "sk-or-made-up" } })
-    assert update(mut s, .ConnectModel) == [.ConnectModel { provider: p, model: "anthropic/claude-opus-5.6", key: Secret { text: "sk-or-made-up" } }]
-    s.checking = false
-    let _ = update(mut s, .PickMaker { maker: .Claude })
-    let _ = update(mut s, .DraftModelKey { key: Secret { text: "sk-ant-made-up" } })
-    assert update(mut s, .ConnectModel)[0] is .ConnectModel { provider, model, .. } && provider.api is .Claude && model == "claude-opus-5-6"
-}

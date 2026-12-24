@@ -1,0 +1,141 @@
+/// Pretend services and a pretend browser for the app's tests, cut down from `hades.connect`'s own.
+/// Nothing here reaches a real service, the real browser or the real key storage.
+namespace hades.app
+
+priv const PRETEND_OPENAI: str = "http://127.0.0.1:4411"
+priv const GOOD_ROUTER_KEY: str = "sk-or-v1-good-0123456789"
+priv const GOOD_KEY: str = "sk-test-good-0123456789"
+priv const PLAN_SCOPES: str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+
+priv fn pretend_places() -> hades.connect.Places { hades.connect.Places { openrouter: "http://127.0.0.1:4412", openai_auth: PRETEND_OPENAI } }
+
+/// An RSA key made for these tests. It protects nothing.
+priv const TEST_N: str = "b2ec72480595c4b1ef42793a3b9079bce90981b32744cc14637d669a4653a72b1a3e6abf85c2c901c12095051846b9d977f7791042e62c64f745de8b54c277d81ecca6b7462a58efe278b6fceaeb06e7335482ddecd26cd8e2656bdf423c2481285332f0d946c09c7c59adc667788b4348a615c02129a6f773861d43a84fde2b194bfd61b8bdefe92b2d61e26373c534266148337bcc4b6788d6d211ca4cb2d3d782fa5f965588bccd17477628163b408a849db6fc8661cad91596b0c76ff307b790ae0434481359c39bb19817d58e15017bec1b817cd396056a5d833a9e0b11516927148b43148d031e9ac11033bef5f385ef8227657d0478c0e6ded2696043"
+priv const TEST_D: str = "22bb878bb799d52efd55181757ccb9f513ffc66fb2a5c64006f826dcb7de314b4ab2e721faa34f45c9e9bb43dbec8ed34a587de5cc36c6536b34e2f88521a3060f24871078cc6bab55793d7c6755ec67212dbca1bc013523fcfed72be5bdab106f758723fde9a026407560286d9996df1ed12ed3b71c50cf245bda7e71c3df4a8725c0fcc44524d516529c3a130ecb2b48d4a53ce4f9270217e4073ae96f81ca04846e3e09eb9078addcac3f6459d94dbd4f34db41d5c85f08c5270a621d15f0f0863fa3466a92e672aa95dfc465bf2c0897b22ae60b76d0b75eb5c799421b83f1f7c16c14f43d08fda5e8e2c246bddcf714d36eb76938df3546429e86bc34a1"
+priv const TEST_N64: str = "suxySAWVxLHvQnk6O5B5vOkJgbMnRMwUY31mmkZTpysaPmq_hcLJAcEglQUYRrnZd_d5EELmLGT3Rd6LVMJ32B7MprdGKljv4ni2_OrrBuczVILd7NJs2OJla99CPCSBKFMy8NlGwJx8Wa3GZ3iLQ0imFcAhKab3c4YdQ6hP3isZS_1huL3v6SstYeJjc8U0JmFIM3vMS2eI1tIRykyy09eC-l-WVYi8zRdHdigWO0CKhJ22_IZhytkVlrDHb_MHt5CuBDRIE1nDm7GYF9WOFQF77BuBfNOWBWpdgzqeCxFRaScUi0MUjQMemsEQM77184XvgidlfQR4wObe0mlgQw"
+
+/// The signature of `input` with the test key: RSASSA-PKCS1-v1_5 over SHA-256, done by hand because
+/// Blood only verifies it.
+priv fn signature(input: str) -> Vec<u8> fails { std.Malformed, std.DivByZero } {
+    let padding = ""
+    for _ in 0u64..256 - 3 - 19 - 32 { padding.push("ff") }
+    let em = "0001${padding}003031300d060960864801650304020105000420${std.enc.hex_str(std.crypto.sha256(input))}"
+    let n = std.bigint.BigInt.parse_radix(TEST_N, 16)?
+    let d = std.bigint.BigInt.parse_radix(TEST_D, 16)?
+    let m = std.bigint.BigInt.parse_radix(em, 16)?
+    let out = std.bigint.BigInt.one()
+    let bits = d.bit_len()
+    for i in 0..bits {
+        out = std.bigint.BigInt.rem(std.bigint.BigInt.mul(out, out), n)?
+        let bit = std.bigint.BigInt.bit_and(std.bigint.BigInt.shr(d, bits - 1 - i), std.bigint.BigInt.one())
+        if !bit.is_zero() { out = std.bigint.BigInt.rem(std.bigint.BigInt.mul(out, m), n)? }
+    }
+    let hex = out.to_str_radix(16)
+    let full = ""
+    for _ in hex.len()..512u64 { full.push("0") }
+    full.push(hex)
+    std.enc.hex_decode_vec(full)?
+}
+
+priv fn sign(input: str) -> Vec<u8> {
+    signature(input) catch { std.Malformed { .. } => [], std.DivByZero { .. } => [] }
+}
+
+priv fn b64(text: str) -> str { std.enc.base64_str(text, .UrlNoPad) }
+
+priv fn token_of(header: str, claims: str) -> str {
+    let input = "${b64(header)}.${b64(claims)}"
+    "$input.${std.enc.base64_str(sign(input), .UrlNoPad)}"
+}
+
+/// What the pretend browser saw, and the pretend OpenAI needs back, travels inside the code.
+@derive(std.Json)
+priv struct Code { client: str, nonce: str, challenge: str, redirect: str, who: str }
+
+priv fn pack(c: Code) -> str { b64(std.json.encode(c)) }
+
+priv fn unpack(code: str) -> Option<Code> {
+    let bytes = std.enc.base64_decode_vec(code, .UrlNoPad) ?? []
+    try { .Some(std.json.decode<Code>(std.text.from_utf8_lossy(bytes))?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn pairs_of(url: str) -> Vec<(str, str)> {
+    let at = url.find("?") ?? url.len()
+    if at == url.len() { return [] }
+    http.Form.parse(url[at + 1..])
+}
+
+priv fn value_in(pairs: Vec<(str, str)>, name: str) -> str { http.Form.get_cloned(pairs, name) ?? "" }
+priv fn in_url(url: str, name: str) -> str { value_in(pairs_of(url), name) }
+
+priv fn say_json(status: u16, move text: str) -> http.Response { http.Response.text(status, move text).with_content_type("application/json") }
+
+priv fn pretend_token(form: Vec<(str, str)>) -> http.Response needs { std.sys.Clock } {
+    if value_in(form, "grant_type") != "authorization_code" {
+        return say_json(200, "{\"access_token\":\"access-secret-2\",\"refresh_token\":\"refresh-secret-2\",\"token_type\":\"Bearer\",\"expires_in\":3600}")
+    }
+    let .Some(c) = unpack(value_in(form, "code")) else { return say_json(400, "{\"error\":\"invalid_grant\"}") }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let id = token_of("{\"alg\":\"RS256\",\"kid\":\"k1\",\"typ\":\"JWT\"}", "{\"iss\":\"$PRETEND_OPENAI\",\"aud\":\"${c.client}\",\"exp\":${now + 600},\"sub\":\"ada\",\"email\":\"ada@example.com\",\"nonce\":\"${c.nonce}\"}")
+    say_json(200, "{\"access_token\":\"access-secret-1\",\"refresh_token\":\"refresh-secret-1\",\"id_token\":\"$id\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"$PLAN_SCOPES\"}")
+}
+
+/// The two list shapes a model list comes in. `bearer` says whose list it is.
+priv fn pretend_list(bearer: str) -> http.Response {
+    if bearer.starts_with("Bearer access-secret") { return say_json(200, "{\"models\":[{\"slug\":\"gpt-plan\",\"display_name\":\"GPT Plan\",\"visibility\":\"list\"}]}") }
+    if !bearer.is_empty() && bearer != "Bearer $GOOD_KEY" { return say_json(401, "{\"error\":{\"message\":\"bad key $bearer\"}}") }
+    say_json(200, "{\"data\":[{\"id\":\"qwen3-coder\"}]}")
+}
+
+priv const ROUTER_LIST: str = "{\"data\":[{\"id\":\"a/one\",\"name\":\"Maker: One\",\"created\":2,\"context_length\":1000000,\"architecture\":{\"output_modalities\":[\"text\"]},\"supported_parameters\":[\"tools\"],\"pricing\":{\"prompt\":\"0.000004\",\"completion\":\"0.00002\"}}]}"
+
+/// Writes every request's path into `log`. `mode` says what is wrong with it today.
+priv layer Pretend(mode: str, log: std.sync.Channel<str>): http.App needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_lossy(req.path())
+        let body = std.text.from_utf8_lossy(req.body_bytes())
+        let bearer = req.header("authorization") ?? ""
+        let form = http.Form.parse(body)
+        let _ = log.try_send("$path ${value_in(form, "grant_type")}")
+        if mode == "silent" { return say_json(503, "{\"error\":\"server_error\"}") }
+        match path {
+            "/.well-known/jwks.json" => say_json(200, "{\"keys\":[{\"kty\":\"RSA\",\"use\":\"sig\",\"alg\":\"RS256\",\"kid\":\"k1\",\"n\":\"$TEST_N64\",\"e\":\"AQAB\"}]}")
+            "/.well-known/openid-configuration" => say_json(200, "{\"revocation_endpoint\":\"$PRETEND_OPENAI/oauth/revoke\"}")
+            "/oauth/revoke" => if mode == "no-revoke" { say_json(503, "{}") } else { http.Response.empty(200) }
+            "/api/accounts/oauth/token" => pretend_token(form)
+            "/api/v1/auth/keys" => say_json(200, "{\"key\":\"$GOOD_ROUTER_KEY\"}")
+            "/api/v1/key" => if bearer == "Bearer $GOOD_ROUTER_KEY" { say_json(200, "{}") } else { say_json(401, "{}") }
+            "/api/v1/models" => say_json(200, ROUTER_LIST.clone())
+            "/v1/models" => if mode == "no-list" { http.Response.empty(404) } else { pretend_list(bearer) }
+            _ => http.Response.empty(404)
+        }
+    }
+}
+
+/// Knocks on the door without waiting for the answer.
+priv fn knock(url: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "/usr/bin/curl -q -g -s -m 5 --noproxy '*' -o /dev/null \"$$1\" >/dev/null 2>&1 &", "sh", url.clone()] { std.sys.arg(mut cmd, a) }
+    let _ = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } => return, std.sys.Nonzero { .. } => return }
+}
+
+/// Where the browser would go back to, after the person agreed.
+priv fn agreed(url: str) -> str {
+    let router = !in_url(url, "callback_url").is_empty()
+    let back = if router { in_url(url, "callback_url") } else { in_url(url, "redirect_uri") }
+    let client = if in_url(url, "client_id") == "dynamic_agent_client" { "oaiapp_1" } else { in_url(url, "client_id") }
+    let code = pack(Code { client: client.clone(), nonce: in_url(url, "nonce"), challenge: in_url(url, "code_challenge"), redirect: back.clone(), who: "ada" })
+    let named = if router { "" } else { "&client_id=$client" }
+    "$back?code=$code&state=${in_url(url, "state")}$named"
+}
+
+/// `mode` "away": the person never comes back. "none": there is no browser.
+priv layer FakeBrowser(mode: str, opened: std.sync.Channel<str>): charon.client.Browser needs { std.sys.Process } {
+    fn open(url: str) fails { charon.client.BrowserError } {
+        let _ = opened.try_send(url.clone())
+        if mode == "none" { fail .Failed }
+        if mode != "away" { knock(agreed(url)) }
+    }
+}

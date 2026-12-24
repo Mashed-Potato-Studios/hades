@@ -1,0 +1,146 @@
+/// My models, Agents and Services in Settings: every control, and the menu with keys alone.
+namespace hades.app
+
+priv fn mv_router() -> Provider { service_provider(.OpenRouter, "", default_config("mac-1")) }
+priv fn mv_plan() -> Provider { service_provider(.ChatGpt, "", default_config("mac-1")) }
+priv fn mv_one() -> PickedModel { PickedModel { provider: "openrouter", id: "a/one", name: "One" } }
+priv fn mv_two() -> PickedModel { PickedModel { provider: "chatgpt", id: "gpt", name: "GPT Plan" } }
+
+/// Settings with OpenRouter and the plan, and two models. Every agent uses the first.
+priv fn mv_state() -> State {
+    let c = add_model(add_model(add_service(add_service(default_config("mac-1"), mv_router()), mv_plan()), mv_one(), ["openrouter"]), mv_two(), ["openrouter"])
+    State { screen: .Settings, saved: .Some(c.clone()), settings: draft_of(c), keys: ["openrouter"], plan_email: "ada@example.com", lists: [ModelList { provider: "openrouter" }, ModelList { provider: "chatgpt" }], ..a_state() }
+}
+
+priv fn mv(path: Vec<str>) -> ui.Id {
+    let id = at(["main", "settings", "form"])
+    for k in path { id = id.child(k) }
+    id
+}
+
+priv fn mv_mine(i: u64, key: str) -> ui.Id { mv(["mine", "body", "list"]).index(i).child("act").child(key) }
+priv fn mv_agent(i: u64) -> ui.Id { mv(["agents", "body", "list"]).index(i) }
+priv fn mv_button(i: u64) -> ui.Id { mv_agent(i).child("pick").child("model") }
+priv fn mv_item(i: u64, row: u64) -> ui.Id { mv_agent(i).child("pick").child("menu").index(row).child("pick") }
+priv fn mv_card(i: u64, key: str) -> ui.Id { mv(["services", "body", "cards"]).index(i).child("buttons").child(key) }
+priv fn mv_offer(i: u64) -> ui.Id { mv(["services", "body", "offers"]).index(i).child("connect") }
+
+test "a model in use says so and names the agents, another can be removed" {
+    let s = mv_state()
+    assert says(s, mv_mine(0, "used")).contains("by Planner, Builder and Reviewer") && says(s, mv_mine(0, "remove")) == ""
+    assert settings_press(s, mv_mine(1, "remove")) == [Msg.RemoveModel { model: mv_two() }]
+    assert says(s, mv_mine(1, "remove")).contains("GPT Plan")
+    assert settings_press(s, mv(["mine", "body", "add", "models"])) == [Msg.Browse { provider: "openrouter" }]
+    let empty = State { screen: .Settings, ..a_state() }
+    assert settings_press(empty, mv(["mine", "body", "add", "models"])) == [Msg.OpenConnect { service: .OpenRouter, address: "" }]
+}
+
+test "an agent's button opens its menu, and a row gives it the model" {
+    let s = mv_state()
+    assert says(s, mv_button(0)).contains("One") && says(s, mv_button(0)).contains("model of the Planner")
+    assert settings_press(s, mv_button(1)) == [Msg.OpenMenu { role: .Builder }]
+    let open = State { menu: .Some(.Builder), ..s.clone() }
+    assert settings_press(open, mv_button(1)) == [Msg.CloseMenu]
+    assert settings_press(open, mv_item(1, 1)) == [Msg.UseModel { role: .Builder, model: mv_two() }]
+    assert says(open, mv_item(1, 0)).contains("selected") && says(open, mv_item(1, 1)).contains("ChatGPT plan")
+    assert says(s, mv_item(1, 0)) == ""
+}
+
+/// Sends the keys to the control at `from`, applying every message as the window does.
+priv fn mv_keys(from: ui.Id, keys: Vec<ui.KeyIn>) -> Shown {
+    let (w, x) = scene(mv_state())
+    let sh = ui.Window.headless(.Dark)
+    w.input_with(mut x, .Focus { id: from }, secret_show, secret_apply)
+    for k in keys {
+        w.input_with(mut x, .Key { key: k, mods: ui.Mods {} }, secret_show, secret_apply)
+        let _ = w.step_with(x, mut sh, ui.OutlineText {}, secret_show)
+    }
+    Shown { s: x.s.clone(), sent: x.sent.clone() }
+}
+
+test "the menu works with keys alone: Return opens, arrows move, Return takes, Escape closes" {
+    let took = mv_keys(mv_button(0), [.Enter, .Down, .Enter])
+    assert took.sent == [Msg.OpenMenu { role: .Planner }, .MenuStep { down: true }, .UseModel { role: .Planner, model: mv_two() }]
+    assert took.s.menu == .None
+    let up = mv_keys(mv_button(2), [.Enter, .Up, .Escape])
+    assert up.sent == [Msg.OpenMenu { role: .Reviewer }, .MenuStep { down: false }, .CloseMenu]
+    assert up.s.menu == .None && up.s.menu_at == 1
+}
+
+test "a model of the ChatGPT plan is marked, and Check and the instructions stay" {
+    let s = mv_state()
+    assert says(s, mv_agent(0).child("plan")) == ""
+    s.saved = .Some(use_model(s.saved ?? s.settings.config, .Builder, mv_two()))
+    assert says(s, mv_agent(1).child("plan")).contains("Using ChatGPT plan")
+    assert settings_press(s, mv_agent(2).child("more").child("check")) == [Msg.CheckRole { role: .Reviewer }]
+    let notes = mv_agent(1).child("more").child("notes").child("box").child("input")
+    assert type_in(s, notes, "Short.") == [Msg.DraftRole { role: .Builder, model: RoleModel { instructions: "Short.", ..s.settings.config.builder.clone() } }]
+}
+
+test "advice shows only when Builder and Reviewer use the same model" {
+    let s = mv_state()
+    let same = mv(["agents", "body", "advice", "same"])
+    assert says(s, same).contains("different model")
+    s.saved = .Some(use_model(s.saved ?? s.settings.config, .Reviewer, mv_two()))
+    assert says(s, same) == ""
+}
+
+test "each service has its state and buttons, and the others can be connected" {
+    let s = mv_state()
+    assert says(s, mv(["services", "body", "cards"]).index(0).child("state")).contains("Connected")
+    assert says(s, mv(["services", "body", "cards"]).index(1).child("state")).contains("Signed in as ada@example.com")
+    assert settings_press(s, mv_card(0, "key")) == [Msg.OpenConnect { service: .OpenRouter, address: "" }]
+    assert settings_press(s, mv_card(0, "drop")) == [Msg.AskDisconnect { provider: "openrouter" }]
+    assert settings_press(s, mv_card(1, "usage")) == [Msg.ManageUsage]
+    assert settings_press(s, mv_card(1, "out")) == [Msg.AskDisconnect { provider: "chatgpt" }]
+    assert says(s, mv_card(1, "sign_in")) == ""
+    assert settings_press(State { plan_email: "", ..s.clone() }, mv_card(1, "sign_in")) == [Msg.ConnectBrowser { service: .ChatGpt }]
+    // OpenRouter and the plan are connected, so they are not offered again.
+    assert says(s, mv_offer(0)) == "" && says(s, mv_offer(1)) == ""
+    for i in 2..6u64 { assert settings_press(s, mv_offer(i)) == [Msg.OpenConnect { service: if i == 2 { .OpenCodeGo } else if i == 3 { .OpenCode } else if i == 4 { .Claude } else { .Own }, address: "" }] }
+    let empty = State { screen: .Settings, ..a_state() }
+    assert settings_press(empty, mv_offer(1)) == [Msg.ConnectBrowser { service: .ChatGpt }]
+    assert says(State { keys: [], ..s.clone() }, mv(["services", "body", "cards"]).index(0).child("state")).contains("No key")
+}
+
+test "Disconnect asks first when agents use the service's models, and names them" {
+    let s = mv_state()
+    assert update(mut s, .AskDisconnect { provider: "openrouter" }).len() == 0 && s.ask_disconnect == "openrouter"
+    let words = at(["disconnect_ask", "center", "middle", "panel"])
+    assert says(s, words.child("message")).contains("Planner, Builder and Reviewer use its models")
+    assert settings_press(s, words.child("buttons").child("no")) == [Msg.KeepConnected]
+    assert settings_press(s, words.child("buttons").child("yes")) == [Msg.Disconnect]
+    assert update(mut s, .Disconnect) == [.DropService { provider: "openrouter" }] && s.ask_disconnect == ""
+    // Nobody uses the plan's model, so there is nothing to ask.
+    assert update(mut s, .AskDisconnect { provider: "chatgpt" }) == [.Ask(.SignOut)]
+}
+
+test "news of the models keeps what else is typed, and Save keeps the saved services and models" {
+    let s = mv_state()
+    s.settings.turns = "7"
+    s.settings.config.planner.instructions = "Look twice."
+    let c = remove_service(s.saved ?? s.settings.config, "openrouter")
+    take_news(mut s, .Models { config: c.clone(), keys: [] })
+    assert s.settings.turns == "7" && s.settings.config.planner.instructions == "Look twice."
+    assert s.settings.config.planner.model == "" && s.settings.config.providers == c.providers && s.saved == .Some(c.clone())
+    let typed = Config { providers: [], models: [], planner: RoleModel { provider: "x", model: "y", instructions: "New." }, skip_model: true, ..c.clone() }
+    let next = keep_saved_models(c, typed)
+    assert next.providers == c.providers && next.models == c.models && next.planner.model == c.planner.model
+    assert next.planner.instructions == "New." && next.skip_model == c.skip_model
+}
+
+test "opening Settings asks each service with chosen models for its list, once" {
+    let s = State { screen: .Line, lists: [], ..mv_state() }
+    let sent = update(mut s, .ShowSettings)
+    assert sent == [Command.Ask(.List { provider: mv_router() }), .Ask(.List { provider: mv_plan() })]
+    assert update(mut s, .Tick).len() == 0
+    take_news(mut s, .Listed { provider: "openrouter", models: [hades.connect.Listed { id: "a/one", name: "One", maker: "a", context: 262_144, price_in: .Some(1.0), price_out: .Some(2.0) }], why: "" })
+    assert says(s, mv(["mine", "body", "list"]).index(0).child("memory")).contains("262K")
+    assert says(s, mv(["mine", "body", "list"]).index(0).child("price")).contains("$1 in, $2 out")
+}
+
+test "leaving Settings closes the menu and the form, and cancels a waiting sign-in" {
+    let s = State { menu: .Some(.Planner), connecting: .Some(Connecting { service: .ChatGpt, busy: .Browser }), ..mv_state() }
+    let sent = update(mut s, .ShowLine)
+    assert sent == [.Wish(.Cancel)] && s.menu == .None && s.connecting == .None
+}

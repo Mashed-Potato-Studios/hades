@@ -3,14 +3,31 @@ namespace hades.app.main
 
 bundle Mac = { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost }
 
-bundle System = { Mac, sql.Db }
+bundle System = { Mac, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Random }
 
-priv enum Part { Desk { config: hades.app.Config }, Line }
+priv enum Part { Desk { config: hades.app.Config }, Line, Services }
 
 priv fn run_part(part: Part, dir: str, w: hades.app.Wires) needs { System } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, ui.desktop.CredentialError } {
     match part {
         .Desk { config } => hades.app.run_desk(dir, config, w)?
-        .Line => provide { hades.engine.StoredPass, hades.engine.Model.Curl("$dir/requests") } { hades.app.run_line(dir, w)? }
+        .Line => {
+            let pass = hades.app.share_pass_lock(w.pass)
+            defer hades.app.drop_pass_lock(move pass)
+            provide { charon.curl.Curl } {
+                provide { hades.connect.LivePass(hades.connect.real_places()) } {
+                    provide { hades.app.OnePass(pass), hades.engine.Model.Curl("$dir/requests") } { hades.app.run_line(dir, w)? }
+                }
+            }
+        }
+        .Services => {
+            let pass = hades.app.share_pass_lock(w.pass)
+            defer hades.app.drop_pass_lock(move pass)
+            provide { charon.curl.Curl, charon.client.MacBrowser } {
+                provide { hades.connect.LivePass(hades.connect.real_places()) } {
+                    provide { hades.app.OnePass(pass) } { hades.app.run_services(dir, hades.connect.real_places(), w) }
+                }
+            }
+        }
     }
 }
 
@@ -31,7 +48,7 @@ priv fn part_thread(part: Part, dir: str, w: hades.app.Wires) needs { System } {
     }
     if !why.is_empty() { let _ = w.news.try_send(.Broken("$why All work has stopped. Close Hades and open it again.")) }
     w.jobs.close()
-    if part is .Line { w.news.close() }
+    if part is .Line { .. } { w.news.close() }
 }
 
 /// The account's parts: the wires to its screens, whether its server is up, what ends the server, and the key
@@ -72,6 +89,11 @@ priv fn choose_folder(mut s: hades.app.State, w: hades.app.Wires) needs { ui.des
     }
 }
 
+/// Opens ChatGPT's own page for limits and usage in the person's browser.
+priv fn manage_usage(mut s: hades.app.State) needs { ui.desktop.Host } {
+    try { ui.desktop.open_url("https://chatgpt.com/settings/usage")? } catch { e => s.problem = "The browser did not open: $e" }
+}
+
 priv fn open_window(move s: hades.app.State, w: hades.app.Wires, account: charon.client.Wires) needs { ui.WindowHost, ui.desktop.Host } {
     let still = s.still
     let r = ui.app.Runner.open<ui.app.Main, hades.app.Msg>()
@@ -90,7 +112,8 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, account: charon
             s.take_auth(account)
             if m is .Auth(a) { s.auth.update(a, account) }
             if m is .ChooseFolder { choose_folder(mut s, w) }
-            for c in hades.app.update(mut s, m) { let _ = w.commands.try_send(c.clone()) }
+            if m is .ManageUsage { manage_usage(mut s) }
+            for c in hades.app.update(mut s, m) { w.send(c) }
         },
     ) { hades.app.keep_end(mut follow, mut r, s.open) }
     r.close()
@@ -107,7 +130,7 @@ priv fn show_stopped(why: str, file: str) needs { ui.WindowHost, ui.desktop.Host
         { _, s, mut v => hades.app.draw(s, mut v) },
         { mut s, move m, mut cmds =>
             if m is .Quit { cmds.quit() }
-            if m is .ShowFile { try { ui.desktop.reveal_file(s.stopped.file)? } catch { e => s.problem = "Finder could not show it: $e" } }
+            if m is .ShowFile { try { ui.desktop.reveal_file(s.stopped.file)? } catch { e => s.problem = "The file could not be shown: $e" } }
         },
     ) {}
     r.close()
@@ -154,14 +177,17 @@ priv fn run_app(dir: str) needs { Mac, hades.accounts.Machine, ui.WindowHost, ui
         scope {
             let desk = fork { part_thread(.Desk { config: config.clone() }, dir, w) }
             let line = fork { part_thread(.Line, dir, w) }
+            let services = fork { part_thread(.Services, dir, w) }
             let accounts = fork { serve_accounts(dir, a, w) }
             let account = fork { keep_account(a) }
             open_window(hades.app.State { screen: .Splash, settings: hades.app.draft_of(config), still }, w, a.wires)
+            hades.app.close_services(w)
             charon.client.stop(a.wires)
             let _ = a.stop.try_send(true)
             let _ = w.commands.try_send(.Quit)
             desk.join_ok()
             line.join_ok()
+            services.join_ok()
             accounts.join_ok()
             account.join_ok()
         }
@@ -183,7 +209,7 @@ pub fn main() -> u8 {
         } catch {
             std.sys.IoError { kind, path } => why_stopped(std.sys.IoError { kind, path: path.clone() }, dir)
             hades.app.BadConfig.Field(text) => (text.clone(), "$dir/settings.json")
-            e => ("The log at $dir/hades.db cannot be opened ($e). Check that this Mac has free space and try again. If that does not help, put back a copy of the file, or move it away to start with no tasks.", "$dir/hades.db")
+            e => ("The log at $dir/hades.db cannot be opened ($e). Check that this computer has free space and try again. If that does not help, put back a copy of the file, or move it away to start with no tasks.", "$dir/hades.db")
         }
         if why.is_empty() { return 0 }
         std.sys.Stdio.eprintln("Hades could not start: $why")

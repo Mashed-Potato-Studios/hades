@@ -1,0 +1,207 @@
+/// The services thread: connecting, signing in and out, and model lists. Waiting for a browser or a list
+/// would hold up the desk. It is the only thread that signs in and out.
+namespace hades.app
+
+bundle Serving = { http.Call, charon.client.Browser, ui.desktop.CredentialHost, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, hades.engine.Pass }
+
+/// The one lock around the ChatGPT token: the line thread and this one both ask for it.
+pub struct PassLock { cell: std.sync.Shared<std.sync.Mutex<u64>> }
+
+pub fn new_pass_lock() -> PassLock { PassLock { cell: std.sync.Shared.new_mutex<u64>(0) } }
+
+/// The same lock, for another thread.
+pub fn share_pass_lock(lock: PassLock) -> PassLock { PassLock { cell: std.sync.Shared.share(lock.cell) } }
+
+pub fn drop_pass_lock(move lock: PassLock) {
+    let PassLock { cell } = move lock
+    std.sync.Shared.release_mutex(move cell)
+}
+
+/// `LivePass` behind the lock, so that only one thread renews the token at a time.
+pub layer OnePass(lock: PassLock): hades.engine.Pass needs { hades.engine.Pass } {
+    fn key(m: hades.engine.ModelRef) -> str fails { hades.engine.ModelError } {
+        std.sync.Shared.with_mutex(lock.cell, |mut asked: u64| -> str {
+            asked += 1
+            hades.engine.Pass.key(m)?
+        })
+    }
+}
+
+/// Ends the thread, also in the middle of a sign-in. Closing comes first, so that no new wait begins.
+pub fn close_services(w: Wires) {
+    w.asks.close()
+    let _ = w.wishes.try_send(.Cancel)
+}
+
+/// What to say when a sign-in did not work. A cancelled one needs no words.
+priv fn trouble_words(t: hades.connect.Trouble, service: str, can_paste: bool) -> str {
+    match t {
+        .Cancelled => ""
+        .TooLate => "The browser took longer than ten minutes. Try again."
+        .NoBrowser => if can_paste { "Your browser did not open. Try again, or paste a key." } else { "Your browser did not open. Try again." }
+        .NoPort => "Hades could not wait for the browser. Try again."
+        .Refused => "$service did not allow it. Try again if that was not you."
+        .NoAnswer => "$service did not answer. Check your connection and try again."
+        .NotTrusted => "The answer could not be checked, so it was not used. Try again."
+        .PlanNotAllowed => "Hades may not use this ChatGPT plan. Sign in again and allow it, or ask whoever runs your workspace."
+        .SignInAgain => "Sign in to ChatGPT again."
+        .NotKept => "This computer's key storage did not take it. Unlock it and try again."
+    }
+}
+
+priv fn refused_key(status: u64) -> bool { status == 401 || status == 403 }
+
+/// What to say when a service did not give its list or did not take the key.
+priv fn list_words(e: hades.connect.ListError, service: str) -> str {
+    match e {
+        .NoAnswer { .. } => "$service did not answer. Check your connection and try again."
+        .Refused { status, detail } => if refused_key(status) { "$service did not accept this key." } else { "$service said: $detail" }
+        .Unreadable => "$service's answer could not be read."
+    }
+}
+
+/// Refuses an address or a key that must not be sent, before anything is.
+priv fn check_server(p: Provider, key: str) fails { BadConfig } {
+    check_config(add_service(default_config("check"), p))?
+    if key.is_empty() {
+        if !cfg_needs_no_key(p) { fail BadConfig.Field("Paste your key first.") }
+        return
+    }
+    check_key(key)?
+    check_service(p.base_url, key)?
+}
+
+/// Asks the service whether it takes this key. Empty if it does, or else why not.
+priv fn try_key(p: Provider, key: str) -> str needs { http.Call, std.sys.Clock } {
+    let bad = try { check_server(p, key)?; "" } catch { BadConfig.Field(why) => why.clone() }
+    if !bad.is_empty() { return bad }
+    let (s, name) = (service_of(p), service_name(p))
+    // OpenRouter's list answers without any key, so the key has its own question.
+    if s is .OpenRouter {
+        return match try hades.connect.openrouter_key_works(key) {
+            .Ok(works) => if works { "" } else { "$name did not accept this key." }
+            .Err(e) => list_words(e, name)
+        }
+    }
+    match try hades.connect.fetch_list(s, p.base_url, key) {
+        .Ok(_) => ""
+        // A server of one's own may have no list. It answered, and did not refuse the key.
+        .Err(.Refused { status, detail }) => if s is .Own && !refused_key(status) { "" } else { list_words(.Refused { status, detail: detail.clone() }, name) }
+        .Err(.Unreadable) => if s is .Own { "" } else { list_words(.Unreadable, name) }
+        .Err(.NoAnswer { detail }) => list_words(.NoAnswer { detail: detail.clone() }, name)
+    }
+}
+
+priv fn keep_service(w: Wires, p: Provider, key: str) {
+    let _ = w.commands.try_send(.KeepService { provider: p.clone(), key: Secret { text: key.clone() } })
+}
+
+priv fn not_connected(w: Wires, why: str) { let _ = w.news.try_send(.NotConnected { why: why.clone() }) }
+
+/// The saved settings. Without them a new service is named as on a new install.
+priv fn saved_config(dir: str) -> std.Result<Config, str> needs { std.sys.Fs, std.sys.Clock } {
+    try { .Ok(load_config(dir)?) } catch {
+        BadConfig.Field(why) => .Err(why.clone())
+        std.sys.IoError { kind, path } => .Err("$path: $kind")
+    }
+}
+
+/// Forgets what was asked during an earlier wait. Returns `false` if the window is closing.
+priv fn ready_to_wait(w: Wires) -> bool {
+    while w.wishes.try_recv() is .Ok(_) {}
+    // Looked at afterwards: a `Cancel` thrown away just now can only have come from closing.
+    !w.asks.is_closed()
+}
+
+priv fn openrouter_in_browser(dir: str, places: hades.connect.Places, w: Wires) needs { Serving } {
+    let c = match saved_config(dir) { .Ok(c) => c.clone(), .Err(why) => { not_connected(w, why); return } }
+    if !ready_to_wait(w) { return }
+    match try hades.connect.openrouter_sign_in(places, w.wishes) {
+        .Ok(key) => keep_service(w, service_provider(.OpenRouter, "", c), key)
+        .Err(t) => not_connected(w, trouble_words(t, "OpenRouter", true))
+    }
+}
+
+priv fn chatgpt_in_browser(dir: str, places: hades.connect.Places, w: Wires) needs { Serving } {
+    let c = match saved_config(dir) { .Ok(c) => c.clone(), .Err(why) => { not_connected(w, why); return } }
+    // The sign-in would write its record where that server's key is kept.
+    if chatgpt_taken(c) { not_connected(w, "Disconnect the server named chatgpt first."); return }
+    if !ready_to_wait(w) { return }
+    match try hades.connect.chatgpt_sign_in(places, w.wishes) {
+        .Ok(_) => keep_service(w, service_provider(.ChatGpt, "", c), "")
+        .Err(t) => not_connected(w, trouble_words(t, "OpenAI", false))
+    }
+}
+
+priv fn sign_out(places: hades.connect.Places, w: Wires) needs { Serving } {
+    match try hades.connect.chatgpt_sign_out(places) {
+        .Ok(told) => {
+            let _ = w.commands.try_send(.DropService { provider: CHATGPT_ID })
+            if !told { let _ = w.news.try_send(.Notice("You are signed out here. OpenAI did not answer, so also disconnect Hades in ChatGPT Settings.")) }
+        }
+        .Err(_) => { let _ = w.news.try_send(.Problem("The sign-in could not be removed from this computer's key storage. Unlock it and try again.")) }
+    }
+}
+
+/// The key a list is asked with: the ChatGPT plan's token, renewed if it must be, or the stored key.
+priv fn list_key(p: Provider) -> std.Result<str, str> needs { Serving } {
+    if service_of(p) is .ChatGpt {
+        let m = hades.engine.ModelRef { api: p.api, base_url: p.base_url.clone(), model: "", key: "" }
+        return try { .Ok(hades.engine.Pass.key(m)?) } catch {
+            hades.engine.ModelError.BadSetup(detail) => .Err(detail.clone())
+            hades.engine.ModelError.Rejected { detail, .. } => .Err(detail.clone())
+            hades.engine.ModelError.Unavailable(detail) => .Err(detail.clone())
+            hades.engine.ModelError.LimitReached(detail) => .Err(detail.clone())
+            hades.engine.ModelError.Stopped => .Err("The list was not asked for.")
+        }
+    }
+    let found = try cfg_key_for(p)
+    match found {
+        .Ok(.Some(key)) => .Ok(key.clone())
+        .Ok(.None) => .Err("${service_name(p)} has no key. Use another key in Settings.")
+        .Err(_) => .Err("This computer's key storage could not be read. Unlock it and try again.")
+    }
+}
+
+priv fn send_list(w: Wires, p: Provider, models: Vec<hades.connect.Listed>, why: str) {
+    let _ = w.news.try_send(.Listed { provider: p.id.clone(), models: models.clone(), why: why.clone() })
+}
+
+priv fn list_models(w: Wires, p: Provider) needs { Serving } {
+    let key = match list_key(p) { .Ok(k) => k.clone(), .Err(why) => { send_list(w, p, [], why); return } }
+    let (s, name) = (service_of(p), service_name(p))
+    match try hades.connect.fetch_list(s, p.base_url, key) {
+        .Ok(models) => send_list(w, p, models, "")
+        .Err(.Refused { status, detail }) => {
+            // No list is no problem for a server of one's own: the name can be typed.
+            let why = if s is .Own && !refused_key(status) { "" } else { list_words(.Refused { status, detail: detail.clone() }, name) }
+            send_list(w, p, [], why)
+        }
+        .Err(.Unreadable) => send_list(w, p, [], if s is .Own { "" } else { list_words(.Unreadable, name) })
+        .Err(.NoAnswer { detail }) => send_list(w, p, [], list_words(.NoAnswer { detail: detail.clone() }, name))
+    }
+}
+
+priv fn serve(dir: str, places: hades.connect.Places, w: Wires, ask: Ask) needs { Serving } {
+    match ask {
+        .Connect { provider, key } => {
+            let typed = key.text.trim().clone()
+            let why = try_key(provider, typed)
+            if why.is_empty() { keep_service(w, provider, typed) } else { not_connected(w, why) }
+        }
+        .OpenRouterInBrowser => openrouter_in_browser(dir, places, w)
+        .ChatGptInBrowser => chatgpt_in_browser(dir, places, w)
+        .SignOut => sign_out(places, w)
+        .List { provider } => list_models(w, provider)
+    }
+}
+
+/// Serves requests until the window closes.
+// ponytail: a request already on its way cannot be stopped, so closing can wait for it, at most 30 s.
+pub fn run_services(dir: str, places: hades.connect.Places, w: Wires) needs { Serving } {
+    loop {
+        let ask = try { w.asks.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        if w.asks.is_closed() { return }
+        serve(dir, places, w, ask)
+    }
+}
