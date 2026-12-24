@@ -1,0 +1,36 @@
+/// OpenRouter's sign-in: the browser brings back a code, which is traded for a key of the person's own account.
+namespace hades.connect
+
+@derive(std.Json)
+priv struct KeyWanted { code: str, code_verifier: str, code_challenge_method: str }
+
+priv fn key_for(p: Places, code: str, verifier: str) -> str needs { http.Call } fails { Trouble } {
+    let wanted = std.json.encode(KeyWanted { code: code.clone(), code_verifier: verifier.clone(), code_challenge_method: "S256" })
+    let answer = post("${p.openrouter}/api/v1/auth/keys", "application/json", wanted)?
+    let key = text_of(answer.body, "key")
+    if answer.status != 200 || !key.starts_with("sk-or-") || !fits(key) { fail .Refused }
+    key
+}
+
+priv fn new_secret_or_stop() -> str needs { std.sys.Random } fails { Trouble } {
+    charon.core.new_secret() catch { _ => fail Trouble.NoPort }
+}
+
+/// Opens the browser, waits at most ten minutes, and returns a key of the person's own account.
+pub fn openrouter_sign_in(p: Places, wishes: std.sync.Channel<Wish>) -> str needs { http.Call, charon.client.Browser, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    // OpenRouter may leave out `state`, so the secret that decides is in the path.
+    let secret = new_secret_or_stop()?
+    let state = new_secret_or_stop()?
+    let verifier = new_secret_or_stop()?
+    let (listener, port) = open_door()?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let pairs = form([
+        ("callback_url", "http://localhost:$port/$secret"), ("code_challenge", charon.core.challenge(verifier))
+        ("code_challenge_method", "S256"), ("key_label", "Hades"), ("state", state.clone())
+    ])
+    let way = Way { path: "/$secret", state, state_needed: false }
+    let query = through_browser(listener, way, "${p.openrouter}/auth?$pairs", wishes)?
+    let code = value_of(query, "code") ?? ""
+    if !fits(code) { fail .Refused }
+    key_for(p, code, verifier)?
+}

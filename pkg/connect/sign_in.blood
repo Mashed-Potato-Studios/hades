@@ -1,0 +1,87 @@
+/// What the two sign-ins share: what can go wrong, where the services live, and how they are asked.
+namespace hades.connect
+
+/// Why a sign-in or a renewal did not work. It never holds anything a service said, which could be a secret.
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    Cancelled
+    /// Ten minutes went by.
+    TooLate
+    NoBrowser
+    NoPort
+    Refused
+    NoAnswer
+    /// What came back cannot be proved to come from the service, or to be meant for this app.
+    NotTrusted
+    PlanNotAllowed
+    SignInAgain
+    /// The key storage did not take it, or did not give it.
+    NotKept
+}
+
+/// What the window asks while the browser is open.
+@derive(Copy, Eq, Show)
+pub enum Wish { Cancel, OpenAgain }
+
+/// Where a service lives. Tests put a pretend one here.
+pub struct Places { pub openrouter: str, pub openai_auth: str }
+
+pub fn real_places() -> Places { Places { openrouter: "https://openrouter.ai", openai_auth: "https://auth.openai.com" } }
+
+/// A service that stalls may not hold the thread for long.
+priv const SERVICE_TIME: http.ClientTimeout = http.ClientTimeout { connect_ms: 5_000, total_ms: 15_000 }
+priv const ANSWER_LIMIT: u64 = 262_144
+/// No token or code is anywhere near this long.
+priv const LONGEST_SECRET: u64 = 16_384
+
+/// Whether a value from the network may be used: it goes into headers, forms and the key storage.
+priv fn fits(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len == 0 || bytes.len > LONGEST_SECRET { return false }
+    for b in bytes { if b <= ' ' || b > '~' || b == '"' || b == '\\' { return false } }
+    true
+}
+
+priv fn form(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for (name, value) in pairs {
+        out.push(if out.is_empty() { "$name=" } else { "&$name=" })
+        std.enc.push_percent(mut out, value, .Component)
+    }
+    out
+}
+
+priv fn parsed(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+/// A text field, or empty if there is none or it is something else.
+priv fn text_of(v: std.json.Value, name: str) -> str {
+    match v.get(name) ?? .Null { .Str { value } => value.clone(), _ => "" }
+}
+
+/// A whole number, written as a number or as text. Anything else is 0.
+priv fn number_of(v: std.json.Value, name: str) -> u64 {
+    match v.get(name) ?? .Null {
+        .Str { value } => std.text.parse_u64(value) ?? 0
+        .Number { value } => std.text.parse_u64(std.json.Value.Number { value: value.clone() }.encode()) ?? 0
+        _ => 0
+    }
+}
+
+priv struct Answer { status: u16, body: std.json.Value }
+
+/// Sends one request. No answer and a server's own failure are `NoAnswer`: nothing was decided.
+priv fn exchange(move request: http.ClientRequest) -> Answer needs { http.Call } fails { Trouble } {
+    let answer = try {
+        let r = request.with_timeout(SERVICE_TIME).with_header("Accept", "application/json")?.with_header("User-Agent", "hades/1.0")?
+        http.Call.execute(http.ClientRequest { max_response_bytes: ANSWER_LIMIT, ..r })?
+    } catch { _ => fail Trouble.NoAnswer }
+    if answer.status >= 500 { fail .NoAnswer }
+    Answer { status: answer.status, body: parsed(std.text.from_utf8_lossy(answer.body)) }
+}
+
+priv fn fetch(url: str) -> Answer needs { http.Call } fails { Trouble } { exchange(http.ClientRequest.get(url))? }
+
+priv fn post(url: str, kind: str, body: str) -> Answer needs { http.Call } fails { Trouble } {
+    let r = http.ClientRequest.post(url).with_header("Content-Type", kind) catch { _ => fail Trouble.NoAnswer }
+    exchange(http.ClientRequest { body: .Text { data: body.clone() }, ..r })?
+}

@@ -1,0 +1,83 @@
+/// Renewing and signing out.
+namespace hades.connect
+
+priv fn token(server: str, log: std.sync.Channel<str>) -> std.Result<str, Trouble> needs { ui.desktop.CredentialHost, std.sys.Clock } {
+    provide { PretendOpenAI(server, log), http.Call.Loopback } { try chatgpt_token(places()) }
+}
+
+priv fn out(server: str, log: std.sync.Channel<str>) -> bool needs { ui.desktop.CredentialHost, std.sys.Clock } {
+    provide { PretendOpenAI(server, log), http.Call.Loopback } {
+        match try chatgpt_sign_out(places()) { .Ok(told) => told, .Err(_) => false }
+    }
+}
+
+test "a token is renewed five minutes before its end, and the new pair is kept" {
+    provide { std.sys.Clock.Live, ui.desktop.CredentialHost.Memory } {
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move log)
+        assert token("ok", log) == .Err(.SignInAgain)
+        put_record(360)
+        assert token("ok", log) == .Ok("access-1") && drain(log).len() == 0
+        put_record(240)
+        assert token("ok", log) == .Ok("access-2")
+        let r = record_in(stored(RECORD))
+        assert r is .Some(k) && k.refresh_token == "refresh-2" && k.access_token == "access-2" && k.id_token == "id-1" && k.ends_s > now_s() + 3000
+        let asked = drain(log)
+        assert asked.len() == 1 && asked[0].contains("grant_type=refresh_token") && asked[0].contains("client_id=oaiapp_1")
+    }
+}
+
+test "only OpenAI's word that the renewal token is dead deletes it" {
+    provide { std.sys.Clock.Live, ui.desktop.CredentialHost.Memory } {
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move log)
+        for dead in ["invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused", "nested"] {
+            put_record(10)
+            assert token(dead, log) == .Err(.SignInAgain) && stored(RECORD) == ""
+        }
+        put_record(10)
+        let before = stored(RECORD)
+        assert token("down", log) == .Err(.NoAnswer) && stored(RECORD) == before
+        assert token("bad-client", log) == .Err(.Refused) && stored(RECORD) == before
+    }
+}
+
+test "a pair that cannot be kept is not used, and a grant that was taken back is kept and not used" {
+    provide { std.sys.Clock.Live, ui.desktop.CredentialHost.Memory } {
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move log)
+        put_record(10)
+        provide { ReadOnly } { assert token("ok", log) == .Err(.NotKept) }
+        assert token("no-plan", log) == .Err(.PlanNotAllowed)
+        assert record_in(stored(RECORD)) is .Some(k) && k.refresh_token == "refresh-2"
+    }
+}
+
+test "signing out ends the session at OpenAI and keeps only what the next sign-in needs" {
+    provide { std.sys.Clock.Live, ui.desktop.CredentialHost.Memory } {
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move log)
+        assert out("ok", log) && drain(log).len() == 0
+        put_record(3000)
+        ui.desktop.CredentialHost.set(SHELF, HOST, "urn:uuid:x")?
+        ui.desktop.CredentialHost.set(SHELF, KNOWN, "{\"client_id\":\"oaiapp_1\",\"sub\":\"maya\"}")?
+        assert out("ok", log)
+        let asked = drain(log)
+        assert asked.len() == 2 && asked[1].starts_with("/oauth/revoke ") && asked[1].contains("token=refresh-1") && asked[1].contains("token_type_hint=refresh_token")
+        assert stored(RECORD) == "" && stored(HOST) != "" && stored(KNOWN) != "" && chatgpt_plan()? is .None
+    }
+}
+
+test "without an answer the tokens are gone all the same, and it says so" {
+    provide { std.sys.Clock.Live, ui.desktop.CredentialHost.Memory } {
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move log)
+        put_record(3000)
+        assert !out("no-revoke", log) && stored(RECORD) == ""
+        // Three tries, each with the address asked for first.
+        assert drain(log).len() == 6
+        put_record(3000)
+        assert !out("evil-revoke", log) && stored(RECORD) == ""
+        assert drain(log).len() == 1
+    }
+}

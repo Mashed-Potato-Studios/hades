@@ -1,0 +1,82 @@
+/// What the key storage holds for the ChatGPT account.
+///
+/// `chatgpt` is there while someone is signed in. `chatgpt-host` names this install for good.
+/// `chatgpt-known` stays after a sign-out, so the next sign-in keeps the account's client ID.
+namespace hades.connect
+
+priv const SHELF: str = "hades"
+priv const RECORD: str = "chatgpt"
+priv const HOST: str = "chatgpt-host"
+priv const KNOWN: str = "chatgpt-known"
+
+/// It has no `Show`, so it cannot end up in a log.
+@derive(Eq, std.Json)
+priv struct Record { client_id: str, sub: str, email: str, host_id: str, id_token: str, access_token: str, refresh_token: str, ends_s: u64 }
+
+@derive(Eq, std.Json)
+priv struct Known { client_id: str, sub: str }
+
+/// An entry's text, or `None` if there is no entry.
+priv fn entry(account: str) -> Option<str> needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    match try ui.desktop.CredentialHost.get(SHELF, account) {
+        .Ok(bytes) => .Some(std.text.from_utf8_lossy(bytes))
+        .Err(.NotFound) => .None
+        .Err(e) => fail e
+    }
+}
+
+priv fn keep(account: str, text: str) needs { ui.desktop.CredentialHost } fails { Trouble } {
+    try { ui.desktop.CredentialHost.set(SHELF, account, text)? } catch { _ => fail Trouble.NotKept }
+}
+
+priv fn forget(account: str) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    match try ui.desktop.CredentialHost.delete(SHELF, account) {
+        .Ok(_) | .Err(.NotFound) => {}
+        .Err(e) => fail e
+    }
+}
+
+/// What cannot be read counts as no record. The next sign-in replaces it.
+priv fn record_in(text: str) -> Option<Record> {
+    try { .Some(std.json.decode<Record>(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn known_in(text: str) -> Option<Known> {
+    try {
+        let k = std.json.decode<Known>(text)?
+        if fits(k.client_id) && fits(k.sub) && k.client_id != FIRST_CLIENT { .Some(k.clone()) } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// The client ID and account of the last sign-in. Reading it must work, or an entry could be overwritten.
+priv fn known() -> Option<Known> needs { ui.desktop.CredentialHost } fails { Trouble } {
+    let text = entry(KNOWN) catch { _ => fail Trouble.NotKept }
+    if text is .Some(t) { known_in(t) } else { .None }
+}
+
+priv fn is_host_id(id: str) -> bool { id.starts_with("urn:uuid:") && id.len() == 45 && fits(id) }
+
+/// This install's name at OpenAI: a random `urn:uuid:`, made once.
+priv fn host_id() -> str needs { ui.desktop.CredentialHost, std.sys.Random } fails { Trouble } {
+    let kept = entry(HOST) catch { _ => fail Trouble.NotKept }
+    if kept is .Some(id) && is_host_id(id) { return id.clone() }
+    let b = std.sys.Random.bytes(16) catch { _ => fail Trouble.NotKept }
+    // The version and variant bits of a random UUID.
+    b[6] = (b[6] & 0x0f) | 0x40
+    b[8] = (b[8] & 0x3f) | 0x80
+    let hex = std.enc.hex_str(b)
+    let id = "urn:uuid:${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+    keep(HOST, id)?
+    id
+}
+
+/// What the window may know about the signed-in ChatGPT account.
+@derive(Eq, Show)
+pub struct Plan { pub email: str }
+
+/// Who is signed in, from the key storage alone.
+pub fn chatgpt_plan() -> Option<Plan> needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    let .Some(text) = entry(RECORD)? else { return .None }
+    let .Some(r) = record_in(text) else { return .None }
+    .Some(Plan { email: r.email.clone() })
+}

@@ -1,0 +1,81 @@
+/// The life of a ChatGPT sign-in after it began: renewing the access token, and signing out.
+namespace hades.connect
+
+/// A token is renewed this long before its end.
+priv const RENEW_EARLY_S: u64 = 300
+/// What OpenAI says when a renewal token can never be used again.
+priv const DEAD: [str; 6] = ["invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"]
+/// Waits before telling OpenAI of a sign-out again.
+priv const AGAIN_MS: [i64; 2] = [500, 1_000]
+
+/// OpenAI's errors come as `{"error":"…"}` or as `{"error":{"code":"…"}}`.
+priv fn error_code(body: std.json.Value) -> str {
+    let plain = text_of(body, "error")
+    if plain.is_empty() { text_of(body.get("error") ?? .Null, "code") } else { plain }
+}
+
+priv fn signed_in() -> Record needs { ui.desktop.CredentialHost } fails { Trouble } {
+    let text = entry(RECORD) catch { _ => fail Trouble.NotKept }
+    let .Some(t) = text else { fail .SignInAgain }
+    let .Some(r) = record_in(t) else { fail .SignInAgain }
+    if !fits(r.access_token) || !fits(r.refresh_token) || !fits(r.client_id) { fail .SignInAgain }
+    r
+}
+
+/// The new pair is kept before anyone uses it: the old renewal token is spent.
+priv fn renew(p: Places, r: Record) -> str needs { http.Call, ui.desktop.CredentialHost, std.sys.Clock } fails { Trouble } {
+    let answer = post("${p.openai_auth}/api/accounts/oauth/token", FORM, form([
+        ("grant_type", "refresh_token"), ("client_id", r.client_id.clone())
+        ("refresh_token", r.refresh_token.clone()), ("resource", RESOURCE.clone())
+    ]))?
+    if answer.status != 200 {
+        let code = error_code(answer.body)
+        if !(DEAD.any { d => d == code }) { fail .Refused }
+        forget(RECORD) catch { _ => fail Trouble.NotKept }
+        fail .SignInAgain
+    }
+    let .Some(tokens) = tokens_in(answer.body, now_s()) else { fail .NotTrusted }
+    keep(RECORD, std.json.encode(Record { access_token: tokens.access.clone(), refresh_token: tokens.refresh.clone(), ends_s: tokens.ends_s, ..r.clone() }))?
+    // A grant can be taken back. An answer without a scope keeps the one it had.
+    if !tokens.scope.is_empty() && !may_use_plan(tokens.scope) { fail .PlanNotAllowed }
+    tokens.access.clone()
+}
+
+/// The access token, renewed first if it ends within five minutes. Only one thread may call this.
+pub fn chatgpt_token(p: Places) -> str needs { http.Call, ui.desktop.CredentialHost, std.sys.Clock } fails { Trouble } {
+    let r = signed_in()?
+    if r.ends_s > now_s() + RENEW_EARLY_S { return r.access_token.clone() }
+    renew(p, r)?
+}
+
+/// The address for ending a session, as OpenAI publishes it. It gets the renewal token, so it has to be
+/// on the same server as the sign-in.
+priv fn revocation_url(p: Places) -> str needs { http.Call } fails { Trouble } {
+    let answer = fetch("${p.openai_auth}/.well-known/openid-configuration")?
+    let url = text_of(answer.body, "revocation_endpoint")
+    if answer.status != 200 || !url.starts_with("${p.openai_auth}/") || !fits(url) { fail .NotTrusted }
+    url
+}
+
+priv fn revoke(p: Places, r: Record) needs { http.Call } fails { Trouble } {
+    let answer = post(revocation_url(p)?, FORM, form([("token", r.refresh_token.clone()), ("token_type_hint", "refresh_token"), ("client_id", r.client_id.clone())]))?
+    if answer.status != 200 { fail .Refused }
+}
+
+/// Whether OpenAI was told. Only an unanswered attempt is worth another.
+priv fn told(p: Places, r: Record) -> bool needs { http.Call, std.sys.Clock } {
+    for i in 0..AGAIN_MS.len() + 1 {
+        let again = try { revoke(p, r)?; return true } catch { e => e is .NoAnswer }
+        if !again || i == AGAIN_MS.len() { break }
+        std.sys.Clock.sleep(std.time.millis(AGAIN_MS[i]))
+    }
+    false
+}
+
+/// Returns whether OpenAI could be told. The tokens are gone from this computer either way.
+pub fn chatgpt_sign_out(p: Places) -> bool needs { http.Call, ui.desktop.CredentialHost, std.sys.Clock } fails { ui.desktop.CredentialError } {
+    let .Some(text) = entry(RECORD)? else { return true }
+    let ended = if record_in(text) is .Some(r) { told(p, r) } else { false }
+    forget(RECORD)?
+    ended
+}
