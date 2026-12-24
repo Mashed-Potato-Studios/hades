@@ -33,6 +33,28 @@ priv service Door {
     fn come(state: Option<str>, code: Option<str>, problem: Option<str>) -> http.Response
 }
 
+/// The wishes of pages that came while the browser was awaited, for after it.
+priv struct Later { cell: std.sync.Shared<std.sync.Mutex<Vec<TeamAsk>>> }
+
+priv const MOST_KEPT: u64 = 32
+
+priv fn new_later() -> Later { Later { cell: std.sync.Shared.new_mutex<Vec<TeamAsk>>([]) } }
+
+/// A `Clear` that finds no room takes the last place, so it is never the one that is lost.
+priv fn keep_wish(later: Later, ask: TeamAsk) {
+    std.sync.Shared.with_mutex(later.cell, |mut kept: Vec<TeamAsk>| -> () {
+        if kept.len() < MOST_KEPT { kept.push(ask.clone()) }
+        else if ask is .Clear { kept[MOST_KEPT - 1] = ask.clone() }
+    })
+}
+
+priv fn kept_wishes(later: Later) -> Vec<TeamAsk> { std.sync.Shared.with_mutex(later.cell, |mut kept: Vec<TeamAsk>| -> Vec<TeamAsk> { kept.clone() }) }
+
+priv fn drop_later(move later: Later) {
+    let Later { cell } = move later
+    std.sync.Shared.release_mutex(move cell)
+}
+
 /// Lets in only a visitor that knows `state`. Any program or web page may knock on this port.
 priv layer DoorLive(app: str, state: str, box: Box): Door {
     fn come(state_said: Option<str>, code: Option<str>, problem: Option<str>) -> http.Response {
@@ -45,8 +67,8 @@ priv layer DoorLive(app: str, state: str, box: Box): Door {
 }
 
 /// Serves `listener` until the browser came back, the person changed their mind, or the clock passes `until`.
-/// `again` opens the browser once more.
-priv fn wait_at_door(listener: std.os.Fd, app: str, state: str, until: u64, w: Wires, again: () -> ()) -> Caught needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+/// `again` opens the browser once more. What pages ask meanwhile goes into `later`.
+priv fn wait_at_door(listener: std.os.Fd, app: str, state: str, until: u64, w: Wires, later: Later, again: () -> ()) -> Caught needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let box = Box { cell: std.sync.Shared.new_mutex<Option<Caught>>(.None) }
     defer drop_box(move box)
     provide { DoorLive(app, state, box), Door.App } {
@@ -58,7 +80,8 @@ priv fn wait_at_door(listener: std.os.Fd, app: str, state: str, until: u64, w: W
                     .SignOut => catch_it(box, .SignOut)
                     .Quit => catch_it(box, .Quit)
                     .OpenAgain => again()
-                    .Start { .. } | .TryAgain | .Team(_) => {}
+                    .Team(wish) => keep_wish(later, wish)
+                    .Start { .. } | .TryAgain => {}
                 }
             }
             if std.sys.Clock.now() >= until { catch_it(box, .TooLate) }

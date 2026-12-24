@@ -1,0 +1,382 @@
+/// The client's teams and devices against a stand-in for the accounts server, over real HTTP messages.
+namespace charon.client
+
+test "the start reads an entry from part 1 and takes the first team, and a restart remembers the picked one" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            signed_in(PART_ONE)
+            let k = start()
+            assert s.heard() == "me; teams; team t1"
+            assert names(k) == "Tide:Owner,Reef:Member" && team_in(k) == "t1" && kept_team() == "t1"
+            assert done(mut k, .PickTeam { team: "t2" })
+            assert s.heard() == "team t2" && team_in(k) == "t2" && kept_team() == "t2"
+            let later = start()
+            assert s.heard() == "me; teams; team t2" && team_in(later) == "t2"
+            // Gone while the app was closed: the first one, without a word.
+            s.drop_team("t2")
+            let after = start()
+            assert team_in(after) == "t1" && kept_team() == "t1" && after.shown.refusal is .None
+        }
+    }
+}
+
+test "what is known stays when the teams cannot be asked for" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            for call in ["teams", "team t1"] {
+                s.refuse(call, .Broken)
+                k.look()
+                assert names(k) == "Tide:Owner,Reef:Member" && team_in(k) == "t1" && kept_team() == "t1" && k.shown.refusal is .None
+                s.relent()
+            }
+            provide { Down } {
+                k.look_at_teams()
+                assert names(k) == "Tide:Owner,Reef:Member" && team_in(k) == "t1"
+            }
+        }
+    }
+}
+
+test "the two pages load what they show" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            assert done(mut k, .LoadDevices) && s.heard() == "devices" && k.shown.devices.len() == 2
+            assert done(mut k, .LoadTeam) && s.heard() == "teams; team t1" && team_in(k) == "t1"
+            s.refuse("devices", .Broken)
+            assert refused(mut k, .LoadDevices, .NoServer) && k.shown.devices.len() == 2
+            s.refuse("teams", .Broken)
+            assert refused(mut k, .LoadTeam, .NoServer) && team_in(k) == "t1"
+            s.relent()
+            s.refuse("team t1", .Broken)
+            assert refused(mut k, .LoadTeam, .NoServer) && team_in(k) == "t1"
+        }
+    }
+}
+
+test "a device is signed out, also when the list cannot be asked for after it" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            assert done(mut k, .LoadDevices)
+            let _ = s.heard()
+            assert done(mut k, .EndDevice { device: "d2" }) && s.heard() == "end d2; devices"
+            s.refuse("devices", .Broken)
+            assert done(mut k, .EndDevice { device: "d2" }) && k.shown.devices.len() == 1
+            s.relent()
+            s.refuse("end d9", .NotThere)
+            assert refused(mut k, .EndDevice { device: "d9" }, .NotThere) && k.shown.devices.len() == 2 && team_in(k) == "t1"
+        }
+    }
+}
+
+test "making a team goes into it" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            assert done(mut k, .MakeTeam { name: "  Coral \n club " })
+            assert s.heard() == "make Coral club; team t3" && team_in(k) == "t3" && kept_team() == "t3" && k.shown.arrived == 1
+            assert names(k) == "Tide:Owner,Reef:Member,Coral club:Owner"
+            assert refused(mut k, .MakeTeam { name: " \n " }, .BadName) && s.heard() == ""
+            // The team exists, so no refusal may make the person make it twice.
+            s.refuse("team t3", .Broken)
+            s.drop_team("t3")
+            assert done(mut k, .PickTeam { team: "t1" })
+            assert done(mut k, .MakeTeam { name: "Coral" })
+            assert team_in(k) == "" && kept_team() == "t3" && k.shown.arrived == 2
+            s.relent()
+            assert done(mut k, .LoadTeam) && team_in(k) == "t3"
+        }
+    }
+}
+
+test "every change to the current team shows its answer" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            assert done(mut k, .Rename { name: " Deep  Tide " }) && s.heard() == "change t1 rename Deep Tide"
+            assert names(k) == "Deep Tide:Owner,Reef:Member" && k.shown.team is .Some(v) && v.mine.team.name == "Deep Tide"
+            assert refused(mut k, .Rename { name: "  " }, .BadName) && s.heard() == ""
+            assert done(mut k, .SetRole { person: "p2", role: .Admin }) && s.heard() == "change t1 role p2 Admin"
+            assert done(mut k, .Remove { person: "p2" }) && s.heard() == "change t1 remove p2"
+            assert done(mut k, .DropInvite { invite: "i1" }) && s.heard() == "change t1 drop i1"
+            assert done(mut k, .HandOver { person: "p2" }) && s.heard() == "change t1 hand p2"
+            assert names(k) == "Deep Tide:Admin,Reef:Member"
+        }
+    }
+}
+
+test "an invite link is kept, copied, and forgotten" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    let got = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move got)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, Clip(got), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            let link = charon.core.invite_link(HOME, SECRET)
+            assert refused(mut k, .CopyLink, .NoCopy) && got.try_recv() is .Err(_)
+            assert done(mut k, .Invite { role: .Member })
+            assert s.heard() == "invite t1 Member; team t1" && k.shown.link == link && !k.shown.copied
+            assert done(mut k, .CopyLink) && k.shown.copied && next(got) == link && s.heard() == ""
+            provide { FullClip } { assert refused(mut k, .CopyLink, .NoCopy) }
+            // A new link has not been copied yet, and the invite is made even if the list cannot be read.
+            s.refuse("team t1", .Broken)
+            assert done(mut k, .Invite { role: .Admin }) && k.shown.link == link && !k.shown.copied && team_in(k) == "t1"
+            assert done(mut k, .Clear) && k.shown.link == ""
+        }
+    }
+}
+
+test "leaving and deleting move to the next team, or to none" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            assert done(mut k, .Delete) && s.heard() == "delete t1; team t2"
+            assert names(k) == "Reef:Member" && team_in(k) == "t2" && kept_team() == "t2"
+            assert done(mut k, .Leave) && s.heard() == "leave t2"
+            assert names(k) == "" && team_in(k) == "" && kept_team() == "" && k.shown.arrived == 0
+        }
+    }
+}
+
+test "a pasted invite is looked at and accepted, and only this server's links are sent" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            let link = " ${charon.core.invite_link(HOME, SECRET)}\n"
+            let elsewhere = charon.core.invite_link("http://127.0.0.1:9999", SECRET)
+            assert refused(mut k, .LookAtInvite { link: elsewhere }, .BadLink) && refused(mut k, .Accept { link: "nonsense" }, .BadLink)
+            assert s.heard() == ""
+            assert done(mut k, .LookAtInvite { link: link.clone() }) && s.heard() == "look $SECRET"
+            assert k.shown.invitation is .Some(i) && i.team == "Kelp"
+            assert done(mut k, .Accept { link: link.clone() }) && s.heard() == "accept $SECRET; team t4"
+            assert team_in(k) == "t4" && kept_team() == "t4" && k.shown.arrived == 1 && k.shown.invitation is .None
+            assert names(k) == "Tide:Owner,Reef:Member,Kelp:Member"
+            // Someone who is in already just goes there, once.
+            assert done(mut k, .Accept { link: link.clone() }) && names(k) == "Tide:Owner,Reef:Member,Kelp:Member" && k.shown.arrived == 2
+            // In, even if the team cannot be read now.
+            assert done(mut k, .PickTeam { team: "t1" })
+            s.refuse("team t4", .Broken)
+            assert done(mut k, .Accept { link: link.clone() }) && team_in(k) == "" && kept_team() == "t4" && k.shown.arrived == 3
+        }
+    }
+}
+
+priv struct Case { call: str, ask: TeamAsk, why: charon.api.Problem, told: Refusal }
+
+test "each refusal of the server is said in the words for that wish" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            let link = charon.core.invite_link(HOME, SECRET)
+            let cases: Vec<Case> = [
+                Case { call: "make Kelp", ask: .MakeTeam { name: "Kelp" }, why: .Wrong, told: .BadName }
+                Case { call: "change t1 rename Kelp", ask: .Rename { name: "Kelp" }, why: .Wrong, told: .BadName }
+                Case { call: "look $SECRET", ask: .LookAtInvite { link: link.clone() }, why: .Wrong, told: .BadLink }
+                Case { call: "accept $SECRET", ask: .Accept { link: link.clone() }, why: .Wrong, told: .BadLink }
+                Case { call: "change t1 role p1 Member", ask: .SetRole { person: "p1", role: .Member }, why: .Wrong, told: .NotAllowed }
+                Case { call: "invite t1 Admin", ask: .Invite { role: .Admin }, why: .NotAllowed, told: .NotAllowed }
+                Case { call: "leave t1", ask: .Leave, why: .NotAllowed, told: .NotAllowed }
+                Case { call: "accept $SECRET", ask: .Accept { link: link.clone() }, why: .Over, told: .DeadInvite }
+                Case { call: "look $SECRET", ask: .LookAtInvite { link: link.clone() }, why: .Over, told: .DeadInvite }
+                Case { call: "make Kelp", ask: .MakeTeam { name: "Kelp" }, why: .TooMany, told: .Full }
+                Case { call: "delete t1", ask: .Delete, why: .Broken, told: .NoServer }
+            ]
+            for c in cases {
+                s.refuse(c.call, c.why)
+                assert refused(mut k, c.ask.clone(), c.told)
+                assert team_in(k) == "t1" && kept_team() == "t1" && names(k) == "Tide:Owner,Reef:Member" && k.shown.arrived == 0
+                s.relent()
+            }
+        }
+    }
+}
+
+test "removed from the current team, the person is told and taken to another" {
+    let asks: Vec<TeamAsk> = [.LoadTeam, .Rename { name: "Kelp" }, .Remove { person: "p2" }, .Invite { role: .Member }, .Leave, .Delete]
+    for ask in asks {
+        let s = new_stand()
+        defer drop_stand(move s)
+        provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+            provide { charon.api.Accounts.App, http.Call.Loopback } {
+                let k = begun(s)
+                s.drop_team("t1")
+                // The stand-in's `change`, `invite` and the two deletes do not look at the list by themselves.
+                for call in ["invite t1 Member", "leave t1", "delete t1"] { s.refuse(call, .NotThere) }
+                assert refused(mut k, ask, .NotThere)
+                assert team_in(k) == "t2" && kept_team() == "t2" && names(k) == "Reef:Member"
+            }
+        }
+    }
+}
+
+test "a picked team that is gone leaves the list, and the current one stays" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            s.refuse("team t2", .Broken)
+            assert refused(mut k, .PickTeam { team: "t2" }, .NoServer) && team_in(k) == "t1" && kept_team() == "t1"
+            s.relent()
+            s.drop_team("t2")
+            assert refused(mut k, .PickTeam { team: "t2" }, .NotThere)
+            assert team_in(k) == "t1" && kept_team() == "t1" && names(k) == "Tide:Owner"
+            // The last one goes too.
+            s.drop_team("t1")
+            assert refused(mut k, .Rename { name: "Kelp" }, .NotThere) && team_in(k) == "" && kept_team() == "" && names(k) == ""
+        }
+    }
+}
+
+test "a person or invite that is not there does not take the team away" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            s.refuse("change t1 drop i9", .NotThere)
+            assert refused(mut k, .DropInvite { invite: "i9" }, .NotThere) && s.heard() == "change t1 drop i9; team t1"
+            assert team_in(k) == "t1" && kept_team() == "t1" && names(k) == "Tide:Owner,Reef:Member"
+        }
+    }
+}
+
+test "a server that does not answer refuses every wish and loses nothing" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            let link = charon.core.invite_link(HOME, SECRET)
+            let asks: Vec<TeamAsk> = [
+                .LoadDevices, .LoadTeam, .PickTeam { team: "t2" }, .MakeTeam { name: "Kelp" }, .Rename { name: "Kelp" }
+                .Invite { role: .Member }, .DropInvite { invite: "i1" }, .SetRole { person: "p2", role: .Admin }, .HandOver { person: "p2" }
+                .Remove { person: "p2" }, .Leave, .Delete, .LookAtInvite { link: link.clone() }, .Accept { link: link.clone() }, .EndDevice { device: "d2" }
+            ]
+            provide { Down } {
+                for ask in asks { assert refused(mut k, ask.clone(), .NoServer) }
+            }
+            assert team_in(k) == "t1" && kept_team() == "t1" && names(k) == "Tide:Owner,Reef:Member" && k.shown.me is .Some(_)
+        }
+    }
+}
+
+test "a session that ends during a wish ends here too" {
+    let link = charon.core.invite_link(HOME, SECRET)
+    // The call that finds out, and the wish it belongs to. The last ones are loads after a change that counted.
+    let cases: Vec<(str, TeamAsk)> = [
+        ("devices", .LoadDevices), ("teams", .LoadTeam), ("team t1", .LoadTeam), ("team t2", .PickTeam { team: "t2" })
+        ("make Kelp", .MakeTeam { name: "Kelp" }), ("change t1 rename Kelp", .Rename { name: "Kelp" }), ("leave t1", .Leave), ("delete t1", .Delete)
+        ("invite t1 Member", .Invite { role: .Member }), ("look $SECRET", .LookAtInvite { link: link.clone() })
+        ("accept $SECRET", .Accept { link: link.clone() }), ("end d2", .EndDevice { device: "d2" })
+        ("team t1", .Invite { role: .Member }), ("team t3", .MakeTeam { name: "Kelp" }), ("team t4", .Accept { link: link.clone() })
+        ("team t2", .Leave), ("devices", .EndDevice { device: "d2" })
+    ]
+    for (call, ask) in cases {
+        let s = new_stand()
+        defer drop_stand(move s)
+        provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+            provide { charon.api.Accounts.App, http.Call.Loopback } {
+                let k = begun(s)
+                s.refuse(call, .NotSignedIn)
+                k.team_ask(ask.clone())
+                assert k.shown.me is .None && k.shown.trouble == .Some(.Ended) && kept_token() == ""
+                assert !k.shown.busy && k.shown.refusal is .None && k.shown.teams.is_empty() && k.shown.team is .None && k.shown.link == ""
+                // Nothing more is asked for someone who is not signed in.
+                let _ = s.heard()
+                k.team_ask(.LoadTeam)
+                assert s.heard() == ""
+            }
+        }
+    }
+}
+
+test "a session that ends at the start ends here too" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    provide { ui.desktop.CredentialHost.Memory, NoBrowser, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            for call in ["teams", "team t1"] {
+                signed_in(PART_ONE)
+                s.refuse(call, .NotSignedIn)
+                let k = start()
+                assert k.shown.me is .None && k.shown.trouble == .Some(.Ended) && kept_token() == ""
+                s.relent()
+            }
+        }
+    }
+}
+
+test "signing in through the browser loads the teams" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    let w = new_wires()
+    defer drop_wires(move w)
+    provide { ui.desktop.CredentialHost.Memory, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = start()
+            provide { Returns } { assert k.sign_in(w, "google") }
+            assert s.heard() == "teams; team t1" && names(k) == "Tide:Owner,Reef:Member" && team_in(k) == "t1"
+        }
+    }
+}
+
+test "a wish kept during the wait is done for the same person, and only a Clear for another" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    let w = new_wires()
+    defer drop_wires(move w)
+    provide { ui.desktop.CredentialHost.Memory, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            ask_later(w, .LoadDevices)
+            provide { Returns } { assert k.sign_in(w, "github") }
+            assert s.heard() == "teams; team t1; devices" && k.shown.devices.len() == 2
+            s.enter_as("p2")
+            k.shown.link = "l"
+            ask_later(w, .MakeTeam { name: "Kelp" })
+            ask_later(w, .Clear)
+            provide { Returns } { assert k.sign_in(w, "github") }
+            assert s.heard() == "teams; team t1" && k.shown.link == "" && w.asks.try_recv() is .Err(_)
+        }
+    }
+}
+
+test "only so many wishes are kept, and a Clear is never the one lost" {
+    let s = new_stand()
+    defer drop_stand(move s)
+    let w = new_wires()
+    defer drop_wires(move w)
+    provide { ui.desktop.CredentialHost.Memory, NoClipboard, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, StandIn(s) } {
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = begun(s)
+            for _ in 0..40 { ask_later(w, .LookAtInvite { link: charon.core.invite_link(HOME, SECRET) }) }
+            ask_later(w, .Clear)
+            let _ = w.asks.try_send(.Cancel)
+            provide { FakeBrowser("away", "") } { assert k.sign_in(w, "github") }
+            // Thirty-one looks and the Clear, which took the last place.
+            assert s.heard().split("; ").len() == 31 && k.shown.invitation is .None
+        }
+    }
+}
