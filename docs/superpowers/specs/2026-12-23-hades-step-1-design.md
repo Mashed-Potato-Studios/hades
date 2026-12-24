@@ -223,6 +223,10 @@ asks and the person sees the exact command. Approval covers that one run, and th
 file limits still apply. An approved command can send the worktree's contents
 elsewhere, and the prompt says so.
 
+A task can also be allowed to use `127.0.0.1`, for test suites that start a server.
+It is off by default and only a person can turn it on, because it reaches every server
+on the Mac, including databases.
+
 ### Git
 
 Only the engine changes Git state. For its commands, the engine:
@@ -336,6 +340,8 @@ What these results do not cover:
 
 Known sandbox limits:
 
-- With no network, a test suite cannot open a server on `127.0.0.1`.
+- A test suite can open a server on `127.0.0.1` only if the person allows it for the task.
+- A sandboxed command cannot read the repository's git folder or create a repository
+  inside the worktree.
 - A command can read the names of the person's running background jobs through `launchctl`. It cannot create one, and stopping one is untested.
 - Tools that start their own `sandbox-exec`, such as `swift build`, need their own sandbox turned off.
