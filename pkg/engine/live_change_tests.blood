@@ -1,0 +1,134 @@
+/// Live uncommitted work read from scratch repositories without touching their index.
+namespace hades.engine
+
+struct LiveLab { root: str, repo: str, data: str }
+
+priv fn live_env(root: str) -> Vec<str> { ["HOME=$root/home", "PATH=/usr/bin:/bin"] }
+
+priv fn LiveLab.run(l: LiveLab, script: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    l.run_in(l.repo, script)?
+}
+
+priv fn LiveLab.run_in(l: LiveLab, cwd: str, script: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let spec = RunSpec { program: "/bin/sh", args: ["-ec", script.clone()], cwd: cwd.clone(), env: live_env(l.root) }
+    let end = run_streaming(spec) { b =>
+        out.push_bytes(b)
+        true
+    }?
+    if end != .Exited(0) { std.r#test.fail_msg("$script: ${std.text.from_utf8_lossy(out.view_of())}") }
+}
+
+priv fn make_live_lab(root: str) -> LiveLab needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let real = std.path.resolve(root)?
+    for d in ["home", "repo", "data dir"] { std.sys.Fs.make_dir_all("$real/$d")? }
+    let l = LiveLab { root: real.clone(), repo: "$real/repo", data: "$real/data dir" }
+    l.run("git config --global user.name Pat; git config --global user.email pat@example.com; git init -q -b main; printf 'one\\ntwo\\n' > a.txt; printf 'bye\\n' > gone.txt; printf '*.log\\n' > .gitignore; git add .; git commit -qm first")?
+    l
+}
+
+priv fn live_head(l: LiveLab, rev: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    commit_id(repo_place(l.repo), rev)?
+}
+
+/// Nothing is left behind, neither beside the worktree's index nor where agents can write.
+priv fn no_live_index(w: Workspace) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list(w.private_dir)?.len() == 0 && !std.sys.Fs.list(w.git_dir)?.any { e => e.name.starts_with("live-index") }
+}
+
+priv fn live_task(l: LiveLab, base: str) -> hades.core.Task {
+    hades.core.Task { id: "t1", title: "Live work", repo: l.repo.clone(), base_branch: "main", base_commit: base.clone() }
+}
+
+bundle LiveHost = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv }
+
+test "live work shows edited, new and deleted files and never an ignored one" {
+    provide { LiveHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_live_lab(tmp.path())?
+        let t = live_task(l, live_head(l, "main")?)
+        let w = open_workspace(l.data, t)?
+        std.sys.write_text("${w.worktree}/a.txt", "one\nTWO\n")?
+        std.sys.write_text("${w.worktree}/new.txt", "fresh\n")?
+        std.sys.Fs.remove("${w.worktree}/gone.txt")?
+        std.sys.write_text("${w.worktree}/temp.log", "ignored\n")?
+        let index_path = "${w.git_dir}/index"
+        let before_index = std.sys.Fs.read(index_path)?
+        let before_status = git_read(w.place(), ["status", "--porcelain"])?
+        let before_head = commit_id(w.place(), "HEAD")?
+        let before_a = std.sys.Fs.read_text("${w.worktree}/a.txt")?
+        let got = work_now(w, "main")?
+        assert got.files == 3
+        assert got.text.contains("diff --git a/a.txt b/a.txt")
+        assert got.text.contains("+TWO")
+        assert got.text.contains("diff --git a/new.txt b/new.txt") && got.text.contains("+fresh")
+        assert got.text.contains("diff --git a/gone.txt b/gone.txt") && got.text.contains("-bye")
+        assert !got.text.contains("temp.log")
+        assert std.sys.Fs.read(index_path)? == before_index
+        assert git_read(w.place(), ["status", "--porcelain"])? == before_status
+        assert commit_id(w.place(), "HEAD")? == before_head
+        assert std.sys.Fs.read_text("${w.worktree}/a.txt")? == before_a
+        assert no_live_index(w)?
+    }
+}
+
+test "live work works while a merge is unfinished" {
+    provide { LiveHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_live_lab(tmp.path())?
+        let t = live_task(l, live_head(l, "main")?)
+        let w = open_workspace(l.data, t)?
+        std.sys.write_text("${w.worktree}/a.txt", "task side\n")?
+        l.run_in(w.worktree, "git add a.txt; git commit -qm task")?
+        l.run("printf 'main side\\n' > a.txt; git add a.txt; git commit -qm main")?
+        l.run_in(w.worktree, "if git merge main >/dev/null 2>&1; then exit 9; fi")?
+        let index_path = "${w.git_dir}/index"
+        let before_index = std.sys.Fs.read(index_path)?
+        let before_status = git_read(w.place(), ["status", "--porcelain"])?
+        let before_head = commit_id(w.place(), "HEAD")?
+        let got = work_now(w, "main")?
+        assert got.files >= 1
+        assert got.text.contains("<<<<<<<") || got.text.contains("task side")
+        assert std.sys.Fs.read(index_path)? == before_index
+        assert git_read(w.place(), ["status", "--porcelain"])? == before_status
+        assert commit_id(w.place(), "HEAD")? == before_head
+        assert no_live_index(w)?
+    }
+}
+
+test "a gitattributes that calls files binary hides nothing from live work" {
+    provide { LiveHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_live_lab(tmp.path())?
+        l.run("printf '*.txt binary\\n' > .gitattributes; git add .gitattributes; git commit -qm attrs")?
+        let t = live_task(l, live_head(l, "main")?)
+        let w = open_workspace(l.data, t)?
+        std.sys.write_text("${w.worktree}/a.txt", "one\nTWO\n")?
+        let got = work_now(w, "main")?
+        assert got.files == 1
+        assert got.text.contains("+TWO")
+    }
+}
+
+test "live work removes its private index after a git failure" {
+    provide { LiveHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_live_lab(tmp.path())?
+        let t = live_task(l, live_head(l, "main")?)
+        let w = open_workspace(l.data, t)?
+        std.sys.write_text("${w.worktree}/a.txt", "changed\n")?
+        let index_path = "${w.git_dir}/index"
+        let before_index = std.sys.Fs.read(index_path)?
+        let failed = try { let _ = work_now(w, "missing-branch")?; false } catch {
+            GitError.Failed { .. } => true
+            std.sys.IoError { .. } => false
+        }
+        assert failed
+        assert std.sys.Fs.read(index_path)? == before_index
+        assert no_live_index(w)?
+    }
+}

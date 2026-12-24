@@ -1,0 +1,34 @@
+/// Reads a worktree's uncommitted work against the point where the task left its base branch.
+namespace hades.engine
+
+@derive(Eq, Show)
+pub struct WorkNow { pub text: str, pub files: u64 }
+
+/// A private index name that no other live read is using.
+priv fn live_index_name(dir: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let stamp = std.sys.Clock.wall().ns
+    let n: u64 = 0
+    loop {
+        let path = if n == 0 { "$dir/live-index-$stamp" } else { "$dir/live-index-$stamp-$n" }
+        if !std.sys.Fs.exists(path)? { break path }
+        n += 1
+    }
+}
+
+/// Everything the worktree holds now, new files too, against where the task left its base branch.
+pub fn work_now(w: Workspace, base_branch: str) -> WorkNow needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, GitError } {
+    // Beside the worktree's own index and not in the private folder: agents can write there, and git
+    // reads this file outside the sandbox.
+    let tmp = live_index_name(w.git_dir)?
+    let own = "${w.git_dir}/index"
+    let bytes: Vec<u8> = if std.sys.Fs.exists(own)? { std.sys.Fs.read(own)? } else { [] }
+    std.sys.Fs.write(tmp, bytes)?
+    defer std.sys.Fs.remove(tmp)?
+    let place = GitPlace { git_dir: w.git_dir.clone(), work_tree: w.worktree.clone(), index: tmp.clone() }
+    let _ = git(place, ["add", "--all"])?
+    let base = git_read(place, ["merge-base", "refs/heads/$base_branch", "HEAD"])?.trim().clone()
+    let text = git_read(place, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--text", "--ignore-submodules=all", base])?
+    let files: u64 = 0
+    for line in text.lines() { if line.starts_with("diff --git ") { files += 1 } }
+    WorkNow { text, files }
+}
