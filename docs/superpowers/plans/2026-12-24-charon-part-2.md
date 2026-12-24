@@ -247,14 +247,14 @@ pub fn pages<Msg>(mut v: ui.View<Msg>, a: charon.client.Auth, w: Words, l: Look,
 
 ### Task 5: Join and Hades
 
-- [ ] The example app draws `pages`. The robot signs in two people with two clients: Maya makes a team and invites, Tomás looks and joins, Maya sees him, removes him, and his next call is refused. `charon/check.sh` runs it.
-- [ ] Hades draws `charon.ui.pages` with its own look over everything but the dialogs, and provides `MacClipboard`. New gallery scenes `team` and `devices`. Refusals and pages do not disturb the line.
-- [ ] README: the new parts, and that teammates on other machines need part 3.
-- [ ] Commit: `feat: use Charon's teams and devices in Hades`
+- [x] The example app draws `pages`. The robot signs in two people with two clients: Maya makes a team and invites, Tomás looks and joins, Maya sees him, removes him, and his next call is refused. `charon/check.sh` runs it.
+- [x] Hades draws `charon.ui.pages` with its own look over everything but the dialogs, and provides `MacClipboard`. New gallery scenes `team` and `devices`. Refusals and pages do not disturb the line.
+- [x] README: the new parts, and that teammates on other machines need part 3.
+- [x] Commit: `feat: use Charon's teams and devices in Hades`
 
 ### Task 6: Reviews
 
 - [x] Two people who accept one invite at the same moment, on two real connections to one database file, leave one new member. Task 2 only tested one after the other.
-- [ ] Small things the reviews of tasks 3 and 4 left: a page that closes while the browser fails to reopen keeps its old link until the wait ends; a name or address cut with an ellipsis should still be read out whole; the account menu says "Switch or manage" to a person with no team.
+- [ ] Small things the reviews of tasks 3 and 4 left: a page that closes while the browser fails to reopen keeps its old link until the wait ends; a name or address cut with an ellipsis should still be read out whole; the account menu says "Switch or manage" to a person with no team; a page left open when a session ends is there again at the next sign-in (fixed only in Hades so far, belongs in `Auth.take_news`); `check.sh` should stop with a clear sentence if port 4400 or 4401 is taken.
 - [ ] A security review and a code review, then fixes with a test for each fault, then every test without cache, lint, `charon/check.sh`, the pictures and the start cases.
 - [ ] Tick this plan, write what was not verified, and merge into `main` if the user agrees.
