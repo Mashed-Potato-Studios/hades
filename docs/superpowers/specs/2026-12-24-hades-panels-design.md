@@ -80,7 +80,7 @@ Mobile stays after these.
 - Closing a tab hides the project. Its tasks stay in the log, running tasks go on, and opening the
   repository brings them back. If tasks are running, Hades says so before closing the tab.
 - Tasks from before this change are grouped by their repository, so none disappears.
-- If the folder was moved or deleted, the tab stays and offers **Choose folder**.
+- If the folder was moved or deleted, the tab stays. Pointing it to the new place comes later.
 
 ## 5. Panels
 
@@ -114,12 +114,15 @@ else in sections 4 to 6, and before the picture that was approved earlier.
 - Until a person moves something, Hades looks as it does today: the tasks on the left, the agent's session in
   the middle, the change on the right with its tabs for tests and history, and the task's name, line and
   buttons above them. Same places, sizes, spacing and colours.
-- A panel's title and buttons show only while the pointer is over its top edge or the keyboard is in it. They
-  lie in space that is empty today, so nothing shifts when they appear. No boxes are added around panels.
+- A panel has a small handle in the empty strip at its top, which shows only while the pointer is there or the
+  keyboard is on it. Dragging it moves the panel, pressing it opens a menu with everything else. Nothing shifts
+  and nothing is covered. No boxes are added around panels.
+- New task and Settings stay as they are, on the whole right side, and are not panels.
+- One agent's panel shows the whole session, as today. Only with two or more does each show its own part.
 - With one project there are no tabs. With a second one they use the empty strip beside the window's own buttons.
 - Files, Terminal and the other new panels open only when a person asks for them.
-- The message box stays where it is, in the session. Opening a panel by name is a small search that a
-  shortcut or a button brings up, not a bar that is always there.
+- The message box stays where it is, in the session. There is no bar at the bottom. One small button beside
+  Settings opens a menu of all panels. It is the only new thing on the screen.
 - **Back to the standard layout** undoes every change to the panels in one step.
 - The new window is compared with pictures of today's at 1080 x 700 and 1360 x 860, and the person sees both
   before it is merged.
