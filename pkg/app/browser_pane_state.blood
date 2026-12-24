@@ -33,8 +33,6 @@ pub struct BrowserState {
     pub project: str = ""
     /// Whether this system has a real web view.
     pub works: bool = true
-    /// A dock tab is hovered, so its tooltip lies over the dock.
-    pub over_dock: bool = false
     /// Calls for the WebPane service, drained by `flush_browser`.
     pub acts: Vec<BrowserAct> = []
 }
@@ -128,6 +126,8 @@ pub fn BrowserState.take(st: BrowserState, m: BrowserMsg) -> BrowserState {
             out.error_url = ""
             out.acts.push(BrowserAct.Forward)
         }
+        // The page that failed never came, so there is nothing to load again but its address.
+        .Reload if !out.error.is_empty() && !out.address.is_empty() => out = open_into(out, out.address.clone()),
         .Reload => {
             out.error = ""
             out.error_code = 0i64
@@ -170,13 +170,16 @@ pub fn State.remember_browser(mut s: State) {
     let repo = browser_project(s)
     if repo.is_empty() || s.browser.address.is_empty() { return }
     let url = s.browser.address.clone()
-    let matched = s.places.list.any { w => w.repo == repo }
-    if !matched { return }
+    // This runs after every turn, and the address is nearly always the same.
+    if !(s.places.list.any { w => w.repo == repo && w.browser != url }) { return }
     let list: Vec<Workspace> = []
     for w in s.places.list {
         if w.repo == repo { list.push(Workspace { browser: url.clone(), ..w.clone() }) } else { list.push(w.clone()) }
     }
     s.places = Workspaces { list, ..s.places.clone() }
+    s.window.keep_repo = repo
+    s.window.keep_page = true
+    s.window.keep_in = KEEP_AFTER
 }
 
 pub fn State.take_browser(mut s: State, m: BrowserMsg) {
@@ -193,10 +196,10 @@ pub fn State.take_web_state(mut s: State, ws: WebState) {
 /// Whether the native page may be over the dock: Browser is on screen and nothing covers it.
 pub fn State.browser_shown(s: State) -> bool {
     if !(s.screen is .Line) || s.task() is .None { return false }
-    if !s.layout().shows(.Browser) { return false }
+    if !s.visible_layout().shows(.Browser) { return false }
     if !(s.window.menu is .Closed) { return false }
     if s.auth.menu_open || !(s.auth.page is .Closed) { return false }
-    if s.window.drag is .Some(_) || s.browser.over_dock { return false }
+    if s.window.drag is .Some(_) { return false }
     if !s.window.ask_close.is_empty() || !s.ask_cancel.is_empty() || !s.ask_remove.is_empty() || !s.ask_disconnect.is_empty() { return false }
     if s.browser.project != browser_project(s) { return false }
     true
@@ -223,10 +226,10 @@ pub fn State.place_browser(mut s: State, host: u64, x: f32, y: f32, w: f32, h: f
 
 /// The field of the address bar, wherever Browser is drawn right now.
 pub fn browser_address_id(s: State) -> ui.Id {
-    let base = if s.layout().filled is .Some(.Browser) {
+    let base = if s.visible_layout().filled is .Some(.Browser) {
         ui.key("root").child("filled").child("body")
     } else {
-        let l = s.layout()
+        let l = s.visible_layout()
         let at: u64 = 0u64
         for i in 0..l.groups.len() {
             if (l.groups[i].tools.any { t => t == .Browser }) { at = i; break }
@@ -236,31 +239,15 @@ pub fn browser_address_id(s: State) -> ui.Id {
     base.child("browser_tool").child("bar").child("address").child("box").child("input")
 }
 
-/// Whether the pointer is over one of the dock's tabs, whose tooltip lies over the dock.
-priv fn scene_over_dock_tab(s: State, scene: ui.Scene<Msg>) -> bool {
-    let hovered = scene.hovered()
-    if hovered == ui.Id.none() { return false }
-    let l = s.layout()
-    for gi in 0..l.groups.len() {
-        let g = l.groups[gi]
-        for t in g.tools {
-            let id = ui.key("root").child("dock").child("group_${gi}").child("tabs")
-                .child("tab_${tool_key(t)}").child("main").child("action")
-            if hovered == id { return true }
-        }
-    }
-    false
-}
-
 /// Clears a page of another project and loads what this one remembers.
 fn State.enter_browser_project(mut s: State, host: u64) needs { WebPane } {
     let repo = browser_project(s)
     if s.browser.project == repo { return }
     if host != 0u64 { WebPane.close(host) }
-    let saved = saved_address(s, repo)
+    let saved = clean_address(saved_address(s, repo)) ?? ""
     let out = BrowserState {
         address: saved.clone(), typed: saved.clone(), project: repo
-        works: s.browser.works, over_dock: s.browser.over_dock
+        works: s.browser.works
     }
     if !saved.is_empty() { out.acts.push(BrowserAct.Load { url: saved }) }
     s.browser = out
@@ -274,9 +261,7 @@ pub fn keep_browser(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) needs 
         let host = lw.sh.host_handle()
         let focused = lw.session.scene.focused()
         let placed = lw.session.scene.surface(BROWSER_SLOT)
-        let hover = scene_over_dock_tab(s, lw.session.scene)
         s.browser.works = WebPane.works()
-        s.browser.over_dock = hover
         s.enter_browser_project(host)
         if s.browser.typing && focused != browser_address_id(s) {
             s.browser.typing = false
@@ -290,7 +275,8 @@ pub fn keep_browser(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) needs 
             .Some(p) => s.place_browser(host, p.rect.x, p.rect.y, p.rect.w, p.rect.h, p.visible)
             .None => WebPane.place(host, BROWSER_SLOT, 0.0, 0.0, 0.0, 0.0, false)
         }
-        s.flush_browser(host)
+        // A page remembered from last time loads when Browser is looked at, not before.
+        if s.browser_shown() { s.flush_browser(host) }
         r.restore_slot(ix, move lw)
     }
 }

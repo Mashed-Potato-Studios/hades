@@ -9,6 +9,11 @@
 extern void *blood_mac_nswindow(uint64_t host);
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
+// The port of Hades's accounts server, which no page may reach.
+#ifndef HADES_ACCOUNTS_PORT
+#define HADES_ACCOUNTS_PORT 4400
+#endif
+
 static const uint64_t HADES_EV_KEY = 7ULL;
 static const uint64_t HADES_EV_QUIT = 10ULL;
 static const uint64_t HADES_QUIT_APP = 1ULL;
@@ -18,7 +23,8 @@ static WKWebView *g_webview = nil;
 static uint64_t g_host = 0ULL;
 static id g_monitor = nil;
 static WKContentRuleList *g_rules = nil;
-static BOOL g_rules_tried = NO;
+static BOOL g_rules_asked = NO;
+static NSString *g_waiting_url = nil;
 static NSInteger g_error_code = 0;
 static NSString *g_error_url = nil;
 static NSString *g_request_url = nil;
@@ -29,10 +35,8 @@ static void hades_set_error(NSInteger code, NSString *url) {
 static void hades_clear_error(void) { g_error_code = 0; g_error_url = nil; }
 static BOOL hades_is_blocked(NSURL *url) {
     if (!url) return NO;
-    NSString *host = url.host.lowercaseString;
-    if (!host) return NO;
-    if ([host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"] || [host isEqualToString:@"::1"]) return url.port.integerValue == 4400;
-    return NO;
+    // Under every name, because any host name can point to this computer.
+    return url.port.integerValue == HADES_ACCOUNTS_PORT;
 }
 static BOOL hades_about_allowed(NSURL *url) {
     if (!url || ![url.scheme.lowercaseString isEqualToString:@"about"]) return NO;
@@ -54,38 +58,27 @@ static NSString *hades_cut(NSString *s, NSUInteger max_chars) {
     return [s substringWithRange:[s rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, max_chars)]];
 }
 
-static WKContentRuleList *hades_rules(void) {
-    if (g_rules || g_rules_tried) return g_rules;
-    g_rules_tried = YES;
-    NSArray *rules = @[
-        @{ @"trigger": @{ @"url-filter": @"^http://127\\.0\\.0\\.1:4400" }, @"action": @{ @"type": @"block" } },
-        @{ @"trigger": @{ @"url-filter": @"^https://127\\.0\\.0\\.1:4400" }, @"action": @{ @"type": @"block" } },
-        @{ @"trigger": @{ @"url-filter": @"^http://localhost:4400" }, @"action": @{ @"type": @"block" } },
-        @{ @"trigger": @{ @"url-filter": @"^https://localhost:4400" }, @"action": @{ @"type": @"block" } },
-        @{ @"trigger": @{ @"url-filter": @"^http://\\[::1\\]:4400" }, @"action": @{ @"type": @"block" } },
-        @{ @"trigger": @{ @"url-filter": @"^https://\\[::1\\]:4400" }, @"action": @{ @"type": @"block" } },
-        @{ @"trigger": @{ @"url-filter": @"^ws://127\\.0\\.0\\.1:4400" }, @"action": @{ @"type": @"block" } },
-        @{ @"trigger": @{ @"url-filter": @"^ws://localhost:4400" }, @"action": @{ @"type": @"block" } },
-        @{ @"trigger": @{ @"url-filter": @"^wss://127\\.0\\.0\\.1:4400" }, @"action": @{ @"type": @"block" } },
-        @{ @"trigger": @{ @"url-filter": @"^wss://localhost:4400" }, @"action": @{ @"type": @"block" } }
-    ];
-    NSData *json_data = [NSJSONSerialization dataWithJSONObject:rules options:0 error:NULL];
-    NSString *json = json_data ? [[NSString alloc] initWithData:json_data encoding:NSUTF8StringEncoding] : nil;
-    if (!json) return nil;
-    __block BOOL done = NO;
+/// Asks WebKit for the rule that keeps pages, and everything they load, away from the accounts server.
+/// The first page waits for it. Without the rule no page loads.
+static void hades_ask_rules(void) {
+    if (g_rules || g_rules_asked) return;
+    g_rules_asked = YES;
+    NSString *json = [NSString stringWithFormat:
+        @"[{\"trigger\":{\"url-filter\":\"^[^:]+://[^/]*:%d/\"},\"action\":{\"type\":\"block\"}}]", HADES_ACCOUNTS_PORT];
     [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"hades-accounts-block"
         encodedContentRuleList:json
         completionHandler:^(WKContentRuleList *list, NSError *error) {
             (void)error;
+            g_rules_asked = NO;
             g_rules = list;
-            done = YES;
+            NSString *waiting = g_waiting_url;
+            g_waiting_url = nil;
+            if (!g_webview) return;
+            if (!list) { if (waiting) hades_set_error(-2, waiting); return; }
+            [g_webview.configuration.userContentController addContentRuleList:list];
+            NSURL *url = waiting ? [NSURL URLWithString:waiting] : nil;
+            if (url) [g_webview loadRequest:[NSURLRequest requestWithURL:url]];
         }];
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5.0];
-    while (!done && deadline.timeIntervalSinceNow > 0) {
-        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
-                                 beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
-    }
-    return g_rules;
 }
 
 @interface HadesWebView : WKWebView <WKNavigationDelegate, WKUIDelegate>
@@ -187,6 +180,17 @@ static BOOL hades_webview_focused(NSEvent *event) {
     NSView *v = (NSView *)fr;
     return v == g_webview || [v isDescendantOf:g_webview];
 }
+/// Gives the keyboard back to Hades. A hidden page must not keep it, and a shortcut of Hades must type there.
+static void hades_give_keys_back(void) {
+    NSWindow *win = g_webview.window;
+    NSResponder *fr = win.firstResponder;
+    if (!win || ![fr isKindOfClass:[NSView class]] || ![(NSView *)fr isDescendantOf:g_webview]) return;
+    NSView *root = win.contentView;
+    if (root.acceptsFirstResponder) { [win makeFirstResponder:root]; return; }
+    for (NSView *v in root.subviews) {
+        if (v != g_webview && v.acceptsFirstResponder) { [win makeFirstResponder:v]; return; }
+    }
+}
 static uint32_t hades_mod_bits(NSEventModifierFlags flags) {
     uint32_t m = 0;
     if (flags & NSEventModifierFlagCommand) m |= 1u;
@@ -221,6 +225,8 @@ static void hades_install_monitor(void) {
             else if (kc == 12) { kind = HADES_EV_QUIT; key_mods = (uint32_t)HADES_QUIT_APP; }
         }
         if (kind != 0ULL && g_host != 0ULL) {
+            // Everything but Reload goes on in Hades.
+            if (a != 'r') hades_give_keys_back();
             (void)blood_ui_post_event(g_host, kind, key_mods, a, 0);
             return nil;
         }
@@ -232,8 +238,6 @@ static void hades_ensure_webview(uint64_t host) {
     if (g_webview) return;
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
-    WKContentRuleList *rules = hades_rules();
-    if (rules) [config.userContentController addContentRuleList:rules];
     HadesWebView *view = [[HadesWebView alloc] initWithFrame:NSMakeRect(0, 0, 0, 0) configuration:config];
     view.navigationDelegate = view;
     view.UIDelegate = view;
@@ -243,6 +247,7 @@ static void hades_ensure_webview(uint64_t host) {
         view.inspectable = NO;
     }
     view.allowsLinkPreview = NO;
+    if (g_rules) [view.configuration.userContentController addContentRuleList:g_rules];
     g_webview = view;
     g_host = host;
     hades_install_monitor();
@@ -255,11 +260,13 @@ void hades_webview_place(uint64_t host, uint32_t slot, float x, float y, float w
             [g_webview removeFromSuperview];
             [g_webview stopLoading];
             g_webview = nil;
+            g_waiting_url = nil;
             g_host = 0ULL;
             hades_clear_error();
         }
+        // No web view, and none of its processes, before a page is wanted.
+        if (!g_webview && visible == 0ULL) return;
         hades_ensure_webview(host);
-        if (!g_webview) return;
         NSWindow *win = (__bridge NSWindow *)blood_mac_nswindow(host);
         NSView *root = win.contentView;
         if (!root) return;
@@ -285,6 +292,7 @@ void hades_webview_place(uint64_t host, uint32_t slot, float x, float y, float w
         [CATransaction setDisableActions:YES];
         g_webview.frame = frame;
         [CATransaction commit];
+        if (visible == 0ULL && !g_webview.isHidden) hades_give_keys_back();
         g_webview.hidden = (visible == 0ULL);
         (void)slot;
     }
@@ -292,7 +300,9 @@ void hades_webview_place(uint64_t host, uint32_t slot, float x, float y, float w
 
 void hades_webview_load(uint64_t host, const uint8_t *url_bytes, uint64_t url_len) {
     @autoreleasepool {
-        if (host == 0ULL || host != g_host || !g_webview || !url_bytes || url_len == 0ULL) return;
+        if (host == 0ULL || !url_bytes || url_len == 0ULL) return;
+        hades_ensure_webview(host);
+        if (host != g_host) return;
         NSString *s = [[NSString alloc] initWithBytes:url_bytes length:(NSUInteger)url_len encoding:NSUTF8StringEncoding];
         if (!s) return;
         NSURL *url = [NSURL URLWithString:s];
@@ -302,7 +312,9 @@ void hades_webview_load(uint64_t host, const uint8_t *url_bytes, uint64_t url_le
         }
         hades_clear_error();
         g_request_url = s;
-        [g_webview loadRequest:[NSURLRequest requestWithURL:url]];
+        if (g_rules) { [g_webview loadRequest:[NSURLRequest requestWithURL:url]]; return; }
+        g_waiting_url = s;
+        hades_ask_rules();
     }
 }
 void hades_webview_back(uint64_t host) {
@@ -317,7 +329,11 @@ void hades_webview_reload(uint64_t host) {
     if (host != g_host || !g_webview) return;
     hades_clear_error(); if (g_webview.URL) [g_webview reload];
 }
-void hades_webview_stop(uint64_t host) { if (host == g_host && g_webview) [g_webview stopLoading]; }
+void hades_webview_stop(uint64_t host) {
+    if (host != g_host || !g_webview) return;
+    g_waiting_url = nil;
+    [g_webview stopLoading];
+}
 
 uint64_t hades_webview_state(uint64_t host, uint8_t *out, uint64_t cap) {
     @autoreleasepool {
@@ -359,7 +375,9 @@ uint64_t hades_webview_state(uint64_t host, uint8_t *out, uint64_t cap) {
 void hades_webview_close(uint64_t host) {
     @autoreleasepool {
         if (host != 0ULL && host != g_host) return;
+        g_waiting_url = nil;
         if (g_webview) {
+            hades_give_keys_back();
             [g_webview stopLoading];
             g_webview.navigationDelegate = nil;
             g_webview.UIDelegate = nil;
