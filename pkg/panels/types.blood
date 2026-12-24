@@ -1,0 +1,290 @@
+/// Where each panel of a window goes. Pure rules: it draws nothing and touches nothing.
+namespace hades.panels
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Kind { Tasks, Planner, Builder, Reviewer, Change, Tests, History, Files, Terminal, Plan }
+
+/// `share` is its part of the column, compared with the other panels there.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Panel { pub kind: Kind, pub share: f32 = 1.0 }
+
+/// `fixed` above 0 is the points the column wants along, instead of its `share`.
+@derive(Eq, Show, std.Json)
+pub struct Column { pub panels: Vec<Panel>, pub share: f32 = 1.0, pub fixed: f32 = 0.0, pub folded: bool = false }
+
+/// `used` holds every open panel once, the one used longest ago first. The last one that is not folded is the panel in use.
+@derive(Eq, Show, std.Json)
+pub struct Layout { pub columns: Vec<Column>, pub rows: bool = false, pub used: Vec<Kind> = [], pub full: Option<Kind> = .None }
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+/// `Strip`: its whole column is folded. `Title`: only its title shows, because the column is too short for all its panels.
+@derive(Copy, Eq, Show)
+pub enum Shown { Open, Strip, Title }
+
+@derive(Copy, Eq, Show)
+pub struct Placed { pub kind: Kind, pub rect: Rect, pub shown: Shown }
+
+/// The space between two open neighbours. `Along`: after column `at`. `Across`: after panel `at` of column `column`.
+@derive(Copy, Eq, Show)
+pub enum Gap { Along { at: u64 }, Across { column: u64, at: u64 } }
+
+@derive(Copy, Eq, Show)
+pub struct Grip { pub gap: Gap, pub rect: Rect }
+
+@derive(Eq, Show)
+pub struct Arranged { pub panels: Vec<Placed>, pub grips: Vec<Grip> }
+
+/// Where a panel would land.
+@derive(Copy, Eq, Show)
+pub enum Spot { Before { column: u64 }, After { column: u64 }, Above { kind: Kind }, Below { kind: Kind } }
+
+@derive(Copy, Eq, Show)
+pub enum Way { Left, Right, Up, Down }
+
+pub const GAP: f32 = 8.0
+pub const STRIP: f32 = 34.0
+pub const TITLE: f32 = 34.0
+
+pub fn least_w(k: Kind) -> f32 {
+    match k {
+        .Tasks => 220.0
+        .Planner | .Builder | .Reviewer => 260.0
+        .Change => 280.0
+        .Tests | .History => 220.0
+        .Files => 200.0
+        .Terminal | .Plan => 260.0
+    }
+}
+
+pub fn least_h(k: Kind) -> f32 {
+    let _ = k
+    120.0
+}
+
+/// The window as it was before panels: tasks, builder and change in three columns.
+pub fn standard() -> Layout {
+    Layout {
+        columns: [
+            Column { fixed: 268.0, panels: [Panel { kind: .Tasks }] }
+            Column { panels: [Panel { kind: .Builder }] }
+            Column { panels: [Panel { kind: .Change }] }
+        ]
+        used: [.Tasks, .Change, .Builder]
+        full: .None
+        rows: false
+    }
+}
+
+priv fn fix_share(s: f32) -> f32 {
+    if !s.is_finite() || s <= 0.0 || s > 100_000.0 { 1.0 } else { s }
+}
+
+priv fn fix_fixed(s: f32) -> f32 {
+    if !s.is_finite() || s < 0.0 || s > 10_000.0 { 0.0 } else { s }
+}
+
+priv fn kinds_contains(xs: Vec<Kind>, k: Kind) -> bool {
+    for x in xs {
+        if x == k { return true }
+    }
+    false
+}
+
+/// Where a kind sits, or `.None` when it is not in the layout.
+priv fn find_kind(cols: Vec<Column>, k: Kind) -> Option<(u64, u64)> {
+    for ci in 0..cols.len() {
+        for pi in 0..cols[ci].panels.len() {
+            if cols[ci].panels[pi].kind == k { return .Some((ci, pi)) }
+        }
+    }
+    .None
+}
+
+priv fn column_of(cols: Vec<Column>, k: Kind) -> u64 {
+    match find_kind(cols, k) {
+        .Some((ci, _)) => ci
+        .None => 0
+    }
+}
+
+priv fn count_panels(l: Layout) -> u64 {
+    let n: u64 = 0
+    for c in l.columns { n += c.panels.len() }
+    n
+}
+
+priv fn open_columns(l: Layout) -> u64 {
+    let n: u64 = 0
+    for c in l.columns { if !c.folded { n += 1 } }
+    n
+}
+
+/// A layout read from a file can hold anything; this makes it usable again.
+pub fn repaired(l: Layout) -> Layout {
+    let seen: Vec<Kind> = []
+    let cols: Vec<Column> = []
+    for c in l.columns {
+        let panels: Vec<Panel> = []
+        for p in c.panels {
+            if !kinds_contains(seen, p.kind) {
+                seen.push(p.kind)
+                panels.push(Panel { kind: p.kind, share: fix_share(p.share) })
+            }
+        }
+        if panels.len() > 0 {
+            cols.push(Column { panels, share: fix_share(c.share), fixed: fix_fixed(c.fixed), folded: c.folded })
+        }
+    }
+    if cols.len() == 0 { return standard() }
+    let kept: Vec<Kind> = []
+    for i in 0..l.used.len() {
+        let k = l.used[i]
+        if find_kind(cols, k) is .Some(_) {
+            let later = false
+            for j in (i + 1)..l.used.len() {
+                if l.used[j] == k { later = true }
+            }
+            if !later { kept.push(k) }
+        }
+    }
+    let used: Vec<Kind> = []
+    for k in seen { if !kinds_contains(kept, k) { used.push(k) } }
+    for k in kept { used.push(k) }
+    let full: Option<Kind> = match l.full {
+        .Some(k) => if find_kind(cols, k) is .Some(_) { Option.Some(k) } else { Option.None }
+        .None => Option.None
+    }
+    if open_columns(Layout { columns: cols.clone(), ..l.clone() }) == 0 {
+        let newest = used[used.len() - 1]
+        let at = column_of(cols, newest)
+        let cols2: Vec<Column> = []
+        for i in 0..cols.len() {
+            if i == at { cols2.push(Column { folded: false, ..cols[i].clone() }) }
+            else { cols2.push(cols[i].clone()) }
+        }
+        return Layout { columns: cols2, rows: l.rows, used, full }
+    }
+    Layout { columns: cols, rows: l.rows, used, full }
+}
+
+pub fn Layout.has(l: Layout, k: Kind) -> bool {
+    find_kind(l.columns, k) is .Some(_)
+}
+
+pub fn Layout.in_use(l: Layout) -> Kind {
+    match l.full {
+        .Some(k) => return k
+        .None => {}
+    }
+    let n = l.used.len()
+    for step in 0..n {
+        let k = l.used[n - 1 - step]
+        match find_kind(l.columns, k) {
+            .Some((ci, _)) => if !l.columns[ci].folded { return k }
+            .None => {}
+        }
+    }
+    if n > 0 { l.used[n - 1] } else { .Tasks }
+}
+
+pub fn Layout.can_close(l: Layout, k: Kind) -> bool {
+    l.has(k) && count_panels(l) > 1
+}
+
+pub fn Layout.can_fold(l: Layout, k: Kind) -> bool {
+    match find_kind(l.columns, k) {
+        .Some((ci, _)) => !l.columns[ci].folded && open_columns(l) > 1
+        .None => false
+    }
+}
+
+priv fn touched(used: Vec<Kind>, k: Kind) -> Vec<Kind> {
+    let out: Vec<Kind> = []
+    for x in used { if x != k { out.push(x) } }
+    out.push(k)
+    out
+}
+
+priv fn without_kind(used: Vec<Kind>, k: Kind) -> Vec<Kind> {
+    let out: Vec<Kind> = []
+    for x in used { if x != k { out.push(x) } }
+    out
+}
+
+priv fn avg_col_share(cols: Vec<Column>) -> f32 {
+    if cols.len() == 0 { return 1.0 }
+    let sum: f32 = 0.0
+    for c in cols { sum += c.share }
+    sum / cols.len().to_f32()
+}
+
+priv fn avg_panel_share(panels: Vec<Panel>) -> f32 {
+    if panels.len() == 0 { return 1.0 }
+    let sum: f32 = 0.0
+    for p in panels { sum += p.share }
+    sum / panels.len().to_f32()
+}
+
+priv fn set_folded(cols: Vec<Column>, at: u64, folded: bool) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for i in 0..cols.len() {
+        if i == at { out.push(Column { folded, ..cols[i].clone() }) }
+        else { out.push(cols[i].clone()) }
+    }
+    out
+}
+
+priv fn remove_panel_kind(cols: Vec<Column>, k: Kind) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for c in cols {
+        let ps: Vec<Panel> = []
+        for p in c.panels { if p.kind != k { ps.push(p) } }
+        if ps.len() > 0 { out.push(Column { panels: ps, share: c.share, fixed: c.fixed, folded: c.folded }) }
+    }
+    out
+}
+
+priv fn with_used(l: Layout, used: Vec<Kind>) -> Layout {
+    repaired(Layout { columns: l.columns.clone(), rows: l.rows, used: used.clone(), full: l.full })
+}
+
+priv fn take_panel(cols: Vec<Column>, k: Kind) -> (Vec<Column>, Panel) {
+    let out: Vec<Column> = []
+    let taken: Option<Panel> = .None
+    for c in cols {
+        let ps: Vec<Panel> = []
+        for p in c.panels {
+            if p.kind == k { taken = .Some(p) } else { ps.push(p) }
+        }
+        if ps.len() > 0 { out.push(Column { panels: ps, share: c.share, fixed: c.fixed, folded: c.folded }) }
+    }
+    let got = match taken { .Some(p) => p, .None => Panel { kind: k, share: 1.0 } }
+    (out, got)
+}
+
+priv fn insert_col(cols: Vec<Column>, at: u64, c: Column) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for i in 0..cols.len() + 1 {
+        if i == at { out.push(c.clone()) }
+        if i < cols.len() { out.push(cols[i].clone()) }
+    }
+    out
+}
+
+priv fn insert_panel(cols: Vec<Column>, ci: u64, pi: u64, p: Panel, folded: bool) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for i in 0..cols.len() {
+        if i == ci {
+            let ps: Vec<Panel> = []
+            for j in 0..cols[i].panels.len() + 1 {
+                if j == pi { ps.push(p) }
+                if j < cols[i].panels.len() { ps.push(cols[i].panels[j]) }
+            }
+            out.push(Column { panels: ps, share: cols[i].share, fixed: cols[i].fixed, folded })
+        } else { out.push(cols[i].clone()) }
+    }
+    out
+}
+

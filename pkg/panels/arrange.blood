@@ -1,0 +1,315 @@
+/// Arrangement: one rectangle for each panel and each grip between open neighbours.
+namespace hades.panels
+
+priv fn sane(v: f32) -> f32 {
+    if !v.is_finite() || v < 0.0 { 0.0 } else { v }
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+/// Gaps stay at GAP; only a window too small even for the gaps shrinks them, so nothing leaves.
+priv fn gap_for(space: f32, n: u64) -> f32 {
+    if n <= 1 { return 0.0 }
+    let share = space / (n - 1).to_f32()
+    if share < GAP { share } else { GAP }
+}
+
+priv fn least_along_col(c: Column, rows: bool) -> f32 {
+    let m: f32 = 0.0
+    for p in c.panels {
+        let s = if rows { least_h(p.kind) } else { least_w(p.kind) }
+        if s > m { m = s }
+    }
+    m
+}
+
+priv fn panel_least_across(k: Kind, rows: bool) -> f32 {
+    if rows { least_w(k) } else { least_h(k) }
+}
+
+priv fn kind_pos(used: Vec<Kind>, k: Kind) -> u64 {
+    for i in 0..used.len() {
+        if used[i] == k { return i }
+    }
+    0
+}
+
+priv fn col_newest_pos(c: Column, used: Vec<Kind>) -> u64 {
+    let best: u64 = 0
+    let first = true
+    for p in c.panels {
+        let pos = kind_pos(used, p.kind)
+        if first || pos > best {
+            best = pos
+            first = false
+        }
+    }
+    best
+}
+
+priv fn col_newest_panel(c: Column, used: Vec<Kind>) -> u64 {
+    let best: u64 = 0
+    let best_i: u64 = 0
+    for i in 0..c.panels.len() {
+        let pos = kind_pos(used, c.panels[i].kind)
+        if i == 0 || pos > best {
+            best = pos
+            best_i = i
+        }
+    }
+    best_i
+}
+
+priv fn place_strip_col(c: Column, vx: f32, cw: f32, vh: f32, mut panels: Vec<Placed>) {
+    let n = c.panels.len()
+    let hgap = gap_for(vh, n)
+    let avail = vh - (n - 1).to_f32() * hgap
+    let each = if avail > 0.0 { avail / n.to_f32() } else { 0.0 }
+    let y: f32 = 0.0
+    for j in 0..n {
+        if j > 0 { y += hgap }
+        let hh = if j == n - 1 {
+            let r = vh - y
+            if r > 0.0 { r } else { 0.0 }
+        } else { each }
+        panels.push(Placed {
+            kind: c.panels[j].kind
+            rect: Rect { x: vx, y, w: cw, h: hh }
+            shown: .Strip
+        })
+        y += hh
+    }
+}
+
+priv fn choose_titles(c: Column, rows: bool, used: Vec<Kind>, vh: f32) -> (Vec<bool>, f32) {
+    let n = c.panels.len()
+    let gap_total = gap_for(vh, n) * (n - 1).to_f32()
+    let newest = col_newest_panel(c, used)
+    let titles: Vec<bool> = []
+    for _ in 0..n { titles.push(false) }
+    let searching = true
+    let need: f32 = 0.0
+    while searching {
+        need = gap_total
+        for i in 0..n {
+            need += if titles[i] { TITLE } else { panel_least_across(c.panels[i].kind, rows) }
+        }
+        if need <= vh {
+            searching = false
+        } else {
+            let cand: Option<u64> = .None
+            let best: u64 = 0
+            for i in 0..n {
+                if !titles[i] && i != newest {
+                    let pos = kind_pos(used, c.panels[i].kind)
+                    if cand is .None || pos < best { cand = .Some(i); best = pos }
+                }
+            }
+            match cand {
+                .Some(i) => titles[i] = true
+                .None => searching = false
+            }
+        }
+    }
+    let count: u64 = 0
+    for t in titles { if t { count += 1 } }
+    let title_h = if need > vh && count > 0 {
+        let avail = vh - gap_total
+        let avail = if avail > 0.0 { avail } else { 0.0 }
+        let cap = avail - panel_least_across(c.panels[newest].kind, rows)
+        if cap <= 0.0 { 0.0 } else { min_f32(TITLE, cap / count.to_f32()) }
+    } else { TITLE }
+    (titles, title_h)
+}
+
+priv fn place_open_col(c: Column, rows: bool, used: Vec<Kind>, col_ix: u64, vx: f32, cw: f32, vh: f32, mut panels: Vec<Placed>, mut grips: Vec<Grip>) {
+    let n = c.panels.len()
+    let hgap = gap_for(vh, n)
+    let gap_total = hgap * (n - 1).to_f32()
+    let (titles, title_h) = choose_titles(c, rows, used, vh)
+    let title_count: u64 = 0
+    for t in titles { if t { title_count += 1 } }
+    let open_shares: Vec<f32> = []
+    let open_least: Vec<f32> = []
+    let open_idx: Vec<u64> = []
+    for i in 0..n {
+        if !titles[i] {
+            open_idx.push(i)
+            open_shares.push(c.panels[i].share)
+            open_least.push(panel_least_across(c.panels[i].kind, rows))
+        }
+    }
+    let open_avail = vh - gap_total - title_count.to_f32() * title_h
+    let open_avail = if open_avail > 0.0 { open_avail } else { 0.0 }
+    let open_h = divide(open_shares, open_least, open_avail)
+    let heights: Vec<f32> = []
+    for _ in 0..n { heights.push(title_h) }
+    for j in 0..open_idx.len() { heights[open_idx[j]] = open_h[j] }
+    place_stack(c, titles, col_ix, vx, cw, vh, hgap, heights, mut panels, mut grips)
+}
+
+priv fn place_stack(c: Column, titles: Vec<bool>, col_ix: u64, vx: f32, cw: f32, vh: f32, hgap: f32, heights: Vec<f32>, mut panels: Vec<Placed>, mut grips: Vec<Grip>) {
+    let n = c.panels.len()
+    let y: f32 = 0.0
+    for j in 0..n {
+        if j > 0 { y += hgap }
+        let hh = if j == n - 1 {
+            let r = vh - y
+            if r > 0.0 { r } else { 0.0 }
+        } else { heights[j] }
+        let shown: Shown = if titles[j] { .Title } else { .Open }
+        let kind = c.panels[j].kind
+        panels.push(Placed { kind, rect: Rect { x: vx, y, w: cw, h: hh }, shown })
+        if j + 1 < n && !titles[j] && !titles[j + 1] {
+            grips.push(Grip {
+                gap: Gap.Across { column: col_ix, at: j }
+                rect: Rect { x: vx, y: y + hh, w: cw, h: hgap }
+            })
+        }
+        y += hh
+    }
+}
+
+priv fn fold_columns(l: Layout, vw: f32) -> (Vec<bool>, f32) {
+    let n = l.columns.len()
+    let gap_total = gap_for(vw, n) * (n - 1).to_f32()
+    let iu_col = column_of(l.columns, l.in_use())
+    let folded: Vec<bool> = []
+    for c in l.columns { folded.push(c.folded) }
+    let searching = true
+    while searching {
+        let need = gap_total
+        for i in 0..n {
+            need += if folded[i] { STRIP } else { least_along_col(l.columns[i], l.rows) }
+        }
+        if need <= vw {
+            searching = false
+        } else {
+            let cand: Option<u64> = .None
+            let best: u64 = 0
+            for i in 0..n {
+                if !folded[i] && i != iu_col {
+                    let pos = col_newest_pos(l.columns[i], l.used)
+                    if cand is .None || pos < best { cand = .Some(i); best = pos }
+                }
+            }
+            match cand {
+                .Some(i) => folded[i] = true
+                .None => searching = false
+            }
+        }
+    }
+    let need_now: f32 = gap_total
+    let folded_count: u64 = 0
+    for i in 0..n {
+        if folded[i] {
+            need_now += STRIP
+            folded_count += 1
+        } else {
+            need_now += least_along_col(l.columns[i], l.rows)
+        }
+    }
+    // Step 5: the strips thin evenly so the in-use column keeps its least when it can.
+    let strip_w = if need_now > vw && folded_count > 0 {
+        let cap = vw - gap_total - least_along_col(l.columns[iu_col], l.rows)
+        if cap <= 0.0 { 0.0 } else { min_f32(STRIP, cap / folded_count.to_f32()) }
+    } else { STRIP }
+    (folded, strip_w)
+}
+
+priv fn col_boxes(l: Layout, folded: Vec<bool>, vw: f32, strip_w: f32) -> (Vec<f32>, Vec<f32>) {
+    let n = l.columns.len()
+    let gap = gap_for(vw, n)
+    let gap_total = gap * (n - 1).to_f32()
+    let widths: Vec<f32> = []
+    for _ in 0..n { widths.push(0.0) }
+    let open_idx: Vec<u64> = []
+    let open_shares: Vec<f32> = []
+    let open_fixed: Vec<f32> = []
+    let open_least: Vec<f32> = []
+    let folded_count: u64 = 0
+    for i in 0..n {
+        if folded[i] {
+            widths[i] = strip_w
+            folded_count += 1
+        } else {
+            open_idx.push(i)
+            open_shares.push(l.columns[i].share)
+            open_fixed.push(l.columns[i].fixed)
+            open_least.push(least_along_col(l.columns[i], l.rows))
+        }
+    }
+    let avail_open = vw - gap_total - folded_count.to_f32() * strip_w
+    let avail_open = if avail_open > 0.0 { avail_open } else { 0.0 }
+    let open_w = divide_cols(open_shares, open_fixed, open_least, avail_open)
+    for j in 0..open_idx.len() { widths[open_idx[j]] = open_w[j] }
+    let col_x: Vec<f32> = []
+    let col_w: Vec<f32> = []
+    let x: f32 = 0.0
+    for i in 0..n {
+        if i > 0 { x += gap }
+        col_x.push(x)
+        let cw = if i == n - 1 {
+            let r = vw - x
+            if r > 0.0 { r } else { 0.0 }
+        } else { widths[i] }
+        col_w.push(cw)
+        x += cw
+    }
+    (col_x, col_w)
+}
+
+priv fn place_columns(l: Layout, vw: f32, vh: f32) -> Arranged {
+    let n = l.columns.len()
+    let gap = gap_for(vw, n)
+    let (folded, strip_w) = fold_columns(l, vw)
+    let (col_x, col_w) = col_boxes(l, folded, vw, strip_w)
+    let panels: Vec<Placed> = []
+    let grips: Vec<Grip> = []
+    for i in 0..n - 1 {
+        if !folded[i] && !folded[i + 1] {
+            grips.push(Grip {
+                gap: Gap.Along { at: i }
+                rect: Rect { x: col_x[i] + col_w[i], y: 0.0, w: gap, h: vh }
+            })
+        }
+    }
+    for i in 0..n {
+        if folded[i] {
+            place_strip_col(l.columns[i], col_x[i], col_w[i], vh, mut panels)
+        } else {
+            place_open_col(l.columns[i], l.rows, l.used, i, col_x[i], col_w[i], vh, mut panels, mut grips)
+        }
+    }
+    Arranged { panels, grips }
+}
+
+priv fn swap_rect(r: Rect) -> Rect {
+    Rect { x: r.y, y: r.x, w: r.h, h: r.w }
+}
+
+priv fn transpose(a: Arranged) -> Arranged {
+    let panels: Vec<Placed> = []
+    for p in a.panels {
+        panels.push(Placed { kind: p.kind, rect: swap_rect(p.rect), shown: p.shown })
+    }
+    let grips: Vec<Grip> = []
+    for g in a.grips {
+        grips.push(Grip { gap: g.gap, rect: swap_rect(g.rect) })
+    }
+    Arranged { panels, grips }
+}
+
+pub fn arrange(lay: Layout, w: f32, h: f32) -> Arranged {
+    let l = repaired(lay)
+    let w0 = sane(w)
+    let h0 = sane(h)
+    match l.full {
+        .Some(f) => return Arranged {
+            panels: [Placed { kind: f, rect: Rect { x: 0.0, y: 0.0, w: w0, h: h0 }, shown: .Open }]
+            grips: []
+        }
+        .None => {}
+    }
+    if l.rows { transpose(place_columns(l, h0, w0)) } else { place_columns(l, w0, h0) }
+}

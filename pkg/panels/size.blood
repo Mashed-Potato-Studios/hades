@@ -1,0 +1,157 @@
+/// Actions: resizing gaps and growing a column from the keyboard.
+namespace hades.panels
+
+priv fn placed_of(a: Arranged, k: Kind) -> Option<Placed> {
+    for p in a.panels { if p.kind == k { return .Some(p) } }
+    .None
+}
+
+priv fn col_is_strip(l: Layout, a: Arranged, ci: u64) -> bool {
+    let k = l.columns[ci].panels[0].kind
+    match placed_of(a, k) {
+        .Some(p) => p.shown is .Strip
+        .None => false
+    }
+}
+
+/// (first size, second size, gap middle, first least, second least)
+priv fn along_geo(l: Layout, w0: f32, h0: f32, at: u64) -> Option<(f32, f32, f32, f32, f32)> {
+    if l.columns.len() < 2 || at >= l.columns.len() - 1 { return .None }
+    if l.full is .Some(_) { return .None }
+    let arr = arrange(l, w0, h0)
+    if col_is_strip(l, arr, at) || col_is_strip(l, arr, at + 1) { return .None }
+    let k1 = l.columns[at].panels[0].kind
+    let k2 = l.columns[at + 1].panels[0].kind
+    let p1 = match placed_of(arr, k1) { .Some(x) => x, .None => return .None }
+    let p2 = match placed_of(arr, k2) { .Some(x) => x, .None => return .None }
+    let d1 = if l.rows { p1.rect.h } else { p1.rect.w }
+    let d2 = if l.rows { p2.rect.h } else { p2.rect.w }
+    let start = if l.rows { p1.rect.y + p1.rect.h } else { p1.rect.x + p1.rect.w }
+    let end = if l.rows { p2.rect.y } else { p2.rect.x }
+    let mid = start + (end - start) * 0.5
+    let min1 = least_along_col(l.columns[at], l.rows)
+    let min2 = least_along_col(l.columns[at + 1], l.rows)
+    .Some((d1, d2, mid, min1, min2))
+}
+
+priv fn col_extent(l: Layout, arr: Arranged, i: u64) -> f32 {
+    let k = l.columns[i].panels[0].kind
+    let r = match placed_of(arr, k) { .Some(p) => p.rect, .None => Rect {} }
+    if l.rows { r.h } else { r.w }
+}
+
+priv fn resize_along(l: Layout, w0: f32, h0: f32, at: u64, to: f32) -> Layout {
+    let (d1, d2, mid, min1, min2) = match along_geo(l, w0, h0, at) { .Some(x) => x, .None => return l.clone() }
+    let lo = min1 - d1
+    let hi = d2 - min2
+    if lo > hi { return l.clone() }
+    let raw = to - mid
+    let delta = if raw < lo { lo } else if raw > hi { hi } else { raw }
+    let n1 = d1 + delta
+    let n2 = d2 - delta
+    let arr = arrange(l, w0, h0)
+    let total: f32 = 0.0
+    let old_sum: f32 = 0.0
+    for i in 0..l.columns.len() {
+        if col_is_strip(l, arr, i) || l.columns[i].fixed > 0.0 { continue }
+        let s = if i == at { n1 } else if i == at + 1 { n2 } else { col_extent(l, arr, i) }
+        total += s
+        old_sum += l.columns[i].share
+    }
+    let cols: Vec<Column> = []
+    for i in 0..l.columns.len() {
+        if col_is_strip(l, arr, i) {
+            cols.push(l.columns[i].clone())
+        } else if l.columns[i].fixed > 0.0 {
+            let f = if i == at { n1 } else if i == at + 1 { n2 } else { l.columns[i].fixed }
+            cols.push(Column { fixed: f, ..l.columns[i].clone() })
+        } else {
+            let s = if i == at { n1 } else if i == at + 1 { n2 } else { col_extent(l, arr, i) }
+            let share = if total > 0.0 { old_sum * s / total } else { l.columns[i].share }
+            cols.push(Column { share, ..l.columns[i].clone() })
+        }
+    }
+    Layout { columns: cols, rows: l.rows, used: l.used.clone(), full: l.full }
+}
+
+priv fn across_panel_shares(c: Column, arr: Arranged, rows: bool, at: u64, n1: f32, n2: f32) -> Vec<Panel> {
+    let old_sum: f32 = 0.0
+    let total: f32 = 0.0
+    for j in 0..c.panels.len() {
+        match placed_of(arr, c.panels[j].kind) {
+            .Some(p) => if p.shown is .Open {
+                let s = if j == at { n1 } else if j == at + 1 { n2 } else if rows { p.rect.w } else { p.rect.h }
+                old_sum += c.panels[j].share
+                total += s
+            }
+            .None => {}
+        }
+    }
+    let ps: Vec<Panel> = []
+    for j in 0..c.panels.len() {
+        match placed_of(arr, c.panels[j].kind) {
+            .Some(p) => if p.shown is .Open {
+                let s = if j == at { n1 } else if j == at + 1 { n2 } else if rows { p.rect.w } else { p.rect.h }
+                let share = if total > 0.0 { old_sum * s / total } else { c.panels[j].share }
+                ps.push(Panel { kind: c.panels[j].kind, share })
+            } else { ps.push(c.panels[j]) }
+            .None => { ps.push(c.panels[j]) }
+        }
+    }
+    ps
+}
+
+priv fn resize_across(l: Layout, w0: f32, h0: f32, column: u64, at: u64, to: f32) -> Layout {
+    if l.full is .Some(_) || column >= l.columns.len() { return l.clone() }
+    if l.columns[column].panels.len() < 2 || at >= l.columns[column].panels.len() - 1 { return l.clone() }
+    let arr = arrange(l, w0, h0)
+    let c = l.columns[column].clone()
+    let k1 = c.panels[at].kind
+    let k2 = c.panels[at + 1].kind
+    let p1 = match placed_of(arr, k1) { .Some(x) => x, .None => return l.clone() }
+    let p2 = match placed_of(arr, k2) { .Some(x) => x, .None => return l.clone() }
+    if p1.shown != .Open || p2.shown != .Open { return l.clone() }
+    let d1 = if l.rows { p1.rect.w } else { p1.rect.h }
+    let d2 = if l.rows { p2.rect.w } else { p2.rect.h }
+    let start = if l.rows { p1.rect.x + p1.rect.w } else { p1.rect.y + p1.rect.h }
+    let end = if l.rows { p2.rect.x } else { p2.rect.y }
+    let mid = start + (end - start) * 0.5
+    let lo = panel_least_across(k1, l.rows) - d1
+    let hi = d2 - panel_least_across(k2, l.rows)
+    if lo > hi { return l.clone() }
+    let raw = to - mid
+    let delta = if raw < lo { lo } else if raw > hi { hi } else { raw }
+    let ps = across_panel_shares(c, arr, l.rows, at, d1 + delta, d2 - delta)
+    let cols: Vec<Column> = []
+    for i in 0..l.columns.len() {
+        if i == column {
+            cols.push(Column { panels: ps.clone(), share: c.share, fixed: c.fixed, folded: c.folded })
+        } else { cols.push(l.columns[i].clone()) }
+    }
+    Layout { columns: cols, rows: l.rows, used: l.used.clone(), full: l.full }
+}
+
+pub fn resize(lay: Layout, w: f32, h: f32, gap: Gap, to: f32) -> Layout {
+    let l = repaired(lay)
+    if l.full is .Some(_) || !to.is_finite() { return l }
+    let w0 = sane(w)
+    let h0 = sane(h)
+    let next = match gap {
+        .Along { at } => resize_along(l, w0, h0, at, to)
+        .Across { column, at } => resize_across(l, w0, h0, column, at, to)
+    }
+    repaired(next)
+}
+
+pub fn grow(lay: Layout, w: f32, h: f32, k: Kind, by: f32) -> Layout {
+    let l = repaired(lay)
+    if !by.is_finite() || l.full is .Some(_) { return l }
+    let ci = match find_kind(l.columns, k) { .Some((c, _)) => c, .None => return l }
+    let n = l.columns.len()
+    if n < 2 { return l }
+    let gap = if ci + 1 < n { Gap.Along { at: ci } } else { Gap.Along { at: ci - 1 } }
+    let at = match gap { .Along { at } => at, .Across { .. } => return l }
+    let (_, _, mid, _, _) = match along_geo(l, sane(w), sane(h), at) { .Some(x) => x, .None => return l }
+    let sign: f32 = if ci + 1 < n { 1.0 } else { -1.0 }
+    resize(l, w, h, gap, mid + sign * by)
+}
