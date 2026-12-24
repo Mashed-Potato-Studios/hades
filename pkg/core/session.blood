@@ -1,0 +1,48 @@
+/// Rules for what an agent and the people around it say and do during a session.
+namespace hades.core
+
+/// Only the agent that owns a running station can use tools and tokens.
+priv fn require_session(t: Task, by: Actor) fails { RuleError } {
+    require(by.kind is .Agent && by == t.owner_of(t.station), .WrongActor)?
+    require(t.status is .Running, .NotReady)?
+}
+
+/// Keeps what a person said, so every later session sees it. Agents' own words are only logged.
+priv fn add_note(t: Task, text: str) -> Task {
+    if text.trim().is_empty() { return t.clone() }
+    let notes = t.notes.clone()
+    notes.push(text.clone())
+    Task { notes: move notes, ..t.clone() }
+}
+
+/// A person can speak at any time. It never approves anything.
+priv fn send_message(t: Task, by: Actor, text: str) -> Task fails { RuleError } {
+    require(!text.trim().is_empty(), .EmptyValue)?
+    if by.kind is .Person { return add_note(t, text) }
+    require_session(t, by)?
+    t.clone()
+}
+
+/// The events that never change the station. `step` lists them, so a new one cannot be missed.
+priv fn step_in_session(t: Task, by: Actor, body: Body) -> Task fails { RuleError } {
+    match body {
+        .NetworkRequested(c) => ask_network(t, by, c)?
+        .NetworkApproved(c) => answer_network(t, by, c, true)?
+        .NetworkRefused { command: c, reason } => add_note(answer_network(t, by, c, false)?, reason)
+        .NetworkUsed(c) => use_network(t, by, c)?
+        .LocalNetworkChanged(allowed) => {
+            require(by.kind is .Person, .WrongActor)?
+            Task { local_network: allowed, ..t.clone() }
+        }
+        .MessageSent(text) => send_message(t, by, text)?
+        .ToolCalled { .. } | .ToolFinished { .. } => {
+            require_session(t, by)?
+            t.clone()
+        }
+        .TokensUsed { input, output } => {
+            require_session(t, by)?
+            Task { tokens: t.tokens + input + output, ..t.clone() }
+        }
+        _ => fail .WrongStation
+    }
+}

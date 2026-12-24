@@ -4,7 +4,7 @@ namespace hades.engine
 priv struct Rig { lab: Lab, w: Workspace, t: hades.core.Task }
 
 /// A task at Build whose tests pass while `ok.txt` exists.
-priv fn make_rig(root: str, test_command: str) -> Rig needs { std.r#test.Asserts, sql.Db, sql.sqlite.Sqlite, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, GitError, sql.Error, hades.core.RuleError } {
+priv fn make_rig(root: str, test_command: str) -> Rig needs { std.r#test.Asserts, sql.Db, sql.sqlite.Sqlite, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, GitError, sql.Error, StoreError, hades.core.RuleError } {
     open_store()?
     let l = make_lab(root)?
     let base = head_of(l, "main")?
@@ -22,7 +22,7 @@ priv fn make_rig(root: str, test_command: str) -> Rig needs { std.r#test.Asserts
 }
 
 /// The builder writes a file and the engine commits and records it.
-priv fn build(r: Rig, t: hades.core.Task, name: str, text: str) -> hades.core.Task needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, GitError, sql.Error, hades.core.RuleError } {
+priv fn build(r: Rig, t: hades.core.Task, name: str, text: str) -> hades.core.Task needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, GitError, sql.Error, StoreError, hades.core.RuleError } {
     std.sys.write_text("${r.w.worktree}/$name", text)?
     let since = if t.head.is_empty() { t.base_commit.clone() } else { t.head.clone() }
     let c = commit_work(r.w, since, "Work on $name", builder())? ?? ""
@@ -30,12 +30,12 @@ priv fn build(r: Rig, t: hades.core.Task, name: str, text: str) -> hades.core.Ta
 }
 
 /// Runs the tests, then has the reviewer approve.
-priv fn test_and_review(r: Rig, t: hades.core.Task) -> hades.core.Task needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, hades.core.RuleError } {
+priv fn test_and_review(r: Rig, t: hades.core.Task) -> hades.core.Task needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, StoreError, hades.core.RuleError } {
     let tested = advance("dev", r.w, t, [])?.task
     record("dev", tested, hades.core.agent("reviewer"), .Approved { station: .Review, commit: tested.head.clone() })?
 }
 
-priv fn approve_merge(t: hades.core.Task) -> hades.core.Task needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.core.RuleError } {
+priv fn approve_merge(t: hades.core.Task) -> hades.core.Task needs { sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError } {
     record("dev", t, hades.core.person("pat"), .Approved { station: .Merge, commit: t.head.clone() })?
 }
 
@@ -131,5 +131,38 @@ test "an approval lets one command use the network once" {
         assert ran.end == .Exited(0) && out.text() == "ran\n"
         let twice = try { let _ = run_networked("dev", r.w, ran.task, []) { _ => true }?; true } catch { hades.core.RuleError.NotApproved => false, _ => ? }
         assert !twice
+    }
+}
+
+test "a pause recorded while the engine is busy wins" {
+    provide { Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let t = build(r, r.t, "b.txt", "b\n")?
+        let running = record("dev", t, hades.core.engine(), .StationStarted(.Test))?
+        let _ = record("dev", running, hades.core.person("pat"), .Paused("Stopped by you"))?
+        // The engine still holds the state from before the pause.
+        let late = try { let _ = record("dev", running, hades.core.engine(), .TestFinished { commit: t.head.clone(), exit_code: 0, output: "" })?; true } catch { hades.core.RuleError.TaskPaused => false, _ => ? }
+        assert !late
+        assert hades.core.replay(load("t1")?)?.status == .Paused
+    }
+}
+
+test "work in progress stops when the person pauses" {
+    provide { Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "sleep 30")?
+        let running = record("dev", build(r, r.t, "b.txt", "b\n")?, hades.core.engine(), .StationStarted(.Test))?
+        let looks: u64 = 0
+        let next_look: u64 = 0
+        let out = run_tests(r.w, running, []) { =>
+            looks += 1
+            if looks == 3 { let _ = append("dev", "t1", hades.core.person("pat"), .Paused("Stopped by you")) ?? hades.core.Event { event_id: "", task_id: "", actor: builder(), at_ms: 0, version: 1, body: .Resumed("") } }
+            still_running(running, mut next_look)
+        }
+        assert out == .Stuck("The tests were stopped.")
+        assert settle("dev", running, .Paused("The tests were stopped."))?.last_reason == "Stopped by you"
     }
 }

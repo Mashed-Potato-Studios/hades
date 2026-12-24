@@ -188,45 +188,42 @@ priv fn step(t: Task, by: Actor, body: Body) -> Task fails { RuleError } {
             require(by.kind is .Person, .WrongActor)?
             Task { status: .Cancelled, last_reason: reason.clone(), ..t.clone() }
         }
-        .NetworkRequested(c) => ask_network(t, by, c)?
-        .NetworkApproved(c) => answer_network(t, by, c, true)?
-        .NetworkRefused { command: c, .. } => answer_network(t, by, c, false)?
-        .NetworkUsed(c) => use_network(t, by, c)?
-        .LocalNetworkChanged(allowed) => {
-            require(by.kind is .Person, .WrongActor)?
-            Task { local_network: allowed, ..t.clone() }
-        }
+        .NetworkRequested(_) | .NetworkApproved(_) | .NetworkRefused { .. } | .NetworkUsed(_) | .LocalNetworkChanged(_)
+        | .MessageSent(_) | .ToolCalled { .. } | .ToolFinished { .. } | .TokensUsed { .. } => step_in_session(t, by, body)?
     }
 }
 
-/// Resuming starts a fresh set of rounds and returns to the queue, or to the person if the
+/// Resuming starts a fresh set of rounds and tokens and returns to the queue, or to the person if the
 /// task was waiting for one.
 priv fn resume(t: Task, by: Actor) -> Task fails { RuleError } {
     require(by.kind is .Person, .WrongActor)?
     let waiting = (t.station is .Spec && t.criteria.len() > 0) || (t.station is .Merge && t.merge_commit.is_empty())
     let status: Status = if waiting { .WaitingForPerson } else { .Queued }
-    Task { status, rounds: 0, ..t.clone() }
+    Task { status, rounds: 0, tokens: 0, ..t.clone() }
 }
 
 /// Folds one event into the task. Fails, leaving `prev` untouched, if the event breaks a rule.
 pub fn apply(prev: Option<Task>, e: Event) -> Task fails { RuleError } {
     require(e.version == EVENT_VERSION, .UnknownVersion)?
     match prev {
-        .None => create(e)?
-        .Some(t) => {
-            require(e.task_id == t.id, .NotCreated)?
-            require(!t.is_finished(), .Finished)?
-            if t.status is .Paused {
-                match e.body {
-                    .Resumed { .. } => return resume(t, e.actor)?
-                    .Cancelled { .. } | .OwnerChanged { .. } | .LocalNetworkChanged(_) => {}
-                    _ => fail .TaskPaused
-                }
-            }
-            if !t.network_asked.is_empty() { require(allowed_while_asking(e.body), .NotReady)? }
-            step(t, e.actor, e.body)?
+        .None => Task { events: 1, ..create(e)? }
+        .Some(t) => Task { events: t.events + 1, ..advance_state(t, e)? }
+    }
+}
+
+priv fn advance_state(t: Task, e: Event) -> Task fails { RuleError } {
+    require(e.task_id == t.id, .NotCreated)?
+    require(!t.is_finished(), .Finished)?
+    if t.status is .Paused {
+        match e.body {
+            .Resumed { .. } => return resume(t, e.actor)?
+            .Cancelled { .. } | .OwnerChanged { .. } | .LocalNetworkChanged(_) => {}
+            .MessageSent(_) => require(e.actor.kind is .Person, .TaskPaused)?
+            _ => fail .TaskPaused
         }
     }
+    if !t.network_asked.is_empty() { require(allowed_while_asking(e), .NotReady)? }
+    step(t, e.actor, e.body)?
 }
 
 /// Rebuilds a task from its whole log.

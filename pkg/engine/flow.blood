@@ -1,14 +1,47 @@
 /// Moves tasks through the stations the engine owns. Every step is checked by the rules, then stored.
 namespace hades.engine
 
-/// Checks `body` against the rules and stores it. Nothing is stored if a rule is broken.
-pub fn record(device: str, t: hades.core.Task, by: hades.core.Actor, body: hades.core.Body) -> hades.core.Task needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.core.RuleError } {
+/// The task with everything recorded since `t`, such as a pause by the person.
+pub fn catch_up(t: hades.core.Task) -> hades.core.Task needs { sql.Db } fails { sql.Error, StoreError, hades.core.RuleError } {
+    let cur = t.clone()
+    for e in load_after(t.id, t.events)? { cur = hades.core.apply(.Some(cur), e)? }
+    cur
+}
+
+/// Checks `body` against the rules and the newest state, then stores it. Nothing is stored if a
+/// rule is broken. `t` may be out of date.
+pub fn record(device: str, t: hades.core.Task, by: hades.core.Actor, body: hades.core.Body) -> hades.core.Task needs { sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError } {
     let e = hades.core.Event {
         event_id: "", task_id: t.id.clone(), actor: by.clone(), at_ms: 0, version: hades.core.EVENT_VERSION, body: body.clone()
     }
-    let next = hades.core.apply(.Some(t.clone()), e)?
-    let _ = append(device, t.id, by, body)?
-    next
+    let cur = t.clone()
+    loop {
+        cur = catch_up(cur)?
+        let next = hades.core.apply(.Some(cur.clone()), e)?
+        // `false` means someone else recorded an event in between, so check the rules again.
+        if append_after(cur.events, device, cur.id, by, body)? { return next }
+    }
+}
+
+/// Records the engine's result, unless the person paused or cancelled first. Then their choice stands.
+priv fn settle(device: str, t: hades.core.Task, body: hades.core.Body) -> hades.core.Task needs { sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError } {
+    try { record(device, t, hades.core.engine(), body)? } catch {
+        hades.core.RuleError.TaskPaused | hades.core.RuleError.Finished => catch_up(t)?
+        _ => ?
+    }
+}
+
+priv const LOOK_EVERY_NS: u64 = 250_000_000
+
+/// Whether work in progress should go on. Reads the log at most four times a second. A log that
+/// cannot be read also stops the work; the next `record` reports why.
+pub fn still_running(t: hades.core.Task, mut next_look: u64) -> bool needs { sql.Db, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < next_look { return true }
+    next_look = now + LOOK_EVERY_NS
+    let unreadable = hades.core.Task { status: .Paused, ..t.clone() }
+    let latest = catch_up(t) ?? unreadable
+    latest.status is .Running
 }
 
 pub struct Advanced {
@@ -17,16 +50,17 @@ pub struct Advanced {
     pub waiting: str = ""
 }
 
-priv fn pause(device: str, t: hades.core.Task, reason: str) -> Advanced needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.core.RuleError } {
-    Advanced { task: record(device, t, hades.core.engine(), .Paused(reason.clone()))? }
+priv fn pause(device: str, t: hades.core.Task, reason: str) -> Advanced needs { sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError } {
+    Advanced { task: settle(device, t, .Paused(reason.clone()))? }
 }
 
-priv fn advance_test(device: str, w: Workspace, t: hades.core.Task, toolchains: Vec<str>) -> Advanced needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, hades.core.RuleError } {
+priv fn advance_test(device: str, w: Workspace, t: hades.core.Task, toolchains: Vec<str>) -> Advanced needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, StoreError, hades.core.RuleError } {
     let running = record(device, t, hades.core.engine(), .StationStarted(.Test))?
-    match run_tests(w, running, toolchains) {
+    let next_look: u64 = 0
+    match run_tests(w, running, toolchains, { => still_running(running, mut next_look) }) {
         .Stuck(reason) => pause(device, running, reason)?
         .Finished { exit_code, output } => Advanced {
-            task: record(device, running, hades.core.engine(), .TestFinished { commit: t.head.clone(), exit_code, output: output.clone() })?
+            task: settle(device, running, .TestFinished { commit: t.head.clone(), exit_code, output: output.clone() })?
         }
     }
 }
@@ -46,16 +80,15 @@ priv fn merge_step(w: Workspace, t: hades.core.Task) -> MergeStep needs { std.sy
     }
 }
 
-priv fn advance_merge(device: str, w: Workspace, t: hades.core.Task) -> Advanced needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, hades.core.RuleError } {
-    let me = hades.core.engine()
+priv fn advance_merge(device: str, w: Workspace, t: hades.core.Task) -> Advanced needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, StoreError, hades.core.RuleError } {
     match merge_step(w, t) {
         .Stuck(reason) => pause(device, t, reason)?
         .Sync(.UpToDate) => Advanced { task: t.clone() }
-        .Sync(.Merged(c)) => Advanced { task: record(device, t, me, .Committed(c.clone()))? }
+        .Sync(.Merged(c)) => Advanced { task: settle(device, t, .Committed(c.clone()))? }
         .Sync(.Conflict(files)) => Advanced {
-            task: record(device, t, me, .Rejected { station: .Merge, reason: "${t.base_branch} conflicts with this task in: ${std.text.join(files, ", ")}" })?
+            task: settle(device, t, .Rejected { station: .Merge, reason: "${t.base_branch} conflicts with this task in: ${std.text.join(files, ", ")}" })?
         }
-        .Land(.Done) => Advanced { task: record(device, t, me, .Merged(t.merge_commit.clone()))? }
+        .Land(.Done) => Advanced { task: settle(device, t, .Merged(t.merge_commit.clone()))? }
         .Land(.Waiting(reason)) => Advanced { task: t.clone(), waiting: reason.clone() }
         // The branch moved between the two checks. The next call merges it in.
         .Land(.BaseMoved) => Advanced { task: t.clone(), waiting: "${t.base_branch} just moved. Trying again." }
@@ -63,7 +96,8 @@ priv fn advance_merge(device: str, w: Workspace, t: hades.core.Task) -> Advanced
 }
 
 /// Does the engine's next piece of work on a task, if there is any. Call it after every event.
-pub fn advance(device: str, w: Workspace, t: hades.core.Task, toolchains: Vec<str>) -> Advanced needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, hades.core.RuleError } {
+pub fn advance(device: str, w: Workspace, known: hades.core.Task, toolchains: Vec<str>) -> Advanced needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, StoreError, hades.core.RuleError } {
+    let t = catch_up(known)?
     if t.status is .Queued && t.station is .Test { return advance_test(device, w, t, toolchains)? }
     if t.status is .Queued | .WaitingForPerson && t.station is .Merge { return advance_merge(device, w, t)? }
     Advanced { task: t.clone() }
@@ -75,7 +109,7 @@ pub struct Networked { pub task: hades.core.Task, pub end: RunEnd }
 /// crash cannot make it count twice.
 pub fn run_networked(
     device: str, w: Workspace, t: hades.core.Task, toolchains: Vec<str>, on_output: [u8] -> bool,
-) -> Networked needs { sql.Db, std.sys.Process, std.sys.Clock } fails { sql.Error, hades.core.RuleError, std.sys.IoError, SandboxError } {
+) -> Networked needs { sql.Db, std.sys.Process, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
     let command = t.network_allowed.clone()
     let used = record(device, t, hades.core.engine(), .NetworkUsed(command.clone()))?
     let policy = SandboxPolicy { network: .Full, ..policy_of(w, t, toolchains) }
