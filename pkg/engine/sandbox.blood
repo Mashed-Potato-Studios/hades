@@ -91,7 +91,10 @@ pub fn sandbox_profile(p: SandboxPolicy) -> str fails { SandboxError } {
     let home = quoted(p.private_dir)?
     out.push("(allow file-read* file-write* (subpath $home))\n")
     out.push("(allow file-read* (subpath $wt))\n")
-    if p.worktree_writable { out.push("(allow file-write* (subpath $wt))\n") }
+    // `/bin/sh` keeps a here document in a file `sh-thd-NUMBER` in the current folder, whatever `TMPDIR`
+    // says, and removes it at once. Without this, `cat <<EOF` fails for agents that may only read.
+    out.push(if p.worktree_writable { "(allow file-write* (subpath $wt))\n" }
+        else { "(allow file-write* (require-all (vnode-type REGULAR-FILE) (subpath $wt) (regex #\"/sh-thd-[0-9]+$$\")))\n" })
     // No `.git` in any folder an agent can write to. A repository's own settings can name programs
     // for git to run, and one built in the private folder could be moved into the worktree.
     out.push("(deny file-write* (require-all (require-any (subpath $wt) (subpath $home)) (regex #\"/\\.[gG][iI][tT](/|$)\")))\n")
@@ -117,23 +120,18 @@ pub fn run_sandboxed(
     run_job(p, SandboxJob { script: script.clone(), timeout_ns }, on_output)?
 }
 
-/// Runs `job` with `/bin/zsh` made to behave as `sh` inside the sandbox. Zsh keeps its here-document
-/// files in `$TMPPREFIX`, which is inside the private folder; `/bin/sh` reaches for `/tmp`. There is
-/// no unsandboxed fallback: if the profile cannot be applied, `sandbox-exec` exits without starting
-/// the command.
+/// Runs `job` with `/bin/sh` inside the sandbox. There is no unsandboxed fallback: if the
+/// profile cannot be applied, `sandbox-exec` exits without starting the command.
 pub fn run_job(p: SandboxPolicy, job: SandboxJob, on_output: [u8] -> bool) -> RunEnd needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, SandboxError } {
     let profile = sandbox_profile(p)?
-    // `BSD_ECHO` keeps `echo` from interpreting backslashes, as `/bin/sh` does today.
-    let script = "emulate sh\nsetopt BSD_ECHO\n${job.script}"
-    let args: Vec<str> = ["-p", profile, "/bin/zsh", "-c", script, "sh"]
+    let args: Vec<str> = ["-p", profile, "/bin/sh", "-c", job.script.clone(), "sh"]
     for a in job.args { args.push(a.clone()) }
     let spec = RunSpec {
         program: "/usr/bin/sandbox-exec", args: move args
         stdin: job.stdin.clone(), drop_stderr: job.drop_stderr
         cwd: p.worktree.clone()
         env: [
-            "HOME=${p.private_dir}", "TMPDIR=${p.private_dir}", "TMPPREFIX=${p.private_dir}/zsh",
-            "PATH=$SANDBOX_PATH", "LANG=en_US.UTF-8",
+            "HOME=${p.private_dir}", "TMPDIR=${p.private_dir}", "PATH=$SANDBOX_PATH", "LANG=en_US.UTF-8",
             "SDKROOT=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
             "CLANG_MODULE_CACHE_PATH=${p.private_dir}/clang-modules",
         ]
