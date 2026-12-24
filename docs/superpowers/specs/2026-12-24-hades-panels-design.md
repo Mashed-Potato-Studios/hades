@@ -106,6 +106,24 @@ Terminal, Spec and plan. Settings and New task open as panels too.
 The bar at the bottom opens a panel by name or sends a message to the agent at the open task's station.
 It says which of the two Enter will do.
 
+### The window as it is now stays the starting point
+
+The person likes the window of 2026-12-24 and does not want panels to disturb it. This goes before anything
+else in sections 4 to 6, and before the picture that was approved earlier.
+
+- Until a person moves something, Hades looks as it does today: the tasks on the left, the agent's session in
+  the middle, the change on the right with its tabs for tests and history, and the task's name, line and
+  buttons above them. Same places, sizes, spacing and colours.
+- A panel's title and buttons show only while the pointer is over its top edge or the keyboard is in it. They
+  lie in space that is empty today, so nothing shifts when they appear. No boxes are added around panels.
+- With one project there are no tabs. With a second one they use the empty strip beside the window's own buttons.
+- Files, Terminal and the other new panels open only when a person asks for them.
+- The message box stays where it is, in the session. Opening a panel by name is a small search that a
+  shortcut or a button brings up, not a bar that is always there.
+- **Back to the standard layout** undoes every change to the panels in one step.
+- The new window is compared with pictures of today's at 1080 x 700 and 1360 x 860, and the person sees both
+  before it is merged.
+
 ## 6. People and agents
 
 A round avatar is a person and a square one is an agent. Its letter and tooltip give the name, so colour is
