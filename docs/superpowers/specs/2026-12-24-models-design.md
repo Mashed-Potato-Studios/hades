@@ -1,6 +1,6 @@
 # Connecting and choosing models
 
-**Date:** 2026-12-24. **Status:** design. The engine parts are being built. The screens wait for the person's word on the picture.
+**Date:** 2026-12-24. **Status:** design. The person approved the picture of the screens. The parts are being built.
 
 ## 1. What a person gets
 
@@ -92,6 +92,8 @@ Black, greys and white. Red only for the one main button and for problems. No Ma
 
 A station could be worked by a program the person has installed and signed in to: **Claude Code** first, then Codex and OpenCode. Hades would start it unmodified in the task's worktree and read its events. This is the only allowed way to a Claude plan. It is another kind of agent, with its own tools and its own safety rules, so it gets its own design.
 Before it can ship, whoever publishes Hades must accept Anthropic's Commercial Terms. Hades may say that it runs Claude Code, but not use Anthropic's name or logo as its own.
+
+The person wants this step (2026-12-24). Whether Hades becomes open source is not decided. It matters here and for the ChatGPT plan, which OpenAI offers to open-source and locally run apps.
 
 ## 8. Not now
 
