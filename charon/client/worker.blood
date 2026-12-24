@@ -1,14 +1,16 @@
 /// The thread behind the window. It alone holds the session token.
 namespace charon.client
 
-@derive(Eq, Show)
+@derive(Eq)
 pub struct Settings {
     /// The app's name, for the page the browser shows at the end and for the Keychain.
     pub app: str
-    /// The accounts server: `http://localhost:4400`.
+    /// The accounts server: `http://127.0.0.1:4400`.
     pub server: str
     /// What this machine is called in the person's list of devices.
     pub device: str
+    /// What `charon.server.Settings.key` asks for, if the server runs inside the app.
+    pub key: str = ""
 }
 
 /// What is kept in the Keychain: the token, and the person as last seen, for a start without a connection.
@@ -32,14 +34,22 @@ priv fn Worker.session(k: Worker) -> Option<str> { if k.kept.token.is_empty() { 
 
 priv fn Worker.tell(k: Worker, w: Wires) { let _ = w.news.try_send(k.shown.clone()) }
 
-priv fn load_kept(s: Settings) -> Kept needs { ui.desktop.CredentialHost } {
-    try { std.json.decode<Kept>(std.text.from_utf8_lossy(ui.desktop.CredentialHost.get(s.shelf(), s.server)?))? } catch {
-        ui.desktop.CredentialError.NotFound | ui.desktop.CredentialError.AccessDenied
-        | ui.desktop.CredentialError.InvalidKey
-        | ui.desktop.CredentialError.InvalidSecret | ui.desktop.CredentialError.Unsupported | ui.desktop.CredentialError.Failed => Kept {}
-        // An older or damaged entry. The next sign-in replaces it.
-        std.json.Bad { .. } => Kept {}
+/// What an earlier start kept. Trouble comes with it if there is something that cannot be read: it must not
+/// look as if the person had never signed in.
+priv fn load_kept(s: Settings) -> (Kept, Option<Trouble>) needs { ui.desktop.CredentialHost } {
+    try { (std.json.decode<Kept>(std.text.from_utf8_lossy(ui.desktop.CredentialHost.get(s.shelf(), s.server)?))?, .None) } catch {
+        ui.desktop.CredentialError.NotFound => (Kept {}, .None)
+        ui.desktop.CredentialError.AccessDenied | ui.desktop.CredentialError.InvalidKey
+        | ui.desktop.CredentialError.InvalidSecret | ui.desktop.CredentialError.Unsupported | ui.desktop.CredentialError.Failed => (Kept {}, .Some(.NotRead))
+        // The next sign-in replaces it.
+        std.json.Bad { .. } => (Kept {}, .Some(.NotRead))
     }
+}
+
+/// The start: the person as last seen, before the server was asked.
+priv fn new_worker(s: Settings) -> Worker needs { ui.desktop.CredentialHost } {
+    let (kept, trouble) = load_kept(s)
+    Worker { set: s.clone(), shown: Shown { me: kept.me.clone(), last_way: kept.last_way.clone(), trouble }, kept }
 }
 
 /// Returns whether it worked.
@@ -51,6 +61,8 @@ priv fn Worker.save(k: Worker) -> bool needs { ui.desktop.CredentialHost } {
 
 priv fn trouble_of(e: http.ClientError) -> Trouble {
     match e {
+        // The server does not offer this provider any more.
+        .Response { status: 400, .. } => .Provider
         .Response { status: 401, .. } => .Ended
         .Response { status: 410, .. } => .TooLate
         .Response { status: 429, .. } => .Busy
@@ -73,7 +85,7 @@ pub fn Worker.look(mut k: Worker) needs { http.Call, ui.desktop.CredentialHost }
     let ways = try k.api().ways()
     match ways {
         .Ok(found) => { k.shown.ways = found.list.clone(); if k.shown.trouble is .Some(.NoServer) { k.shown.trouble = .None } }
-        .Err(_) => if k.shown.me is .None { k.shown.trouble = .Some(.NoServer) }
+        .Err(_) => if k.shown.me is .None && k.shown.trouble is .None { k.shown.trouble = .Some(.NoServer) }
     }
     if k.kept.token.is_empty() { return }
     let me = try k.api().me(k.session())
@@ -89,19 +101,26 @@ pub fn Worker.look(mut k: Worker) needs { http.Call, ui.desktop.CredentialHost }
     }
 }
 
+/// The first page may still be open, so the wait goes on also if the browser does not open this time.
+priv fn Worker.open_again(k: Worker, w: Wires, url: str) needs { Browser } {
+    try { Browser.open(url)? } catch { BrowserError.Failed => {
+        let _ = w.news.try_send(Shown { trouble: .Some(.NoBrowser), ..k.shown.clone() })
+    } }
+}
+
 /// Goes through the browser and returns the code it brought back, or why there is none.
 priv fn Worker.ask_browser(k: Worker, w: Wires, way: str, secret: str) -> std.Result<Caught, Trouble> needs { Working } fails { std.sys.IoError, std.os.Errno } {
     let state = charon.core.new_secret()?
     let listener = http.listen(0)?
     defer { std.sys.Net.close(move listener) ?? () }
     let port = std.sys.Net.local_port(listener)?
-    let begun = try k.api().begin(k.session(), charon.api.Begin { way: way.clone(), challenge: charon.core.challenge(secret), port, state: state.clone(), device: k.set.device.clone() })
+    let begun = try k.api().begin(k.session(), charon.api.Begin { way: way.clone(), challenge: charon.core.challenge(secret), port, state: state.clone(), device: k.set.device.clone(), key: k.set.key.clone() })
     let url = match begun { .Ok(b) => b.url.clone(), .Err(e) => return .Err(trouble_of(e)) }
     // A server may only send the browser to itself.
     if !url.starts_with("${k.set.server}/v1/go/") { return .Err(.NoServer) }
     try { Browser.open(url)? } catch { BrowserError.Failed => return .Err(.NoBrowser) }
     let until = std.sys.Clock.now() + (charon.core.ATTEMPT_MS * 1_000_000).to_u64()
-    .Ok(wait_at_door(listener, k.set.app, state, until, w, { => Browser.open(url) ?? () })?)
+    .Ok(wait_at_door(listener, k.set.app, state, until, w, { => k.open_again(w, url) })?)
 }
 
 /// Takes the result of a finished sign-in.
@@ -142,6 +161,7 @@ pub fn Worker.sign_in(mut k: Worker, w: Wires, way: str) -> bool needs { Working
             .Ok(.Problem { what }) => .Some(if what == "cancelled" { .Cancelled } else { .Provider })
             .Ok(.Cancelled) => .Some(.Cancelled)
             .Ok(.TooLate) => .Some(.TooLate)
+            .Ok(.SignOut) => { k.sign_out(); k.shown.trouble.clone() }
             .Ok(.Quit) => { on = false; .None }
         }
     } catch {
@@ -172,21 +192,19 @@ pub fn work(s: Settings, w: Wires) needs { Working } {
         while !((w.asks.recv() ?? .Quit) is .Quit) {}
         return
     } }
-    let kept = load_kept(s)
-    let k = Worker { set: s.clone(), shown: Shown { me: kept.me.clone(), last_way: kept.last_way.clone() }, kept }
+    let k = new_worker(s)
     // The person as last seen is shown before the server has answered.
     if k.shown.me is .Some(_) { k.tell(w) }
     k.look()
     k.tell(w)
     loop {
-        let lost = k.shown.offline || k.shown.trouble is .Some(.NoServer)
+        let lost = k.shown.offline || k.shown.ways.is_empty()
         let ask = w.asks.recv_timeout(if lost { RETRY_NS } else { LOOK_AGAIN_NS })
         match ask {
             .Ok(.Start { way }) => if !k.sign_in(w, way) { return }
             .Ok(.SignOut) => k.sign_out()
             .Ok(.Quit) | .Err(.Closed) => return
-            .Ok(.TryAgain) => { k.shown.trouble = .None; k.look() }
-            .Err(_) => k.look()
+            .Ok(.TryAgain) | .Err(_) => k.look()
             // Left over from a wait that has ended.
             .Ok(.Cancel) | .Ok(.OpenAgain) => {}
         }

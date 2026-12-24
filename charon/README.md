@@ -22,6 +22,11 @@ There is no package registry for Blood yet, so take it from Git:
 
     blood pkg add github:OWNER/charon@v0.1.0 --path charon.ui
     blood pkg add github:OWNER/charon@v0.1.0 --path charon.client
+    blood pkg add github:OWNER/charon@v0.1.0 --path charon.server     # for the accounts server
+    blood pkg add github:OWNER/charon@v0.1.0 --path charon.curl       # for the accounts server
+    blood pkg add github:OWNER/charon@v0.1.0 --path charon.testing    # for the made-up people
+
+Charon has no repository of its own yet, so replace `OWNER` once it does. Until then, copy this folder.
 
 Copy the grants from `workspace.blood` into yours, and start from `example/app.blood` and
 `example/server.blood`. In short:
@@ -31,6 +36,11 @@ Copy the grants from `workspace.blood` into yours, and start from `example/app.b
 3. Draw `charon.ui.sign_in` while `auth.user()` is empty. Afterwards draw `account_button`, and
    `account_menu` last.
 4. Pass every message from those screens to `auth.update`.
+5. If the server runs inside your app, make a `charon.core.new_secret()` at each start and give it to both
+   `Settings` as `key`. Then nothing else on the machine can start a sign-in.
+
+Write `127.0.0.1` and never `localhost`, also when you register with a provider. Charon refuses `localhost`,
+because another program can answer to it.
 
 ## The parts
 
@@ -63,8 +73,8 @@ Register the server yourself, with these addresses:
 
 | Provider | Kind | Address it may send people back to |
 | --- | --- | --- |
-| Google | OAuth client, "Web application" | `http://localhost:4400/v1/answer/google` |
-| GitHub | OAuth app | `http://localhost:4400/v1/answer/github` |
+| Google | OAuth client, "Web application" | `http://127.0.0.1:4400/v1/answer/google` |
+| GitHub | OAuth app | `http://127.0.0.1:4400/v1/answer/github` |
 
 Put what you get into a file that only you can read (`chmod 600 keys.env`):
 

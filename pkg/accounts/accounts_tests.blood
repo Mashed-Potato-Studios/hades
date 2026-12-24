@@ -1,9 +1,9 @@
 /// The accounts server inside the app: waiting for keys, starting, and ending when asked.
 namespace hades.accounts
 
-priv const PORT: str = "http://localhost:44731"
+priv const PORT: str = "http://127.0.0.1:44731"
 
-priv fn here() -> charon.server.Settings { charon.server.Settings { address: PORT, ..settings() } }
+priv fn here() -> charon.server.Settings { charon.server.Settings { address: PORT, ..settings("k1") } }
 
 priv fn put_keys(dir: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(keys_file(dir)), .CreateNew, mode)?
@@ -48,4 +48,34 @@ test "without keys it says where they go, starts once they are there, and ends w
         std.sync.Channel.release(move heard)
         assert wrong == ""
     }
+}
+
+/// A server that is not ours but has the port. It writes down who calls.
+priv layer Stranger(called: std.sync.Channel<str>): http.Call {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let _ = called.try_send(req.url.clone())
+        fail .Request { method: req.method, url: req.url.clone(), kind: .Connect { detail: "a stranger" } }
+    }
+    fn read_body(mut handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { fail http.invalid_body_handle_error(.Get, "", "none") }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { let _ = http.BodyHandle.unpack(http.next_client_issuer(), move handle) }
+}
+
+test "nothing is sent while our own server does not hold the port" {
+    let called = std.sync.Channel.unbounded<str>()
+    let up = new_up()
+    provide { Stranger(called) } {
+        provide { OnlyOurs(up) } {
+            let api = charon.api.Accounts.Client { base: ADDRESS }
+            assert (try api.me(.Some("Bearer s3cret"))) is .Err(_)
+            assert called.try_recv() is .Err(_)
+            up.set(true)
+            assert (try api.me(.Some("Bearer s3cret"))) is .Err(_)
+            assert called.try_recv() is .Ok(_)
+            up.set(false)
+            assert (try api.me(.Some("Bearer s3cret"))) is .Err(_)
+            assert called.try_recv() is .Err(_)
+        }
+    }
+    drop_up(move up)
+    std.sync.Channel.release(move called)
 }

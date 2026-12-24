@@ -1,7 +1,7 @@
 /// The accounts server from the outside: every call goes through real HTTP messages, but no network.
 namespace charon.testing
 
-priv const HOME: str = "http://localhost:4400"
+priv const HOME: str = "http://127.0.0.1:4400"
 priv const PORT: u16 = 51_000
 
 bundle World = { http.Call, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random }
@@ -9,7 +9,7 @@ bundle World = { http.Call, sql.Db, std.sys.Clock, std.sys.Clock.TestControl, st
 priv fn app_keys() -> charon.server.AppKeys { charon.server.AppKeys { id: "app-1", secret: "provider-s3cret" } }
 
 priv fn settings() -> charon.server.Settings {
-    charon.server.Settings { address: HOME, providers: [pretend_google("http://localhost:4401"), pretend_github("http://localhost:4401")] }
+    charon.server.Settings { address: HOME, providers: [pretend_google("http://127.0.0.1:4401"), pretend_github("http://127.0.0.1:4401")] }
 }
 
 priv layer NoMaya: charon.server.Gate { fn refuses(p: charon.core.Profile) -> Option<str> { if p.email.starts_with("maya") { .Some("Ask the owner.") } else { .None } } }
@@ -159,6 +159,10 @@ test "stopping at the provider goes back to the app" {
             let back = browse(mut tab, t, "")?
             assert query_of(back, "problem") == "cancelled" && query_of(back, "code") == ""
             assert count("attempts")? == 0
+            // Only `access_denied` means that the person stopped.
+            let t2 = begin("google", "")?
+            let failed = tab.visit(agree(tab.visit(t2.url)?.to, "").replace("access_denied", "redirect_uri_mismatch"))?
+            assert query_of(failed.to, "problem") == "provider" && count("attempts")? == 0
         }
     }
 }
@@ -285,6 +289,48 @@ test "attack: requests that cannot be right are refused" {
             assert code_of(try api().begin(.Some("Basic abc"), good)) == 401
             assert code_of(try enter("", "")) == 400
         }
+    }
+}
+
+test "attack: only the app with the key can start a sign-in, and others use up nothing" {
+    let key = provide { std.sys.Random.Live } { charon.core.new_secret()? }
+    let closed = charon.server.Settings { key: key.clone(), ..settings() }
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(closed) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let good = charon.api.Begin { way: "google", challenge: charon.core.new_secret()?, port: PORT, state: charon.core.new_secret()?, device: "Mac" }
+            for wrong in ["", "x", charon.core.new_secret()?] { assert code_of(try api().begin(.None, charon.api.Begin { key: wrong.clone(), ..good.clone() })) == 400 }
+            assert count("attempts")? == 0
+            assert code_of(try api().begin(.None, charon.api.Begin { key, ..good })) == 200
+        }
+    }
+}
+
+test "attack: a provider cannot be connected after signing out" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let token = token_in(sign_in("google", "maya", "")?)
+            let t = begin("github", token)?
+            let tab = Tab {}
+            let code = query_of(browse(mut tab, t, "eve")?, "code")
+            let other = begin("google", "")?
+            let _ = api().leave(.Some(charon.api.bearer(token)))?
+            assert code_of(try enter(code, t.secret)) == 410 && count("identities")? == 1
+            // Someone else's sign-in goes on.
+            assert enter(query_of(browse(mut tab, other, "tomas")?, "code"), other.secret)? is .In { .. }
+        }
+    }
+}
+
+test "attack: the pretend provider shows nothing a website could plant" {
+    provide { std.sys.Clock.Test, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback } {
+        let tab = Tab {}
+        let asks = "client_id=a&state=c&redirect_uri="
+        for bad in ["%3Cimg%20src=x%3E/authorize?${asks}http://127.0.0.1:4400/", "google/authorize?${asks}javascript:alert(1)", "google/authorize?${asks}https://evil.example/"] {
+            assert tab.visit("http://127.0.0.1:4401/$bad")?.status == 404
+        }
+        assert tab.visit("http://127.0.0.1:4401/google/authorize?${asks}http://127.0.0.1:4400/")?.status == 200
     }
 }
 

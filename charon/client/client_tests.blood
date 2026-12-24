@@ -1,12 +1,12 @@
 /// The client against the whole accounts server in memory. Only the last step uses a real local port.
 namespace charon.client
 
-priv const HOME: str = "http://localhost:4400"
+priv const HOME: str = "http://127.0.0.1:4400"
 
 priv fn set() -> Settings { Settings { app: "Fernway", server: HOME, device: "Test Mac" } }
 priv fn app_keys() -> charon.server.AppKeys { charon.server.AppKeys { id: "app-1", secret: "provider-s3cret" } }
 priv fn accounts() -> charon.server.Settings {
-    charon.server.Settings { address: HOME, providers: [charon.testing.pretend_google("http://localhost:4401"), charon.testing.pretend_github("http://localhost:4401")] }
+    charon.server.Settings { address: HOME, providers: [charon.testing.pretend_google("http://127.0.0.1:4401"), charon.testing.pretend_github("http://127.0.0.1:4401")] }
 }
 
 /// Knocks on the client's port without waiting for the answer.
@@ -41,10 +41,28 @@ priv layer Down: http.Call {
 
 /// What a new start of the app finds.
 priv fn start() -> Worker needs { http.Call, ui.desktop.CredentialHost } {
-    let kept = load_kept(set())
-    let k = Worker { set: set(), shown: Shown { me: kept.me.clone(), last_way: kept.last_way.clone() }, kept }
+    let k = new_worker(set())
     k.look()
     k
+}
+
+priv fn kept_token() -> str needs { ui.desktop.CredentialHost } { let (kept, _) = load_kept(set()); kept.token.clone() }
+
+/// Writes down every address it is asked to open, and works only the first `good` times.
+priv layer Counting(opened: std.sync.Channel<str>, good: u64): Browser {
+    fn open(url: str) fails { BrowserError } {
+        let _ = opened.try_send(url.clone())
+        if std.sync.Channel.len(opened) > good { fail .Failed }
+    }
+}
+
+priv fn next(c: std.sync.Channel<str>) -> str { if c.try_recv() is .Ok(url) { url.clone() } else { "none" } }
+
+/// A Keychain whose question the person answered with "Deny".
+priv layer Denied: ui.desktop.CredentialHost {
+    fn get(_service_name: str, _account: str) -> Vec<u8> fails { ui.desktop.CredentialError } { fail .AccessDenied }
+    fn set(_service_name: str, _account: str, _secret: [u8]) fails { ui.desktop.CredentialError } { fail .AccessDenied }
+    fn delete(_service_name: str, _account: str) fails { ui.desktop.CredentialError } { fail .AccessDenied }
 }
 
 priv fn name_in(k: Worker) -> str { if k.shown.me is .Some(me) { me.person.name.clone() } else { "" } }
@@ -114,11 +132,11 @@ test "signing out forgets the token, also when the server cannot be told" {
             let k = start()
             provide { FakeBrowser("maya", "") } { assert k.sign_in(w, "google") }
             k.sign_out()
-            assert k.shown.me is .None && k.shown.trouble is .None && load_kept(set()).token == ""
+            assert k.shown.me is .None && k.shown.trouble is .None && kept_token() == ""
             assert sql"SELECT count(*) FROM sessions".scalar<i64>()? == 0
             provide { FakeBrowser("maya", "") } { assert k.sign_in(w, "google") }
             provide { Down } { k.sign_out() }
-            assert k.shown.me is .None && k.shown.trouble == .Some(.OnlyHere) && load_kept(set()).token == ""
+            assert k.shown.me is .None && k.shown.trouble == .Some(.OnlyHere) && kept_token() == ""
         }
     }
 }
@@ -139,16 +157,81 @@ test "cancelling ends the wait and frees the port" {
     }
 }
 
-test "the browser can be opened again while waiting, and closing the app ends the wait" {
+test "the browser opens again when asked, and says so if it does not" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, ui.desktop.CredentialHost.Memory, sql.sqlite.Memory, charon.testing.Pretend(charon.testing.people(), app_keys()), charon.testing.PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(accounts()) } {
+        charon.server.open_store()?
+        let w = new_wires()
+        defer drop_wires(move w)
+        let opened = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move opened)
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = start()
+            let _ = w.asks.try_send(.OpenAgain)
+            let _ = w.asks.try_send(.Quit)
+            provide { Counting(opened, 1) } { assert !k.sign_in(w, "google") }
+            let first = next(opened)
+            assert first.contains("/v1/go/") && next(opened) == first
+            let a = Auth {}
+            assert a.take_news(w) && a.shown.trouble == .Some(.NoBrowser) && a.shown.waiting == "google"
+        }
+    }
+}
+
+test "what is asked after the wait ended is not lost" {
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, ui.desktop.CredentialHost.Memory, sql.sqlite.Memory, charon.testing.Pretend(charon.testing.people(), app_keys()), charon.testing.PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(accounts()) } {
         charon.server.open_store()?
         let w = new_wires()
         defer drop_wires(move w)
         provide { charon.api.Accounts.App, http.Call.Loopback } {
             let k = start()
-            let _ = w.asks.try_send(.OpenAgain)
+            // Closing the window right after Cancel: the thread must still hear that it should end.
+            let _ = w.asks.try_send(.Cancel)
             let _ = w.asks.try_send(.Quit)
-            provide { FakeBrowser("away", "") } { assert !k.sign_in(w, "google") }
+            provide { FakeBrowser("away", "") } { assert k.sign_in(w, "google") }
+            assert k.shown.trouble == .Some(.Cancelled) && w.asks.try_recv() is .Ok(.Quit)
+        }
+    }
+}
+
+test "signing out while another provider is being connected signs out" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, ui.desktop.CredentialHost.Memory, sql.sqlite.Memory, charon.testing.Pretend(charon.testing.people(), app_keys()), charon.testing.PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(accounts()) } {
+        charon.server.open_store()?
+        let w = new_wires()
+        defer drop_wires(move w)
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = start()
+            provide { FakeBrowser("maya", "") } { assert k.sign_in(w, "google") }
+            let _ = w.asks.try_send(.SignOut)
+            provide { FakeBrowser("away", "") } { assert k.sign_in(w, "github") }
+            assert k.shown.me is .None && k.shown.trouble is .None && k.shown.waiting == "" && kept_token() == ""
+            assert sql"SELECT count(*) FROM sessions".scalar<i64>()? == 0 && sql"SELECT count(*) FROM attempts".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "a Keychain that refuses is not the same as never having signed in" {
+    provide { Denied, Down } {
+        let k = start()
+        assert k.shown.trouble == .Some(.NotRead) && k.shown.me is .None
+    }
+    provide { ui.desktop.CredentialHost.Memory, Down } {
+        ui.desktop.CredentialHost.set("Fernway sign-in", HOME, "damaged")?
+        assert start().shown.trouble == .Some(.NotRead)
+    }
+}
+
+test "a server inside the app takes sign-ins only from the client that has its key" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, ui.desktop.CredentialHost.Memory, sql.sqlite.Memory, charon.testing.Pretend(charon.testing.people(), app_keys()), charon.testing.PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(charon.server.Settings { key: "k1", ..accounts() }) } {
+        charon.server.open_store()?
+        let w = new_wires()
+        defer drop_wires(move w)
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = Worker { set: Settings { key: "k1", ..set() }, ..start() }
+            provide { FakeBrowser("maya", "") } { assert k.sign_in(w, "google") }
+            assert name_in(k) == "Maya Odunsi"
+            let stranger = start()
+            provide { FakeBrowser("maya", "") } { assert stranger.sign_in(w, "github") }
+            assert stranger.shown.trouble == .Some(.Provider)
         }
     }
 }
@@ -200,6 +283,10 @@ test "a wish is shown at once, and a second one waits its turn" {
     assert a.wish(.Start { way: "github" }) is .None
     assert a.wish(.Cancel) == .Some(.Cancel)
     assert a.wish(.ToggleMenu) is .None && a.menu_open
+    // Connecting happens in the menu, so it stays open for how it went.
+    let me = charon.api.Me { person: charon.core.Person { id: "p1", name: "Maya" }, ways: [] }
+    let known = Auth { ready: true, menu_open: true, shown: Shown { me: .Some(me) } }
+    assert known.wish(.Start { way: "github" }) is .Some(_) && known.menu_open
 }
 
 test "an address that could leak a token is never used" {

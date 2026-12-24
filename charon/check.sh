@@ -30,7 +30,7 @@ done
 "$bin/server" &
 server=$!
 tries=0
-until curl -q -s -m 2 -o /dev/null http://localhost:4400/v1/ways && curl -q -s -m 2 -o /dev/null http://localhost:4401/; do
+until curl -q -s -m 2 -o /dev/null http://127.0.0.1:4400/v1/ways && curl -q -s -m 2 -o /dev/null http://127.0.0.1:4401/; do
     tries=$((tries + 1))
     if [ "$tries" -gt 50 ]; then echo "The example server did not start."; exit 1; fi
     sleep 0.1

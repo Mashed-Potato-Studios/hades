@@ -7,11 +7,15 @@ pub const MOST_ATTEMPTS: i64 = 200
 priv const DEVICE_LONGEST: u64 = 80
 priv const COOKIE: str = "charon"
 
-@derive(Eq, Show)
+@derive(Eq)
 pub struct Settings {
-    /// Where browsers reach this server, without a slash at the end: `http://localhost:4400`.
+    /// Where browsers reach this server, without a slash at the end: `http://127.0.0.1:4400`.
     pub address: str
     pub providers: Vec<Provider>
+    /// For a server inside an app: something random that only the app knows, made anew at each start. Nobody
+    /// else can then start a sign-in here, be it another program, another user or a web page. Empty lets
+    /// everyone, as a server for many people must.
+    pub key: str = ""
 }
 
 /// Who may have an account. `Some(why)` turns a new person away with that reason.
@@ -40,13 +44,22 @@ priv fn Settings.find(s: Settings, way: str) -> Option<Provider> { s.providers.f
 
 priv fn Settings.return_to(s: Settings, way: str) -> str { "${s.address}/v1/answer/$way" }
 
+/// Whether the provider can be used now. Keys that were spoiled while the server runs are written down.
+priv fn has_keys(way: charon.core.Way) -> bool needs { Keys, std.sys.Stdio } {
+    match try Keys.of(way.id) {
+        .Ok(_) => true
+        .Err(.Missing) => false
+        .Err(.Unusable { why }) => { complain("the keys for ${way.name} cannot be used. $why"); false }
+    }
+}
+
 /// The buttons for `ids`, in the order of the settings.
 priv fn Settings.named(s: Settings, ids: Vec<str>) -> Vec<charon.core.Way> {
     [p.way.clone() for p in s.providers if ids.any { i => i == p.way.id }]
 }
 
-priv fn ready_ways(s: Settings) -> Vec<charon.core.Way> needs { Keys } {
-    [p.way.clone() for p in s.providers if (try Keys.of(p.way.id)) is .Ok(_)]
+priv fn ready_ways(s: Settings) -> Vec<charon.core.Way> needs { Keys, std.sys.Stdio } {
+    [p.way.clone() for p in s.providers if has_keys(p.way)]
 }
 
 priv fn me_of(s: Settings, person_id: str) -> Option<charon.api.Me> needs { sql.Db } fails { sql.Error } {
@@ -55,8 +68,9 @@ priv fn me_of(s: Settings, person_id: str) -> Option<charon.api.Me> needs { sql.
 }
 
 priv fn begin_attempt(s: Settings, session: Option<str>, b: charon.api.Begin) -> std.Result<charon.api.Begun, charon.api.Problem> needs { Serving } fails { sql.Error } {
+    if !charon.core.same(b.key, s.key) { return .Err(.Wrong) }
     let now = now_ms()
-    let known = s.find(b.way) is .Some(_) && (try Keys.of(b.way)) is .Ok(_)
+    let known = if s.find(b.way) is .Some(p) { has_keys(p.way) } else { false }
     // A challenge is a fingerprint in the same 43 characters as a secret.
     if !known || !charon.core.is_secret(b.challenge) || !charon.core.is_secret(b.state) || b.port < 1024 { return .Err(.Wrong) }
     let person_id = ""
@@ -69,7 +83,7 @@ priv fn begin_attempt(s: Settings, session: Option<str>, b: charon.api.Begin) ->
     if attempt_count()? >= MOST_ATTEMPTS { return .Err(.TooMany) }
     let id = secret()?
     let device = charon.core.one_line(b.device, DEVICE_LONGEST)
-    add_attempt(charon.core.fingerprint(id), charon.api.Begin { way: b.way.clone(), challenge: b.challenge.clone(), port: b.port, state: b.state.clone(), device }, person_id, now)?
+    add_attempt(charon.core.fingerprint(id), charon.api.Begin { device, key: "", ..b.clone() }, person_id, now)?
     .Ok(charon.api.Begun { url: "${s.address}/v1/go/$id" })
 }
 
@@ -92,16 +106,19 @@ priv fn back_to_app(a: Attempt, code: str, problem: str) -> http.Response {
 }
 
 /// The provider's answer: a code to trade, or word that the person stopped.
-priv struct Answer { way: str, code: str, state: str, browser: str }
+priv struct Answer { way: str, code: str, state: str, error: str, browser: str }
 
 priv fn take_answer(s: Settings, x: Answer) -> http.Response needs { Serving } fails { sql.Error } {
     if !charon.core.is_secret(x.state) || !charon.core.is_secret(x.browser) { return charon.api.over_page() }
     let .Some(a) = claim_answer(x.way, x.state, x.browser, now_ms())? else { return charon.api.over_page() }
-    if x.code.is_empty() {
-        drop_attempt(a.print)?
-        return back_to_app(a, "", "cancelled")
-    }
     let .Some(p) = s.find(x.way) else { return charon.api.over_page() }
+    if x.code.is_empty() || !x.error.is_empty() {
+        drop_attempt(a.print)?
+        if x.error == "access_denied" { return back_to_app(a, "", "cancelled") }
+        // Such as a return address that was registered wrongly. The text came through the browser.
+        complain("${p.way.name} ended a sign-in: ${charon.core.one_line(x.error, 60)}")
+        return back_to_app(a, "", "provider")
+    }
     let .Ok(keys) = try Keys.of(x.way) else { return charon.api.over_page() }
     let learned = try learn_profile(p, keys, Exchange { code: x.code.clone(), verifier: a.verifier.clone(), nonce: a.nonce.clone(), return_to: s.return_to(x.way) }, now_ms())
     match learned {
@@ -193,7 +210,7 @@ pub layer Live(s: Settings): charon.api.Accounts needs { Serving } {
     }
 
     fn answer(way: str, code: Option<str>, state: Option<str>, error: Option<str>, browser: Option<str>) -> http.Response {
-        let x = Answer { way: way.clone(), code: if error is .Some(_) { "" } else { text_or_empty(code) }, state: text_or_empty(state), browser: text_or_empty(browser) }
+        let x = Answer { way: way.clone(), code: text_or_empty(code), state: text_or_empty(state), error: text_or_empty(error), browser: text_or_empty(browser) }
         try { take_answer(s, x)? } catch { e => { let _ = broken("answer", "$e"); charon.api.over_page() } }
     }
 
@@ -207,7 +224,7 @@ pub layer Live(s: Settings): charon.api.Accounts needs { Serving } {
 
     fn leave(session: Option<str>) fails { charon.api.Problem } {
         let .Some(token) = charon.api.token_of(session) else { fail .NotSignedIn }
-        try { if end_session(token)? is .Some(who) { note("signed-out", who, "", now_ms())? } } catch { e => fail broken("leave", "$e") }
+        try { if end_session(token)? is .Some(who) { drop_attempts_of(who)?; note("signed-out", who, "", now_ms())? } } catch { e => fail broken("leave", "$e") }
     }
 }
 

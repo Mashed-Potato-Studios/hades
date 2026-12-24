@@ -63,7 +63,7 @@ The server:
 ```blood
 provide { std.sys.Host, sql.sqlite.Open("accounts.db", .{}), charon.server.Curl, charon.server.SecretsFromEnv } {
     charon.server.serve(Settings {
-        address: "http://localhost:4400"
+        address: "http://127.0.0.1:4400"
         providers: [charon.server.google(), charon.server.github()]
     })?
 }
@@ -83,7 +83,7 @@ if s.auth.user() is .Some(user) {
 
 | Part | Built in | How a project changes it |
 |---|---|---|
-| Look | Dark and light | Pass another `Look`: colours, fonts, corner radius, name and logo |
+| Look | Dark and light | Pass another `Look`: colours, fonts and corner radius. The app's name is in `Words` |
 | Words | English | Pass another `Words` |
 | Screens | `sign_in`, `waiting`, `account_button`, `account_menu`, `devices`, `team_switcher`, `members`, `invite` | Use some, or none, and draw from `Auth` |
 | Providers | Google, GitHub, later Apple | A provider is plain data: its addresses, scopes and where the name and email are. A new one needs no change in Charon |
@@ -110,7 +110,8 @@ The database and the token storage need no interface of our own, because Blood's
    The browser says that this tab can be closed.
 6. The app exchanges that code, together with its secret from step 1, for a session token, and puts the token
    in the Keychain. Only now is a new person saved, or a second provider connected. The code alone is useless
-   to anyone who sees it, and so is a link someone else sent.
+ The code alone is useless
+   to anyone who sees it. What a link someone else sent can do is in section 7.
 
 One flow serves every provider. Apple refuses to answer to `localhost`, so it needs the server at a real web
 address; steps 1, 5 and 6 stay the same.
@@ -141,7 +142,15 @@ address; steps 1, 5 and 6 stay the same.
   front of the accounts server and does HTTPS.
 - The accounts server listens only on its own machine and refuses to start with a public address that is not
   `https://`. The client refuses plain `http` except to this Mac.
-- SHA-256 from Blood is used for fingerprints and PKCE. It is checked against the system's own tool in tests.
+- This Mac is always written `127.0.0.1`. `localhost` is refused, because it can also mean `::1`, where another
+  program may listen while the server holds its port. That program would be handed the session.
+- A server inside an app has a random key that only the app knows. Without it nobody can start a sign-in: no
+  other program, no other user of the Mac and no web page.
+- A server for many people cannot have such a key. There, someone who can already listen on a person's own
+  machine could send that person a link and receive the code. Every login of this kind for desktop apps has this
+  limit. Part 3 has to say on the page which device is asking.
+- Signing out also ends connections to a second provider that were begun and not finished.
+- SHA-256 from Blood is used for fingerprints and PKCE. Tests check it against the published examples.
 - Blood cannot check the RS256 signatures on Google's and Apple's identity tokens. Charon only accepts such a
   token directly from the provider over a checked connection, which the OpenID standard allows in place of the
   signature. It still checks who issued it, for whom, until when, and that it belongs to this attempt.
@@ -174,8 +183,9 @@ provider's rules.
   second program to start. It uses `serve_until`, which ends when Hades closes. Its keys file and its database
   are in the Hades data folder. Without keys the screen says which file is missing, and Hades looks for it
   again every second. `docs/accounts.md` explains how to get the keys.
-- The client starts only after Hades' own server holds port 4400. If another program has the port, the saved
-  session is never sent to it, and Hades says why signing in does not work.
+- The client's calls go out only while Hades' own server holds port 4400. If another program has the port, the
+  saved session is never sent to it. Someone who was signed in stays so and is shown as offline. Anyone else is
+  told why signing in does not work.
 - The account button stands at the top right of the window. Before signing in it opens the sign-in screen.
 - **Work without an account** stays possible, because tasks on one Mac need no server. Signing in is needed
   only for a team.

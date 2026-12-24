@@ -7,13 +7,15 @@ own Mac, so signing in works for you alone. Teammates come with the next parts. 
 Google and GitHub only let registered apps sign people in, and only you can register one. You need at least
 one of the two. GitHub is the quicker one.
 
+Copy the addresses below exactly. `localhost` instead of `127.0.0.1` does not work.
+
 ## GitHub
 
 1. Open <https://github.com/settings/developers>, then **OAuth Apps**, then **New OAuth App**.
 2. Fill in:
    - Application name: `Hades`
-   - Homepage URL: `http://localhost:4400`
-   - Authorization callback URL: `http://localhost:4400/v1/answer/github`
+   - Homepage URL: `http://127.0.0.1:4400`
+   - Authorization callback URL: `http://127.0.0.1:4400/v1/answer/github`
 3. Press **Register application**. Copy the **Client ID**.
 4. Press **Generate a new client secret** and copy it. GitHub shows it only once.
 
@@ -22,7 +24,7 @@ one of the two. GitHub is the quicker one.
 1. Open <https://console.cloud.google.com/auth/clients> and choose or create a project.
 2. If Google asks for a consent screen first, choose **External** and add your own address as a test user.
 3. Create a client of the type **Web application**. A "Desktop app" client does not work here.
-4. Under **Authorized redirect URIs** add `http://localhost:4400/v1/answer/google`.
+4. Under **Authorized redirect URIs** add `http://127.0.0.1:4400/v1/answer/google`.
 5. Copy the **Client ID** and the **Client secret**.
 
 ## Give the keys to Hades

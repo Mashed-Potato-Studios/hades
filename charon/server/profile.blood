@@ -5,6 +5,11 @@ namespace charon.server
 @derive(Eq, Show)
 pub enum ProfileError { Bad { why: str } }
 
+/// OpenID Connect allows no longer ones.
+priv const SUBJECT_LONGEST: u64 = 255
+/// The server answers one request at a time, so a provider that stalls may not hold it for long.
+priv const PROVIDER_TIME: http.ClientTimeout = http.ClientTimeout { connect_ms: 5_000, total_ms: 10_000 }
+
 priv fn field(v: std.json.Value, name: str) -> str {
     if name.is_empty() { return "" }
     match v.get(name) ?? .Null {
@@ -24,6 +29,7 @@ priv fn profile_of(p: Provider, v: std.json.Value) -> charon.core.Profile fails 
     let f = p.fields.clone()
     let subject = field(v, f.subject)
     if subject.is_empty() { fail .Bad("The provider did not say which account it is.") }
+    if subject.len() > SUBJECT_LONGEST || !charon.core.is_plain(subject) { fail .Bad("The provider's name for the account cannot be used.") }
     let name = field(v, f.name)
     charon.core.Profile {
         way: p.way.id.clone(), subject
@@ -46,7 +52,7 @@ pub fn profile_from_token(p: Provider, issuers: Vec<str>, token: str, client: st
     let party = field(v, "azp")
     if !party.is_empty() && party != client { fail .Bad("The identity token was given to another app.") }
     let ends = std.text.parse_u64(field(v, "exp")) ?? 0
-    if ends.to_i64() * 1000 <= now_ms { fail .Bad("The identity token is too old.") }
+    if ends <= (now_ms / 1000).to_u64() { fail .Bad("The identity token is too old.") }
     if nonce.is_empty() || !charon.core.same(field(v, "nonce"), nonce) { fail .Bad("The identity token belongs to another sign-in.") }
     profile_of(p, v)?
 }
@@ -67,7 +73,7 @@ priv fn main_email(list: std.json.Value) -> str {
 
 priv fn ask(url: str, token: str) -> str needs { http.Call } fails { ProfileError } {
     let answer = try {
-        let r = http.ClientRequest.get(url).with_header("Accept", "application/json")?.with_header("User-Agent", "charon")?.with_bearer(token)?
+        let r = http.ClientRequest.get(url).with_timeout(PROVIDER_TIME).with_header("Accept", "application/json")?.with_header("User-Agent", "charon")?.with_bearer(token)?
         http.Call.execute(r)?
     } catch { _ => fail ProfileError.Bad("The provider could not be reached for the profile.") }
     if answer.status != 200 { fail .Bad("The provider refused to give the profile (${answer.status}).") }
@@ -101,7 +107,7 @@ pub fn learn_profile(p: Provider, keys: AppKeys, x: Exchange, now_ms: i64) -> ch
         ("client_id", keys.id.clone()), ("client_secret", keys.secret.clone()), ("code_verifier", x.verifier.clone()),
     ])
     let answer = try {
-        let r = http.ClientRequest.post(p.token_url).with_header("Accept", "application/json")?.with_header("Content-Type", "application/x-www-form-urlencoded")?
+        let r = http.ClientRequest.post(p.token_url).with_timeout(PROVIDER_TIME).with_header("Accept", "application/json")?.with_header("Content-Type", "application/x-www-form-urlencoded")?
         http.Call.execute(http.ClientRequest { body: .Text { data: body }, ..r })?
     } catch { _ => fail ProfileError.Bad("The provider could not be reached.") }
     if answer.status != 200 { fail .Bad("The provider refused the sign-in (${answer.status}).") }

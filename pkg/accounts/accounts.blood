@@ -1,7 +1,7 @@
 /// The accounts server of Hades. For now it runs inside the app, on this Mac only.
 namespace hades.accounts
 
-pub const ADDRESS: str = "http://localhost:4400"
+pub const ADDRESS: str = "http://127.0.0.1:4400"
 
 /// How often it looks whether the keys have arrived.
 priv const LOOK_AGAIN_MS: u64 = 1_000
@@ -11,8 +11,34 @@ pub bundle Machine = { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, s
 /// The file with the keys from Google and GitHub, in the data folder `dir`.
 pub fn keys_file(dir: str) -> str { "$dir/accounts-keys.env" }
 
-pub fn settings() -> charon.server.Settings {
-    charon.server.Settings { address: ADDRESS, providers: [charon.server.google(), charon.server.github()] }
+/// `key` is made anew at each start. Only the client inside this app has it too.
+pub fn settings(key: str) -> charon.server.Settings {
+    charon.server.Settings { address: ADDRESS, providers: [charon.server.google(), charon.server.github()], key: key.clone() }
+}
+
+/// Whether our own server holds the port right now.
+pub struct Up { cell: std.sync.Shared<std.sync.Mutex<bool>> }
+
+pub fn new_up() -> Up { Up { cell: std.sync.Shared.new_mutex<bool>(false) } }
+
+pub fn drop_up(move u: Up) {
+    let Up { cell } = move u
+    std.sync.Shared.release_mutex(move cell)
+}
+
+pub fn Up.set(u: Up, on: bool) { std.sync.Shared.with_mutex(u.cell, |mut b: bool| -> () { b = on }) }
+
+pub fn Up.now(u: Up) -> bool { std.sync.Shared.with_mutex(u.cell, |mut b: bool| -> bool { b }) }
+
+/// Lets a call out only while our own server is up. Otherwise another program could have the port, and it
+/// would be handed the session. To the client it looks like a server that does not answer.
+pub layer OnlyOurs(up: Up): http.Call needs { http.Call } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if !up.now() { fail .Request { method: req.method, url: req.url.clone(), kind: .Connect { detail: "The accounts server of Hades is not running." } } }
+        http.Call.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Call.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Call.close_body(move handle)? }
 }
 
 /// Serves until `stop` receives something. `tell` hears why nobody can sign in, and an empty text once people

@@ -79,15 +79,15 @@ pub fn clean_profile(p: Profile) -> Profile               // control characters 
 pub fn return_url(port: u16, state: str, code: str, problem: str) -> str
 ```
 
-- [ ] Tests: SHA-256 against RFC 6234 and the system's `shasum`; the PKCE example from RFC 7636 (`dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk` gives `E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM`); addresses such as `http://localhost:4400@evil.example`, `http://localhost.evil.example` and `HTTP://…` are refused; the return address is always `http://127.0.0.1:PORT/`; ports below 1024 are refused.
-- [ ] Run them and see them fail, write the code, run them again, commit.
+- [x] Tests: SHA-256 against RFC 6234 and the system's `shasum`; the PKCE example from RFC 7636 (`dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk` gives `E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM`); addresses such as `http://localhost:4400@evil.example`, `http://localhost.evil.example` and `HTTP://…` are refused; the return address is always `http://127.0.0.1:PORT/`; ports below 1024 are refused.
+- [x] Run them and see them fail, write the code, run them again, commit.
 
 ### Task 2: Requests through `curl`
 
 **Produces:** `pub layer charon.curl.Curl: http.Call needs { std.sys.Process, std.sys.Clock }`
 
-- [ ] Tests: the settings written for `curl` quote every character that could end a value; a line break in a header is refused; plain `http` to another machine is refused; status, headers and body are read, also after a `100 Continue`; a body over the limit fails; the address, headers and body are only on standard input, never in the arguments; no redirect is followed.
-- [ ] Code, one `BodyHandle` slot at a time, and commit.
+- [x] Tests: the settings written for `curl` quote every character that could end a value; a line break in a header is refused; plain `http` to another machine is refused; status, headers and body are read, also after a `100 Continue`; a body over the limit fails; the address, headers and body are only on standard input, never in the arguments; no redirect is followed.
+- [x] Code, one `BodyHandle` slot at a time, and commit.
 
 ### Task 3: The API
 
@@ -119,16 +119,16 @@ pub fn github() -> Provider
 pub service Keys { fn of(provider: str) -> AppKeys fails { KeyError } }   // KeysFromEnv, KeysFromFile(path)
 ```
 
-- [ ] Tests: an identity token with the wrong issuer, audience, nonce or expiry, or with two or four parts, is refused; `email_verified` as `true`, `"true"` and missing; GitHub's numeric ID; GitHub's primary verified address is used and an unverified one never is; a keys file other people can read is refused, and the message names the file but shows nothing in it.
+- [x] Tests: an identity token with the wrong issuer, audience, nonce or expiry, or with two or four parts, is refused; `email_verified` as `true`, `"true"` and missing; GitHub's numeric ID; GitHub's primary verified address is used and an unverified one never is; a keys file other people can read is refused, and the message names the file but shows nothing in it.
 
 ### Task 5: The accounts server
 
 **Produces:** `charon.server.Live` (the layer behind the API), `charon.server.serve(Settings)`, the `Gate` service, and `charon.testing.Pretend` with `charon.testing.pretend(base)`.
 
-- [ ] Tests of the whole flow in memory: a new person, the same person again, connecting a second provider, cancelling at the provider, signing out.
-- [ ] Attacks, each of which must fail and change nothing: a code used twice; a code with another secret; an attempt finished in another browser; an attempt older than 10 minutes; a code older than 60 seconds; an unknown or repeated state; an answer from another provider; a known email from a new provider; an unverified email; connecting an identity that belongs to someone else; a session used after signing out, or after 30 days; more attempts than the limit.
-- [ ] A test that reads every table and every answer after a full flow and finds no token, code or secret.
-- [ ] A handler never stops the server: a database fault answers 500 and the next call works.
+- [x] Tests of the whole flow in memory: a new person, the same person again, connecting a second provider, cancelling at the provider, signing out.
+- [x] Attacks, each of which must fail and change nothing: a code used twice; a code with another secret; an attempt finished in another browser; an attempt older than 10 minutes; a code older than 60 seconds; an unknown or repeated state; an answer from another provider; a known email from a new provider; an unverified email; connecting an identity that belongs to someone else; a session used after signing out, or after 30 days; more attempts than the limit.
+- [x] A test that reads every table and every answer after a full flow and finds no token, code or secret.
+- [x] A handler never stops the server: a database fault answers 500 and the next call works.
 
 ### Task 6: The client
 
@@ -145,29 +145,58 @@ pub layer Keychain: ui.desktop.CredentialHost             // moved here from Had
 pub service Browser { fn open(url: str) fails { ... } }
 ```
 
-- [ ] Tests, with the server in memory and a browser that follows links: signing in; the next start asks nothing; starting offline shows the last person and says so; a session removed at the server signs out here; cancel frees the port; a stranger's request to the port is ignored; an answer with the wrong state is ignored; the time limit; a sign-out while offline forgets the token here.
+- [x] Tests, with the server in memory and a browser that follows links: signing in; the next start asks nothing; starting offline shows the last person and says so; a session removed at the server signs out here; cancel frees the port; a stranger's request to the port is ignored; an answer with the wrong state is ignored; the time limit; a sign-out while offline forgets the token here.
 
 ### Task 7: The screens
 
-- [ ] `sign_in`, `waiting`, `account_button`, `account_menu`, with `Look` (dark, light) and `Words`. Logos are drawn as shapes, so there are no picture files.
-- [ ] Tests: every button has a name and works from the keyboard; the last way used says so in words; the problem line shows; each screen draws in both looks.
-- [ ] Draw them, look at them, and compare them with the approved mockup.
+- [x] `sign_in`, `waiting`, `account_button`, `account_menu`, with `Look` (dark, light) and `Words`. Logos are drawn as shapes, so there are no picture files.
+- [x] Tests: every button has a name and works from the keyboard; the last way used says so in words; the problem line shows; each screen draws in both looks.
+- [x] Draw them, look at them, and compare them with the approved mockup.
 
 ### Task 8: The example, outside this repository
 
-- [ ] `charon/example`: one app and one server, each under 40 lines of its own code, with the pretend provider as the default so it runs without any registration.
-- [ ] `charon/check.sh` copies `charon/` to a new folder and checks, tests and builds it there.
-- [ ] A real run: server and pretend provider as processes, sign-in done with `curl` as the browser.
+- [x] `charon/example`: one app and one server, each under 40 lines of its own code, with the pretend provider as the default so it runs without any registration.
+- [x] `charon/check.sh` copies `charon/` to a new folder and checks, tests and builds it there.
+- [x] A real run: server and pretend provider as processes, sign-in done with `curl` as the browser.
 
 ### Task 9: Hades
 
-- [ ] Setup starts with **Sign in**, with **Work without an account**. The name fills in the next step. An account button stands at the top right.
-- [ ] `pkg/accounts` is the server for Hades. Its keys file is in the Hades data folder.
-- [ ] Tests: setup order, name filled in only while empty, skipping is remembered, offline start.
-- [ ] Update both designs and write how to register at Google and GitHub.
+- [x] Setup starts with **Sign in**, with **Work without an account**. The name fills in the next step. An account button stands at the top right.
+- [x] `pkg/accounts` is the server for Hades. Its keys file is in the Hades data folder.
+- [x] Tests: setup order, name filled in only while empty, skipping is remembered, offline start.
+- [x] Update both designs and write how to register at Google and GitHub.
 
 ### Task 10: Check everything
 
-- [ ] A security review and a code review. Fix what they find, with a test for each fault.
-- [ ] Every test without cache, lint, the copy check, pictures looked at, the six start cases of Hades.
-- [ ] Write down what was not verified.
+- [x] A security review and a code review. Fix what they find, with a test for each fault.
+- [x] Every test without cache, lint, the copy check, pictures looked at, the six start cases of Hades.
+- [x] Write down what was not verified.
+
+## What the reviews found
+
+A security review and a code review, both by agents, on 2026-12-24. Every fault below is fixed and has a test,
+except where it says otherwise. The tests were tried against eleven of the old faults, and each was caught.
+
+| Fault | Now |
+|---|---|
+| `localhost` can mean `::1`, where another program could be handed the session | Only `127.0.0.1` is used. A run with a listener on `[::1]:4400` sent it nothing |
+| Another user of the Mac could begin a sign-in and send its link | The server inside Hades has a random key for each start |
+| A second provider could still be connected after signing out | Signing out ends what was begun |
+| With the server down, a signed-in person looked signed out | The client always runs. Its calls go out only while our own server holds the port |
+| Failed connections, a lost session and a Keychain that refuses were not said | They are said in the menu or in a notice, once |
+| **Sign out** during a connection only cancelled it, and closing the window could be missed | What is asked after the wait ended is kept |
+| A stalled provider held the server for minutes | 10 seconds for each call. Closing Hades can still wait up to 30 seconds. No test |
+| Too many open connections could use up the app's files | At most 64. No test |
+
+Known and left: if the keys file is spoiled while Hades runs, the button disappears and only the server's log says
+why. A server for many people cannot have a key of this kind; section 7 of the design says what that means.
+
+## Not verified
+
+- A real sign-in at Google or GitHub. Only the owner can register the app there.
+- The real browser and the real Keychain during a sign-in. Tests use stand-ins for both.
+- Closing the real window during a sign-in, and the example app's window.
+- Focus order with Tab and what a screen reader says on the new screens.
+- Installing Charon in another project with `blood pkg add`, because it has no repository of its own yet.
+  `charon/check.sh` copies it out of this repository and builds and tests it there.
+- A security review by a person outside the project.
