@@ -126,28 +126,37 @@ pub fn State.follow_station(mut s: State) {
     if agent_of(t.station) is .Some(agent) { s.set_layout(hades.panels.follow(s.layout(), agent)) }
 }
 
-/// Takes the projects as saved, without losing a layout that is not saved yet.
+/// Takes the desk's project list. Only the window changes layouts after they first load.
 pub fn State.take_places(mut s: State, places: Workspaces) {
-    let waiting = [p.clone() for p in s.places.list if s.window.keep_in > 0 && p.repo == s.window.keep_repo]
-    s.places = places.clone()
-    for p in waiting { s.places = s.places.keep_layout(p.repo, p.layout) }
+    let prior = s.places.open.clone()
+    let list: Vec<Workspace> = []
+    for p in places.list {
+        let layout = match (s.places.list.find { before => before.repo == p.repo }) {
+            .Some(before) => before.layout
+            .None => p.layout.clone()
+        }
+        list.push(Workspace { layout, ..p.clone() })
+    }
+    s.places = Workspaces { list, ..places.clone() }
     let .Some(now) = s.places.now() else { return }
+    if prior == now.repo || s.open == now.task { return }
     // A task of another project must not stay open under this one's tab.
-    if !(s.tasks.any { t => t.id == s.open && t.repo != now.repo }) { return }
-    let last = if (s.tasks.any { t => t.id == now.task }) { now.task.clone() } else { "" }
+    let last = if s.screen is .Line && (s.tasks.any { t => t.id == now.task && t.repo == now.repo }) { now.task.clone() } else { "" }
     s.clear_task(last)
     s.window.load = last
+    s.window.first_tab = 0
 }
 
 /// Puts another project on show, with its layout and its last task.
 priv fn State.show_project(mut s: State, repo: str) -> Vec<Command> {
-    let .Some(place) = s.places.list.find { p => p.repo == repo } else { return [] }
+    let .Some(place) = s.places.list.find { p => p.repo == repo && !p.hidden } else { return [] }
+    s.screen = .Line
+    s.window.menu = .Closed
+    if s.places.open == repo { return [] }
     let out = flush_layout(mut s)
     s.places = Workspaces { open: repo.clone(), ..s.places.clone() }
-    let task = if (s.tasks.any { t => t.id == place.task }) { place.task.clone() } else { "" }
-    s.screen = .Line
+    let task = if (s.tasks.any { t => t.id == place.task && t.repo == repo }) { place.task.clone() } else { "" }
     s.clear_task(task)
-    s.window.menu = .Closed
     s.new_task = TaskDraft { repo: repo.clone(), branch: place.branch.clone(), ..s.new_task.clone() }
     out.push(.ShowProject { repo: repo.clone() })
     if !task.is_empty() { out.push(.Open { task: task.clone() }) }
@@ -160,11 +169,17 @@ pub fn State.running_in(s: State, repo: str) -> u64 {
     n
 }
 
+priv fn State.can_hide_project(s: State, repo: str) -> bool {
+    let shown = s.places.visible()
+    shown.len() > 1 && (shown.any { p => p.repo == repo })
+}
+
 /// Hides a project. The last one stays.
 priv fn State.close_project(mut s: State, repo: str) -> Vec<Command> {
     s.window.ask_close = ""
+    if !s.can_hide_project(repo) { return [] }
     let others = [p.clone() for p in s.places.visible() if p.repo != repo]
-    if others.is_empty() { return [] }
+    s.window.first_tab = 0
     let out = if s.places.open == repo { s.show_project(others[0].repo) } else { [] }
     s.places = s.places.hide(repo)
     out.push(.HideProject { repo: repo.clone() })
@@ -202,6 +217,7 @@ pub fn State.panel(mut s: State, m: PanelMsg) -> Vec<Command> {
     match m {
         .ShowProject { repo } => return s.show_project(repo)
         .CloseProject { repo } => {
+            if !s.can_hide_project(repo) { return [] }
             if s.running_in(repo) == 0 { return s.close_project(repo) }
             s.window.ask_close = repo.clone()
         }
@@ -209,6 +225,7 @@ pub fn State.panel(mut s: State, m: PanelMsg) -> Vec<Command> {
         .KeepOpen => s.window.ask_close = ""
         .SideTabs { on } => {
             s.places = Workspaces { side_tabs: on, ..s.places.clone() }
+            s.window.first_tab = 0
             s.window.menu = .Closed
             return [.SideTabs { on }]
         }
@@ -249,4 +266,24 @@ pub fn State.measure(mut s: State, w: ui.Scene<Msg>) -> bool {
     s.window.top = top_tall.0
     s.window.tall = top_tall.1
     changed
+}
+
+/// The stations an agent's panel tells about.
+priv fn stations_of(agent: hades.panels.Kind, at: hades.core.Station) -> bool {
+    match agent {
+        .Planner => at is .Spec | .Plan
+        .Reviewer => at is .Review | .Merge
+        _ => at is .Build | .Test
+    }
+}
+
+/// The part of the log written while the task was at one of the agent's stations, the person's words too.
+pub fn entries_of(log: Vec<hades.core.Event>, agent: hades.panels.Kind) -> Vec<hades.core.Event> {
+    let at: hades.core.Station = .Spec
+    let out: Vec<hades.core.Event> = []
+    for e in log {
+        if e.body is .StationStarted(st) { at = st }
+        if stations_of(agent, at) { out.push(e.clone()) }
+    }
+    out
 }

@@ -1,0 +1,172 @@
+/// What lies over the panels: each one's handle, the gaps that can be dragged, and where a dragged panel
+/// would land. None of it takes room, so nothing under it moves.
+namespace hades.app
+
+pub const HANDLE_W: f32 = 36.0
+pub const HANDLE_H: f32 = 12.0
+/// How far the pointer goes before a press on a handle counts as a drag.
+priv const DRAG_FROM: f32 = 4.0
+
+/// The handle of the `i`-th panel, in the order `arrange` gives them.
+pub fn handle_id(i: u64) -> ui.Id {
+    ui.key("root").child("layer").child("window").child("handle").index(i).child("grab").child("action")
+}
+
+/// Option and Command, which neither Blood nor macOS uses with these keys.
+pub fn chord() -> ui.Mods { ui.Mods { cmd: true, opt: true } }
+
+priv fn key_of(ch: str) -> ui.KeyIn {
+    let code: u32 = ch.byte(0).to_u32()
+    .Char { ch: code }
+}
+
+/// The shortcuts for a panel: the key, and what it does.
+priv fn shortcuts(k: hades.panels.Kind, su: Surface) -> Vec<(ui.KeyIn, Msg)> {
+    [
+        (ui.KeyIn.Enter, Msg.Panel(.Fill { kind: k }))
+        (key_of("j"), Msg.Panel(.Step { kind: k, way: .Left }))
+        (key_of("l"), Msg.Panel(.Step { kind: k, way: .Right }))
+        (key_of("i"), Msg.Panel(.Step { kind: k, way: .Up }))
+        (key_of("k"), Msg.Panel(.Step { kind: k, way: .Down }))
+        (key_of("u"), Msg.Panel(.Fold { kind: k }))
+        (key_of("x"), Msg.Panel(.Close { kind: k }))
+        (key_of("["), Msg.Panel(.Grow { kind: k, by: 0.0 - KEY_STEP, w: su.w, h: su.h }))
+        (key_of("]"), Msg.Panel(.Grow { kind: k, by: KEY_STEP, w: su.w, h: su.h }))
+    ]
+}
+
+/// The look of a layer as large as the window that lets the pointer through, with what is in it `x`, `y` in.
+priv fn at_point(mut v: ui.View<Msg>, x: f32, y: f32) -> ui.Box {
+    let pad = ui.Insets { left: std.num.max(0.0, x), top: std.num.max(0.0, y), right: 0.0, bottom: 0.0 }
+    ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { blocks_input: false, pad }) }
+}
+
+/// How far down the window a panel's rectangle begins.
+priv fn top_of(s: State, su: Surface, k: hades.panels.Kind) -> f32 {
+    if !(k is .Tasks) || su.beside <= 0.0 { return su.top }
+    if !s.places.side_tabs && s.places.visible().len() > 1 { TOP_H - HANDLE_H } else { 0.0 }
+}
+
+/// What a drag of a handle means. Pointer places are the window's, the panels' own begin `top` down.
+priv fn handle_drag(e: ui.DragEvent, k: hades.panels.Kind, top: f32, w: f32, h: f32, dragging: bool) -> Option<Msg> {
+    let far = (e.x - e.start_x).abs() > DRAG_FROM || (e.y - e.start_y).abs() > DRAG_FROM
+    let y = if e.y > top { e.y - top } else { 0.0 }
+    match e.kind {
+        .Start => .None
+        .Move => if far || dragging { .Some(.Panel(.Drag { kind: k, x: e.x, y })) } else { .None }
+        .End => if dragging { .Some(.Panel(.Drop { w, h })) } else { .Some(.Panel(.OpenMenu { kind: k })) }
+        .Cancel => .Some(.Panel(.DropNowhere))
+    }
+}
+
+/// The small bar at the top of a panel. It shows under the pointer, while its menu is open or with the keyboard.
+priv fn draw_handle(s: State, su: Surface, p: hades.panels.Placed, ix: u64, mut v: ui.View<Msg>) {
+    let k = p.kind
+    let hit = v.style(ui.Style { bg: .Some(raised().with_alpha(0.0)), pressed_bg: .Some(raised()), radius: 4.0, font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero() })
+    let bar = v.style(ui.Style { bg: .Some(muted()), corners: .Capsule, blocks_input: false })
+    let top = top_of(s, su, k)
+    let x = p.rect.x + (p.rect.w - HANDLE_W) * 0.5
+    let (w, h, dragging) = (su.w, su.h, s.window.drag is .Some(_))
+    let top_px = su.top
+    let place = at_point(mut v, x, top + p.rect.y)
+    v.col_at("handle", ix, place) { mut v =>
+        v.stack("grab", ui.Box { w: .Fixed { pt: HANDLE_W }, h: .Fixed { pt: HANDLE_H } }) { mut v =>
+            let id = v.scope_id().child("action")
+            let shown = v.is_hovered(id) || s.window.focus == id || s.window.menu == .Panel { kind: k }
+                || (s.window.drag is .Some(d) && d.kind == k)
+            v.button_box("action", "${panel_name(k)} panel, move it or open its menu", .Fill, .Fill, hit, .Panel(.OpenMenu { kind: k }))
+            v.on_drag(|e: ui.DragEvent| -> Option<Msg> { handle_drag(e, k, top_px, w, h, dragging) })
+            for (key, m) in shortcuts(k, su) { v.on_key(key, chord(), m.clone()) }
+            if shown {
+                let pad = ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 }
+                v.col("face", ui.Box { h: .Fill, style: v.style(ui.Style { blocks_input: false, pad }) }) { mut v =>
+                    v.decorative()
+                    v.rect("bar", ui.Box { w: .Fixed { pt: HANDLE_W }, h: .Fixed { pt: 4.0 }, style: bar })
+                }
+            }
+        }
+    }
+}
+
+/// The names of the two neighbours of a gap, for a screen reader.
+priv fn gap_words(l: hades.panels.Layout, gap: hades.panels.Gap) -> str {
+    match gap {
+        .Along { at } => "Resize between ${panel_name(l.columns[at].panels[0].kind)} and ${panel_name(l.columns[at + 1].panels[0].kind)}"
+        .Across { column, at } => "Resize between ${panel_name(l.columns[column].panels[at].kind)} and ${panel_name(l.columns[column].panels[at + 1].kind)}"
+    }
+}
+
+/// Where a gap lies in the window. The one beside the task list runs the window's full height.
+priv fn gap_rect(su: Surface, g: hades.panels.Grip) -> hades.panels.Rect {
+    let first = hades.panels.Gap.Along { at: 0 }
+    if su.beside > 0.0 && g.gap == first {
+        return hades.panels.Rect { h: su.top + su.h, ..g.rect }
+    }
+    hades.panels.Rect { y: su.top + g.rect.y, ..g.rect }
+}
+
+/// What a drag of a gap means.
+priv fn gap_drag(e: ui.DragEvent, gap: hades.panels.Gap, sideways: bool, top: f32, w: f32, h: f32) -> Option<Msg> {
+    match e.kind {
+        .Start => .None
+        .Move => .Some(.Panel(.Resize { gap, to: if sideways { e.x } else { e.y - top }, w, h }))
+        .End | .Cancel => .Some(.Panel(.ResizeDone))
+    }
+}
+
+/// The gap under the pointer: it can be dragged, and shows a line. With the keyboard it moves by 40 points.
+priv fn draw_grip(s: State, su: Surface, g: hades.panels.Grip, ix: u64, mut v: ui.View<Msg>) {
+    let r = gap_rect(su, g)
+    // Left to right in columns, top to bottom in rows, and the other way round inside one.
+    let sideways = match g.gap { .Along { .. } => !su.layout.rows, .Across { .. } => su.layout.rows }
+    let mid = if sideways { g.rect.x + g.rect.w * 0.5 } else { g.rect.y + g.rect.h * 0.5 }
+    let gap = g.gap
+    let (w, h, top) = (su.w, su.h, su.top)
+    let hit = v.style(ui.Style { bg: .Some(raised().with_alpha(0.0)), pressed_bg: .Some(raised().with_alpha(0.6)), font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero() })
+    let line = v.style(ui.Style { bg: .Some(muted()), blocks_input: false })
+    let place = at_point(mut v, r.x, r.y)
+    v.col_at("grip", ix, place) { mut v =>
+        v.stack("gap", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h } }) { mut v =>
+            let id = v.scope_id().child("action")
+            let shown = v.is_hovered(id) || s.window.focus == id
+            v.button_box("action", gap_words(su.layout, gap), .Fill, .Fill, hit, .Panel(.ResizeDone))
+            v.on_drag(|e: ui.DragEvent| -> Option<Msg> { gap_drag(e, gap, sideways, top, w, h) })
+            let (less, more): (ui.KeyIn, ui.KeyIn) = if sideways { (.Left, .Right) } else { (.Up, .Down) }
+            v.on_key(less, ui.Mods {}, .Panel(.Nudge { gap, to: mid - KEY_STEP, w, h }))
+            v.on_key(more, ui.Mods {}, .Panel(.Nudge { gap, to: mid + KEY_STEP, w, h }))
+            if shown {
+                v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+                    v.decorative()
+                    v.rect("line", ui.Box { w: if sideways { .Fixed { pt: 2.0 } } else { .Fill }, h: if sideways { .Fill } else { .Fixed { pt: 2.0 } }, style: line })
+                }
+            }
+        }
+    }
+}
+
+/// Where the dragged panel would land, lit.
+priv fn draw_landing(s: State, su: Surface, mut v: ui.View<Msg>) {
+    let .Some(d) = s.window.drag else { return }
+    let .Some(spot) = hades.panels.spot_at(su.layout, su.w, su.h, d.x, d.y, d.kind) else { return }
+    let r = hades.panels.spot_rect(su.layout, su.w, su.h, spot)
+    let lit = v.style(ui.Style { bg: .Some(raised().with_alpha(0.75)), border_w: 1.0, border: .Some(muted()), radius: 8.0, blocks_input: false })
+    let place = at_point(mut v, r.x, su.top + r.y)
+    v.col("landing", place) { mut v =>
+        v.col("lit", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style: lit }) { mut _v => }
+        v.decorative()
+    }
+}
+
+/// Handles, gaps, shortcuts and the landing place. Only drawn while the panels are.
+pub fn draw_over(s: State, su: Surface, mut v: ui.View<Msg>) {
+    // The menu and the dialogs keep the keyboard to themselves.
+    for (key, m) in shortcuts(su.layout.in_use(), su) { v.key(key, chord(), m.clone()) }
+    draw_landing(s, su, mut v)
+    if su.layout.full is .None {
+        for i in 0..su.arranged.grips.len() { draw_grip(s, su, su.arranged.grips[i], i, mut v) }
+    }
+    for i in 0..su.arranged.panels.len() {
+        let p = su.arranged.panels[i]
+        if p.shown is .Open { draw_handle(s, su, p, i, mut v) }
+    }
+}
