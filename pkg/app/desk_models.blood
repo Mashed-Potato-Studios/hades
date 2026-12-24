@@ -1,0 +1,61 @@
+/// What the desk does about services and models. Each change is saved at once and shown.
+namespace hades.app
+
+/// Who is signed in to ChatGPT, or empty.
+priv fn plan_email() -> str needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    if hades.connect.chatgpt_plan()? is .Some(p) { p.email.clone() } else { "" }
+}
+
+/// Saves a change of services, models or agents. Unlike new settings, it leaves what is typed alone.
+fn Desk.adopt_models(mut d: Desk, w: Wires, c: Config) needs { Desking } fails { std.sys.IoError, BadConfig, ui.desktop.CredentialError } {
+    save_config(d.dir, c)?
+    d.config = c.clone()
+    tell(w, .Models { config: c.clone(), keys: keys_held(c)? })
+    tell(w, .PlanEmail { email: plan_email()? })
+}
+
+/// Stores the key, then saves the service. A key never goes under a name that belongs to another server.
+fn Desk.keep_service(mut d: Desk, w: Wires, p: Provider, key: str) needs { Desking } fails { std.sys.IoError, BadConfig, ui.desktop.CredentialError } {
+    if (d.config.providers.any { q => q.id == p.id && q.base_url != p.base_url }) {
+        fail BadConfig.Field(if p.id == CHATGPT_ID { "Disconnect the server named chatgpt first." } else { "Another server is already saved as ${p.id}. Connect this one again." })
+    }
+    let next = add_service(d.config, p)
+    check_config(next)?
+    // The plan has no key of its own: `hades.connect` has stored its record.
+    if !(service_of(p) is .ChatGpt) {
+        // Without a key, one left under this name earlier must not be sent to this server.
+        if key.is_empty() { forget_key(p.id)? } else { keep_key(p, key)? }
+    }
+    d.adopt_models(w, next)?
+    tell(w, .Connected { provider: p.id.clone() })
+}
+
+/// The window waits for an answer either way, so what goes wrong is said as one.
+fn Desk.try_keep_service(mut d: Desk, w: Wires, p: Provider, key: str) needs { Desking } {
+    let why = try { d.keep_service(w, p, key)?; "" } catch {
+        BadConfig.Field(why) => why.clone()
+        std.sys.IoError { kind, path } => "$path: $kind"
+        ui.desktop.CredentialError.NotFound | ui.desktop.CredentialError.AccessDenied | ui.desktop.CredentialError.InvalidKey
+        | ui.desktop.CredentialError.InvalidSecret | ui.desktop.CredentialError.Unsupported | ui.desktop.CredentialError.Failed => "This computer's key storage did not take it. Unlock it and try again."
+    }
+    if !why.is_empty() { tell(w, .NotConnected { why }) }
+}
+
+/// The key goes first: if saving then fails, a key is missing, never left without its service.
+fn Desk.drop_service(mut d: Desk, w: Wires, id: str) needs { Desking } fails { std.sys.IoError, BadConfig, ui.desktop.CredentialError } {
+    forget_key(id)?
+    let lost = users_of_service(d.config, id)
+    d.adopt_models(w, remove_service(d.config, id))?
+    if lost.len() > 0 { tell(w, .Notice("${role_words(lost)} ${if lost.len() == 1 { "has" } else { "have" }} no model now. Choose one in Settings.")) }
+}
+
+fn Desk.act_on_models(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { std.sys.IoError, BadConfig, ui.desktop.CredentialError } {
+    match c {
+        .KeepService { provider, key } => d.try_keep_service(w, provider, key.text)
+        .DropService { provider } => d.drop_service(w, provider)?
+        .AddModel { model } => d.adopt_models(w, add_model(d.config, model, keys_held(d.config)?))?
+        .RemoveModel { model } => d.adopt_models(w, remove_model(d.config, model))?
+        .UseModel { role, model } => d.adopt_models(w, use_model(d.config, role, model))?
+        _ => {}
+    }
+}

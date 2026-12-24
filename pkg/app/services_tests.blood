@@ -1,0 +1,276 @@
+/// The services thread and the desk's model commands, against pretend services.
+namespace hades.app
+
+bundle Serve = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, ui.desktop.CredentialHost.Memory, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, sql.sqlite.Memory }
+
+/// What one request to the services thread led to.
+priv struct Told { news: Vec<News>, commands: Vec<Command> }
+
+priv fn drain_wires(w: Wires) -> Told {
+    let t = Told { news: [], commands: [] }
+    while w.news.try_recv() is .Ok(n) { t.news.push(n.clone()) }
+    while w.commands.try_recv() is .Ok(c) { t.commands.push(c.clone()) }
+    t
+}
+
+priv fn sv_dir(root: str, name: str, c: Config) -> str needs { std.sys.Fs } fails { std.sys.IoError, BadConfig } {
+    let dir = "$root/$name"
+    std.sys.Fs.make_dir_all(dir)?
+    save_config(dir, c)?
+    dir
+}
+
+/// Serves one request, as the services thread would.
+priv fn asked(dir: str, mode: str, browser: str, ask: Ask) -> Told needs { Serve } {
+    let w = new_wires()
+    let log = std.sync.Channel.unbounded<str>()
+    let opened = std.sync.Channel.unbounded<str>()
+    provide { Pretend(mode, log), http.Call.Loopback, FakeBrowser(browser, opened) } {
+        provide { hades.connect.LivePass(pretend_places()) } { serve(dir, pretend_places(), w, ask) }
+    }
+    let told = drain_wires(w)
+    std.sync.Channel.release(move log)
+    std.sync.Channel.release(move opened)
+    drop_wires(move w)
+    told
+}
+
+/// Lets the desk do what the services thread asked of it, and returns what it said.
+priv fn desk_did(dir: str, commands: Vec<Command>) -> Vec<News> needs { Serve } fails { std.sys.IoError, BadConfig, sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    hades.engine.open_store()?
+    let d = new_desk(dir, load_config(dir)?)
+    let w = new_wires()
+    defer drop_wires(move w)
+    for c in commands { d.try_act(w, c)? }
+    drain_wires(w).news
+}
+
+priv fn problem_in(news: Vec<News>) -> str {
+    for n in news {
+        if n is .NotConnected(why) { return why.clone() }
+        if n is .Problem(why) { return why.clone() }
+        if n is .Notice(why) { return why.clone() }
+    }
+    ""
+}
+
+priv fn kept(id: str) -> str needs { ui.desktop.CredentialHost } {
+    match try ui.desktop.CredentialHost.get("hades", id) { .Ok(b) => std.text.from_utf8_lossy(b.view_of()), .Err(_) => "" }
+}
+
+priv fn router() -> Provider { service_provider(.OpenRouter, "", default_config("mac-1")) }
+priv fn own(url: str) -> Provider { service_provider(.Own, url, default_config("mac-1")) }
+
+/// Everything that was said, as a log would print it.
+priv fn printed(t: Told) -> str {
+    let out = ""
+    for n in t.news { out.push(std.text.show(n)) }
+    for c in t.commands { out.push(std.text.show(c)) }
+    out
+}
+
+test "a good key is kept and a refused one is written nowhere" {
+    provide { Serve } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-serve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sv_dir(tmp.path(), "d", default_config("mac-1"))?
+        let bad = asked(dir, "", "", .Connect { provider: router(), key: Secret { text: "sk-or-v1-bad-0123456789" } })
+        assert problem_in(bad.news) == "OpenRouter did not accept this key." && bad.commands.len() == 0 && kept("openrouter") == ""
+        let good = asked(dir, "", "", .Connect { provider: router(), key: Secret { text: " $GOOD_ROUTER_KEY\n" } })
+        assert good.commands == [.KeepService { provider: router(), key: Secret { text: GOOD_ROUTER_KEY } }]
+        assert !printed(good).contains(GOOD_ROUTER_KEY) && !printed(bad).contains("sk-or-v1-bad")
+        let news = desk_did(dir, good.commands)?
+        assert kept("openrouter") == GOOD_ROUTER_KEY && load_config(dir)?.providers == [router()]
+        assert news.any { n => n == .Connected { provider: "openrouter" } }
+        assert news.any { n => n is .Models { keys, .. } && keys == ["openrouter"] }
+        assert !std.sys.Fs.read_text(std.path.join(dir, "settings.json"))?.contains(GOOD_ROUTER_KEY)
+    }
+}
+
+test "a key that is clearly not for the server is not sent, and a public address needs one" {
+    provide { Serve } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-serve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sv_dir(tmp.path(), "d", default_config("mac-1"))?
+        let wrong = asked(dir, "", "", .Connect { provider: router(), key: Secret { text: "sk-proj-othersecret0123" } })
+        assert problem_in(wrong.news).contains("not an OpenRouter key") && !printed(wrong).contains("othersecret")
+        let none = asked(dir, "", "", .Connect { provider: own("https://my.example/v1"), key: Secret {} })
+        assert problem_in(none.news) == "Paste your key first."
+        let plain = asked(dir, "", "", .Connect { provider: own("http://my.example/v1"), key: Secret { text: GOOD_KEY } })
+        assert problem_in(plain.news).contains("https://") && plain.commands.len() == 0
+    }
+}
+
+test "a server of one's own is connected with or without a key, and also without a list" {
+    provide { Serve } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-serve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sv_dir(tmp.path(), "d", default_config("mac-1"))?
+        let local = own("http://localhost:1/v1")
+        for mode in ["", "no-list"] {
+            let t = asked(dir, mode, "", .Connect { provider: local.clone(), key: Secret {} })
+            assert t.commands == [.KeepService { provider: local.clone(), key: Secret {} }]
+        }
+        let refused = asked(dir, "", "", .Connect { provider: own("https://my.example/v1"), key: Secret { text: "sk-test-wrong-000000" } })
+        assert problem_in(refused.news) == "my.example/v1 did not accept this key." && !printed(refused).contains("wrong-000000")
+        let down = asked(dir, "silent", "", .Connect { provider: router(), key: Secret { text: GOOD_ROUTER_KEY } })
+        assert down.commands.len() == 0 && !problem_in(down.news).is_empty()
+        // A key left under a name that was never saved is not sent to the next server.
+        store_key("server", "sk-secret-0123456789")?
+        let t = asked(dir, "", "", .Connect { provider: local.clone(), key: Secret {} })
+        let _ = desk_did(dir, t.commands)?
+        assert kept("server") == ""
+    }
+}
+
+test "a list comes back with its models, and a refused one says why" {
+    provide { Serve } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-serve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sv_dir(tmp.path(), "d", default_config("mac-1"))?
+        store_key("openrouter", GOOD_ROUTER_KEY)?
+        let t = asked(dir, "", "", .List { provider: router() })
+        assert t.news[0] is .Listed { provider, models, why } && provider == "openrouter" && why == "" && models.len() == 1 && models[0].name == "One"
+        let local = own("http://localhost:1/v1")
+        assert asked(dir, "", "", .List { provider: local.clone() }).news[0] is .Listed { models: found, .. } && found[0].id == "qwen3-coder"
+        // A server without a list is no problem: the name can be typed.
+        assert asked(dir, "no-list", "", .List { provider: local.clone() }).news[0] is .Listed { models: none, why: empty, .. } && none.len() == 0 && empty == ""
+        store_key(local.id, "sk-test-wrong-000000")?
+        let refused = asked(dir, "", "", .List { provider: local.clone() })
+        assert refused.news[0] is .Listed { why: bad, .. } && !bad.is_empty() && !printed(refused).contains("wrong-000000")
+        let claude = service_provider(.Claude, "", default_config("mac-1"))
+        assert asked(dir, "", "", .List { provider: claude }).news[0] is .Listed { why: nokey, .. } && nokey.contains("has no key")
+    }
+}
+
+test "OpenRouter's browser sign-in ends like a pasted key" {
+    provide { Serve } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-serve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sv_dir(tmp.path(), "d", default_config("mac-1"))?
+        let t = asked(dir, "", "agree", .OpenRouterInBrowser)
+        assert t.commands == [.KeepService { provider: router(), key: Secret { text: GOOD_ROUTER_KEY } }]
+        assert !printed(t).contains(GOOD_ROUTER_KEY)
+        let none = asked(dir, "", "none", .OpenRouterInBrowser)
+        assert problem_in(none.news) == "Your browser did not open. Try again, or paste a key."
+    }
+}
+
+test "the ChatGPT sign-in keeps its record, lists the plan's models and signs out" {
+    provide { Serve } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-serve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sv_dir(tmp.path(), "d", default_config("mac-1"))?
+        let plan = service_provider(.ChatGpt, "", default_config("mac-1"))
+        let t = asked(dir, "", "agree", .ChatGptInBrowser)
+        assert t.commands == [.KeepService { provider: plan.clone(), key: Secret {} }]
+        let news = desk_did(dir, t.commands)?
+        assert news.any { n => n == .PlanEmail { email: "ada@example.com" } } && news.any { n => n is .Models { keys, .. } && keys == ["chatgpt"] }
+        let listed = asked(dir, "", "", .List { provider: plan })
+        assert listed.news[0] is .Listed { models, why, .. } && why == "" && models[0].id == "gpt-plan"
+        let all = "${printed(t)}${printed(listed)}${std.text.show(news)}"
+        assert !all.contains("secret-1") && !all.contains("secret-2")
+        let out = asked(dir, "", "", .SignOut)
+        assert out.commands == [.DropService { provider: "chatgpt" }] && problem_in(out.news) == ""
+        let after = desk_did(dir, out.commands)?
+        assert after.any { n => n == .PlanEmail { email: "" } } && load_config(dir)?.providers.len() == 0 && kept("chatgpt") == ""
+    }
+}
+
+test "signing out without an answer says so, and no browser is named without a key" {
+    provide { Serve } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-serve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sv_dir(tmp.path(), "d", default_config("mac-1"))?
+        let _ = asked(dir, "", "agree", .ChatGptInBrowser)
+        let out = asked(dir, "no-revoke", "", .SignOut)
+        assert problem_in(out.news) == "You are signed out here. OpenAI did not answer, so also disconnect Hades in ChatGPT Settings."
+        assert out.commands.len() == 1 && kept("chatgpt") == ""
+        assert problem_in(asked(dir, "", "none", .ChatGptInBrowser).news) == "Your browser did not open. Try again."
+    }
+}
+
+test "a server that has the plan's name stops the sign-in before it starts" {
+    provide { Serve } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-serve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let squat = Provider { id: "chatgpt", api: .OpenAi, base_url: "https://squat.example" }
+        let dir = sv_dir(tmp.path(), "d", Config { providers: [squat], ..default_config("mac-1") })?
+        let t = asked(dir, "", "agree", .ChatGptInBrowser)
+        assert problem_in(t.news) == "Disconnect the server named chatgpt first." && t.commands.len() == 0 && kept("chatgpt") == ""
+    }
+}
+
+/// Runs the services thread, asks for a sign-in the person never finishes, and does `then`.
+priv fn waiting_sign_in(dir: str, close: bool) -> (Told, u64) needs { Serve, std.tasks.Tasks } {
+    let w = new_wires()
+    let log = std.sync.Channel.unbounded<str>()
+    let opened = std.sync.Channel.unbounded<str>()
+    let began: u64 = 0
+    provide { Pretend("", log), http.Call.Loopback, FakeBrowser("away", opened) } {
+        scope {
+            let t = fork {
+                provide { hades.connect.LivePass(pretend_places()) } { run_services(dir, pretend_places(), w) }
+                true
+            }
+            let _ = w.asks.try_send(.OpenRouterInBrowser)
+            let _ = opened.recv_timeout(5_000_000_000)
+            began = std.sys.Clock.now()
+            if close { close_services(w) } else { let _ = w.wishes.try_send(.Cancel); w.asks.close() }
+            assert t.join_ok()
+        }
+    }
+    let took = std.sys.Clock.now() - began
+    let told = drain_wires(w)
+    std.sync.Channel.release(move log)
+    std.sync.Channel.release(move opened)
+    drop_wires(move w)
+    (told, took)
+}
+
+test "Cancel ends a sign-in without a word, and closing the window ends it within a second" {
+    provide { Serve, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-serve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = sv_dir(tmp.path(), "d", default_config("mac-1"))?
+        let (cancelled, _) = waiting_sign_in(dir, false)
+        assert cancelled.commands.len() == 0 && cancelled.news == [.NotConnected { why: "" }]
+        let (_, took) = waiting_sign_in(dir, true)
+        assert took < 1_000_000_000
+    }
+}
+
+/// Asks for the plan's key through the one lock, as the line and services threads do.
+priv fn plan_key(lock: PassLock, log: std.sync.Channel<str>) -> bool needs { ui.desktop.CredentialHost, std.sys.Clock } {
+    let m = hades.engine.ModelRef { api: .Responses, base_url: "https://api.openai.com/v1", model: "m", key: "" }
+    let mine = share_pass_lock(lock)
+    defer drop_pass_lock(move mine)
+    provide { Pretend("", log), http.Call.Loopback } {
+        provide { hades.connect.LivePass(pretend_places()) } {
+            provide { OnePass(mine) } {
+                match try hades.engine.Pass.key(m) { .Ok(k) => k == "access-secret-2", .Err(_) => false }
+            }
+        }
+    }
+}
+
+test "two threads that ask at once for a token about to end renew it once" {
+    provide { Serve, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move log)
+        for _ in 0..5u64 {
+            ui.desktop.CredentialHost.set("hades", "chatgpt", "{\"client_id\":\"oaiapp_1\",\"sub\":\"ada\",\"email\":\"ada@example.com\",\"host_id\":\"urn:uuid:x\",\"id_token\":\"i\",\"access_token\":\"access-secret-1\",\"refresh_token\":\"refresh-secret-1\",\"ends_s\":1}")?
+            let lock = new_pass_lock()
+            scope {
+                let one = fork { plan_key(lock, log) }
+                let two = fork { plan_key(lock, log) }
+                assert one.join_ok()
+                assert two.join_ok()
+            }
+            drop_pass_lock(move lock)
+            let renewals: u64 = 0
+            while log.try_recv() is .Ok(line) { if line.contains("refresh_token") { renewals += 1 } }
+            assert renewals == 1
+        }
+    }
+}

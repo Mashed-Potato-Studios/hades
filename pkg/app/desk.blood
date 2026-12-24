@@ -7,7 +7,7 @@ priv const LOOK_EVERY_NS: u64 = 250_000_000
 
 bundle Desking = { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost }
 
-priv struct Desk {
+struct Desk {
     dir: str
     config: Config
     places: Workspaces
@@ -23,17 +23,34 @@ pub struct Wires {
     pub commands: std.sync.Channel<Command>
     pub jobs: std.sync.Channel<Job>
     pub news: std.sync.Channel<News>
+    /// To the services thread.
+    pub asks: std.sync.Channel<Ask>
+    pub wishes: std.sync.Channel<hades.connect.Wish>
+    /// Shared by the threads that ask for the plan's token.
+    pub pass: PassLock
+}
+
+/// Passes on what the window asks for: to the services thread, or else to the desk.
+pub fn Wires.send(w: Wires, c: Command) {
+    match c {
+        .Ask(a) => { let _ = w.asks.try_send(a.clone()) }
+        .Wish(x) => { let _ = w.wishes.try_send(x) }
+        _ => { let _ = w.commands.try_send(c.clone()) }
+    }
 }
 
 pub fn new_wires() -> Wires {
-    Wires { commands: std.sync.Channel.unbounded<Command>(), jobs: std.sync.Channel.unbounded<Job>(), news: std.sync.Channel.unbounded<News>() }
+    Wires { commands: std.sync.Channel.unbounded<Command>(), jobs: std.sync.Channel.unbounded<Job>(), news: std.sync.Channel.unbounded<News>(), asks: std.sync.Channel.unbounded<Ask>(), wishes: std.sync.Channel.unbounded<hades.connect.Wish>(), pass: new_pass_lock() }
 }
 
 pub fn drop_wires(move w: Wires) {
-    let Wires { commands, jobs, news } = move w
+    let Wires { commands, jobs, news, asks, wishes, pass } = move w
+    drop_pass_lock(move pass)
     std.sync.Channel.release(move commands)
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move news)
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move wishes)
 }
 
 priv fn tell(w: Wires, n: News) { let _ = w.news.try_send(n.clone()) }
@@ -85,6 +102,7 @@ priv fn agent_for(s: hades.core.Station) -> hades.core.Actor {
 
 priv fn Desk.setup(d: Desk, w: Wires) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
     tell(w, .Setup { config: d.config.clone(), keys: keys_held(d.config)? })
+    tell(w, .PlanEmail { email: plan_email()? })
 }
 
 priv fn Desk.keys_changed(d: Desk, w: Wires) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
@@ -229,7 +247,9 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
             let (repo, branch) = open_project(path)?
             d.visit(w, repo, branch, "")?
         }
-        .Quit => {}
+        .KeepService { .. } | .DropService { .. } | .AddModel { .. } | .RemoveModel { .. } | .UseModel { .. } => d.act_on_models(w, c)?
+        // `Wires.send` takes these to the services thread.
+        .Ask(_) | .Wish(_) | .Quit => {}
     }
 }
 
@@ -283,7 +303,7 @@ priv fn Desk.explain(mut d: Desk, w: Wires, c: Command) needs { Desking } fails 
         hades.engine.GitError.Failed { command, detail } => tell(w, .Problem("git $command: $detail"))
         BadConfig.Field(why) => tell(w, .Problem(why.clone()))
         ui.desktop.CredentialError.NotFound => tell(w, .Problem("There is no such stored key."))
-        ui.desktop.CredentialError.AccessDenied => tell(w, .Problem("macOS did not allow Hades to use the Keychain."))
+        ui.desktop.CredentialError.AccessDenied => tell(w, .Problem("This computer's key storage did not allow Hades to use it."))
         ui.desktop.CredentialError.InvalidKey | ui.desktop.CredentialError.InvalidSecret => tell(w, .Problem("That name or key cannot be stored."))
         ui.desktop.CredentialError.Unsupported | ui.desktop.CredentialError.Failed => tell(w, .Problem("The key could not be stored or read."))
         _ => ?
@@ -291,7 +311,7 @@ priv fn Desk.explain(mut d: Desk, w: Wires, c: Command) needs { Desking } fails 
 }
 
 /// One command. Only a log that cannot be used ends the thread.
-priv fn Desk.try_act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+fn Desk.try_act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
     let why = try {
         d.explain(w, c)?
         ""
@@ -323,9 +343,13 @@ priv fn Desk.pause_all(d: Desk) needs { sql.Db, std.sys.Clock } fails { sql.Erro
     }
 }
 
+priv fn new_desk(dir: str, config: Config) -> Desk {
+    Desk { dir: dir.clone(), config: config.clone(), places: Workspaces {}, places_locked: false, tasks: [], open: "", shown: "" }
+}
+
 /// Runs until `Quit`, or until the log cannot be used.
 pub fn run_desk(dir: str, config: Config, w: Wires) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, ui.desktop.CredentialError } {
-    let d = Desk { dir: dir.clone(), config: config.clone(), places: Workspaces {}, places_locked: false, tasks: [], open: "", shown: "" }
+    let d = new_desk(dir, config)
     d.setup(w)?
     d.look(w)?
     d.find_places(w)
