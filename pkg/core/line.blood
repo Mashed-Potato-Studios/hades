@@ -26,7 +26,7 @@ pub fn Task.owner_of(t: Task, s: Station) -> Actor {
 
 pub fn Task.is_finished(t: Task) -> bool { t.status is .Merged | .Cancelled }
 
-priv fn require(ok: bool, e: RuleError) fails { RuleError } {
+pub fn require(ok: bool, e: RuleError) fails { RuleError } {
     if !ok { fail e }
 }
 
@@ -62,10 +62,13 @@ priv fn rework(t: Task, reason: str) -> Task {
 
 priv fn create(e: Event) -> Task fails { RuleError } {
     match e.body {
-        .TaskCreated { title, base_branch, base_commit } => {
+        .TaskCreated { title, repo, base_branch, base_commit, local_network } => {
             require(e.actor.kind is .Person, .WrongActor)?
-            require(!title.trim().is_empty() && !base_branch.is_empty() && !base_commit.is_empty(), .EmptyValue)?
-            Task { id: e.task_id.clone(), title: title.clone(), base_branch: base_branch.clone(), base_commit: base_commit.clone() }
+            require(!title.trim().is_empty() && !repo.is_empty() && !base_branch.is_empty() && !base_commit.is_empty(), .EmptyValue)?
+            Task {
+                id: e.task_id.clone(), title: title.clone(), repo: repo.clone(), local_network
+                base_branch: base_branch.clone(), base_commit: base_commit.clone()
+            }
         }
         _ => fail .NotCreated
     }
@@ -160,7 +163,7 @@ priv fn step(t: Task, by: Actor, body: Body) -> Task fails { RuleError } {
             Task { station: .Build, status: .Queued, steps: steps.clone(), ..t.clone() }
         }
         .Committed { commit: c } => commit(t, by, c)?
-        .TestFinished { commit: c, exit_code } => {
+        .TestFinished { commit: c, exit_code, .. } => {
             require(t.station is .Test, .WrongStation)?
             require(by.kind is .Engine, .WrongActor)?
             require(c == t.head, .StaleCommit)?
@@ -179,11 +182,19 @@ priv fn step(t: Task, by: Actor, body: Body) -> Task fails { RuleError } {
             require(c == t.merge_commit, .StaleCommit)?
             Task { status: .Merged, ..t.clone() }
         }
-        .Paused { reason } => Task { status: .Paused, last_reason: reason.clone(), ..t.clone() }
+        .Paused { reason } => Task { status: .Paused, last_reason: reason.clone(), network_asked: "", network_allowed: "", ..t.clone() }
         .Resumed { .. } => t.clone()
         .Cancelled { reason } => {
             require(by.kind is .Person, .WrongActor)?
             Task { status: .Cancelled, last_reason: reason.clone(), ..t.clone() }
+        }
+        .NetworkRequested(c) => ask_network(t, by, c)?
+        .NetworkApproved(c) => answer_network(t, by, c, true)?
+        .NetworkRefused { command: c, .. } => answer_network(t, by, c, false)?
+        .NetworkUsed(c) => use_network(t, by, c)?
+        .LocalNetworkChanged(allowed) => {
+            require(by.kind is .Person, .WrongActor)?
+            Task { local_network: allowed, ..t.clone() }
         }
     }
 }
@@ -208,10 +219,11 @@ pub fn apply(prev: Option<Task>, e: Event) -> Task fails { RuleError } {
             if t.status is .Paused {
                 match e.body {
                     .Resumed { .. } => return resume(t, e.actor)?
-                    .Cancelled { .. } | .OwnerChanged { .. } => {}
+                    .Cancelled { .. } | .OwnerChanged { .. } | .LocalNetworkChanged(_) => {}
                     _ => fail .TaskPaused
                 }
             }
+            if !t.network_asked.is_empty() { require(allowed_while_asking(e.body), .NotReady)? }
             step(t, e.actor, e.body)?
         }
     }
