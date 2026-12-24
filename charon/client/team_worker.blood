@@ -1,21 +1,242 @@
 /// What the thread does about teams and devices.
 namespace charon.client
 
+priv fn status_of(e: http.ClientError) -> u16 {
+    match e {
+        .Response { status, .. } => status
+        _ => 0
+    }
+}
+
+/// The wishes that are about the current team, where "not there" may mean that the person is out of it.
+priv fn on_current(ask: TeamAsk) -> bool {
+    match ask {
+        .Rename { .. } | .Invite { .. } | .DropInvite { .. } | .SetRole { .. } | .HandOver { .. } | .Remove { .. } | .Leave | .Delete => true
+        .Clear | .LoadDevices | .LoadTeam | .PickTeam { .. } | .MakeTeam { .. } | .CopyLink | .LookAtInvite { .. } | .Accept { .. } | .EndDevice { .. } => false
+    }
+}
+
+/// The same status means different things for different wishes.
+priv fn refusal_of(status: u16, ask: TeamAsk) -> Refusal {
+    match status {
+        400 => match ask {
+            .MakeTeam { .. } | .Rename { .. } => .BadName
+            .LookAtInvite { .. } | .Accept { .. } => .BadLink
+            _ => .NotAllowed
+        }
+        403 => .NotAllowed
+        404 => .NotThere
+        410 => .DeadInvite
+        429 => .Full
+        _ => .NoServer
+    }
+}
+
+/// The session is over, just as when `look` finds that out.
+priv fn Worker.ended(mut k: Worker) needs { ui.desktop.CredentialHost } {
+    k.forget()
+    k.shown.trouble = .Some(.Ended)
+}
+
 priv fn Worker.clear_page(mut k: Worker) {
-    k.shown.refusal = .None
     k.shown.invitation = .None
     k.shown.link = ""
     k.shown.copied = false
 }
 
+/// Makes `id` the team to show at the next start.
+priv fn Worker.keep(mut k: Worker, id: str) needs { ui.desktop.CredentialHost } {
+    if k.kept.team == id { return }
+    k.kept.team = id.clone()
+    // If it cannot be kept, the next start shows the first team, which does no harm.
+    let _ = k.save()
+}
+
+/// The list of teams follows what was last heard about one of them.
+priv fn Worker.put_mine(mut k: Worker, mine: charon.core.Mine) {
+    if k.shown.teams.any({ m => m.team.id == mine.team.id }) {
+        k.shown.teams = k.shown.teams.map(|m| -> charon.core.Mine { if m.team.id == mine.team.id { mine.clone() } else { m.clone() } })
+    } else {
+        let teams = k.shown.teams.clone()
+        teams.push(mine.clone())
+        k.shown.teams = teams
+    }
+}
+
+priv fn Worker.adopt(mut k: Worker, view: charon.core.TeamView) needs { ui.desktop.CredentialHost } {
+    k.put_mine(view.mine)
+    k.shown.team = .Some(view.clone())
+    k.keep(view.mine.team.id)
+}
+
+priv fn Worker.first_team(k: Worker) -> str { if k.shown.teams.len() > 0 { k.shown.teams[0].team.id.clone() } else { "" } }
+
+/// Takes a team off the list. If it was the current one, the first other takes its place.
+priv fn Worker.drop_team(mut k: Worker, id: str) needs { http.Call, ui.desktop.CredentialHost } {
+    k.shown.teams = k.shown.teams.filter({ m => m.team.id != id })
+    if k.kept.team != id { return }
+    k.keep(k.first_team())
+    k.shown.team = .None
+    k.load_current()
+}
+
+/// Loads team `id` and makes it the current one. A team the person is not in leaves the list.
+priv fn Worker.open_team(mut k: Worker, id: str) needs { http.Call, ui.desktop.CredentialHost } fails { http.ClientError } {
+    match try k.api().team(k.session(), id) {
+        .Ok(view) => k.adopt(view)
+        .Err(e) => {
+            if status_of(e) == 404 { k.drop_team(id) }
+            fail e.clone()
+        }
+    }
+}
+
+/// Loads the current team where a failure is not worth a refusal: at a look, and after a change that
+/// already counts, which a refusal would make the person do twice.
+priv fn Worker.load_current(mut k: Worker) needs { http.Call, ui.desktop.CredentialHost } {
+    let id = k.kept.team.clone()
+    // Another team's members must never stand under this one.
+    if k.shown.team is .Some(v) && v.mine.team.id != id { k.shown.team = .None }
+    if id.is_empty() { return }
+    let loaded = try k.open_team(id)
+    if loaded is .Err(e) && status_of(e) == 401 { k.ended() }
+}
+
+/// Takes the server's list of teams. Returns whether the current team is no longer on it.
+priv fn Worker.take_teams(mut k: Worker, teams: Vec<charon.core.Mine>) -> bool needs { ui.desktop.CredentialHost } {
+    k.shown.teams = teams.clone()
+    let id = k.kept.team.clone()
+    if teams.any({ m => m.team.id == id }) { return false }
+    k.shown.team = .None
+    k.keep(k.first_team())
+    !id.is_empty()
+}
+
+priv fn Worker.load_teams(mut k: Worker) needs { http.Call, ui.desktop.CredentialHost } fails { http.ClientError } {
+    let found = k.api().teams(k.session())?
+    let lost = k.take_teams(found.list)
+    let id = k.kept.team.clone()
+    if !id.is_empty() { k.open_team(id)? }
+    if lost { k.shown.refusal = .Some(.NotThere) }
+}
+
+priv fn Worker.change(mut k: Worker, c: charon.api.Change) needs { http.Call, ui.desktop.CredentialHost } fails { http.ClientError } {
+    k.adopt(k.api().change_team(k.session(), k.kept.team, c)?)
+}
+
+/// The team was made or joined, so it counts from here on, whatever happens next.
+priv fn Worker.enter_team(mut k: Worker, mine: charon.core.Mine) needs { http.Call, ui.desktop.CredentialHost } {
+    k.clear_page()
+    k.put_mine(mine)
+    k.keep(mine.team.id)
+    k.shown.arrived += 1
+    k.load_current()
+}
+
+priv fn Worker.gone(mut k: Worker) needs { http.Call, ui.desktop.CredentialHost } {
+    k.clear_page()
+    k.drop_team(k.kept.team.clone())
+}
+
+priv fn Worker.end_device(mut k: Worker, device: str) needs { http.Call, ui.desktop.CredentialHost } fails { http.ClientError } {
+    let ended = try k.api().end_device(k.session(), device)
+    // Not there means that it is signed out already, so the list is old either way.
+    if ended is .Err(e) { if status_of(e) != 404 { fail e.clone() } }
+    k.shown.devices = k.shown.devices.filter({ d => d.id != device })
+    match try k.api().devices(k.session()) {
+        .Ok(found) => k.shown.devices = found.list.clone()
+        .Err(e) => if status_of(e) == 401 { k.ended() }
+    }
+    if ended is .Err(e) { fail e.clone() }
+}
+
+priv fn Worker.invite(mut k: Worker, role: charon.core.Role) needs { http.Call, ui.desktop.CredentialHost } fails { http.ClientError } {
+    let made = k.api().invite(k.session(), k.kept.team, charon.api.NewInvite { role })?
+    k.shown.link = made.link.clone()
+    k.shown.copied = false
+    k.load_current()
+}
+
+priv fn Worker.copy_link(mut k: Worker) needs { Clipboard } {
+    if k.shown.link.is_empty() { k.shown.refusal = .Some(.NoCopy); return }
+    try { Clipboard.put(k.shown.link)?; k.shown.copied = true } catch {
+        ClipboardError.Failed => k.shown.refusal = .Some(.NoCopy)
+    }
+}
+
+/// The wishes that need the server.
+priv fn Worker.call_for(mut k: Worker, ask: TeamAsk) needs { http.Call, ui.desktop.CredentialHost } fails { http.ClientError } {
+    match ask {
+        .Clear | .CopyLink => {}
+        .LoadDevices => k.shown.devices = k.api().devices(k.session())?.list.clone()
+        .LoadTeam => k.load_teams()?
+        .PickTeam { team } => k.open_team(team)?
+        .MakeTeam { name } => k.enter_team(k.api().make_team(k.session(), charon.api.NewTeam { name: name.clone() })?)
+        .Rename { name } => k.change(.Rename { name: name.clone() })?
+        .Invite { role } => k.invite(role)?
+        .DropInvite { invite } => k.change(.DropInvite { invite: invite.clone() })?
+        .SetRole { person, role } => k.change(.SetRole { person: person.clone(), role })?
+        .HandOver { person } => k.change(.HandOver { person: person.clone() })?
+        .Remove { person } => k.change(.Remove { person: person.clone() })?
+        .Leave => { k.api().leave_team(k.session(), k.kept.team)?; k.gone() }
+        .Delete => { k.api().delete_team(k.session(), k.kept.team)?; k.gone() }
+        .LookAtInvite { link } => {
+            let secret = charon.core.invite_secret(k.set.server, link) ?? ""
+            k.shown.invitation = .Some(k.api().look_at_invite(k.session(), charon.api.InviteSecret { secret })?)
+        }
+        .Accept { link } => {
+            let secret = charon.core.invite_secret(k.set.server, link) ?? ""
+            k.enter_team(k.api().accept_invite(k.session(), charon.api.InviteSecret { secret })?)
+        }
+        .EndDevice { device } => k.end_device(device)?
+    }
+}
+
+/// The wish with its name made safe, or why it is not worth a call.
+priv fn checked(server: str, ask: TeamAsk) -> std.Result<TeamAsk, Refusal> {
+    match ask {
+        .MakeTeam { name } => if charon.core.team_name(name) is .Some(safe) { .Ok(.MakeTeam { name: safe.clone() }) } else { .Err(.BadName) }
+        .Rename { name } => if charon.core.team_name(name) is .Some(safe) { .Ok(.Rename { name: safe.clone() }) } else { .Err(.BadName) }
+        .LookAtInvite { link } | .Accept { link } => if charon.core.invite_secret(server, link) is .Some(_) { .Ok(ask.clone()) } else { .Err(.BadLink) }
+        _ => .Ok(ask.clone())
+    }
+}
+
+priv fn Worker.refuse(mut k: Worker, ask: TeamAsk, e: http.ClientError) needs { http.Call, ui.desktop.CredentialHost } {
+    let status = status_of(e)
+    if status == 401 { k.ended(); return }
+    // It may also be only a person or an invite that is not there, so the team itself is asked for.
+    if status == 404 && on_current(ask) { k.load_current() }
+    // That load can have found the session over.
+    if k.kept.token.is_empty() { return }
+    if status == 410 { k.shown.invitation = .None }
+    k.shown.refusal = .Some(refusal_of(status, ask))
+}
+
 /// Does one wish of a page.
 pub fn Worker.team_ask(mut k: Worker, ask: TeamAsk) needs { Working } {
     k.shown.busy = false
-    if ask is .Clear | .LoadDevices | .LoadTeam { k.clear_page() }
-    if ask is .Clear { return }
-    k.shown.refusal = .Some(.NoServer)
+    // The window has dropped the old refusal, so the thread must not send it back.
+    k.shown.refusal = .None
+    if ask is .Clear | .LoadDevices | .LoadTeam | .PickTeam { .. } { k.clear_page() }
+    if ask is .CopyLink { k.copy_link(); return }
+    if ask is .Clear || k.kept.token.is_empty() { return }
+    match checked(k.set.server, ask) {
+        .Err(why) => k.shown.refusal = .Some(why)
+        .Ok(safe) => {
+            let done = try k.call_for(safe)
+            if done is .Err(e) { k.refuse(safe, e) }
+        }
+    }
 }
 
-/// Asks for the person's teams and the current one. `look` calls it, so it may come to need `http.Call` and
-/// `ui.desktop.CredentialHost`, which `look` has, and nothing more.
-pub fn Worker.look_at_teams(mut k: Worker) {}
+/// Asks for the person's teams and the current one. Whatever cannot be asked stays as it was.
+pub fn Worker.look_at_teams(mut k: Worker) needs { http.Call, ui.desktop.CredentialHost } {
+    match try k.api().teams(k.session()) {
+        .Ok(found) => {
+            let _ = k.take_teams(found.list)
+            k.load_current()
+        }
+        .Err(e) => if status_of(e) == 401 { k.ended() }
+    }
+}
