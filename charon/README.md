@@ -2,11 +2,13 @@
 
 A login kit for apps written in [Blood](https://github.com/anomalyco/blood): the screens, the client behind
 them, and an accounts server you run yourself. People sign in with Google or GitHub in their own browser. Your
-app never sees a password.
+app never sees a password. They can make teams, invite others with a link that works once, give them roles, and
+see and end their own devices.
 
 > **Before you use it for real accounts, have someone outside the project review its security.** Charon has
-> its own tests and reviews, and nobody else has looked at it yet. It runs on one Mac. Teams, a list of
-> devices, Apple, and a server on the internet are not built yet.
+> its own tests and reviews, and nobody else has looked at it yet. It runs on one Mac. Apple and a server on
+> the internet are not built yet. **So teammates on other machines need part 3**, which puts the server online.
+> Until then teams work only between people who sign in on the same machine, or the made-up ones.
 
 ## Try it
 
@@ -33,8 +35,9 @@ Copy the grants from `workspace.blood` into yours, and start from `example/app.b
 
 1. Keep a `charon.client.Auth` in your state, and call `take_news` on every tick.
 2. Run `charon.client.run` on a thread of its own. Only that thread ever holds the session.
-3. Draw `charon.ui.sign_in` while `auth.user()` is empty. Afterwards draw `account_button`, and
-   `account_menu` last.
+3. Draw `charon.ui.sign_in` while `auth.user()` is empty. Afterwards draw `account_button`, and last
+   `account_menu` and then `pages`, both in a stack as large as the window. `MenuLines { team: false }`
+   leaves teams out of an app that wants none.
 4. Pass every message from those screens to `auth.update`.
 5. If the server runs inside your app, make a `charon.core.new_secret()` at each start and give it to both
    `Settings` as `key`. Then nothing else on the machine can start a sign-in.
@@ -46,11 +49,11 @@ because another program can answer to it.
 
 | Package | What it does |
 | --- | --- |
-| `charon.core` | People, secrets and time limits. Plain rules |
+| `charon.core` | People, teams, roles, secrets and time limits. Plain rules |
 | `charon.api` | The calls between app and server, for both sides |
 | `charon.curl` | Sends requests with the system's `curl`. No secret is ever in an argument |
-| `charon.client` | The browser, the way back from it, the Keychain, and who is signed in |
-| `charon.server` | Providers, sessions, storage and limits |
+| `charon.client` | The browser, the way back from it, the Keychain, the clipboard, and who is signed in |
+| `charon.server` | Providers, sessions, devices, teams, invites, storage and limits |
 | `charon.ui` | The screens |
 | `charon.testing` | A pretend provider and a pretend browser for your own tests |
 
@@ -65,6 +68,7 @@ because another program can answer to it.
 | Who may sign in | Provide your own `charon.server.Gate` |
 | Where provider keys are | `KeysFromEnv`, `KeysFromFile`, or your own `charon.server.Keys` |
 | Where the session is kept | Another `ui.desktop.CredentialHost` |
+| How an invite link is copied | Call `charon.client.work` with your own `charon.client.Clipboard` |
 | Providers | Another `charon.server.Provider` in the settings |
 
 ## Real providers
@@ -87,5 +91,5 @@ Then provide `charon.server.KeysFromFile("keys.env")` instead of `KeysFixed`. A 
 
 ## Check it
 
-`./check.sh` copies Charon out of its surroundings, runs every test and builds the example. Then it signs
-someone in through the real programs. It uses ports 4400 and 4401 and opens no window.
+`./check.sh` copies Charon out of its surroundings, runs every test and builds the example. Then two made-up
+people use the real programs: they sign in, one joins the other's team and is removed again. It uses ports 4400 and 4401 and opens no window.
