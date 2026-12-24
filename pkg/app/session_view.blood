@@ -1,5 +1,18 @@
-/// The centre pane: the open task's session and everything the person can do about it.
+/// The centre pane: the open task's conversation and everything the person can do about it.
 namespace hades.app
+
+/// What a line in the conversation is.
+@derive(Copy, Eq, Show)
+pub enum LineKind {
+    /// Someone spoke.
+    Said
+    /// An agent used a tool.
+    Did
+    /// Something went well.
+    Mark
+    /// Something failed, was refused or was cancelled.
+    Bad
+}
 
 /// One line a person reads in the session pane.
 pub struct Line {
@@ -7,19 +20,48 @@ pub struct Line {
     pub who: str
     /// What happened, in plain words.
     pub text: str
+    /// Which kind of line this is.
+    pub kind: LineKind
+    /// Where the line sits in the whole log, so old lines keep their place when new ones arrive.
+    pub place: u64
+    /// The SF Symbol for a tool call, or empty for other kinds.
+    pub symbol: str = ""
+    /// Whether the line names a station that just began.
+    pub heading: bool = false
+}
+
+@derive(Copy)
+priv struct LineInk {
+    body: ui.StyleId
+    quiet: ui.StyleId
+    you: ui.StyleId
+    agent: ui.StyleId
+    bad: ui.StyleId
+    station: ui.StyleId
+    bubble: ui.StyleId
+}
+
+@derive(std.Json)
+priv struct SearchInput { text: str }
+@derive(std.Json)
+priv struct PathInput { path: str }
+@derive(std.Json)
+priv struct CommandInput { command: str }
+
+priv struct Entry {
+    kind: LineKind
+    text: str
+    symbol: str = ""
+    heading: bool = false
 }
 
 priv const LINE_H: f32 = 38.0
-priv const WHERE_H: f32 = 56.0
 priv const LOG_MIN_H: f32 = 120.0
+priv const WHERE_H: f32 = 56.0
 priv const COMMAND_MAX_H: f32 = 96.0
 priv const COMMAND_HINT_OVER: u64 = 200
 priv const COMMAND_HINT_LINES: u64 = 4
-priv const LIST_MAX_H: f32 = 128.0
-
-priv fn small_button(kind: ui.kit.ButtonKind) -> ui.kit.ButtonStyle {
-    ui.kit.ButtonStyle { kind, size: .Sm }
-}
+priv const CUT_TOOL: u64 = 200
 
 priv fn take_graphemes(text: str, max: u64) -> str {
     let at: u64 = 0
@@ -30,30 +72,67 @@ priv fn take_graphemes(text: str, max: u64) -> str {
     }
     text[0..at].clone()
 }
-
 priv fn cut(text: str, max: u64) -> str {
     let head = take_graphemes(text, max)
     if head.len() == text.len() { return head }
     head.push("…")
     head
 }
-
 priv fn short_text(text: str, max: u64) -> str { take_graphemes(text, max) }
 
 priv fn tool_called_text(name: str, input: str) -> str {
     if input.is_empty() { return "used $name" }
-    "used $name: ${cut(input, 200)}"
+    "used $name: ${cut(input, CUT_TOOL)}"
 }
-
 priv fn tool_failed_text(output: str) -> str {
     if output.is_empty() { return "tool failed" }
     "tool failed: ${cut(output, 400)}"
 }
-
-priv fn tests_text(exit_code: i64) -> str {
-    if exit_code == 0 { "tests passed" } else { "tests failed with exit code ${exit_code}" }
+priv fn decode_search(input: str) -> Option<str> {
+    try {
+        let got = std.json.decode<SearchInput>(input)?
+        .Some(got.text)
+    } catch { std.json.Bad { .. } => .None }
 }
-
+priv fn decode_path(input: str) -> Option<str> {
+    try {
+        let got = std.json.decode<PathInput>(input)?
+        .Some(got.path)
+    } catch { std.json.Bad { .. } => .None }
+}
+priv fn decode_command(input: str) -> Option<str> {
+    try {
+        let got = std.json.decode<CommandInput>(input)?
+        .Some(got.command)
+    } catch { std.json.Bad { .. } => .None }
+}
+priv fn tool_symbol(name: str) -> str {
+    if name == "search" { "magnifyingglass" }
+    else if name == "read_file" { "doc.text" }
+    else if name == "edit_file" { "pencil" }
+    else if name == "run_command" { "terminal" }
+    else { "wrench" }
+}
+priv fn tool_words(name: str, input: str) -> str {
+    if name == "search" {
+        if decode_search(input) is .Some(words) {
+            let out = "Searched for \""
+            out.push(cut(words, CUT_TOOL))
+            out.push("\"")
+            return out
+        }
+    } else if name == "read_file" {
+        if decode_path(input) is .Some(path) { return "Read ${cut(path, CUT_TOOL)}" }
+    } else if name == "edit_file" {
+        if decode_path(input) is .Some(path) { return "Edited ${cut(path, CUT_TOOL)}" }
+    } else if name == "run_command" {
+        if decode_command(input) is .Some(command) { return "Ran ${cut(command, CUT_TOOL)}" }
+    }
+    tool_called_text(name, input)
+}
+priv fn tests_text(exit_code: i64) -> str {
+    if exit_code == 0 { "passed the tests" } else { "failed the tests with exit code ${exit_code}" }
+}
 priv fn approved_text(station: hades.core.Station, commit: str) -> str {
     if commit.is_empty() { return "approved ${station_name(station)}" }
     "approved ${station_name(station)} ${short_text(commit, 12)}"
@@ -68,30 +147,34 @@ priv fn local_network_text(allowed: bool) -> str {
     if allowed { "allowed servers on this Mac" } else { "blocked servers on this Mac" }
 }
 
-priv fn body_text(body: hades.core.Body) -> Option<str> {
+priv fn event_entry(body: hades.core.Body) -> Option<Entry> {
     match body {
-        .MessageSent { text } => .Some(text.clone()),
-        .ToolCalled { name, input, .. } => .Some(tool_called_text(name, input)),
-        .ToolFinished { output, failed, .. } => if failed { .Some(tool_failed_text(output)) } else { .None },
+        .MessageSent { text } => .Some(Entry { kind: .Said, text: text.clone() }),
+        .ToolCalled { name, input, .. } => .Some(Entry { kind: .Did, text: tool_words(name, input), symbol: tool_symbol(name) }),
+        .ToolFinished { output, failed, .. } => if failed { .Some(Entry { kind: .Bad, text: tool_failed_text(output) }) } else { .None },
         .TokensUsed { .. } => .None,
-        .NetworkRequested { command } => .Some("asked to use the network for: $command"),
-        .NetworkApproved { command } => .Some("allowed the network once for: $command"),
-        .NetworkRefused { command, reason } => .Some("refused the network for: $command. Reason: $reason"),
-        .NetworkUsed { command } => .Some("used the network for: $command"),
-        .Rejected { station, reason } => .Some("rejected ${station_name(station)}: $reason"),
-        .Paused { reason } => .Some("paused: $reason"),
-        .Cancelled { reason } => .Some("cancelled: $reason"),
-        .TaskCreated { title, .. } => .Some("created the task: $title"),
-        .OwnerChanged { station, owner } => .Some("gave ${station_name(station)} to ${actor_name(owner)}"),
-        .StationStarted { station } => .Some("started ${station_name(station)}"),
-        .SpecSubmitted { .. } => .Some("submitted the spec"),
-        .PlanSubmitted { .. } => .Some("submitted a plan"),
-        .Committed { commit } => .Some("committed ${short_text(commit, 12)}"),
-        .TestFinished { exit_code, .. } => .Some(tests_text(exit_code)),
-        .Approved { station, commit } => .Some(approved_text(station, commit)),
-        .Merged { commit } => .Some("merged ${short_text(commit, 12)}"),
-        .Resumed { note } => .Some(resumed_text(note)),
-        .LocalNetworkChanged { allowed } => .Some(local_network_text(allowed)),
+        .NetworkRequested { command } => .Some(Entry { kind: .Mark, text: "asked to use the network for: $command" }),
+        .NetworkApproved { command } => .Some(Entry { kind: .Mark, text: "allowed the network once for: $command" }),
+        .NetworkRefused { command, reason } => .Some(Entry { kind: .Bad, text: "refused the network for: $command. Reason: $reason" }),
+        .NetworkUsed { command } => .Some(Entry { kind: .Mark, text: "used the network for: $command" }),
+        .Rejected { station, reason } => .Some(Entry { kind: .Bad, text: "rejected ${station_name(station)}: $reason" }),
+        .Paused { reason } => .Some(Entry { kind: .Bad, text: "paused: $reason" }),
+        .Cancelled { reason } => .Some(Entry { kind: .Bad, text: "cancelled: $reason" }),
+        .TaskCreated { title, .. } => .Some(Entry { kind: .Mark, text: "created the task: $title" }),
+        .OwnerChanged { station, owner } => .Some(Entry { kind: .Mark, text: "gave ${station_name(station)} to ${actor_name(owner)}" }),
+        .StationStarted { station } => .Some(Entry { kind: .Mark, text: station_name(station), heading: true }),
+        .SpecSubmitted { .. } => .Some(Entry { kind: .Mark, text: "submitted the spec" }),
+        .PlanSubmitted { .. } => .Some(Entry { kind: .Mark, text: "submitted a plan" }),
+        .Committed { commit } => .Some(Entry { kind: .Mark, text: "committed ${short_text(commit, 12)}" }),
+        .TestFinished { exit_code, .. } => if exit_code == 0 {
+            .Some(Entry { kind: .Mark, text: tests_text(exit_code) })
+        } else {
+            .Some(Entry { kind: .Bad, text: tests_text(exit_code) })
+        },
+        .Approved { station, commit } => .Some(Entry { kind: .Mark, text: approved_text(station, commit) }),
+        .Merged { commit } => .Some(Entry { kind: .Mark, text: "merged ${short_text(commit, 12)}" }),
+        .Resumed { note } => .Some(Entry { kind: .Mark, text: resumed_text(note) }),
+        .LocalNetworkChanged { allowed } => .Some(Entry { kind: .Mark, text: local_network_text(allowed) }),
     }
 }
 
@@ -99,165 +182,209 @@ priv fn body_text(body: hades.core.Body) -> Option<str> {
 pub fn session_lines(log: Vec<hades.core.Event>) -> Vec<Line> {
     let out: Vec<Line> = []
     for e in log {
-        if body_text(e.body) is .Some(text) {
-            out.push(Line { who: actor_name(e.actor), text })
+        if event_entry(e.body) is .Some(entry) {
+            let place = out.len()
+            out.push(Line {
+                who: actor_name(e.actor), text: entry.text, kind: entry.kind, place,
+                symbol: entry.symbol, heading: entry.heading,
+            })
         }
     }
     if out.len() <= 200 { return out }
     let dropped = out.len() - 200
-    let kept: Vec<Line> = [Line { who: actor_name(hades.core.engine()), text: "$dropped earlier lines are only in History." }]
+    let kept: Vec<Line> = [Line { who: actor_name(hades.core.engine()), text: "$dropped earlier lines are only in History.", kind: .Mark, place: 0 }]
     for i in (out.len() - 200)..out.len() { kept.push(out[i].clone()) }
     kept
 }
 
-/// Text of any length in a small area that scrolls, so nothing is out of reach.
-priv fn draw_long(mut v: ui.View<Msg>, area: str, key: str, text: str, style: ui.StyleId) {
-    v.scroll(area, ui.Box { h: .Hug, max_h: LINE_H }) { mut v => v.text_box(key, text, .Fill, .Hug, style) }
+priv fn above_space(kind: LineKind, heading: bool) -> f32 {
+    if heading { return 20.0 }
+    match kind { .Said => 14.0, .Did => 4.0, .Mark => 10.0, .Bad => 10.0 }
+}
+
+priv fn draw_said(line: Line, st: LineInk, mut v: ui.View<Msg>) {
+    let name_st = if line.who == "You" { st.you } else { st.agent }
+    v.text("who", line.who.clone(), name_st)
+    let box_st = if line.who == "You" { st.bubble } else { ui.StyleId.none() }
+    v.col("body", ui.Box { w: .Fill, h: .Hug, style: box_st }) { mut v =>
+        v.text_box("line", line.text.clone(), .Fill, .Hug, st.body)
+    }
+}
+
+priv fn draw_symbol_line(text: str, symbol: str, color: ui.Color, words: ui.StyleId, mut v: ui.View<Msg>) {
+    let tint = ui.IconTint.Color { color }
+    v.row("line_row", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.system_symbol("icon", symbol.clone(), 14.0, 12.0, 1u8, tint)
+        v.decorative()
+        v.text_box("line", text.clone(), .Fill, .Hug, words)
+    }
+}
+
+priv fn draw_mark(line: Line, st: LineInk, mut v: ui.View<Msg>) {
+    if line.heading {
+        v.text_box("line", line.text.clone(), .Fill, .Hug, st.station)
+    } else {
+        v.text_box("line", "${line.who} ${line.text}", .Fill, .Hug, st.quiet)
+    }
+}
+
+priv fn draw_one(line: Line, st: LineInk, mut v: ui.View<Msg>) {
+    let above = above_space(line.kind, line.heading)
+    v.col_ix(line.place, ui.Box { h: .Hug, gap: 3.0, style: v.style(ui.Style {
+        pad: ui.Insets { top: above }
+        animate: true
+        fade_enter: true
+        enter_dy: 6.0
+    }) }) { mut v =>
+        match line.kind {
+            .Said => draw_said(line.clone(), st, mut v),
+            .Did => draw_symbol_line(line.text.clone(), line.symbol.clone(), muted(), st.quiet, mut v),
+            .Mark => draw_mark(line.clone(), st, mut v),
+            .Bad => draw_symbol_line("${line.who} ${line.text}", "xmark.circle", coral(), st.bad, mut v),
+        }
+    }
+}
+
+priv fn draw_live(still: bool, working: bool, holder: str, live: str, st: LineInk, mut v: ui.View<Msg>) {
+    let item_st = v.style(ui.Style {
+        pad: ui.Insets { top: 14.0 }
+        animate: true
+        fade_enter: true
+        enter_dy: 6.0
+    })
+    let who_st = if holder == "You" { st.you } else { st.agent }
+    let dot_st = ui.canvas.StrokeStyle {
+        width: 5.0
+        ink: sky()
+        drift: if !still && working { ui.canvas.Drift.Breathe { period_ns: 1_500_000_000, low: 0.25 } } else { ui.canvas.Drift.Still }
+    }
+    v.col("live_box", ui.Box { h: .Hug, gap: 3.0, style: item_st }) { mut v =>
+        v.text("who", holder.clone(), who_st)
+        v.row("live_row", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("live", live.clone(), .Fill, .Hug, st.body)
+            v.canvas("live_dot", ui.Size { w: 12.0, h: 12.0 }) { mut c, _ =>
+                c.arc(ui.canvas.Pt.new(6.0, 6.0), 2.5, 0.0, 6.2832, dot_st)
+            }
+            v.decorative()
+        }
+    }
+}
+
+priv fn draw_log(s: State, t: hades.core.Task, mut v: ui.View<Msg>) {
+    let st = LineInk {
+        body: body_ink(mut v)
+        quiet: quiet_ink(mut v)
+        you: ink(mut v, gold(), 12.0, ui.FACE_MEDIUM)
+        agent: ink(mut v, sky(), 12.0, ui.FACE_MEDIUM)
+        bad: ink(mut v, coral(), 12.0, ui.FACE_REGULAR)
+        station: title_ink(mut v, 15.0)
+        bubble: v.style(ui.Style { bg: .Some(raised()), radius: 10.0, pad: ui.Insets.xy(12.0, 9.0) })
+    }
+    let lines = session_lines(s.log)
+    let live = s.live.clone()
+    let holder = holder_name(t, t.station)
+    let working = t.status is .Running
+    let still = s.still
+    v.scroll("session", ui.Box { h: .Fill, min_h: LOG_MIN_H }) { mut v =>
+        if lines.is_empty() && live.is_empty() {
+            v.text_box("empty", "Nothing has happened yet.", .Fill, .Hug, st.quiet)
+        }
+        for i in 0..lines.len() {
+            draw_one(lines[i].clone(), st, mut v)
+        }
+        if !live.is_empty() { draw_live(still, working, holder.clone(), live.clone(), st, mut v) }
+    }
+}
+
+priv fn draw_message(s: State, mut v: ui.View<Msg>) {
+    let draft = s.drafts.message.clone()
+    let written = !draft.is_empty()
+    let clear = muted().with_alpha(0.0)
+    let field_color = if written { text() } else { muted() }
+    let field_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        bg: .Some(clear)
+        hover_bg: .Some(clear)
+        pressed_bg: .Some(clear)
+        color: .Some(field_color)
+        caret_ink: .Some(gold())
+        border_w: 0.0
+        pad: ui.Insets.zero()
+    })
+    let box_st = v.style(ui.Style {
+        bg: .Some(raised())
+        border_w: 1.0
+        border: .Some(edge())
+        radius: 12.0
+        pad: ui.Insets { left: 14.0, right: 7.0, top: 0.0, bottom: 0.0 }
+        animate: true
+    })
+    let bg = if written { gold() } else { edge() }
+    let arrow = if written { side() } else { muted() }
+    let btn_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(bg)
+        pressed_bg: .Some(bg)
+        radius: 15.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0u8)
+    })
+    v.row("message", ui.Box { h: .Fixed { pt: 44.0 }, gap: 8.0, align: .Center, style: box_st }) { mut v =>
+        v.field("text", "Message to the agent", draft.clone(), ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: field_st }) { move next =>
+            .DraftMessage { text: next }
+        }
+        v.on_key(.Enter, ui.Mods {}, .SendMessage)
+        v.stack("send", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+            v.button_box("action", "Send", .Fill, .Fill, btn_st, .SendMessage)
+            v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.system_symbol("icon", "arrow.up", 16.0, 14.0, 2u8, ui.IconTint.Color { color: arrow })
+                v.decorative()
+            }
+        }
+    }
 }
 
 priv fn draw_ask(t: hades.core.Task, mut v: ui.View<Msg>) {
     if t.network_asked.is_empty() { return }
     let cmd = t.network_asked.clone()
     let chars = std.text.grapheme_count(cmd)
-    let th = ui.Theme.dark()
     let box_st = v.style(ui.Style {
-        bg: .Some(th.surface)
+        bg: .Some(tint(gold(), 0.10))
         border_w: 1.0
-        border: .Some(th.accent)
-        radius: 6.0
-        pad: ui.Insets.all(8.0)
+        border: .Some(gold().with_alpha(0.6))
+        radius: 12.0
+        pad: ui.Insets.all(14.0)
+        animate: true
+        fade_enter: true
     })
-    let muted = v.style(ui.Style { color: .Some(th.muted), clip_children: true })
-    v.col("ask", ui.Box { gap: 6.0, style: box_st }, |mut v| {
-        v.text_box("sentence", "This command can send your project files elsewhere. Allowing it counts once.", .Fill, .Fixed { pt: 44.0 }, muted)
-        v.scroll("command_scroll", ui.Box { h: .Hug, max_h: COMMAND_MAX_H }, |mut v| {
-            v.text_box("command", cmd.clone(), .Fill, .Hug, ui.StyleId.none())
-        })
+    let heading = ink(mut v, text(), 13.0, ui.FACE_SEMIBOLD)
+    let quiet = quiet_ink(mut v)
+    let mono = ink(mut v, text(), 12.0, ui.FACE_MONO)
+    let code_st = v.style(ui.Style { bg: .Some(side()), radius: 8.0, pad: ui.Insets.all(10.0) })
+    v.col("ask", ui.Box { gap: 8.0, style: box_st }) { mut v =>
+        v.text_box("heading", "The agent asks to use the network", .Fill, .Hug, heading)
+        v.text_box("sentence", "This command can send your project files elsewhere. Allowing it counts once.", .Fill, .Hug, quiet)
+        v.scroll("command_scroll", ui.Box { h: .Hug, max_h: COMMAND_MAX_H, style: code_st }) { mut v =>
+            v.text_box("command", cmd.clone(), .Fill, .Hug, mono)
+        }
         if chars > COMMAND_HINT_OVER || std.text.lines(cmd).len() > COMMAND_HINT_LINES {
-            v.text_box("command_hint", "This command has $chars characters. Scroll inside it to see all of it.", .Fill, .Fixed { pt: 38.0 }, muted)
+            v.text_box("command_hint", "This command has $chars characters. Scroll inside it to see all of it.", .Fill, .Hug, quiet)
         }
-        v.row("buttons", ui.Box { gap: 8.0 }, |mut v| {
-            ui.kit.button(mut v, "allow", "Allow once", small_button(.Primary), THEME, .AllowNetwork)
-            ui.kit.button(mut v, "refuse", "Refuse", small_button(.Danger), THEME, .RefuseNetwork)
-        })
-    })
-}
-
-priv fn draw_log(s: State, mut v: ui.View<Msg>) {
-    let th = ui.Theme.dark()
-    let muted = v.style(ui.Style { color: .Some(th.muted) })
-    let lines = session_lines(s.log)
-    let live = s.live.clone()
-    v.scroll("session", ui.Box { h: .Fill, min_h: LOG_MIN_H, gap: 2.0 }, |mut v| {
-        for i in 0..lines.len() {
-            let line = lines[i].clone()
-            v.col_ix(i, ui.Box { h: .Hug }, |mut v| {
-                v.text("line", "${line.who}: ${line.text}", muted)
-            })
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            action(mut v, "allow", "Allow once", .Main, .AllowNetwork)
+            action(mut v, "refuse", "Refuse", .Danger, .RefuseNetwork)
         }
-        if !live.is_empty() {
-            v.text("live", live.clone(), muted)
-        }
-    })
-}
-
-priv fn draw_message(s: State, mut v: ui.View<Msg>) {
-    let text = s.drafts.message.clone()
-    v.row("message", ui.Box { gap: 8.0, align: .Center }, |mut v| {
-        v.field("text", "Message to the agent", text, ui.FieldSpec {}) { move text => .DraftMessage { text } }
-        ui.kit.button(mut v, "send", "Send", small_button(.Primary), THEME, .SendMessage)
-    })
+    }
 }
 
 priv fn draw_where(t: hades.core.Task, mut v: ui.View<Msg>) {
-    let th = ui.Theme.dark()
-    let muted = v.style(ui.Style { color: .Some(th.muted), clip_children: true })
-    v.text_box("where", "Edit the files in worktrees/${t.id} in the Hades data folder, then select Done.", .Fill, .Fixed { pt: WHERE_H }, muted)
-}
-
-priv fn draw_spec(s: State, mut v: ui.View<Msg>) {
-    let goal = s.drafts.goal.clone()
-    let tests = s.drafts.test_command.clone()
-    let criteria = s.drafts.criteria.clone()
-    v.col("spec", ui.Box { gap: 4.0 }, |mut v| {
-        v.field("goal", "Goal", goal, ui.FieldSpec {}) { move text => .DraftGoal { text } }
-        v.scroll("criteria", ui.Box { h: .Hug, max_h: LIST_MAX_H, gap: 4.0 }, |mut v| {
-            for i in 0..criteria.len() {
-                let text = criteria[i].clone()
-                v.row_ix(i, ui.Box { gap: 6.0, align: .Center }, |mut v| {
-                    v.field("text", "Criterion ${i + 1}", text, ui.FieldSpec {}) { move value => .DraftCriterion { at: i, text: value } }
-                    ui.kit.button(mut v, "drop", "Remove", small_button(.Ghost), THEME, .DropCriterion { at: i })
-                })
-            }
-        })
-        v.field("tests", "Test command", tests, ui.FieldSpec {}) { move text => .DraftTestCommand { text } }
-        v.row("buttons", ui.Box { gap: 8.0 }, |mut v| {
-            ui.kit.button(mut v, "add", "Add criterion", small_button(.Secondary), THEME, .AddCriterion)
-            ui.kit.button(mut v, "submit", "Submit spec", small_button(.Primary), THEME, .SubmitSpec)
-        })
-    })
-}
-
-priv fn numbered_criteria(criteria: Vec<str>) -> str {
-    let out: str = ""
-    for i in 0..criteria.len() {
-        if i > 0 { out.push("\n") }
-        out.push("${i + 1}. ${criteria[i]}")
-    }
-    out
-}
-
-priv fn draw_plan(s: State, t: hades.core.Task, mut v: ui.View<Msg>) {
-    let numbered = numbered_criteria(t.criteria)
-    let steps = s.drafts.steps.clone()
-    v.col("plan", ui.Box { gap: 4.0 }, |mut v| {
-        draw_long(mut v, "criteria_scroll", "criteria", numbered, ui.StyleId.none())
-        v.scroll("steps", ui.Box { h: .Hug, max_h: LIST_MAX_H, gap: 4.0 }, |mut v| {
-            for i in 0..steps.len() {
-                let base = steps[i].clone()
-                let text = base.text.clone()
-                let files = base.files.clone()
-                let meets = base.meets.clone()
-                v.row_ix(i, ui.Box { gap: 4.0 }, |mut v| {
-                    v.field("text", "What to do", text, ui.FieldSpec {}) { move value => .DraftStep { at: i, step: StepDraft { text: value, ..base.clone() } } }
-                    v.field("files", "Files, with commas", files, ui.FieldSpec {}) { move value => .DraftStep { at: i, step: StepDraft { files: value, ..base.clone() } } }
-                    v.field("meets", "Meets criteria, by number", meets, ui.FieldSpec {}) { move value => .DraftStep { at: i, step: StepDraft { meets: value, ..base.clone() } } }
-                    ui.kit.button(mut v, "drop", "Remove", small_button(.Ghost), THEME, .DropStep { at: i })
-                })
-            }
-        })
-        v.row("buttons", ui.Box { gap: 8.0 }, |mut v| {
-            ui.kit.button(mut v, "add", "Add step", small_button(.Secondary), THEME, .AddStep)
-            ui.kit.button(mut v, "submit", "Submit plan", small_button(.Primary), THEME, .SubmitPlan)
-        })
-    })
-}
-
-/// Asks before anything is lost. Drawn over the whole window.
-pub fn draw_dialogs(s: State, mut v: ui.View<Msg>) {
-    if !s.ask_cancel.is_empty() {
-        ui.kit.dialog(mut v, "cancel_ask", true, "Cancel this task?", THEME, .KeepTask, |mut v| {
-            v.text("message", "The task's log is kept in History.", ui.StyleId.none())
-            v.row("buttons", ui.Box { gap: 8.0 }, |mut v| {
-                ui.kit.button(mut v, "yes", "Cancel task", ui.kit.ButtonStyle { kind: .Danger }, THEME, .ConfirmCancel)
-                ui.kit.button(mut v, "no", "Keep task", ui.kit.ButtonStyle { kind: .Primary }, THEME, .KeepTask)
-            })
-        })
-    }
-    if !s.ask_remove.is_empty() {
-        ui.kit.dialog(mut v, "remove_ask", true, "Delete the worktree?", THEME, .KeepWorktree, |mut v| {
-            v.text("message", "The worktree holds changes that are not in any commit. They will be lost if you delete them.", ui.StyleId.none())
-            v.row("buttons", ui.Box { gap: 8.0 }, |mut v| {
-                ui.kit.button(mut v, "yes", "Delete the changes", ui.kit.ButtonStyle { kind: .Danger }, THEME, .RemoveWorktree)
-                ui.kit.button(mut v, "no", "Keep the files", ui.kit.ButtonStyle { kind: .Primary }, THEME, .KeepWorktree)
-            })
-        })
-    }
+    let quiet = quiet_ink(mut v)
+    v.text_box("where", "Edit the files in worktrees/${t.id} in the Hades data folder, then select Done.", .Fill, .Fixed { pt: WHERE_H }, quiet)
 }
 
 priv fn draw_open(s: State, t: hades.core.Task, mut v: ui.View<Msg>) {
     draw_ask(t, mut v)
-    draw_log(s, mut v)
+    draw_log(s, t, mut v)
     draw_message(s, mut v)
     if is_mine(t) && t.station is .Build { draw_where(t, mut v) }
     if is_mine(t) && t.station is .Spec && t.criteria.is_empty() { draw_spec(s, mut v) }
