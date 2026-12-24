@@ -1,0 +1,209 @@
+/// Line rules: the happy path, every gate, rework, and replay.
+namespace hades.core
+
+priv fn ev(by: Actor, body: Body) -> Event {
+    Event { event_id: "d:1", task_id: "t1", actor: by.clone(), at_ms: 0, version: EVENT_VERSION, body: body.clone() }
+}
+
+priv fn me() -> Actor { person("me") }
+
+priv fn created() -> Event {
+    ev(me(), .TaskCreated { title: "Add flag", base_branch: "main", base_commit: "b0" })
+}
+
+priv fn spec_done() -> Event {
+    ev(agent("planner"), .SpecSubmitted { goal: "A flag", criteria: ["parses", "documented"], test_command: "make test" })
+}
+
+priv fn plan_done(meets: Vec<u64>) -> Event {
+    ev(agent("planner"), .PlanSubmitted { steps: [PlanStep { text: "do it", files: ["a.c"], meets: meets.clone() }] })
+}
+
+priv fn to_build() -> Vec<Event> {
+    [created(), spec_done(), ev(me(), .Approved { station: .Spec, commit: "" }), plan_done([0, 1])]
+}
+
+priv fn to_review(c: str) -> Vec<Event> {
+    let es = to_build()
+    es.push(ev(agent("builder"), .Committed(c.clone())))
+    es.push(ev(engine(), .TestFinished { commit: c.clone(), exit_code: 0 }))
+    es
+}
+
+priv fn outcome(es: Vec<Event>) -> Option<RuleError> {
+    try {
+        let _ = replay(es)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+/// The rule broken by adding `e` to a valid log.
+priv fn broken(es: Vec<Event>, e: Event) -> Option<RuleError> {
+    let all = es.clone()
+    all.push(e.clone())
+    outcome(all)
+}
+
+test "a task goes from spec to merge" {
+    let es = to_review("c1")
+    es.push(ev(agent("reviewer"), .Approved { station: .Review, commit: "c1" }))
+    let waiting = replay(es)?
+    assert waiting.station == .Merge && waiting.status == .WaitingForPerson
+    es.push(ev(me(), .Approved { station: .Merge, commit: "c1" }))
+    es.push(ev(engine(), .Merged("c1")))
+    let t = replay(es)?
+    assert t.status == .Merged && t.head == "c1"
+    assert broken(es, ev(me(), .Resumed("again"))) == .Some(.Finished)
+}
+
+test "only a person approves the spec, and it needs criteria" {
+    let es: Vec<Event> = [created(), spec_done()]
+    assert broken(es, ev(agent("planner"), .Approved { station: .Spec, commit: "" })) == .Some(.WrongActor)
+    assert broken([created()], ev(me(), .Approved { station: .Spec, commit: "" })) == .Some(.NoCriteria)
+}
+
+test "a plan must cover every criterion and name only real ones" {
+    let es: Vec<Event> = [created(), spec_done(), ev(me(), .Approved { station: .Spec, commit: "" })]
+    assert broken(es, plan_done([0])) == .Some(.UncoveredCriterion)
+    assert broken(es, plan_done([0, 1, 2])) == .Some(.UncoveredCriterion)
+    assert broken(es, plan_done([0, 1])) == .None
+}
+
+test "an agent that wrote the change cannot approve it, but a person can" {
+    let es = to_build()
+    es.push(ev(me(), .OwnerChanged { station: .Review, owner: agent("builder") }))
+    es.push(ev(agent("builder"), .Committed("c1")))
+    es.push(ev(engine(), .TestFinished { commit: "c1", exit_code: 0 }))
+    assert broken(es, ev(agent("builder"), .Approved { station: .Review, commit: "c1" })) == .Some(.SelfApproval)
+    assert broken(es, ev(me(), .Approved { station: .Review, commit: "c1" })) == .None
+}
+
+test "approvals name the current commit and a new commit voids them" {
+    let es = to_review("c1")
+    assert broken(es, ev(agent("reviewer"), .Approved { station: .Review, commit: "c0" })) == .Some(.StaleCommit)
+    es.push(ev(agent("reviewer"), .Approved { station: .Review, commit: "c1" }))
+    es.push(ev(me(), .Approved { station: .Merge, commit: "c1" }))
+    es.push(ev(engine(), .Committed("c2")))
+    let t = replay(es)?
+    assert t.station == .Test && t.reviewed_commit == "" && t.merge_commit == ""
+    assert broken(es, ev(engine(), .Merged("c2"))) == .Some(.WrongStation)
+}
+
+test "merge needs a person's approval" {
+    let es = to_review("c1")
+    es.push(ev(agent("reviewer"), .Approved { station: .Review, commit: "c1" }))
+    assert broken(es, ev(engine(), .Merged("c1"))) == .Some(.NotApproved)
+    assert broken(es, ev(agent("reviewer"), .Approved { station: .Merge, commit: "c1" })) == .Some(.WrongActor)
+}
+
+test "three failed rounds pause the task until a person resumes it" {
+    let es = to_build()
+    for c in ["c1", "c2", "c3"] {
+        es.push(ev(agent("builder"), .Committed(c.clone())))
+        es.push(ev(engine(), .TestFinished { commit: c.clone(), exit_code: 1 }))
+    }
+    let t = replay(es)?
+    assert t.status == .Paused && t.station == .Build && t.rounds == MAX_ROUNDS
+    assert broken(es, ev(agent("builder"), .Committed("c4"))) == .Some(.TaskPaused)
+    assert broken(es, ev(agent("builder"), .Resumed("go"))) == .Some(.WrongActor)
+    es.push(ev(me(), .Resumed("go")))
+    let again = replay(es)?
+    assert again.status == .Queued && again.rounds == 0
+}
+
+test "test and merge stay with the engine" {
+    assert broken(to_build(), ev(me(), .OwnerChanged { station: .Test, owner: me() })) == .Some(.WrongActor)
+    assert broken(to_build(), ev(me(), .OwnerChanged { station: .Merge, owner: agent("x") })) == .Some(.WrongActor)
+}
+
+test "a rejection needs a reason and returns the task to build" {
+    let es = to_review("c1")
+    assert broken(es, ev(me(), .Rejected { station: .Review, reason: " " })) == .Some(.EmptyValue)
+    es.push(ev(me(), .Rejected { station: .Review, reason: "no docs" }))
+    let t = replay(es)?
+    assert t.station == .Build && t.last_reason == "no docs" && t.rounds == 1
+}
+
+test "an unknown event version is refused" {
+    let e = Event { version: 2, ..created() }
+    assert outcome([e]) == .Some(.UnknownVersion)
+}
+
+test "events survive JSON" {
+    for e in to_review("c1") {
+        assert std.json.decode<Event>(std.json.encode(e))? == e
+    }
+}
+
+/// An event the current state is ready for, but naming a random commit.
+priv fn likely_event(t: Task, c: str) -> Event {
+    match t.station {
+        .Spec => if t.criteria.is_empty() { spec_done() } else { ev(me(), .Approved { station: .Spec, commit: "" }) }
+        .Plan => plan_done([0, 1])
+        .Build => ev(agent("builder"), .Committed(c.clone()))
+        .Test => ev(engine(), .TestFinished { commit: c.clone(), exit_code: 0 })
+        .Review => ev(agent("reviewer"), .Approved { station: .Review, commit: c.clone() })
+        .Merge => if t.merge_commit.is_empty() {
+            ev(me(), .Approved { station: .Merge, commit: c.clone() })
+        } else {
+            ev(engine(), .Merged(c.clone()))
+        }
+    }
+}
+
+/// Mostly plausible events, with some sent by the wrong actor or at the wrong time.
+priv fn random_event(t: Task, mut r: std.Tape) -> Event {
+    let c = "c${r.pick(3)}"
+    let who: Actor = match r.pick(3) { 0 => me(), 1 => agent("builder"), _ => engine() }
+    match r.pick(12) {
+        0 => ev(who, .Committed(c))
+        1 => ev(who, .Merged(c))
+        2 => ev(who, .Approved { station: .Merge, commit: c })
+        3 => ev(who, .TestFinished { commit: c, exit_code: 1 })
+        4 => ev(me(), .Resumed("go"))
+        5 => ev(me(), .Rejected { station: t.station, reason: "why" })
+        _ => likely_event(t, c)
+    }
+}
+
+/// Runs one random task and returns how many merges it saw, checking each one.
+priv fn check_random_task(mut r: std.Tape) -> u64 fails { RuleError } {
+    let cur = apply(.None, created())?
+    let log: Vec<Event> = [created()]
+    let tested = ""
+    let person_ok = ""
+    let merges: u64 = 0
+    for _ in 0..80u64 {
+        let e = random_event(cur, mut r)
+        let next: Result<Task, RuleError> = try apply(.Some(cur.clone()), e)
+        if next is .Ok(t) {
+            match e.body {
+                .Committed(_) => {
+                    tested = ""
+                    person_ok = ""
+                }
+                .TestFinished { commit: c, exit_code } => if exit_code == 0 { tested = c.clone() }
+                .Approved { station, commit: c } => if station == .Merge && e.actor.kind == .Person { person_ok = c.clone() }
+                .Merged(c) => {
+                    assert c == tested && c == person_ok
+                    merges += 1
+                }
+                _ => {}
+            }
+            log.push(e.clone())
+            cur = t.clone()
+        }
+    }
+    assert replay(log)? == cur
+    merges
+}
+
+test "random tasks only merge a commit that was tested and that a person approved" {
+    let merges: u64 = 0
+    for seed in 0..200u64 {
+        let r = std.tape.fresh(seed)
+        merges += check_random_task(mut r)?
+    }
+    // Guards against a generator that never reaches Merge and so proves nothing.
+    assert merges > 20
+}

@@ -1,0 +1,230 @@
+/// Rules of the line. `apply` is the only way to get from one task state to the next.
+namespace hades.core
+
+pub const EVENT_VERSION: u64 = 1
+
+pub fn person(id: str) -> Actor { Actor { kind: .Person, id: id.clone() } }
+pub fn agent(id: str) -> Actor { Actor { kind: .Agent, id: id.clone() } }
+pub fn engine() -> Actor { Actor { kind: .Engine, id: "engine" } }
+
+/// Default owner of a station. The engine always runs Test and Merge.
+priv fn default_owner(s: Station) -> Actor {
+    match s {
+        .Spec | .Plan => agent("planner")
+        .Build => agent("builder")
+        .Review => agent("reviewer")
+        .Test | .Merge => engine()
+    }
+}
+
+pub fn Task.owner_of(t: Task, s: Station) -> Actor {
+    for o in t.owners {
+        if o.station == s { return o.owner.clone() }
+    }
+    default_owner(s)
+}
+
+pub fn Task.is_finished(t: Task) -> bool { t.status is .Merged | .Cancelled }
+
+priv fn require(ok: bool, e: RuleError) fails { RuleError } {
+    if !ok { fail e }
+}
+
+priv fn is_author(t: Task, a: Actor) -> bool {
+    for x in t.authors {
+        if x == a { return true }
+    }
+    false
+}
+
+/// Every criterion must be named by at least one step, and every index must exist.
+priv fn check_coverage(criteria: Vec<str>, steps: Vec<PlanStep>) fails { RuleError } {
+    for s in steps {
+        for m in s.meets {
+            require(m < criteria.len(), .UncoveredCriterion)?
+        }
+    }
+    for i in 0..criteria.len() {
+        let met = false
+        for s in steps {
+            if s.meets.contains(i) { met = true }
+        }
+        require(met, .UncoveredCriterion)?
+    }
+}
+
+/// Sends the task back to Build, or pauses it once the round limit is reached.
+priv fn rework(t: Task, reason: str) -> Task {
+    let rounds = t.rounds + 1
+    let status: Status = if rounds >= MAX_ROUNDS { .Paused } else { .Queued }
+    Task { station: .Build, status, rounds, reviewed_commit: "", merge_commit: "", last_reason: reason.clone(), ..t.clone() }
+}
+
+priv fn create(e: Event) -> Task fails { RuleError } {
+    match e.body {
+        .TaskCreated { title, base_branch, base_commit } => {
+            require(e.actor.kind is .Person, .WrongActor)?
+            require(!title.trim().is_empty() && !base_branch.is_empty() && !base_commit.is_empty(), .EmptyValue)?
+            Task { id: e.task_id.clone(), title: title.clone(), base_branch: base_branch.clone(), base_commit: base_commit.clone() }
+        }
+        _ => fail .NotCreated
+    }
+}
+
+priv fn change_owner(t: Task, by: Actor, s: Station, owner: Actor) -> Task fails { RuleError } {
+    require(by.kind is .Person, .WrongActor)?
+    require(!(s is .Test | .Merge) && !(owner.kind is .Engine), .WrongActor)?
+    let owners: Vec<StationOwner> = [StationOwner { station: s, owner: owner.clone() }]
+    for o in t.owners {
+        if o.station != s { owners.push(o.clone()) }
+    }
+    Task { owners: move owners, ..t.clone() }
+}
+
+priv fn commit(t: Task, by: Actor, c: str) -> Task fails { RuleError } {
+    let base_moved = t.station is .Merge && by.kind is .Engine
+    require(t.station is .Build || base_moved, .WrongStation)?
+    require(base_moved || by == t.owner_of(.Build), .WrongActor)?
+    require(!c.is_empty(), .EmptyValue)?
+    require(c != t.head, .StaleCommit)?
+    let authors = t.authors.clone()
+    if !is_author(t, by) { authors.push(by.clone()) }
+    Task { station: .Test, status: .Queued, head: c.clone(), authors: move authors, reviewed_commit: "", merge_commit: "", ..t.clone() }
+}
+
+priv fn approve(t: Task, by: Actor, s: Station, c: str) -> Task fails { RuleError } {
+    require(s == t.station, .WrongStation)?
+    match s {
+        .Spec => {
+            require(by.kind is .Person, .WrongActor)?
+            require(t.criteria.len() > 0, .NoCriteria)?
+            Task { station: .Plan, status: .Queued, ..t.clone() }
+        }
+        .Review => {
+            require(c == t.head, .StaleCommit)?
+            require(!(by.kind is .Engine), .WrongActor)?
+            require(!(by.kind is .Agent && is_author(t, by)), .SelfApproval)?
+            require(by.kind is .Person || by == t.owner_of(.Review), .WrongActor)?
+            Task { station: .Merge, status: .WaitingForPerson, reviewed_commit: c.clone(), ..t.clone() }
+        }
+        .Merge => {
+            require(by.kind is .Person, .WrongActor)?
+            require(c == t.head && c == t.reviewed_commit, .StaleCommit)?
+            Task { status: .Queued, merge_commit: c.clone(), ..t.clone() }
+        }
+        _ => fail .WrongStation
+    }
+}
+
+priv fn reject(t: Task, by: Actor, s: Station, reason: str) -> Task fails { RuleError } {
+    require(s == t.station, .WrongStation)?
+    require(!reason.trim().is_empty(), .EmptyValue)?
+    match s {
+        .Spec => {
+            require(by.kind is .Person, .WrongActor)?
+            Task { status: .Queued, criteria: [], last_reason: reason.clone(), ..t.clone() }
+        }
+        .Review => {
+            require(by.kind is .Person || by == t.owner_of(.Review), .WrongActor)?
+            rework(t, reason)
+        }
+        .Merge => {
+            require(!(by.kind is .Agent), .WrongActor)?
+            rework(t, reason)
+        }
+        _ => fail .WrongStation
+    }
+}
+
+priv fn step(t: Task, by: Actor, body: Body) -> Task fails { RuleError } {
+    match body {
+        .TaskCreated { .. } => fail .AlreadyCreated
+        .OwnerChanged { station, owner } => change_owner(t, by, station, owner)?
+        .StationStarted { station } => {
+            require(station == t.station, .WrongStation)?
+            require(by == t.owner_of(station), .WrongActor)?
+            require(t.status is .Queued, .NotReady)?
+            Task { status: .Running, ..t.clone() }
+        }
+        .SpecSubmitted { goal, criteria, test_command } => {
+            require(t.station is .Spec, .WrongStation)?
+            require(by == t.owner_of(.Spec), .WrongActor)?
+            require(criteria.len() > 0, .NoCriteria)?
+            require(!goal.trim().is_empty() && !test_command.trim().is_empty(), .EmptyValue)?
+            Task { status: .WaitingForPerson, goal: goal.clone(), criteria: criteria.clone(), test_command: test_command.clone(), ..t.clone() }
+        }
+        .PlanSubmitted { steps } => {
+            require(t.station is .Plan, .WrongStation)?
+            require(by == t.owner_of(.Plan), .WrongActor)?
+            check_coverage(t.criteria, steps)?
+            Task { station: .Build, status: .Queued, steps: steps.clone(), ..t.clone() }
+        }
+        .Committed { commit: c } => commit(t, by, c)?
+        .TestFinished { commit: c, exit_code } => {
+            require(t.station is .Test, .WrongStation)?
+            require(by.kind is .Engine, .WrongActor)?
+            require(c == t.head, .StaleCommit)?
+            if exit_code == 0 {
+                Task { station: .Review, status: .Queued, ..t.clone() }
+            } else {
+                rework(t, "Tests failed with exit code ${exit_code}")
+            }
+        }
+        .Approved { station, commit: c } => approve(t, by, station, c)?
+        .Rejected { station, reason } => reject(t, by, station, reason)?
+        .Merged { commit: c } => {
+            require(t.station is .Merge, .WrongStation)?
+            require(by.kind is .Engine, .WrongActor)?
+            require(!t.merge_commit.is_empty(), .NotApproved)?
+            require(c == t.merge_commit, .StaleCommit)?
+            Task { status: .Merged, ..t.clone() }
+        }
+        .Paused { reason } => Task { status: .Paused, last_reason: reason.clone(), ..t.clone() }
+        .Resumed { .. } => t.clone()
+        .Cancelled { reason } => {
+            require(by.kind is .Person, .WrongActor)?
+            Task { status: .Cancelled, last_reason: reason.clone(), ..t.clone() }
+        }
+    }
+}
+
+/// Resuming starts a fresh set of rounds and returns to the queue, or to the person if the
+/// task was waiting for one.
+priv fn resume(t: Task, by: Actor) -> Task fails { RuleError } {
+    require(by.kind is .Person, .WrongActor)?
+    let waiting = (t.station is .Spec && t.criteria.len() > 0) || (t.station is .Merge && t.merge_commit.is_empty())
+    let status: Status = if waiting { .WaitingForPerson } else { .Queued }
+    Task { status, rounds: 0, ..t.clone() }
+}
+
+/// Folds one event into the task. Fails, leaving `prev` untouched, if the event breaks a rule.
+pub fn apply(prev: Option<Task>, e: Event) -> Task fails { RuleError } {
+    require(e.version == EVENT_VERSION, .UnknownVersion)?
+    match prev {
+        .None => create(e)?
+        .Some(t) => {
+            require(e.task_id == t.id, .NotCreated)?
+            require(!t.is_finished(), .Finished)?
+            if t.status is .Paused {
+                match e.body {
+                    .Resumed { .. } => return resume(t, e.actor)?
+                    .Cancelled { .. } | .OwnerChanged { .. } => {}
+                    _ => fail .TaskPaused
+                }
+            }
+            step(t, e.actor, e.body)?
+        }
+    }
+}
+
+/// Rebuilds a task from its whole log.
+pub fn replay(events: Vec<Event>) -> Task fails { RuleError } {
+    let cur: Option<Task> = .None
+    for e in events {
+        cur = .Some(apply(cur, e)?)
+    }
+    match move cur {
+        .Some(t) => t
+        .None => fail .NotCreated
+    }
+}
