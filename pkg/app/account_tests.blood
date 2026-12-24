@@ -1,0 +1,109 @@
+/// Signing in as the first step, the account at the top right, and what the window does when it changes.
+namespace hades.app
+
+priv fn hers() -> charon.client.Shown {
+    let person = charon.core.Person { id: "p1", name: "Maya Odunsi", email: "maya@example.com" }
+    let google = charon.core.Way { id: "google", name: "Google" }
+    charon.client.Shown { me: .Some(charon.api.Me { person, ways: [google.clone()] }), ways: [google, charon.core.Way { id: "github", name: "GitHub" }] }
+}
+
+/// Lets the account thread say `x`, as the window hears it.
+priv fn State.hear(mut s: State, x: charon.client.Shown) {
+    let w = charon.client.new_wires()
+    defer charon.client.drop_wires(move w)
+    let _ = w.news.try_send(x.clone())
+    s.take_auth(w)
+}
+
+/// The splash of someone who never used Hades.
+priv fn brand_new() -> State {
+    let s = State { screen: .Splash, ..a_state() }
+    take_news(mut s, .Setup { config: default_config("mac-1"), keys: [] })
+    take_news(mut s, .Ready)
+    s
+}
+
+test "signing in is the first step, and it fills in the name for the next one" {
+    let s = brand_new()
+    s.hear(charon.client.Shown { ways: hers().ways })
+    let _ = s.wait(8)
+    assert s.screen is .Setup && next_step(s) == .Some(.SignIn)
+    assert says(s, at(["account", "sign_in", "title"])).contains("Sign in to Hades")
+    assert press(s, at(["account", "sign_in", "way-google", "press"])) == [Msg.Auth(.Start { way: "google" })]
+    s.hear(hers())
+    assert next_step(s) == .Some(.You) && s.settings.config.name == "Maya Odunsi"
+    assert update(mut s, .SaveYou) == [.SetYou { name: "Maya Odunsi", color: 0 }]
+}
+
+test "a name that was typed or saved stays when an account is there" {
+    let s = brand_new()
+    let _ = update(mut s, .DraftName { text: "Mo" })
+    s.hear(hers())
+    assert s.settings.config.name == "Mo"
+    // The settings can arrive after the account.
+    let late = State { screen: .Splash, ..a_state() }
+    late.hear(hers())
+    take_news(mut late, .Setup { config: default_config("mac-1"), keys: [] })
+    assert late.settings.config.name == "Maya Odunsi"
+    take_news(mut late, .Setup { config: Config { name: "Mo", ..default_config("mac-1") }, keys: [] })
+    assert late.settings.config.name == "Mo"
+}
+
+test "working without an account is remembered, and signing in stays possible" {
+    let s = brand_new()
+    s.hear(charon.client.Shown { ways: hers().ways })
+    let _ = s.wait(8)
+    assert press(s, at(["account", "sign_in", "skip"])) == [Msg.SkipStep]
+    assert update(mut s, .SkipStep) == [.SkipStep { step: .SignIn }]
+    let done = Config { skip_sign_in: true, name: "Mo", skip_model: true, skip_project: true, ..default_config("mac-1") }
+    take_news(mut s, .Setup { config: done, keys: [] })
+    let _ = s.wait(1)
+    assert s.screen is .Line
+    let way_in = at(["corner", "window", "top", "sign_in", "press"])
+    assert says(s, way_in).contains("Sign in") && press(s, way_in) == [Msg.ShowStep { step: .SignIn }]
+    let _ = update(mut s, .ShowStep { step: .SignIn })
+    assert s.wait(1).is_empty() && s.screen is .Setup && next_step(s) == .Some(.SignIn)
+    s.hear(hers())
+    let _ = s.wait(1)
+    assert s.screen is .Line
+}
+
+test "the splash waits for the account, but not for ever" {
+    let s = brand_new()
+    let _ = s.wait(20)
+    assert s.screen is .Splash
+    let _ = s.wait(30)
+    assert s.screen is .Setup
+    let none = brand_new()
+    take_news(mut none, .Accounts("No keys yet."))
+    let _ = none.wait(8)
+    assert none.screen is .Setup && says(none, at(["account", "no_accounts", "why"])).contains("No keys yet.")
+    assert press(none, at(["account", "no_accounts", "buttons", "skip"])) == [Msg.SkipStep]
+    take_news(mut none, .Accounts(""))
+    assert says(none, at(["account", "no_accounts", "why"])) == ""
+}
+
+test "a later start without a connection opens as the last person" {
+    let c = Config { name: "Mo", skip_model: true, skip_project: true, ..default_config("mac-1") }
+    let s = State { screen: .Splash, ..a_state() }
+    take_news(mut s, .Setup { config: c, keys: [] })
+    take_news(mut s, .Ready)
+    s.hear(charon.client.Shown { offline: true, ..hers() })
+    let _ = s.wait(8)
+    assert s.screen is .Line
+    let button = at(["corner", "window", "top", "account", "press"])
+    assert says(s, button).contains("Account of Maya Odunsi") && press(s, button) == [Msg.Auth(.ToggleMenu)]
+    let open = State { auth: charon.client.Auth { menu_open: true, ..s.auth.clone() }, ..s.clone() }
+    let panel = at(["corner", "window", "account_menu", "place", "panel"])
+    assert says(open, panel.child("offline")).contains("No connection")
+    assert press(open, panel.child("sign_out")) == [Msg.Auth(.SignOut)]
+}
+
+test "a session that ends while someone works is said, and nothing closes" {
+    let s = State { saved: .Some(default_config("mac-1")), ..a_state() }
+    s.hear(hers())
+    assert s.notice == ""
+    s.hear(charon.client.Shown { trouble: .Some(.Ended) })
+    let _ = s.wait(2)
+    assert s.screen is .Line && s.notice.contains("has ended")
+}

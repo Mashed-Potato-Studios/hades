@@ -1,0 +1,48 @@
+/// The accounts server of Hades. For now it runs inside the app, on this Mac only.
+namespace hades.accounts
+
+pub const ADDRESS: str = "http://localhost:4400"
+
+/// How often it looks whether the keys have arrived.
+priv const LOOK_AGAIN_MS: u64 = 1_000
+
+pub bundle Machine = { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+
+/// The file with the keys from Google and GitHub, in the data folder `dir`.
+pub fn keys_file(dir: str) -> str { "$dir/accounts-keys.env" }
+
+pub fn settings() -> charon.server.Settings {
+    charon.server.Settings { address: ADDRESS, providers: [charon.server.google(), charon.server.github()] }
+}
+
+/// Serves until `stop` receives something. `tell` hears why nobody can sign in, and an empty text once people
+/// can. Without keys it waits for them, so they can be added while Hades is open.
+pub fn run(dir: str, s: charon.server.Settings, stop: std.sync.Channel<bool>, tell: |str| -> ()) needs { Machine } {
+    let told = "?"
+    let done = false
+    while !done {
+        let why = if !(std.sys.Fs.exists(keys_file(dir)) ?? false) {
+            "Signing in needs keys from Google or GitHub, and Hades has none yet. docs/accounts.md explains how to get them. Then put them in this file:\n${keys_file(dir)}"
+        } else {
+            try { serve(dir, s, { => done = done || stop.try_recv() is .Ok(_); done }, { => told = ""; tell("") })? } catch { e => "The accounts database cannot be opened: $e" }
+        }
+        if done { return }
+        if why != told { told = why.clone(); tell(why) }
+        std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS.to_i64()))
+        done = stop.try_recv() is .Ok(_)
+    }
+}
+
+/// Returns why it ended, or an empty text if it was asked to.
+priv fn serve(dir: str, s: charon.server.Settings, stopped: () -> bool, up: () -> ()) -> str needs { Machine } fails { sql.Error } {
+    let first = true
+    provide { sql.sqlite.Open("$dir/accounts.db", .{}), charon.curl.Curl, charon.server.KeysFromFile(keys_file(dir)), charon.server.OpenGate } {
+        try {
+            charon.server.serve_until(s, { _ =>
+                if first { first = false; up() }
+                if stopped() { .Stop } else { .Continue }
+            })?
+            ""
+        } catch { charon.server.StartError.Refused { why } => why.clone() }
+    }
+}

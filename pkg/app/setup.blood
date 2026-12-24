@@ -3,6 +3,8 @@ namespace hades.app
 
 /// How long the splash stays at least, in tenths of a second, so that it does not flash.
 priv const SPLASH_TICKS: u64 = 8
+/// How long it waits for the Keychain to say who is signed in.
+priv const WHO_TICKS: u64 = 50
 
 /// How a maker's servers are spoken to. OpenRouter takes the same requests as OpenAI.
 pub fn maker_api(m: Maker) -> hades.engine.Api { match m { .Claude => .Claude, _ => .OpenAi } }
@@ -19,6 +21,7 @@ priv fn maker_model(m: Maker) -> str {
 /// The first step that is neither done nor left for later.
 pub fn next_step(s: State) -> Option<Step> {
     let .Some(c) = s.saved else { return .None }
+    if !c.skip_sign_in && s.auth.user() is .None { return .Some(.SignIn) }
     if c.name.is_empty() { return .Some(.You) }
     if !c.skip_model && !has_model(c, s.keys) { return .Some(.Model) }
     if !c.skip_project && s.places.list.is_empty() { return .Some(.Project) }
@@ -33,11 +36,26 @@ priv fn State.reopen(mut s: State) -> Vec<Command> {
     [.Open { task: place.task.clone() }]
 }
 
+/// Offers the account's name to a person who has not typed one.
+pub fn State.offer_name(mut s: State) {
+    let .Some(user) = s.auth.user() else { return }
+    let .Some(c) = s.saved else { return }
+    if c.name.is_empty() && s.settings.config.name.is_empty() { s.settings.config.name = charon.core.one_line(user.name, NAME_MAX) }
+}
+
+/// Takes what the account thread has to tell. In the main window, news without a place of its own becomes a notice.
+pub fn State.take_auth(mut s: State, w: charon.client.Wires) {
+    if !s.auth.take_news(w) { return }
+    s.offer_name()
+    if s.auth.shown.trouble is .Some(t) && t is .Ended | .OnlyHere && !(s.screen is .Setup | .Splash) { s.notice = account_words().say(t) }
+}
+
 /// Leaves the splash or a finished setup for what comes next. Called ten times a second.
 pub fn State.go_on(mut s: State) -> Vec<Command> {
     if s.screen is .Splash {
         s.ticks += 1
-        if !s.ready || s.ticks < SPLASH_TICKS { return [] }
+        let who_known = s.auth.ready || !s.no_accounts.is_empty() || s.ticks >= WHO_TICKS
+        if !s.ready || !who_known || s.ticks < SPLASH_TICKS { return [] }
         if next_step(s) is .Some(_) { s.screen = .Setup; return [] }
         s.screen = .Line
         return s.reopen()
@@ -88,6 +106,7 @@ priv fn State.save_you(mut s: State) -> Vec<Command> {
 priv fn State.show_step(mut s: State, step: Step) {
     if s.saved is .Some(c) {
         s.saved = .Some(match step {
+            .SignIn => Config { skip_sign_in: false, ..c.clone() }
             .Model => Config { skip_model: false, ..c.clone() }
             .Project => Config { skip_project: false, ..c.clone() }
             .You => c.clone()

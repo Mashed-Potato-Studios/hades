@@ -1,0 +1,52 @@
+# Signing in to Hades
+
+Hades uses [Charon](../charon/README.md) for accounts. For now the accounts server runs inside Hades on your
+own Mac, so signing in works for you alone. Teammates come with the next parts. You can always choose
+**Work without an account**.
+
+Google and GitHub only let registered apps sign people in, and only you can register one. You need at least
+one of the two. GitHub is the quicker one.
+
+## GitHub
+
+1. Open <https://github.com/settings/developers>, then **OAuth Apps**, then **New OAuth App**.
+2. Fill in:
+   - Application name: `Hades`
+   - Homepage URL: `http://localhost:4400`
+   - Authorization callback URL: `http://localhost:4400/v1/answer/github`
+3. Press **Register application**. Copy the **Client ID**.
+4. Press **Generate a new client secret** and copy it. GitHub shows it only once.
+
+## Google
+
+1. Open <https://console.cloud.google.com/auth/clients> and choose or create a project.
+2. If Google asks for a consent screen first, choose **External** and add your own address as a test user.
+3. Create a client of the type **Web application**. A "Desktop app" client does not work here.
+4. Under **Authorized redirect URIs** add `http://localhost:4400/v1/answer/google`.
+5. Copy the **Client ID** and the **Client secret**.
+
+## Give the keys to Hades
+
+Run this in Terminal. It makes a file that only you can read, and opens it:
+
+    f="$HOME/Library/Application Support/Hades/accounts-keys.env"
+    (umask 077 && touch "$f") && chmod 600 "$f" && open -e "$f"
+
+Put in the lines you have, then save:
+
+    CHARON_GITHUB_ID=
+    CHARON_GITHUB_SECRET=
+    CHARON_GOOGLE_ID=
+    CHARON_GOOGLE_SECRET=
+
+Hades notices the file within a second and shows the buttons. If it is already running and you change the keys
+later, open it again. Never put this file into Git or send it to anyone.
+
+## What is kept where
+
+| What | Where |
+| --- | --- |
+| Your session | This Mac's Keychain, under "Hades sign-in" |
+| Your name, address and connected accounts | `accounts.db` in the Hades data folder. It holds fingerprints of sessions, never the sessions themselves |
+| The keys from Google and GitHub | `accounts-keys.env` in the same folder |
+| Your password | Nowhere. Only Google or GitHub ever sees it |

@@ -34,6 +34,23 @@ priv fn part_thread(part: Part, dir: str, w: hades.app.Wires) needs { System } {
     if part is .Line { w.news.close() }
 }
 
+/// The wires of the account: what its screens ask, what is known, whether its server is up, and its end.
+struct Account { wires: charon.client.Wires, up: std.sync.Channel<bool>, stop: std.sync.Channel<bool> }
+
+/// Runs the accounts server and tells the window why nobody can sign in, or that people can.
+priv fn serve_accounts(dir: str, a: Account, w: hades.app.Wires) needs { hades.accounts.Machine } {
+    hades.accounts.run(dir, hades.accounts.settings(), a.stop, { why =>
+        let _ = w.news.try_send(.Accounts { why: why.clone() })
+        if why.is_empty() { let _ = a.up.try_send(true) }
+    })
+    let _ = a.up.try_send(false)
+}
+
+/// Waits until our own server holds the port. The session is never sent to another program that took it first.
+priv fn keep_account(device: str, a: Account) needs { ui.desktop.CredentialHost, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if (a.up.recv() ?? false) { charon.client.run(charon.client.Settings { app: "Hades", server: hades.accounts.ADDRESS, device: device.clone() }, a.wires) }
+}
+
 /// Asks for a project folder with the Mac's own picker. Nothing happens if the person cancels.
 priv fn choose_folder(mut s: hades.app.State, w: hades.app.Wires) needs { ui.desktop.Host } {
     let picked = try {
@@ -48,7 +65,7 @@ priv fn choose_folder(mut s: hades.app.State, w: hades.app.Wires) needs { ui.des
     }
 }
 
-priv fn open_window(move s: hades.app.State, w: hades.app.Wires) needs { ui.WindowHost, ui.desktop.Host } {
+priv fn open_window(move s: hades.app.State, w: hades.app.Wires, account: charon.client.Wires) needs { ui.WindowHost, ui.desktop.Host } {
     let still = s.still
     let r = ui.app.Runner.open<ui.app.Main, hades.app.Msg>()
     r.set_fonts(hades.app.fonts())
@@ -63,6 +80,8 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires) needs { ui.Wind
         { mut s, move m, mut cmds =>
             if m is .Quit { cmds.quit() }
             while w.news.try_recv() is .Ok(n) { hades.app.take_news(mut s, n) }
+            s.take_auth(account)
+            if m is .Auth(a) { s.auth.update(a, account) }
             if m is .ChooseFolder { choose_folder(mut s, w) }
             for c in hades.app.update(mut s, m) { let _ = w.commands.try_send(c.clone()) }
         },
@@ -114,7 +133,7 @@ priv fn open_home(dir: str) -> std.os.Fd needs { std.sys.Process, std.sys.Clock,
 }
 
 /// Opens everything saved and runs until the window closes.
-priv fn run_app(dir: str) needs { Mac, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
+priv fn run_app(dir: str) needs { Mac, hades.accounts.Machine, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
     let lock = open_home(dir)?
     defer std.sys.Fs.close_quiet(move lock)
     let config = hades.app.load_config(dir)?
@@ -123,20 +142,31 @@ priv fn run_app(dir: str) needs { Mac, ui.WindowHost, ui.desktop.Host, std.tasks
     provide { sql.sqlite.Open("$dir/hades.db", .{}) } {
         hades.engine.open_store()?
         let w = hades.app.new_wires()
+        let a = Account { wires: charon.client.new_wires(), up: std.sync.Channel.unbounded<bool>(), stop: std.sync.Channel.unbounded<bool>() }
         scope {
             let desk = fork { part_thread(.Desk { config: config.clone() }, dir, w) }
             let line = fork { part_thread(.Line, dir, w) }
-            open_window(hades.app.State { screen: .Splash, settings: hades.app.draft_of(config), still }, w)
+            let accounts = fork { serve_accounts(dir, a, w) }
+            let account = fork { keep_account(config.device, a) }
+            open_window(hades.app.State { screen: .Splash, settings: hades.app.draft_of(config), still }, w, a.wires)
+            charon.client.stop(a.wires)
+            let _ = a.stop.try_send(true)
             let _ = w.commands.try_send(.Quit)
             desk.join_ok()
             line.join_ok()
+            accounts.join_ok()
+            account.join_ok()
         }
+        let Account { wires, up, stop } = move a
+        charon.client.drop_wires(move wires)
+        std.sync.Channel.release(move up)
+        std.sync.Channel.release(move stop)
         hades.app.drop_wires(move w)
     }
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, hades.app.Keychain, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Env.Snapshot, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, charon.client.Keychain, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Env.Snapshot, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         let args = std.os.args()
         let dir = if args.len() > 0 { args[0].clone() } else { "${std.sys.Env.var("HOME") ?? "/var/empty"}/Library/Application Support/Hades" }
         let (why, file) = try {

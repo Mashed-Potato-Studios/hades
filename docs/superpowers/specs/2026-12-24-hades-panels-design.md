@@ -53,7 +53,8 @@ Mobile stays after these.
 | A project | A folder, from the Mac's own folder picker | The folder is the top of a Git project with at least one commit | Yes |
 | Your team | An invite link | Joined | Yes |
 
-- **Your team** appears only once part 4 is built. Until then setup has three steps.
+- **Your team** appears only once part 4 is built. Until then setup has three steps
+  after **Sign in**, which stands alone in the middle of the window.
 - The key goes from the clipboard to the Keychain, as it does in Settings today. It is never shown, logged
   or held by the window. A local server may need no key.
 - One model is used for all three agents. Settings can give each agent its own later.

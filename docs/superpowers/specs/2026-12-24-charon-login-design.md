@@ -170,6 +170,13 @@ provider's rules.
 ## 9. In Hades
 
 - Setup starts with **Sign in**. It fills in the name for the next step, **You**, where it can be changed.
+- In part 1 the accounts server runs inside Hades, on a thread of its own (`pkg/accounts`), so there is no
+  second program to start. It uses `serve_until`, which ends when Hades closes. Its keys file and its database
+  are in the Hades data folder. Without keys the screen says which file is missing, and Hades looks for it
+  again every second. `docs/accounts.md` explains how to get the keys.
+- The client starts only after Hades' own server holds port 4400. If another program has the port, the saved
+  session is never sent to it, and Hades says why signing in does not work.
+- The account button stands at the top right of the window. Before signing in it opens the sign-in screen.
 - **Work without an account** stays possible, because tasks on one Mac need no server. Signing in is needed
   only for a team.
 - Without a connection Hades opens as the last person who was signed in and says it is offline. Tasks go on.
