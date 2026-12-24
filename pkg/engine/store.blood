@@ -1,0 +1,107 @@
+/// The append-only event log. This file has no update or delete, on purpose.
+namespace hades.engine
+
+priv const SCHEMA: str = """
+    CREATE TABLE IF NOT EXISTS events(
+        device TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        task_id TEXT NOT NULL,
+        actor_kind TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        at_ms INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY(device, seq)
+    );
+    CREATE INDEX IF NOT EXISTS events_by_task ON events(task_id, device, seq);
+    """
+
+@derive(sql.Row)
+priv struct EventRow {
+    device: str
+    seq: i64
+    task_id: str
+    actor_kind: str
+    actor_id: str
+    at_ms: i64
+    version: i64
+    payload: str
+}
+
+@derive(Eq, Show)
+pub enum StoreError {
+    /// The log holds an event this build cannot read. Loading stops; nothing is skipped.
+    Unreadable { event_id: str }
+}
+
+/// Call once inside `provide { sql.sqlite.Open(path, .{}) }`. The adapter's default sync mode
+/// can lose the last commits on power failure, so this asks for `FULL`, and for macOS to flush
+/// the drive's own cache.
+pub fn open_store() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    sql.sqlite.Sqlite.pragma_exec("fullfsync = ON")?
+    sql.exec_script(SCHEMA)?
+}
+
+priv fn kind_name(b: hades.core.Body) -> str {
+    match b {
+        .TaskCreated { .. } => "task_created"
+        .OwnerChanged { .. } => "owner_changed"
+        .StationStarted(_) => "station_started"
+        .SpecSubmitted { .. } => "spec_submitted"
+        .PlanSubmitted(_) => "plan_submitted"
+        .Committed(_) => "committed"
+        .TestFinished { .. } => "test_finished"
+        .Approved { .. } => "approved"
+        .Rejected { .. } => "rejected"
+        .Merged(_) => "merged"
+        .Paused(_) => "paused"
+        .Resumed(_) => "resumed"
+        .Cancelled(_) => "cancelled"
+    }
+}
+
+priv fn actor_kind_name(k: hades.core.ActorKind) -> str {
+    match k { .Person => "person", .Agent => "agent", .Engine => "engine" }
+}
+
+priv fn actor_kind_of(s: str) -> Option<hades.core.ActorKind> {
+    if s == "person" { .Some(.Person) } else if s == "agent" { .Some(.Agent) } else if s == "engine" { .Some(.Engine) } else { .None }
+}
+
+/// Appends one event and returns it with its ID. The insert is durable when this returns.
+pub fn append(
+    device: str, task_id: str, actor: hades.core.Actor, body: hades.core.Body,
+) -> hades.core.Event needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at_ms = std.sys.Clock.wall().ns / 1_000_000
+    let version = hades.core.EVENT_VERSION
+    let payload = std.json.encode(body)
+    let kind = kind_name(body)
+    let who = actor_kind_name(actor.kind)
+    let seq = sql"INSERT INTO events(device, seq, task_id, actor_kind, actor_id, at_ms, kind, version, payload)
+        SELECT $device, coalesce(max(seq), 0) + 1, $task_id, $who, ${actor.id}, $at_ms, $kind, ${version.to_i64()}, $payload
+        FROM events WHERE device = $device RETURNING seq".scalar<i64>()?
+    hades.core.Event { event_id: "$device:$seq", task_id: task_id.clone(), actor: actor.clone(), at_ms, version, body: body.clone() }
+}
+
+priv fn event_of(r: EventRow) -> hades.core.Event fails { StoreError } {
+    let event_id = "${r.device}:${r.seq}"
+    let kind = actor_kind_of(r.actor_kind)
+    if r.version != hades.core.EVENT_VERSION.to_i64() || kind is .None { fail .Unreadable(event_id) }
+    let body = try { std.json.decode<hades.core.Body>(r.payload)? } catch { std.json.Bad { .. } => fail StoreError.Unreadable(event_id) }
+    hades.core.Event {
+        event_id, task_id: r.task_id.clone()
+        actor: hades.core.Actor { kind: kind ?? .Engine, id: r.actor_id.clone() }
+        at_ms: r.at_ms, version: hades.core.EVENT_VERSION, body
+    }
+}
+
+/// Every event of one task, oldest first.
+pub fn load(task_id: str) -> Vec<hades.core.Event> needs { sql.Db } fails { sql.Error, StoreError } {
+    let rows = sql"SELECT device, seq, task_id, actor_kind, actor_id, at_ms, version, payload
+        FROM events WHERE task_id = $task_id ORDER BY seq, device".query_as<EventRow>()?
+    let out: Vec<hades.core.Event> = []
+    for r in rows { out.push(event_of(r)?) }
+    out
+}

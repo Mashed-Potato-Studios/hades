@@ -1,0 +1,57 @@
+/// The event log: order, reopening, and refusing what it cannot read.
+namespace hades.engine
+
+priv fn me() -> hades.core.Actor { hades.core.person("me") }
+
+priv fn new_task() -> hades.core.Body {
+    .TaskCreated { title: "It's \"quoted\" 🩸", base_branch: "main", base_commit: "b0" }
+}
+
+test "events come back in order and rebuild the task" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        open_store()?
+        let first = append("dev", "t1", me(), new_task())?
+        let _ = append("dev", "t2", me(), new_task())?
+        let third = append("dev", "t1", me(), .Cancelled("changed my mind"))?
+        assert first.event_id == "dev:1" && third.event_id == "dev:3"
+        let got = load("t1")?
+        assert got == [first, third]
+        assert hades.core.replay(got)?.status == .Cancelled
+    }
+}
+
+test "the log survives reopening" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let t = std.r#test.TempDir.with_prefix("hades-store")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("hades.db")?
+        provide { sql.sqlite.Open(path, .{}) } {
+            open_store()?
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+            assert sql.sqlite.Sqlite.pragma_i64("fullfsync")? == 1
+            let _ = append("dev", "t1", me(), new_task())?
+        }
+        provide { sql.sqlite.Open(path, .{}) } {
+            open_store()?
+            assert append("dev", "t1", me(), .Paused("lunch"))?.event_id == "dev:2"
+            assert load("t1")?.len() == 2
+        }
+    }
+}
+
+test "an event this build cannot read stops loading" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        open_store()?
+        let _ = append("dev", "t1", me(), new_task())?
+        let _ = append("dev", "t1", me(), .Paused("x"))?
+        let _ = sql.exec("UPDATE events SET version = 9 WHERE seq = 2", [])?
+        let newer: Option<str> = try {
+            let _ = load("t1")?
+            .None
+        } catch {
+            StoreError.Unreadable(id) => .Some(id)
+            _ => ?
+        }
+        assert newer == .Some("dev:2")
+    }
+}
