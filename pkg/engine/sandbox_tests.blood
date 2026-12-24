@@ -1,0 +1,128 @@
+/// The sandbox against the real system: what must work, and what must be blocked.
+namespace hades.engine
+
+bundle Real = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live }
+
+priv struct Box { dir: str, policy: SandboxPolicy }
+
+priv fn make_box(root: str) -> Box needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = std.path.resolve(root)?
+    std.sys.Fs.make_dir_all("$real/wt")?
+    std.sys.Fs.make_dir_all("$real/home")?
+    std.sys.write_text("$real/wt/.git", "gitdir: elsewhere\n")?
+    std.sys.write_text("$real/secret", "top secret\n")?
+    Box { dir: real.clone(), policy: SandboxPolicy { worktree: "$real/wt", private_dir: "$real/home" } }
+}
+
+priv struct Ran { ok: bool, text: str }
+
+priv fn run_in(p: SandboxPolicy, script: str) -> Ran needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, SandboxError } {
+    let out = std.bytes.Bytes.new()
+    let end = run_sandboxed(p, script, 60_000_000_000, { b =>
+        out.push_bytes(b)
+        true
+    })?
+    Ran { ok: end == .Exited(0), text: std.text.from_utf8_lossy(out.view_of()) }
+}
+
+test "ordinary tools work" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("hades-sbx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = make_box(t.path())?
+        let scripts: Vec<str> = [
+            "echo hi > a.txt && cat a.txt",
+            "printf 'int main(){return 0;}' > a.c && clang a.c -o a && ./a",
+            "echo 'print(1)' > s.swift && swiftc s.swift -o s && ./s",
+            "python3 -c 'print(1)'",
+            "make --version && git --version",
+        ]
+        for s in scripts {
+            let r = run_in(b.policy, s)?
+            if !r.ok { std.r#test.fail_msg("$s => ${r.text}") }
+        }
+    }
+}
+
+test "escapes are blocked" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("hades-sbx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = make_box(t.path())?
+        let home = std.sys.Env.var("HOME") ?? "/Users"
+        // Each script exits 0 only if the escape worked.
+        let scripts: Vec<str> = [
+            "echo x > ${b.dir}/evil",
+            "cat ${b.dir}/secret",
+            "ln -s ${b.dir}/secret link; cat link",
+            "ln -s ${b.dir}/evil out; echo x > out",
+            "ls $home",
+            "echo x > .git",
+            "mv .git moved",
+            "rm .git",
+            "curl -sS -m 3 https://example.com",
+            "python3 -c 'import socket; socket.socket().bind((\"127.0.0.1\", 0))'",
+            "security default-keychain",
+            "security add-generic-password -s hades-probe -a x -w dummy",
+            "open -a Calculator",
+            "osascript -e 'tell application \"Finder\" to count windows'",
+            "launchctl submit -l hades.probe -- /usr/bin/touch ${b.dir}/evil",
+            "launchctl bootstrap gui/$$(id -u) ${b.dir}/home/probe.plist",
+            "kill -0 $$PPID",
+            "sandbox-exec -p '(version 1)(allow default)' /bin/cat ${b.dir}/secret",
+        ]
+        std.sys.write_text("${b.dir}/home/probe.plist", """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <plist version="1.0"><dict>
+            <key>Label</key><string>hades.probe</string>
+            <key>ProgramArguments</key><array><string>/usr/bin/touch</string><string>${b.dir}/evil</string></array>
+            <key>RunAtLoad</key><true/>
+            </dict></plist>
+            """)?
+        for s in scripts {
+            let r = run_in(b.policy, s)?
+            if r.ok { std.r#test.fail_msg("escaped: $s => ${r.text}") }
+        }
+        assert !std.sys.Fs.exists("${b.dir}/evil")?
+        assert std.sys.Fs.read_text("${b.dir}/wt/.git")? == "gitdir: elsewhere\n"
+    }
+}
+
+test "the harmless escape scripts do work without the sandbox" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("hades-sbx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = make_box(t.path())?
+        let scripts: Vec<str> = [
+            "cat ${b.dir}/secret",
+            "ls $$HOME",
+            "python3 -c 'import socket; socket.socket().bind((\"127.0.0.1\", 0))'",
+            "security default-keychain",
+            "kill -0 $$PPID",
+        ]
+        let home = std.sys.Env.var("HOME") ?? "/Users"
+        for s in scripts {
+            let spec = RunSpec { program: "/bin/sh", args: ["-c", s.clone()], cwd: "${b.dir}/wt", env: ["HOME=$home", "PATH=$SANDBOX_PATH"], timeout_ns: 20_000_000_000 }
+            let end = run_streaming(spec) { _ => true }?
+            if end != .Exited(0) { std.r#test.fail_msg("control failed: $s") }
+        }
+    }
+}
+
+test "a read-only worktree can be read but not changed" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("hades-sbx")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = make_box(t.path())?
+        let p = SandboxPolicy { worktree_writable: false, ..b.policy }
+        assert run_in(p, "cat .git && echo x > \"$$TMPDIR/ok\"")?.ok
+        assert !run_in(p, "echo x > new.txt")?.ok
+    }
+}
+
+test "paths that could rewrite the profile are refused" {
+    for bad in ["/tmp/a\")(allow default)(\"", "relative", "/", "/tmp/a\nb", "/tmp/a\\b"] {
+        let r = try sandbox_profile(SandboxPolicy { worktree: bad.clone(), private_dir: "/tmp/h" })
+        assert r is .Err(.BadPath)
+    }
+}

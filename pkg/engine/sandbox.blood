@@ -1,0 +1,103 @@
+/// Builds the macOS sandbox profile that every agent command and test run uses.
+/// `sandbox-exec` is deprecated by Apple; this file is the only place that knows about it.
+namespace hades.engine
+
+pub struct SandboxPolicy {
+    /// Real path of the task's worktree, with symlinks resolved.
+    pub worktree: str
+    /// Real path of the task's private folder, used as `HOME` and `TMPDIR`.
+    pub private_dir: str
+    /// Planner and reviewer agents cannot write to the worktree.
+    pub worktree_writable: bool = true
+    /// Extra read-only toolchain folders chosen by the person.
+    pub toolchains: Vec<str> = []
+    /// One approved command may use the network. See `run_sandboxed`.
+    pub network: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum SandboxError {
+    /// A path was relative, was `/`, or held a character that could end the quoted string.
+    BadPath
+}
+
+/// The developer tools' own `bin` folders come first so commands skip the `xcrun` shims, which
+/// want to write a cache outside the sandbox.
+pub const SANDBOX_PATH: str = "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+/// Folders any command may read: the system, Apple's developer tools and Homebrew.
+priv const READABLE: [str; 12] = [
+    "/usr", "/bin", "/sbin", "/System", "/dev", "/opt/homebrew", "/Library/Developer",
+    "/Applications/Xcode.app", "/private/etc", "/private/var/select",
+    "/private/var/db/xcode_select_link", "/Library/Preferences/com.apple.dt.Xcode.plist",
+]
+
+priv const BASE: str = """
+    (version 1)
+    (deny default)
+    (import "system.sb")
+    (allow process-fork)
+    (allow process-exec)
+    (allow signal (target same-sandbox))
+    (allow process-info* (target same-sandbox))
+    (allow sysctl-read)
+    (allow file-read-metadata)
+    (allow file-read* (literal "/"))
+    (allow file-write* (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper"))
+
+    """
+
+/// Last, because the final matching rule wins.
+priv const DENIES: str = """
+    (deny appleevent-send)
+    (deny mach-lookup
+        (global-name "com.apple.SecurityServer")
+        (global-name "com.apple.securityd.xpc")
+        (global-name "com.apple.coreservices.launchservicesd")
+        (global-name "com.apple.coreservices.appleevents"))
+
+    """
+
+priv fn quoted(path: str) -> str fails { SandboxError } {
+    if path.len() < 2 || !path.starts_with("/") { fail .BadPath }
+    let bytes: [u8] = path
+    for b in bytes {
+        if b == '"' || b == '\\' || b < ' ' { fail .BadPath }
+    }
+    "\"$path\""
+}
+
+pub fn sandbox_profile(p: SandboxPolicy) -> str fails { SandboxError } {
+    let out = BASE.clone()
+    for r in READABLE { out.push("(allow file-read* (subpath ${quoted(r)?}))\n") }
+    for r in p.toolchains { out.push("(allow file-read* (subpath ${quoted(r)?}))\n") }
+    let wt = quoted(p.worktree)?
+    let home = quoted(p.private_dir)?
+    out.push("(allow file-read* file-write* (subpath $home))\n")
+    out.push("(allow file-read* (subpath $wt))\n")
+    if p.worktree_writable { out.push("(allow file-write* (subpath $wt))\n") }
+    out.push("(deny file-write* (subpath ${quoted("${p.worktree}/.git")?}))\n")
+    out.push(if p.network { "(allow network*)\n(allow system-socket)\n" } else { "(deny network*)\n" })
+    out.push(DENIES)
+    out
+}
+
+/// Runs `script` with `/bin/sh` inside the sandbox. There is no unsandboxed fallback: if the
+/// profile cannot be applied, `sandbox-exec` exits without starting the command.
+pub fn run_sandboxed(
+    p: SandboxPolicy, script: str, timeout_ns: u64, on_output: [u8] -> bool,
+) -> RunEnd needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, SandboxError } {
+    let profile = sandbox_profile(p)?
+    let spec = RunSpec {
+        program: "/usr/bin/sandbox-exec"
+        args: ["-p", profile, "/bin/sh", "-c", script.clone()]
+        cwd: p.worktree.clone()
+        env: [
+            "HOME=${p.private_dir}", "TMPDIR=${p.private_dir}", "PATH=$SANDBOX_PATH", "LANG=en_US.UTF-8",
+            "SDKROOT=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+            "CLANG_MODULE_CACHE_PATH=${p.private_dir}/clang-modules",
+        ]
+        timeout_ns
+    }
+    run_streaming(spec, on_output)?
+}
