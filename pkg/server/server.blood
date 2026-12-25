@@ -1,0 +1,47 @@
+/// Runs on a Linux computer that a team can reach. Caddy stands in front and does HTTPS.
+///
+///     HADES_ADDRESS=https://team.example.com HADES_DATA=/var/lib/hades hades-server
+///
+/// The data folder holds `accounts.db`, `keys.env` with the keys from Google and GitHub, and `people.txt` with
+/// who may have an account.
+namespace hades.server
+
+priv const PORT: u16 = 4400
+
+@derive(Eq, Show)
+priv struct Place { address: str, data: str }
+
+/// Where the server is and where it keeps things, or what is missing.
+priv fn place_from(address: str, data: str) -> std.Result<Place, str> {
+    if address.is_empty() { return .Err("Set HADES_ADDRESS to the address people reach this server at, such as https://team.example.com.") }
+    if !data.starts_with("/") { return .Err("Set HADES_DATA to the full path of the folder for the server's data.") }
+    .Ok(Place { address: address.clone(), data: data.clone() })
+}
+
+priv fn settings(p: Place) -> charon.server.Settings {
+    charon.server.Settings { address: p.address.clone(), providers: [charon.server.google(), charon.server.github()], app: "Hades" }
+}
+
+bundle Machine = { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+
+/// Serves until the process ends, and returns why it could not.
+priv fn run(p: Place) -> str needs { Machine } {
+    try {
+        provide { sql.sqlite.Open("${p.data}/accounts.db", .{}), charon.curl.Curl, charon.server.KeysFromFile("${p.data}/keys.env"), charon.server.PeopleFromFile("${p.data}/people.txt") } {
+            charon.server.serve(settings(p), PORT)?
+        }
+        "It ended."
+    } catch {
+        charon.server.StartError.Refused { why } => why.clone()
+        e => "The database in ${p.data} did not open: $e"
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.Env.Snapshot } {
+        let place = place_from(std.sys.Env.var("HADES_ADDRESS") ?? "", std.sys.Env.var("HADES_DATA") ?? "")
+        let why = match place { .Ok(p) => run(p), .Err(missing) => missing.clone() }
+        std.sys.Stdio.eprintln("hades-server stopped. $why")
+        1
+    }
+}
