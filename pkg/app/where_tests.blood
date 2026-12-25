@@ -1,0 +1,106 @@
+/// Where a teammate is follows from the log alone.
+namespace hades.app
+
+priv fn wh_ev(by: hades.core.Actor, body: hades.core.Body) -> hades.core.Event {
+    hades.core.Event { event_id: "e", task_id: "t1", actor: by.clone(), at_ms: 0, version: hades.core.EVENT_VERSION, body: body.clone() }
+}
+priv fn wh_used(by: str, name: str, input: str) -> hades.core.Event {
+    wh_ev(hades.core.agent(by), .ToolCalled { call_id: "c", name: name.clone(), input: input.clone() })
+}
+priv fn wh_task(status: hades.core.Status = .Running) -> hades.core.Task {
+    hades.core.Task {
+        station: .Build, status, criteria: ["blue", "fast", "safe"]
+        steps: [hades.core.PlanStep { text: "a", files: ["src/a.txt"], meets: [0, 2] }, hades.core.PlanStep { text: "b", files: ["src/lib/"], meets: [1] }]
+        ..a_task("t1")
+    }
+}
+priv fn wh_start() -> hades.core.Event { wh_ev(hades.core.agent("builder"), .StationStarted { station: .Build }) }
+
+test "a teammate is at the file it touched last, and at the criteria the plan names for it" {
+    let log: Vec<hades.core.Event> = [wh_start()]
+    assert spot_of(wh_task(), log) == .Some(Spot { actor: hades.core.agent("builder") })
+    log.push(wh_used("builder", "read_file", "{\"path\":\"./src/a.txt\"}"))
+    let .Some(at) = spot_of(wh_task(), log) else { assert false; return }
+    assert at.path == "src/a.txt" && at.meets == [0, 2] && doing_words(at) == "Reading src/a.txt"
+    log.push(wh_used("builder", "edit_file", "{\"path\":\"src/lib/b.txt\",\"old\":\"\",\"new\":\"x\"}"))
+    let .Some(at) = spot_of(wh_task(), log) else { assert false; return }
+    assert at.path == "src/lib/b.txt" && at.meets == [1] && doing_words(at) == "Editing src/lib/b.txt"
+    // It stays at the file while a command runs.
+    log.push(wh_used("builder", "run_command", "{\"command\":\"make\"}"))
+    let .Some(at) = spot_of(wh_task(), log) else { assert false; return }
+    assert at.path == "src/lib/b.txt" && doing_words(at) == "Running a command"
+}
+
+test "while it looks at a page it is at no file, and afterwards at no page" {
+    let log: Vec<hades.core.Event> = [wh_start(), wh_used("builder", "edit_file", "{\"path\":\"src/a.txt\"}"), wh_used("builder", "look_at_page", "{\"path\":\"/about\",\"width\":390}")]
+    let .Some(at) = spot_of(wh_task(), log) else { assert false; return }
+    assert at.page == "/about" && at.path == "" && at.meets.is_empty() && doing_words(at) == "Looking at /about"
+    log.push(wh_used("builder", "search", "{\"text\":\"x\"}"))
+    let .Some(at) = spot_of(wh_task(), log) else { assert false; return }
+    assert at.page == "" && at.path == "" && doing_words(at) == "Searching the project"
+}
+
+test "nobody is at work in a task that waits, is tested, or is the person's" {
+    let log: Vec<hades.core.Event> = [wh_start(), wh_used("builder", "edit_file", "{\"path\":\"src/a.txt\"}")]
+    for status in [hades.core.Status.Queued, .Paused, .Merged, .Cancelled] { assert spot_of(wh_task(status), log) is .None && worker_of(wh_task(status)) is .None }
+    assert spot_of(hades.core.Task { station: .Test, ..wh_task() }, log) is .None
+    let mine = hades.core.Task { owners: [hades.core.StationOwner { station: .Build, owner: hades.core.person("pat") }], ..wh_task() }
+    assert spot_of(mine, log) is .None && worker_of(mine) is .None
+    assert worker_of(wh_task()) == .Some(hades.core.agent("builder"))
+}
+
+test "a new station and another agent's steps do not put it at an old file" {
+    let log: Vec<hades.core.Event> = [wh_start(), wh_used("reviewer", "read_file", "{\"path\":\"src/a.txt\"}")]
+    let .Some(at) = spot_of(wh_task(), log) else { assert false; return }
+    assert at.path == "" && doing_words(at) == "Thinking"
+    let again: Vec<hades.core.Event> = [wh_start(), wh_used("builder", "read_file", "{\"path\":\"src/a.txt\"}"), wh_start()]
+    let .Some(at) = spot_of(wh_task(), again) else { assert false; return }
+    assert at.path == ""
+}
+
+test "an agent's own words cannot make a place of more than one short line" {
+    for (input, path) in [("not json", ""), ("{\"path\":\"a\\nb\"}", ""), ("{\"path\":\"${"x".repeat(400)}\"}", "${"x".repeat(200)}…")] {
+        let .Some(at) = spot_of(wh_task(), [wh_start(), wh_used("builder", "read_file", input)]) else { assert false; return }
+        assert at.path == path
+    }
+}
+
+priv struct WhWin { team: Team, at: u64 = 0, sent: Vec<Msg> = [] }
+
+priv fn wh_show(x: WhWin, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for i in 0..3u64 {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 40.0 } }) { mut v => if i == x.at { stand(x.team, hades.core.agent("back_end"), .File, "t1", 20.0, mut v) } }
+        }
+    }
+}
+priv fn wh_take(mut x: WhWin, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { x.sent.push(m); cmds }
+
+test "a portrait is pressed with a pointer, says who it is, and glides unless motion is reduced" {
+    let c = default_config("mac-1")
+    let x = WhWin { team: Team { mates: [c.mate(r) for r in TEAM] } }
+    for (prefer, glides) in [(ui.MotionPref.Full, true), (ui.MotionPref.Reduced, false)] {
+        x.at = 0
+        x.sent = []
+        let w = ui.Scene.open<Msg>(1024, 200.0, 200.0)
+        w.prefer(prefer)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(x, mut sh, ui.OutlineText {}, wh_show)
+        let at = ui.key("root").index(0).child("at")
+        assert w.a11y.speak(at.child("peek")).contains("Ines, AI back end developer")
+        w.input_with(mut x, .Move { x: 10.0, y: 10.0 }, wh_show, wh_take)
+        w.input_with(mut x, .Down { x: 10.0, y: 10.0 }, wh_show, wh_take)
+        w.input_with(mut x, .Up { x: 10.0, y: 10.0 }, wh_show, wh_take)
+        assert x.sent == [Msg.Peek { task: "t1", who: "back_end" }]
+        w.input_with(mut x, .Tick { now_ns: 100_000_000 }, wh_show, wh_take)
+        let _ = w.step_with(x, mut sh, ui.OutlineText {}, wh_show)
+        x.at = 2
+        w.invalidate()
+        w.input_with(mut x, .Tick { now_ns: 116_000_000 }, wh_show, wh_take)
+        let _ = w.step_with(x, mut sh, ui.OutlineText {}, wh_show)
+        let id = ui.key("root").index(2).child("at")
+        // On its way at first, there after a second, and never on its way with Reduce Motion.
+        assert (w.motion.at(id, .Shared, 116_000_000).x < 0.5) == glides
+        assert w.motion.at(id, .Shared, 1_116_000_000).x > 0.99
+    }
+}

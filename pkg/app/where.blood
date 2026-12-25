@@ -1,0 +1,114 @@
+/// Where each member of the team is, read from the log and from nothing else. Nobody is shown at work
+/// who is not at work: a task that waits has nobody at a file or a page.
+namespace hades.app
+
+priv const PLACE_CUT: u64 = 200
+
+/// Where the teammate who works on the open task is, and what it did last.
+@derive(Eq, Show)
+pub struct Spot {
+    pub actor: hades.core.Actor
+    /// The tool it used last, or empty while it thinks.
+    pub tool: str = ""
+    /// The file it read or edited last, relative to the task's folder. Empty before the first one, and
+    /// while it looks at a page: nobody is at two places.
+    pub path: str = ""
+    /// The page of the running app it looks at.
+    pub page: str = ""
+    /// The numbers of the criteria that file is for, by the plan.
+    pub meets: Vec<u64> = []
+}
+
+/// A place from an agent's own words, which may hold anything: one short line, or nothing.
+priv fn spot_place(text: str) -> str {
+    let line = text.trim()
+    if line.contains("\n") || line.contains("\r") { return "" }
+    cut(line, PLACE_CUT)
+}
+
+/// The criteria of the plan steps that name `path`.
+pub fn criteria_of(t: hades.core.Task, path: str) -> Vec<u64> {
+    if path.is_empty() { return [] }
+    let out: Vec<u64> = []
+    for i in 0..t.criteria.len() {
+        let (_, files) = spec_linked_steps(t, i)
+        if (files.any { f => spec_file_hit(f, path) }) { out.push(i) }
+    }
+    out
+}
+
+/// The spot of whoever works on `t` now, or none while the task waits, is finished or is a person's.
+pub fn spot_of(t: hades.core.Task, log: Vec<hades.core.Event>) -> Option<Spot> {
+    if !(t.status is .Running) || t.station is .Test | .Merge { return .None }
+    let me = t.owner_of(t.station)
+    if !(me.kind is .Agent) { return .None }
+    let tool = ""
+    let path = ""
+    let page = ""
+    for e in log {
+        match e.body {
+            // What was done at an earlier station, or before a pause, is over.
+            .StationStarted { .. } => { tool = ""; path = ""; page = "" }
+            .ToolCalled { name, input, .. } => if e.actor == me {
+                tool = name.clone()
+                page = ""
+                if name == "look_at_page" {
+                    page = spot_place(decode_look_path(input) ?? "/")
+                    path = ""
+                } else if name == "read_file" || name == "edit_file" {
+                    path = spot_place(decode_path(input) ?? "")
+                    if path.starts_with("./") { path = path[2..path.len].clone() }
+                }
+            }
+            _ => {}
+        }
+    }
+    let meets = criteria_of(t, path)
+    .Some(Spot { actor: me, tool, path, page, meets })
+}
+
+/// What the teammate is doing, in a few words.
+pub fn doing_words(s: Spot) -> str {
+    if s.tool == "edit_file" && !s.path.is_empty() { return "Editing ${s.path}" }
+    if s.tool == "read_file" && !s.path.is_empty() { return "Reading ${s.path}" }
+    if s.tool == "look_at_page" { return "Looking at ${if s.page.is_empty() { "the page" } else { s.page }}" }
+    if s.tool == "search" { return "Searching the project" }
+    if s.tool == "run_command" { return "Running a command" }
+    if s.tool == "submit" { return "Handing in the work" }
+    "Thinking"
+}
+
+/// The teammate at work on a task, or none while it waits. For every task, not only the open one.
+pub fn worker_of(t: hades.core.Task) -> Option<hades.core.Actor> {
+    if !(t.status is .Running) || t.station is .Test | .Merge { return .None }
+    let who = t.owner_of(t.station)
+    if who.kind is .Agent { .Some(who) } else { .None }
+}
+
+/// The places a portrait can stand at. A portrait glides between two spots of the same place.
+pub enum Stand { Line, List, Tab, Criterion, File, Change, Page }
+
+priv fn stand_name(p: Stand) -> str {
+    match p { .Line => "line", .List => "list", .Tab => "tab", .Criterion => "criterion", .File => "file", .Change => "change", .Page => "page" }
+}
+
+/// The portrait of someone who is at this place now. It glides here from where it stood before, unless
+/// Reduce Motion is on. Draw each person at most once for each place: two of the same would fight over
+/// where it is. A press on a teammate shows what it does; the person's own portrait is not a button.
+pub fn stand(team: Team, a: hades.core.Actor, place: Stand, task: str, size: f32, mut v: ui.View<Msg>) {
+    let key = "at"
+    let who = if a.kind is .Person { "you" } else { a.id.clone() }
+    let can_press = team.mate(a) is .Some(_) && !(place is .Tab)
+    let clear = v.style(ui.Style { blocks_input: can_press })
+    v.stack(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: clear }) { mut v =>
+        portrait(team, a, "face", size, mut v)
+        if can_press {
+            let over = v.style(ui.Style {
+                corners: .Capsule, bg: .Some(side().with_alpha(0.0)), hover_bg: .Some(raised().with_alpha(0.35))
+                pressed_bg: .Some(raised().with_alpha(0.65)), radius: size * 0.5, font: ui.Font.sized(0.0, 0u8)
+            })
+            v.button_box("peek", team.spoken(a), .Fixed { pt: size }, .Fixed { pt: size }, over, .Peek { task: task.clone(), who: a.id.clone() })
+        }
+    }
+    v.shared("stand-${stand_name(place)}-$who")
+}
