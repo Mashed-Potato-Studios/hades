@@ -3,6 +3,7 @@ namespace hades.engine
 
 /// A page that repeats the arguments it was asked for, so the tool's call can be seen.
 layer FixedPage(text: str, errors: Vec<str>, picture: str): Page {
+    fn has_app(_task: str) -> bool { true }
     fn look(task: str, path: str, width: u64) -> PageLook fails { PageError } {
         PageLook { picture: picture.clone(), text: "${text}|${task}|${path}|${width}", errors: errors.clone() }
     }
@@ -10,6 +11,7 @@ layer FixedPage(text: str, errors: Vec<str>, picture: str): Page {
 
 /// A page whose words, errors and picture are too big or have lines in them.
 layer NoisyPage: Page {
+    fn has_app(_task: str) -> bool { true }
     fn look(task: str, path: str, width: u64) -> PageLook fails { PageError } {
         let _ = (task.len(), path.len(), width)
         let long = std.text.repeat("e", 500u64)
@@ -23,12 +25,24 @@ layer NoisyPage: Page {
 
 /// A page with a picture, an error and a key-like word, for the session tests.
 layer LookPage: Page {
+    fn has_app(_task: str) -> bool { true }
     fn look(task: str, path: str, width: u64) -> PageLook fails { PageError } {
         PageLook {
             picture: "UElDVFVSRQ=="
             text: "words of $task at $path width $width sk-test-0123456789"
             errors: ["TypeError: boom"]
         }
+    }
+}
+
+/// A page that has an app once the marker file exists.
+priv layer MarkerPage(marker: str): Page needs { std.sys.Fs } {
+    fn has_app(_task: str) -> bool {
+        try { std.sys.Fs.exists(marker)? } catch { std.sys.IoError { .. } => true }
+    }
+    fn look(task: str, path: str, width: u64) -> PageLook fails { PageError } {
+        let _ = (task.len(), path.len(), width)
+        PageLook {}
     }
 }
 
@@ -112,6 +126,22 @@ layer LookModel: Model {
             fail .Rejected { status: 500, detail: if retried { "was retried" } else { "no retry" } }
         }
         look_say("nothing")
+    }
+}
+
+/// A model that records whether each request offered the look tool, and can make an app file.
+priv layer ToolWatch(words: std.sync.Channel<str>, make_marker: bool): Model {
+    fn ask(_m: ModelRef, r: Request, _text: LiveText -> (), _keep: () -> bool) -> Reply fails { ModelError, std.sys.IoError } {
+        let n = replies_in(r)
+        let has = r.tools.any { t => t.name == "look_at_page" }
+        let _ = words.try_send("$n:$has")
+        if make_marker && n == 0u64 {
+            return Reply {
+                text: "Making", calls: [ToolCall { id: "c", name: "edit_file", input: r#"{"path":"marker.txt","old":"","new":"x\n"}"# }]
+                stop: .Tools, input_tokens: 10, output_tokens: 1, raw: "[]"
+            }
+        }
+        look_say("Looked")
     }
 }
 
@@ -255,12 +285,69 @@ test "a page that cannot be looked at gives a failed answer without a picture" {
     }
 }
 
-test "Build and Review prompts say when to look and that a missing app is no reason to stop" {
+test "the look tool is offered with an app and not without one" {
+    let words = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move words)
+    provide { LabHost, std.sys.SystemEnv, sql.sqlite.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-look")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let marker = "${r.w.worktree}/marker.txt"
+        std.sys.write_text(marker, "made\n")?
+        provide { MarkerPage(marker.clone()), ToolWatch(words, false) } {
+            let _ = run_station("dev", r.w, r.t, staff("watch"), { _ => () })?
+            match words.try_recv() {
+                .Ok(line) => assert line == "0:true",
+                _ => assert false,
+            }
+        }
+        let tmp2 = std.r#test.TempDir.with_prefix("hades-look")?
+        defer std.r#test.TempDir.close_quiet(move tmp2)
+        provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, sql.sqlite.Memory } {
+            let r2 = make_rig(tmp2.path(), "true")?
+            let missing = "${r2.w.worktree}/marker.txt"
+            provide { MarkerPage(missing.clone()), ToolWatch(words, false) } {
+                let _ = run_station("dev", r2.w, r2.t, staff("watch"), { _ => () })?
+                match words.try_recv() {
+                    .Ok(line) => assert line == "0:false",
+                    _ => assert false,
+                }
+            }
+        }
+    }
+}
+
+test "the look tool appears once the builder makes an app" {
+    let words = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move words)
+    provide { LabHost, std.sys.SystemEnv, sql.sqlite.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-look")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let marker = "${r.w.worktree}/marker.txt"
+        provide { MarkerPage(marker.clone()), ToolWatch(words, true) } {
+            let _ = run_station("dev", r.w, r.t, staff("watch"), { _ => () })?
+            let seen: Vec<str> = []
+            while words.try_recv() is .Ok(line) { seen.push(line.clone()) }
+            assert seen == ["0:false", "1:true"]
+        }
+    }
+}
+
+test "NoPage has no app" {
+    provide { NoPage } { assert !Page.has_app("t1") }
+}
+
+test "Build and Review prompts say when to look if they have the tool, and the designer knows without it" {
     for s in [hades.core.Station.Build, .Review] {
         let words = role_text(s)
-        assert words.contains("look_at_page") && words.contains("After a change that can be seen") && words.contains("before `submit`") && words.contains("missing app is no reason to stop")
+        assert words.contains("use `look_at_page` before `submit` if you have it")
+        assert words.contains("After a change that can be seen")
+        assert words.contains("missing app is no reason to stop")
     }
     for s in [hades.core.Station.Spec, .Plan] {
         assert !role_text(s).contains("look_at_page")
     }
+    let designer = role_text(.Review, Agent { id: "designer", model: ModelRef { api: .Claude, base_url: "", model: "", key: "" }, instructions: "" })
+    assert designer.contains("use `look_at_page`") && designer.contains("you do not have it") && designer.contains("no page can be opened")
 }

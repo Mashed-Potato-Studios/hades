@@ -37,12 +37,25 @@ priv fn save_status(dir: str, task: str, run: AppRun) needs { std.sys.Fs } {
     let text = std.json.encode<SavedRun>(saved)
     let _ = try { std.sys.Fs.write_atomic(status_file(dir, task), text)?; true } catch { std.sys.IoError { .. } => false }
 }
-priv fn load_status(dir: str, task: str) -> AppRun needs { std.sys.Fs } {
-    let text = try { std.sys.Fs.read_text(status_file(dir, task))? } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => return .Off
+priv fn load_status_checked(dir: str, task: str) -> std.Result<AppRun, str> needs { std.sys.Fs } {
+    let path = status_file(dir, task)
+    let there = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { kind, path } => return .Err("$path: $kind")
     }
-    let got = try { std.json.decode<SavedRun>(text)? } catch { std.json.Bad { .. } => return .Off }
-    match got.state { "installing" => .Installing, "starting" => .Starting, "running" => .Running { address: got.address.clone() }, "failed" => .Failed { why: got.why.clone() }, _ => .Off }
+    if !there { return .Ok(.Off) }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path } => return .Err("$path: $kind")
+        std.Malformed { .. } => return .Err("The saved run could not be read.")
+    }
+    let got = try { std.json.decode<SavedRun>(text)? } catch { std.json.Bad { .. } => return .Err("The saved run could not be read.") }
+    .Ok(match got.state { "installing" => .Installing, "starting" => .Starting, "running" => .Running { address: got.address.clone() }, "failed" => .Failed { why: got.why.clone() }, _ => .Off })
+}
+
+priv fn load_status(dir: str, task: str) -> AppRun needs { std.sys.Fs } {
+    match load_status_checked(dir, task) {
+        .Ok(run) => run,
+        .Err(_) => .Off,
+    }
 }
 priv fn exit_words(what: str, exit: std.sys.Exit) -> str {
     match exit { .Code { code } => "$what ended with exit code ${code}.", .Signal { number } => "$what ended with signal ${number}.", .Unknown => "$what ended without a status." }
@@ -332,12 +345,28 @@ priv fn load_page_task(task: str) -> std.Result<hades.core.Task, str> needs { sq
 priv struct StoredPlace { repo: str = "", run: str = "" }
 @derive(std.Json)
 priv struct StoredPlaces { list: Vec<StoredPlace> = [] }
+/// Reads the agreed command straight from `workspaces.json`, or why it could not be read.
+priv fn agreed_command_in(dir: str, repo: str) -> std.Result<str, str> needs { std.sys.Fs } {
+    let file = std.path.join(dir, "workspaces.json")
+    let there = try { std.sys.Fs.exists(file)? } catch {
+        std.sys.IoError { kind, path } => return .Err("$path: $kind")
+    }
+    if !there { return .Ok("") }
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind, path } => return .Err("$path: $kind")
+        std.Malformed { .. } => return .Err("workspaces.json could not be read.")
+    }
+    let places = try { std.json.decode<StoredPlaces>(text)? } catch { std.json.Bad { .. } => return .Err("workspaces.json could not be read.") }
+    for p in places.list { if p.repo == repo { return .Ok(p.run.clone()) } }
+    .Ok("")
+}
+
 /// Reads the agreed command straight from `workspaces.json`, which holds it beside each project.
 priv fn agreed_command(dir: str, repo: str) -> str needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text(std.path.join(dir, "workspaces.json")) ?? ""
-    let places = try { std.json.decode<StoredPlaces>(text)? } catch { std.json.Bad { .. } => return "" }
-    for p in places.list { if p.repo == repo { return p.run.clone() } }
-    ""
+    match agreed_command_in(dir, repo) {
+        .Ok(command) => command,
+        .Err(_) => "",
+    }
 }
 priv fn needs_install(dir: str, t: hades.core.Task) -> std.Result<bool, str> needs { Desking } {
     try {
@@ -388,6 +417,23 @@ priv fn start_page(dir: str, w: Wires, task: str, before: AppRun) -> std.Result<
 }
 /// What an agent sees of its task's app. It starts the app if the person agreed to its command before.
 pub layer AgentPage(dir: str, w: Wires): hades.engine.Page needs { Desking, WebLook } {
+    fn has_app(task: str) -> bool {
+        match load_status_checked(dir, task) {
+            .Err(_) => return true,
+            .Ok(status) => if !(status is .Off) { return true },
+        }
+        let t = match load_page_task(task) {
+            .Ok(t) => t,
+            .Err(_) => return true,
+        }
+        match agreed_command_in(dir, t.repo) {
+            .Err(_) => return true,
+            .Ok(command) => if !command.trim().is_empty() { return true },
+        }
+        let root = try { std.path.resolve(dir)? } catch { std.sys.IoError { .. } => return true }
+        let plan = hades.engine.app_plan("$root/worktrees/${t.id}")
+        !plan.command.trim().is_empty()
+    }
     fn look(task: str, path: str, width: u64) -> hades.engine.PageLook fails { hades.engine.PageError } {
         if !page_path_ok(path) { fail .Failed("A page path must begin with one / and cannot lead to another host.") }
         let status = load_status(dir, task)

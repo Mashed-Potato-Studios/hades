@@ -78,6 +78,10 @@ priv fn pv_look(task: str, path: str, width: u64) -> std.Result<hades.engine.Pag
     }
 }
 
+priv fn pv_has_app(task: str) -> bool needs { hades.engine.Page } {
+    hades.engine.Page.has_app(task)
+}
+
 test "Plan answers the command and install from the task's copy, and nothing of another project" {
     provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
@@ -354,6 +358,69 @@ test "AgentPage says a person must press Run this app when there is no command o
             pv_save_places(dir, repo.clone(), "sh start.sh")
             let need = match pv_look("t1", "/", 1280u64) { .Ok(_) => "", .Err(why) => why.clone() }
             assert need.contains("Run this app") && need.contains("Browser") && need.contains("installed")
+        }
+        assert log.try_recv() is .Err(_)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "AgentPage.has_app checks the run, the agreed command, the worktree plan, and treats errors as yes" {
+    provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let dir = "$root/data"
+        std.sys.Fs.make_dir_all("$dir/worktrees/t1")?
+        hades.engine.open_store()?
+        let _ = hades.engine.append("dev", "t1", hades.core.person("pat"), .TaskCreated { title: "Preview", repo: "/missing/repo", base_branch: "main", base_commit: "b0", local_network: false })?
+        let w = new_wires()
+        let log = std.sync.Channel.unbounded<str>()
+        provide { hades.app.AgentPage(dir, w), FakeLook(log, [], "", "", []) } {
+            // No run, no command and no app plan: no app, but an unreadable task means yes.
+            assert !pv_has_app("t1")
+            assert pv_has_app("unknown")
+            let _ = try { std.sys.write_text("$dir/workspaces.json", "not json")?; true } catch { std.sys.IoError { .. } => false }
+            assert pv_has_app("t1")
+            pv_save_places(dir, "/missing/repo", "sh start.sh")
+            assert pv_has_app("t1")
+            pv_save_places(dir, "/missing/repo", "")
+            assert !pv_has_app("t1")
+            // A package.json in the worktree names a command, without opening the workspace or running git.
+            let _ = try { std.sys.write_text("$dir/worktrees/t1/package.json", r#"{"scripts":{"dev":"vite"}}"#)?; true } catch { std.sys.IoError { .. } => false }
+            assert pv_has_app("t1")
+            // Any run that is not Off means the app is there, even when it failed.
+            for run in [
+                AppRun.Installing, .Starting, .Running { address: "http://localhost:5173/" }, .Failed { why: "no" },
+            ] {
+                save_status(dir, "t1", run)
+                assert pv_has_app("t1")
+            }
+            save_status(dir, "t1", .Off)
+            assert pv_has_app("t1")
+        }
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "an app that is there but was never started still answers with its sentence for the person" {
+    provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let (repo, base) = pv_repo(root, r#"{"scripts":{"dev":"vite"}}"#, "#!/bin/sh\n")?
+        let dir = "$root/data"
+        std.sys.Fs.make_dir_all("$dir/worktrees/t1")?
+        hades.engine.open_store()?
+        let _ = hades.engine.append("dev", "t1", hades.core.person("pat"), .TaskCreated { title: "Preview", repo: repo.clone(), base_branch: "main", base_commit: base.clone(), local_network: false })?
+        std.sys.write_text("$dir/worktrees/t1/package.json", r#"{"scripts":{"dev":"vite"}}"#)?
+        let w = new_wires()
+        let log = std.sync.Channel.unbounded<str>()
+        provide { hades.app.AgentPage(dir, w), FakeLook(log, [], "", "", []) } {
+            assert pv_has_app("t1")
+            let why = match pv_look("t1", "/", 1280u64) { .Ok(_) => "", .Err(why) => why.clone() }
+            assert why.contains("Run this app") && why.contains("Browser")
         }
         assert log.try_recv() is .Err(_)
         std.sync.Channel.release(move log)
