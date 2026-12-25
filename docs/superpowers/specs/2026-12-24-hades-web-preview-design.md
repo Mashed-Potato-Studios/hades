@@ -13,6 +13,9 @@ Agents see the same page. iPhone apps, Android apps and packages are on hold.
 - It runs from the task's own copy of the project, so two tasks show two versions.
 - It runs in the same sandbox as agent commands, with the network limited to this computer (`NetworkAccess.Local`).
   That also reaches databases on this computer, so the question says so.
+- One right more than agents have: macOS may tell the app which files change. Without it Next.js and larger Vite projects
+  do not start (measured on 2026-12-25). It tells the names of files that change anywhere on the computer, never what is
+  in them. Only the app a person starts gets it, not the install and not agents' commands. The question says so.
 - If packages are missing, Hades shows the install command and asks for the network once, as it does today.
 - Hades opens the first `localhost` address the app prints. It cannot choose the port, because Vite and others ignore
   `PORT`; they take the next free one by themselves. After 60 seconds without an address Hades shows the output and lets

@@ -415,3 +415,29 @@ test "a port that arrives in two pieces is never opened half" {
         drop_wires(move w)
     }
 }
+
+test "an app and all it started end when Hades is gone, however it went" {
+    provide { PreviewRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/wt")?
+        std.sys.Fs.make_dir_all("$root/home")?
+        let policy = hades.engine.SandboxPolicy { worktree: "$root/wt", private_dir: "$root/home", network: .Local }
+        let script = "(trap '' TERM HUP; echo $$$$ > main.pid; sleep 30) & echo $$! > child.pid; sleep 30"
+        let .Ok(child) = spawn_sandboxed(policy, script) else { std.r#test.fail_msg("it did not start"); return }
+        let end = std.sys.Clock.now() + 5_000_000_000u64
+        while !pv_exists("$root/wt/child.pid") && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(20)) }
+        std.sys.Clock.sleep(std.time.millis(100))
+        let main = pv_pid("$root/wt/main.pid")
+        let other = pv_pid("$root/wt/child.pid")
+        // What the system does to the pipe of a process that dies.
+        child.close_stdin()
+        // A dead process stays in the list until its parent has asked how it ended.
+        let ended = child.wait_within(5_000_000_000u64) ?? .None
+        pv_gone(main)
+        pv_gone(other)
+        child.abort()
+        assert ended is .Some(.Signal { number: 9 })
+    }
+}

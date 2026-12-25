@@ -91,13 +91,16 @@ priv fn push_output(dir: str, w: Wires, mut t: AppTrack, bytes: [u8], installing
     }
     if t.dirty && (!t.sent || now >= t.last + 500_000_000u64) { report(dir, w, mut t, now) }
 }
+/// Runs `$1`. The app must not outlive Hades, also when Hades crashes or is killed. Then the pipe on this
+/// shell's input closes, and the watcher that reads it ends the whole group.
+priv const TIED: str = "exec 3<&0 </dev/null; (cat <&3 >/dev/null; kill -9 0) & exec 3<&-; eval \"$$1\""
 /// Starts `/bin/sh` with `script` under the sandbox policy, its output merged (what run_job does).
 priv fn spawn_sandboxed(p: hades.engine.SandboxPolicy, script: str) -> std.Result<std.sys.IoChild, str> needs { std.sys.Process } {
     let profile = try { hades.engine.sandbox_profile(p)? } catch {
         hades.engine.SandboxError.BadPath => return .Err("a folder name has a character the sandbox cannot accept")
     }
     let cmd = std.sys.command("/usr/bin/sandbox-exec")
-    for a in ["-p", profile, "/bin/sh", "-c", script.clone(), "sh"] { std.sys.arg(mut cmd, a) }
+    for a in ["-p", profile, "/bin/sh", "-c", TIED.clone(), "sh", script.clone()] { std.sys.arg(mut cmd, a) }
     cmd.cwd = p.worktree.clone()
     cmd.env = .Some([
         "HOME=${p.private_dir}", "TMPDIR=${p.private_dir}", "PATH=${hades.engine.SANDBOX_PATH}", "LANG=en_US.UTF-8",
@@ -107,7 +110,6 @@ priv fn spawn_sandboxed(p: hades.engine.SandboxPolicy, script: str) -> std.Resul
     cmd.timeout_ns = 0u64
     let opts = std.sys.SpawnOptions { stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() }
     let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { kind, path } => return .Err("$path: $kind") }
-    child.close_stdin()
     .Ok(child)
 }
 /// Reads the output ready now, up to `limit` chunks. Answers whether the pipe closed.
@@ -188,7 +190,8 @@ priv fn start_task(dir: str, w: Wires, mut active: Vec<Active>, task: hades.core
         }
         std.sys.IoError { kind, path } => { fail_run(dir, w, task.id.clone(), "The task's folder could not be opened: $path: $kind."); return }
     }
-    let policy = with_network(hades.engine.policy_of(ws, task, toolchains), .Local)
+    // Next.js and larger Vite projects do not start without word of changed files.
+    let policy = hades.engine.SandboxPolicy { watches_files: true, ..with_network(hades.engine.policy_of(ws, task, toolchains), .Local) }
     let installing = !install.trim().is_empty()
     let track = AppTrack {
         task: task.id.clone(), gen, secrets, run: if installing { .Installing } else { .Starting },
