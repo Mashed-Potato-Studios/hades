@@ -1,0 +1,174 @@
+/// The card about a teammate: what it does, on which task, and the way to send it a message.
+namespace hades.app
+
+/// The teammate and task a card names, or none when either is gone.
+priv fn peek_found(s: State, p: Peek) -> Option<(Mate, hades.core.Task)> {
+    let team = s.team()
+    let .Some(m) = team.mate(hades.core.agent(p.who)) else { return .None }
+    for t in s.tasks {
+        if t.id == p.task { return .Some((m, t.clone())) }
+    }
+    .None
+}
+
+/// Whether the open card still names a teammate on the team and a task that is here.
+pub fn State.peek_valid(s: State) -> bool {
+    match s.peek.clone() {
+        .Some(p) => s.screen is .Line && peek_found(s, p) is .Some(_),
+        .None => true,
+    }
+}
+
+/// Whether the card can offer the way to send its teammate a message.
+pub fn State.can_message_mate(s: State) -> bool {
+    let .Some(p) = s.peek.clone() else { return false }
+    match peek_found(s, p) {
+        .Some((_, t)) => !t.is_finished(),
+        .None => false,
+    }
+}
+
+/// Opens or closes the card, and turns Message into a message box with the caret in it.
+pub fn State.peek_msg(mut s: State, msg: Msg) -> Vec<Command> {
+    match msg {
+        .Peek { task, who } => {
+            let next = Peek { task: task.clone(), who: who.clone() }
+            let same = match s.peek.clone() {
+                .Some(p) => p.task == next.task && p.who == next.who,
+                .None => false,
+            }
+            let found = peek_found(s, next) is .Some(_)
+            if same || !found { s.peek = .None } else { s.peek = .Some(next) }
+            []
+        }
+        .ClosePeek => { s.peek = .None; [] }
+        .MessageMate => s.message_mate(),
+        _ => [],
+    }
+}
+
+priv fn State.message_mate(mut s: State) -> Vec<Command> {
+    let .Some(p) = s.peek.clone() else { return [] }
+    let .Some((_, t)) = peek_found(s, p) else { s.peek = .None; return [] }
+    if t.is_finished() { return [] }
+    if p.task == s.open {
+        s.peek = .None
+        return []
+    }
+    // The same question as opening a task in the list, when a file has text that is not saved.
+    if s.files_dirty() {
+        s.files.ask = .Some(.MessageMate)
+        return []
+    }
+    s.peek = .None
+    s.screen = .Line
+    s.clear_task(p.task)
+    [.Open { task: p.task.clone() }]
+}
+
+priv const PEEK_W: f32 = 300.0
+priv const PEEK_MAX_H: f32 = 200.0
+priv const PEEK_UNDER_LINE: f32 = 184.0
+priv const PEEK_PAD: f32 = 16.0
+
+/// What the teammate on the card is doing, using the open task's spot when it works there.
+pub fn peek_doing(s: State, t: hades.core.Task, m: Mate) -> str {
+    let who = hades.core.agent(m.id)
+    if t.id == s.open {
+        if s.spot is .Some(at) && at.actor == who { return doing_words(at) }
+    }
+    if worker_of(t) is .Some(a) && a == who {
+        return "Working at ${station_name(t.station)}"
+    }
+    if t.is_finished() { return "Not at work" }
+    if needs_person(t) { return "Waiting for you" }
+    if t.status is .Queued { return "Waiting in the queue" }
+    "Not at work"
+}
+
+priv fn peek_end(text: str, count: u64) -> u64 {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < text.len && n < count {
+        at = std.text.next_grapheme(text, at)
+        n += 1
+    }
+    at
+}
+
+/// `text` on one line, cut with an ellipsis when wider than `max_w`.
+priv fn peek_fit(mut v: ui.View<Msg>, text: str, max_w: f32, font: ui.Font) -> str {
+    if max_w <= 0.0 { return "" }
+    if v.measure_text(text, font) <= max_w { return text.clone() }
+    let total = std.text.grapheme_count(text)
+    if total == 0u64 { return "" }
+    let lo: u64 = 0
+    let hi: u64 = total
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        let end = peek_end(text, mid)
+        let cand = "${text[0..end]}…"
+        if v.measure_text(cand, font) <= max_w { lo = mid } else { hi = mid - 1u64 }
+    }
+    if lo == 0u64 { return "…" }
+    let end = peek_end(text, lo)
+    "${text[0..end]}…"
+}
+
+priv fn draw_peek_texts(s: State, m: Mate, t: hades.core.Task, mut v: ui.View<Msg>) {
+    let a = hades.core.agent(m.id)
+    let team = s.team()
+    let name_st = ink(mut v, text(), 15.0, ui.FACE_SEMIBOLD)
+    let quiet = quiet_ink(mut v)
+    let body = body_ink(mut v)
+    let f_body = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let f_quiet = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let inner = PEEK_W - PEEK_PAD * 2.0
+    let doing = peek_fit(mut v, page_text(peek_doing(s, t, m), 260u64), inner, f_body)
+    let title = peek_fit(mut v, page_text(t.title, 400u64), inner, f_quiet)
+    v.col("card", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        v.row("top", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            portrait(team, a, "portrait", 44.0, mut v)
+            v.col("who", ui.Box { gap: 2.0, w: .Fill }) { mut v =>
+                v.text_box("name", m.name.clone(), .Fill, .Fixed { pt: 20.0 }, name_st)
+                v.text_box("job", job_name(m.role), .Fill, .Fixed { pt: 17.0 }, quiet)
+            }
+        }
+        v.text_box("doing", doing.clone(), .Fill, .Fixed { pt: 19.0 }, body)
+        v.text_box("task", title.clone(), .Fill, .Fixed { pt: 17.0 }, quiet)
+        v.row("buttons", ui.Box { gap: 8.0, align: .Center, justify: .End }) { mut v =>
+            if !t.is_finished() { action(mut v, "message", "Message ${m.name}", .Main, .MessageMate) }
+            action(mut v, "close", "Close", .Plain, .ClosePeek)
+        }
+    }
+}
+
+/// The card about a teammate, over the middle column under the line of the task.
+pub fn draw_peek(s: State, su: Surface, mut v: ui.View<Msg>) {
+    let .Some(p) = s.peek.clone() else { return }
+    let .Some((m, t)) = peek_found(s, p) else { return }
+    let (vw, vh) = (v.width(), v.height())
+    let mid = su.arranged.middle
+    let col_x = if mid.w > 0.0 { mid.x } else { 0.0 }
+    let col_w = if mid.w > 0.0 { mid.w } else { vw }
+    let left = std.num.max(8.0, std.num.min(col_x + (col_w - PEEK_W) * 0.5, vw - 8.0 - PEEK_W))
+    let want_top = su.top + PEEK_UNDER_LINE
+    let top = std.num.max(8.0, std.num.min(want_top, vh - 8.0 - PEEK_MAX_H))
+    let close = Msg.ClosePeek
+    v.stack("peek", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.rect("backdrop", ui.Box { style: v.style(ui.Style { bg: .Some(side().with_alpha(0.0)), pad: ui.Insets.zero() }), w: .Fill, h: .Fill })
+        v.on_click(close.clone())
+        v.decorative()
+        v.col("place", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { blocks_input: false, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) }) { mut v =>
+            let panel = v.style(ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(side()), border_w: 1.0, border: .Some(edge())
+                radius: 10.0, pad: ui.Insets.all(PEEK_PAD), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.5
+            })
+            v.col("panel", ui.Box { w: .Fixed { pt: PEEK_W }, style: panel }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .ClosePeek)
+                draw_peek_texts(s, m.clone(), t.clone(), mut v)
+            }
+        }
+    }
+}
