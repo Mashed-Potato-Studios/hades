@@ -1,4 +1,38 @@
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
+
+// The window library asks for 80 to 120 frames a second while anything moves, and an agent at work always
+// moves something. 60 is smooth enough here and draws half as often on a 120 Hz screen. The library has no setting
+// for it, so its request is capped where it reaches the system.
+// ponytail: this caps scrolling too. Ask for more only while scrolling if 60 ever looks rough.
+static const float MAX_FPS = 60.0f;
+
+static void cap_links_of(Class kind) {
+    SEL name = @selector(setPreferredFrameRateRange:);
+    Method method = class_getInstanceMethod(kind, name);
+    if (!method) return;
+    void (*ask)(id, SEL, CAFrameRateRange) = (void *)method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(^(id link, CAFrameRateRange r) {
+        ask(link, name, CAFrameRateRangeMake(MIN(r.minimum, MAX_FPS / 2), MIN(r.maximum, MAX_FPS), MIN(r.preferred, MAX_FPS)));
+    }));
+}
+
+// The system hands out its own kind of link, so the kind is known only once a window has made one.
+__attribute__((constructor)) static void cap_frame_rate(void) {
+    if (@available(macOS 14.0, *)) {
+        SEL name = @selector(displayLinkWithTarget:selector:);
+        Method method = class_getInstanceMethod([NSWindow class], name);
+        if (!method) return;
+        id (*make)(id, SEL, id, SEL) = (void *)method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^id(id window, id target, SEL action) {
+            id link = make(window, name, target, action);
+            static dispatch_once_t once;
+            if (link) dispatch_once(&once, ^{ cap_links_of(object_getClass(link)); });
+            return link;
+        }));
+    }
+}
 
 void hades_titlebar_double_click(void) {
     NSWindow *window = NSApp.keyWindow;
