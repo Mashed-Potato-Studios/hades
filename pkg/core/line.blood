@@ -17,11 +17,25 @@ priv fn default_owner(s: Station) -> Actor {
     }
 }
 
-pub fn Task.owner_of(t: Task, s: Station) -> Actor {
+/// The owner a person gave a station, or its usual agent.
+priv fn assigned_owner(t: Task, s: Station) -> Actor {
     for o in t.owners {
         if o.station == s { return o.owner.clone() }
     }
     default_owner(s)
+}
+
+/// Whether a named designer must approve the change besides the reviewer.
+pub fn Task.needs_designer(t: Task) -> bool {
+    if t.designer.is_empty() || t.visual.is_empty() { return false }
+    !is_author(t, agent(t.designer))
+}
+
+pub fn Task.owner_of(t: Task, s: Station) -> Actor {
+    let owner = assigned_owner(t, s)
+    let designer_turn = s is .Review && !(owner.kind is .Person) && t.station is .Review
+        && t.needs_designer() && !t.reviewed_commit.is_empty() && t.reviewed_commit == t.head
+    if designer_turn { agent(t.designer) } else { owner }
 }
 
 pub fn Task.is_finished(t: Task) -> bool { t.status is .Merged | .Cancelled }
@@ -82,9 +96,7 @@ priv fn create(e: Event) -> Task fails { RuleError } {
     }
 }
 
-priv fn change_owner(t: Task, by: Actor, s: Station, owner: Actor) -> Task fails { RuleError } {
-    require(by.kind is .Person, .WrongActor)?
-    require(!(s is .Test | .Merge) && !(owner.kind is .Engine), .WrongActor)?
+priv fn put_owner(t: Task, s: Station, owner: Actor) -> Task {
     let owners: Vec<StationOwner> = [StationOwner { station: s, owner: owner.clone() }]
     for o in t.owners {
         if o.station != s { owners.push(o.clone()) }
@@ -92,6 +104,26 @@ priv fn change_owner(t: Task, by: Actor, s: Station, owner: Actor) -> Task fails
     // Taking over the station being worked on ends the session there.
     let status: Status = if s == t.station && t.status is .Running { .Queued } else { t.status }
     Task { owners: move owners, status, network_allowed: "", ..t.clone() }
+}
+
+priv fn change_owner(t: Task, by: Actor, s: Station, owner: Actor) -> Task fails { RuleError } {
+    if by.kind is .Agent {
+        // The planner names a builder once, right after its plan, and never over the lead's choice.
+        let owned = t.owners.any { o => o.station is .Build }
+        let allowed = s is .Build && by == t.owner_of(.Plan) && t.station is .Build
+            && t.status is .Queued && t.head.is_empty() && !owned
+            && owner.kind is .Agent && owner != assigned_owner(t, .Review)
+        require(allowed, .WrongActor)?
+        return put_owner(t, s, owner)
+    }
+    require(by.kind is .Person, .WrongActor)?
+    require(!(s is .Test | .Merge) && !(owner.kind is .Engine), .WrongActor)?
+    // Giving both stations to one agent would let it approve its own work. A person may own both.
+    if owner.kind is .Agent && (s is .Build | .Review) {
+        let other: Station = if s is .Build { .Review } else { .Build }
+        require(assigned_owner(t, other) != owner, .SelfApproval)?
+    }
+    put_owner(t, s, owner)
 }
 
 priv fn commit(t: Task, by: Actor, c: str) -> Task fails { RuleError } {
@@ -118,7 +150,13 @@ priv fn approve(t: Task, by: Actor, s: Station, c: str) -> Task fails { RuleErro
             require(!(by.kind is .Engine), .WrongActor)?
             require(!(by.kind is .Agent && is_author(t, by)), .SelfApproval)?
             require(by.kind is .Person || by == t.owner_of(.Review), .WrongActor)?
-            Task { station: .Merge, status: .WaitingForPerson, reviewed_commit: c.clone(), ..t.clone() }
+            // When a designer must look too, the reviewer's approval waits at Review for the same commit.
+            let reviewer_first = by.kind is .Agent && t.needs_designer() && t.reviewed_commit != c
+            if reviewer_first {
+                Task { status: .Queued, reviewed_commit: c.clone(), ..t.clone() }
+            } else {
+                Task { station: .Merge, status: .WaitingForPerson, reviewed_commit: c.clone(), ..t.clone() }
+            }
         }
         .Merge => {
             require(by.kind is .Person, .WrongActor)?
@@ -147,6 +185,21 @@ priv fn reject(t: Task, by: Actor, s: Station, reason: str) -> Task fails { Rule
         }
         _ => fail .WrongStation
     }
+}
+
+/// Only the engine names the designer, once at Review, and only while a person does not own Review.
+priv fn name_designer(t: Task, by: Actor, designer: Actor) -> Task fails { RuleError } {
+    require(by.kind is .Engine, .WrongActor)?
+    require(t.station is .Review, .WrongStation)?
+    require(t.status is .Queued, .NotReady)?
+    require(!t.visual.is_empty(), .EmptyValue)?
+    require(designer.kind is .Agent, .WrongActor)?
+    let reviewer = assigned_owner(t, .Review)
+    require(!is_author(t, designer), .SelfApproval)?
+    require(designer != reviewer, .WrongActor)?
+    require(t.designer.is_empty(), .NotReady)?
+    require(!(reviewer.kind is .Person), .WrongActor)?
+    Task { designer: designer.id.clone(), ..t.clone() }
 }
 
 priv fn step(t: Task, by: Actor, body: Body) -> Task fails { RuleError } {
@@ -199,7 +252,7 @@ priv fn step(t: Task, by: Actor, body: Body) -> Task fails { RuleError } {
             require(by.kind is .Person, .WrongActor)?
             Task { status: .Cancelled, last_reason: reason.clone(), network_asked: "", network_allowed: "", ..t.clone() }
         }
-        .DesignerNamed { .. } => fail .WrongStation
+        .DesignerNamed { designer } => name_designer(t, by, designer)?
         .VisualSet { pages } => set_visual(t, by, pages)?
         .PictureTaken { path, commit: c, file, before } => add_picture(t, by, Picture { path: path.clone(), commit: c.clone(), file: file.clone(), before })?
         .NetworkRequested(_) | .NetworkApproved(_) | .NetworkRefused { .. } | .NetworkUsed(_) | .LocalNetworkChanged(_)

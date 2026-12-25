@@ -1,0 +1,249 @@
+/// Rules for the team: who the planner may name to build, giving Build and Review apart, and the
+/// designer who approves what can be seen.
+namespace hades.core
+
+priv const TEAM_SHA: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+/// A build whose spec names a page a person can see.
+priv fn team_visual() -> Vec<Event> {
+    [
+        created(), spec_done()
+        ev(agent("planner"), .VisualSet { pages: [VisualPage { criterion: 0, path: "/shop" }] })
+        ev(me(), .Approved { station: .Spec, commit: "" })
+        plan_done([0, 1])
+    ]
+}
+
+/// A visual change at Review, with no designer named yet.
+priv fn team_visual_review() -> Vec<Event> {
+    let es = team_visual()
+    es.push(ev(agent("builder"), .Committed("c1")))
+    es.push(ev(engine(), .TestFinished { commit: "c1", exit_code: 0, output: "" }))
+    es
+}
+
+priv fn team_designer_named() -> Vec<Event> {
+    let es = team_visual_review()
+    es.push(ev(engine(), .DesignerNamed { designer: agent("designer") }))
+    es
+}
+
+test "a planner names the builder once, right after its plan" {
+    let es = to_build()
+    let named = ev(agent("planner"), .OwnerChanged { station: .Build, owner: agent("back_end") })
+    assert broken(es, named) == .None
+    es.push(named)
+    assert replay(es)?.owner_of(.Build) == agent("back_end")
+    assert broken(es, ev(agent("planner"), .OwnerChanged { station: .Build, owner: agent("designer") })) == .Some(.WrongActor)
+    assert broken(es, ev(agent("back_end"), .OwnerChanged { station: .Build, owner: agent("designer") })) == .Some(.WrongActor)
+    assert broken(es, ev(agent("planner"), .OwnerChanged { station: .Review, owner: agent("designer") })) == .Some(.WrongActor)
+    for bad in [me(), engine(), agent("reviewer")] {
+        assert broken(to_build(), ev(agent("planner"), .OwnerChanged { station: .Build, owner: bad.clone() })) == .Some(.WrongActor)
+    }
+    let before: Vec<Event> = [created(), spec_done(), ev(me(), .Approved { station: .Spec, commit: "" })]
+    assert broken(before, ev(agent("planner"), .OwnerChanged { station: .Build, owner: agent("back_end") })) == .Some(.WrongActor)
+    let running = to_build()
+    running.push(ev(agent("builder"), .StationStarted { station: .Build }))
+    assert broken(running, ev(agent("planner"), .OwnerChanged { station: .Build, owner: agent("back_end") })) == .Some(.WrongActor)
+    let moved = to_build()
+    moved.push(ev(agent("builder"), .Committed("c1")))
+    moved.push(ev(engine(), .TestFinished { commit: "c1", exit_code: 1, output: "" }))
+    assert broken(moved, ev(agent("planner"), .OwnerChanged { station: .Build, owner: agent("back_end") })) == .Some(.WrongActor)
+    let lead = to_build()
+    lead.push(ev(me(), .OwnerChanged { station: .Build, owner: me() }))
+    assert broken(lead, ev(agent("planner"), .OwnerChanged { station: .Build, owner: agent("back_end") })) == .Some(.WrongActor)
+}
+
+test "a person may not give Build and Review to the same agent" {
+    let es = to_build()
+    assert broken(es, ev(me(), .OwnerChanged { station: .Review, owner: agent("builder") })) == .Some(.SelfApproval)
+    assert broken(es, ev(me(), .OwnerChanged { station: .Build, owner: agent("reviewer") })) == .Some(.SelfApproval)
+    assert broken(es, ev(me(), .OwnerChanged { station: .Review, owner: agent("designer") })) == .None
+    assert broken(es, ev(me(), .OwnerChanged { station: .Build, owner: agent("back_end") })) == .None
+    let lead_build = to_build()
+    lead_build.push(ev(me(), .OwnerChanged { station: .Build, owner: me() }))
+    assert broken(lead_build, ev(me(), .OwnerChanged { station: .Review, owner: agent("builder") })) == .None
+    lead_build.push(ev(me(), .OwnerChanged { station: .Review, owner: agent("builder") }))
+    assert broken(lead_build, ev(me(), .OwnerChanged { station: .Build, owner: agent("builder") })) == .Some(.SelfApproval)
+    let lead_review = to_build()
+    lead_review.push(ev(me(), .OwnerChanged { station: .Review, owner: me() }))
+    assert broken(lead_review, ev(me(), .OwnerChanged { station: .Build, owner: agent("reviewer") })) == .None
+    lead_review.push(ev(me(), .OwnerChanged { station: .Build, owner: agent("reviewer") }))
+    assert broken(lead_review, ev(me(), .OwnerChanged { station: .Review, owner: agent("reviewer") })) == .Some(.SelfApproval)
+    let both = to_build()
+    both.push(ev(me(), .OwnerChanged { station: .Build, owner: me() }))
+    both.push(ev(me(), .OwnerChanged { station: .Review, owner: me() }))
+    let t = replay(both)?
+    assert t.owner_of(.Build) == me() && t.owner_of(.Review) == me()
+}
+
+test "the engine names the designer at review, once, under the rules" {
+    let es = team_visual_review()
+    let named = ev(engine(), .DesignerNamed { designer: agent("designer") })
+    assert broken(es, named) == .None
+    es.push(named)
+    assert replay(es)?.designer == "designer"
+    assert broken(es, ev(engine(), .DesignerNamed { designer: agent("designer") })) == .Some(.NotReady)
+    assert broken(es, ev(me(), .DesignerNamed { designer: agent("designer") })) == .Some(.WrongActor)
+    assert broken(es, ev(agent("reviewer"), .DesignerNamed { designer: agent("designer") })) == .Some(.WrongActor)
+    assert broken(team_visual(), ev(engine(), .DesignerNamed { designer: agent("designer") })) == .Some(.WrongStation)
+    let running = team_visual_review()
+    running.push(ev(agent("reviewer"), .StationStarted { station: .Review }))
+    assert broken(running, ev(engine(), .DesignerNamed { designer: agent("designer") })) == .Some(.NotReady)
+    assert broken(to_review("c1"), ev(engine(), .DesignerNamed { designer: agent("designer") })) == .Some(.EmptyValue)
+    assert broken(team_visual_review(), ev(engine(), .DesignerNamed { designer: me() })) == .Some(.WrongActor)
+    assert broken(team_visual_review(), ev(engine(), .DesignerNamed { designer: engine() })) == .Some(.WrongActor)
+    let built = team_visual()
+    built.push(ev(me(), .OwnerChanged { station: .Build, owner: agent("designer") }))
+    built.push(ev(agent("designer"), .Committed("c1")))
+    built.push(ev(engine(), .TestFinished { commit: "c1", exit_code: 0, output: "" }))
+    assert broken(built, ev(engine(), .DesignerNamed { designer: agent("designer") })) == .Some(.SelfApproval)
+    let assigned = team_visual()
+    assigned.push(ev(me(), .OwnerChanged { station: .Review, owner: agent("designer") }))
+    assigned.push(ev(agent("builder"), .Committed("c1")))
+    assigned.push(ev(engine(), .TestFinished { commit: "c1", exit_code: 0, output: "" }))
+    assert broken(assigned, ev(engine(), .DesignerNamed { designer: agent("designer") })) == .Some(.WrongActor)
+    let mine = team_visual()
+    mine.push(ev(me(), .OwnerChanged { station: .Review, owner: me() }))
+    mine.push(ev(agent("builder"), .Committed("c1")))
+    mine.push(ev(engine(), .TestFinished { commit: "c1", exit_code: 0, output: "" }))
+    assert broken(mine, ev(engine(), .DesignerNamed { designer: agent("designer") })) == .Some(.WrongActor)
+}
+
+test "needs_designer asks for a named designer when visual criteria are not built by them" {
+    let t = replay(team_visual_review())?
+    assert !t.needs_designer()
+    let named = Task { designer: "designer", ..t.clone() }
+    assert named.needs_designer()
+    assert !(Task { designer: "", ..named.clone() }).needs_designer()
+    assert !(Task { visual: [], ..named.clone() }).needs_designer()
+    let built: Vec<Actor> = [agent("designer"), agent("builder")]
+    assert !(Task { authors: move built, ..named.clone() }).needs_designer()
+}
+
+test "the review owner becomes the designer only after the reviewer approved the same commit" {
+    let named = replay(team_designer_named())?
+    assert named.owner_of(.Review) == agent("reviewer")
+    let approved = team_designer_named()
+    approved.push(ev(agent("reviewer"), .Approved { station: .Review, commit: "c1" }))
+    let t = replay(approved)?
+    assert t.station is .Review && t.status is .Queued && t.reviewed_commit == "c1"
+    assert t.owner_of(.Review) == agent("designer")
+    let wrong = Task { reviewed_commit: "c0", ..t.clone() }
+    assert wrong.owner_of(.Review) == agent("reviewer")
+    let empty = Task { reviewed_commit: "", ..t.clone() }
+    assert empty.owner_of(.Review) == agent("reviewer")
+    let no_visual = Task { visual: [], ..t.clone() }
+    assert no_visual.owner_of(.Review) == agent("reviewer")
+    let built: Vec<Actor> = [agent("designer"), agent("builder")]
+    let by_designer = Task { authors: move built, ..t.clone() }
+    assert by_designer.owner_of(.Review) == agent("reviewer")
+    let moved = Task { station: .Build, ..t.clone() }
+    assert moved.owner_of(.Review) == agent("reviewer")
+    let owners: Vec<StationOwner> = [StationOwner { station: .Review, owner: me() }]
+    let mine = Task { owners, ..t.clone() }
+    assert mine.owner_of(.Review) == me()
+}
+
+test "two approvals at review, the reviewer then the designer" {
+    let es = team_designer_named()
+    assert broken(es, ev(agent("designer"), .Approved { station: .Review, commit: "c1" })) == .Some(.WrongActor)
+    let first = ev(agent("reviewer"), .Approved { station: .Review, commit: "c1" })
+    assert broken(es, first) == .None
+    es.push(first)
+    let mid = replay(es)?
+    assert mid.station is .Review && mid.status is .Queued && mid.reviewed_commit == "c1"
+    assert broken(es, ev(agent("reviewer"), .Approved { station: .Review, commit: "c1" })) == .Some(.WrongActor)
+    assert broken(es, ev(agent("designer"), .Approved { station: .Review, commit: "c0" })) == .Some(.StaleCommit)
+    let second = ev(agent("designer"), .Approved { station: .Review, commit: "c1" })
+    assert broken(es, second) == .None
+    es.push(second)
+    let ready = replay(es)?
+    assert ready.station is .Merge && ready.status is .WaitingForPerson && ready.reviewed_commit == "c1"
+    es.push(ev(me(), .Approved { station: .Merge, commit: "c1" }))
+    es.push(ev(engine(), .Merged("c1")))
+    let done = replay(es)?
+    assert done.status is .Merged && done.head == "c1"
+    let person = team_designer_named()
+    person.push(ev(me(), .Approved { station: .Review, commit: "c1" }))
+    let direct = replay(person)?
+    assert direct.station is .Merge && direct.status is .WaitingForPerson && direct.reviewed_commit == "c1"
+    let plain = team_designer_named()
+    plain.push(ev(agent("reviewer"), .Approved { station: .Review, commit: "c1" }))
+    plain.push(ev(me(), .Approved { station: .Review, commit: "c1" }))
+    assert replay(plain)?.station is .Merge
+}
+
+test "a rejection at review returns to build and both look at the next commit" {
+    let es = team_designer_named()
+    es.push(ev(agent("reviewer"), .Rejected { station: .Review, reason: "not yet" }))
+    let back = replay(es)?
+    assert back.station is .Build && back.status is .Queued && back.reviewed_commit == ""
+    assert back.designer == "designer" && back.last_reason == "not yet"
+    let second = team_designer_named()
+    second.push(ev(agent("reviewer"), .Approved { station: .Review, commit: "c1" }))
+    let rejected = ev(agent("designer"), .Rejected { station: .Review, reason: "fix" })
+    assert broken(second, rejected) == .None
+    second.push(rejected)
+    let again = replay(second)?
+    assert again.station is .Build && again.status is .Queued && again.reviewed_commit == ""
+    assert again.designer == "designer" && again.last_reason == "fix"
+    second.push(ev(agent("builder"), .Committed("c2")))
+    second.push(ev(engine(), .TestFinished { commit: "c2", exit_code: 0, output: "" }))
+    second.push(ev(agent("reviewer"), .Approved { station: .Review, commit: "c2" }))
+    let mid = replay(second)?
+    assert mid.station is .Review && mid.status is .Queued && mid.reviewed_commit == "c2"
+    assert mid.owner_of(.Review) == agent("designer")
+    second.push(ev(agent("designer"), .Approved { station: .Review, commit: "c2" }))
+    let done = replay(second)?
+    assert done.station is .Merge && done.status is .WaitingForPerson && done.reviewed_commit == "c2"
+}
+
+test "a pause and resume between the two approvals goes on with the designer" {
+    let es = team_designer_named()
+    es.push(ev(agent("reviewer"), .Approved { station: .Review, commit: "c1" }))
+    es.push(ev(me(), .Paused("wait")))
+    let paused = replay(es)?
+    assert paused.status is .Paused && paused.station is .Review && paused.reviewed_commit == "c1"
+    assert paused.owner_of(.Review) == agent("designer")
+    assert broken(es, ev(agent("designer"), .Approved { station: .Review, commit: "c1" })) == .Some(.TaskPaused)
+    es.push(ev(me(), .Resumed("")))
+    let resumed = replay(es)?
+    assert resumed.status is .Queued && resumed.station is .Review && resumed.reviewed_commit == "c1"
+    assert resumed.owner_of(.Review) == agent("designer")
+    assert broken(es, ev(agent("reviewer"), .Approved { station: .Review, commit: "c1" })) == .Some(.WrongActor)
+    let yes = ev(agent("designer"), .Approved { station: .Review, commit: "c1" })
+    assert broken(es, yes) == .None
+    es.push(yes)
+    assert replay(es)?.station is .Merge && replay(es)?.status is .WaitingForPerson
+}
+
+test "an old log with visual criteria replays to merged with the reviewer alone" {
+    let old: Vec<Event> = [
+        created(), spec_done()
+        ev(agent("planner"), .VisualSet { pages: [VisualPage { criterion: 0, path: "/shop" }] })
+        ev(me(), .Approved { station: .Spec, commit: "" })
+        plan_done([0, 1])
+        ev(engine(), .PictureTaken { path: "/shop", commit: "b0", file: "$TEAM_SHA.jpg", before: true })
+        ev(me(), .OwnerChanged { station: .Build, owner: me() })
+        ev(me(), .OwnerChanged { station: .Build, owner: agent("builder") })
+        ev(agent("builder"), .StationStarted { station: .Build })
+        ev(agent("builder"), .TokensUsed { input: 10, output: 2 })
+        ev(agent("builder"), .MessageSent("working"))
+        ev(agent("builder"), .ToolCalled { call_id: "1", name: "edit_file", input: "{}" })
+        ev(agent("builder"), .ToolFinished { call_id: "1", output: "ok", failed: false })
+        ev(agent("builder"), .Committed("c1"))
+        ev(engine(), .StationStarted { station: .Test })
+        ev(engine(), .PictureTaken { path: "/shop", commit: "c1", file: "$TEAM_SHA.jpg", before: false })
+        ev(engine(), .TestFinished { commit: "c1", exit_code: 0, output: "" })
+        ev(me(), .MessageSent("nice"))
+        ev(agent("reviewer"), .Approved { station: .Review, commit: "c1" })
+        ev(me(), .Approved { station: .Merge, commit: "c1" })
+        ev(engine(), .Merged("c1"))
+    ]
+    let t = replay(old)?
+    assert t.status is .Merged && t.station is .Merge
+    assert t.head == "c1" && t.reviewed_commit == "c1" && t.merge_commit == "c1"
+    assert t.designer.is_empty() && t.authors == [agent("builder")]
+    assert t.pictures.len() == 2 && t.visual.len() == 1 && t.notes == ["nice"] && t.tokens == 12
+}
