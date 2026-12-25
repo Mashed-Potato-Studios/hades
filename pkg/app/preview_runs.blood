@@ -11,7 +11,7 @@ priv struct Active {
 }
 /// What is kept about one run between output chunks.
 priv struct AppTrack {
-    task: str, gen: u64, secrets: Vec<str>, run: AppRun, raw: str, scan: str, output: str, last: u64, started: u64, sent: bool, found: bool, sixty: bool, dirty: bool,
+    task: str, gen: u64, secrets: Vec<str>, run: AppRun, raw: str, scan: str, output: str, last: u64, started: u64, sent: bool, found: bool, sixty: bool, dirty: bool, unread: bool,
 }
 priv fn preview_dir(dir: str) -> str { "$dir/preview" }
 priv fn status_file(dir: str, task: str) -> str { let bytes: [u8] = task; "$dir/preview/run-${std.enc.hex_str(bytes)}.json" }
@@ -74,9 +74,14 @@ priv fn push_output(dir: str, w: Wires, mut t: AppTrack, bytes: [u8], installing
             if t.scan.len > 65_536 { t.scan = tail_chars(t.scan, 32_768u64) }
         }
         t.dirty = true
+        t.unread = true
     }
-    if bytes.len > 0 && !installing && !t.found && (t.run is .Starting) {
-        match hades.engine.printed_address(t.scan) {
+    if t.unread && !installing && !t.found && (t.run is .Starting) {
+        // A line can arrive in pieces, and half a port is another port. So a line counts once it has ended or the app is quiet.
+        let quiet = bytes.len == 0
+        if quiet { t.unread = false }
+        let upto = if quiet { t.scan.len } else { t.scan.rfind("\n") ?? 0u64 }
+        match hades.engine.printed_address(t.scan[0..upto]) {
             .Some(address) => { t.found = true; t.run = .Running { address }; report(dir, w, mut t, now); return }
             .None => {}
         }
@@ -187,7 +192,7 @@ priv fn start_task(dir: str, w: Wires, mut active: Vec<Active>, task: hades.core
     let installing = !install.trim().is_empty()
     let track = AppTrack {
         task: task.id.clone(), gen, secrets, run: if installing { .Installing } else { .Starting },
-        raw: "", scan: "", output: "", last: 0u64, started: now, sent: false, found: false, sixty: false, dirty: false,
+        raw: "", scan: "", output: "", last: 0u64, started: now, sent: false, found: false, sixty: false, dirty: false, unread: false,
     }
     report(dir, w, mut track, now)
     let made = if installing { spawn_sandboxed(with_network(policy.clone(), .Full), install.clone()) } else { spawn_sandboxed(policy.clone(), command.clone()) }
@@ -253,7 +258,7 @@ pub fn run_previews(dir: str, w: Wires) needs { Desking } {
     let next_gen: u64 = 1u64
     let keep = true
     while keep {
-        let wait_ns: u64 = if active.len() == 0 { 500_000_000u64 } else { 20_000_000u64 }
+        let wait_ns: u64 = if active.len() == 0 { 500_000_000u64 } else { 50_000_000u64 }
         match w.preview.recv_timeout(wait_ns) {
             .Ok(job) => match job {
                 .Plan { task } => {
