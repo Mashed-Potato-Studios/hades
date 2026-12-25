@@ -16,15 +16,26 @@ pub fn move_color(t: hades.core.Task) -> ui.Color {
     muted()
 }
 
+/// Who works at a station of this task, as an actor. Test has Hades and no portrait; Merge is the person.
+pub fn holder_actor(t: hades.core.Task, s: hades.core.Station) -> Option<hades.core.Actor> {
+    if s is .Test { return .None }
+    if s is .Merge { return .Some(hades.core.person("")) }
+    .Some(t.owner_of(s))
+}
+
+priv fn sign_actor(t: hades.core.Task, s: hades.core.Station) -> hades.core.Actor {
+    if s is .Test { return hades.core.engine() }
+    if s is .Merge { return hades.core.person("") }
+    t.owner_of(s)
+}
+
 /// Who works at a station of this task, in one word or two.
-pub fn holder_name(t: hades.core.Task, s: hades.core.Station) -> str {
-    if s is .Test { return "Hades" }
-    if s is .Merge { return "You" }
-    actor_name(t.owner_of(s))
+pub fn holder_name(t: hades.core.Task, s: hades.core.Station, team: Team = Team {}) -> str {
+    team.name(sign_actor(t, s))
 }
 
 priv const NODE: f32 = 9.0
-priv const RAIL_H: f32 = 30.0
+priv const RAIL_H: f32 = 24.0
 
 priv fn line(mut c: ui.canvas.Ctx, x0: f32, x1: f32, y: f32, st: ui.canvas.StrokeStyle) {
     c.line(ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x1, y), st)
@@ -66,32 +77,101 @@ priv fn paint_track(k: Track, step: f32, mut c: ui.canvas.Ctx) {
     }
 }
 
-priv fn draw_signs(t: hades.core.Task, step: f32, mut v: ui.View<Msg>) {
+priv fn rail_end(text: str, count: u64) -> u64 {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < text.len && n < count {
+        at = std.text.next_grapheme(text, at)
+        n += 1
+    }
+    at
+}
+
+/// `text` on one line, cut with an ellipsis when wider than `max_w`.
+priv fn rail_fit(mut v: ui.View<Msg>, text: str, max_w: f32, font: ui.Font) -> str {
+    if max_w <= 0.0 { return "" }
+    if v.measure_text(text, font) <= max_w { return text.clone() }
+    let total = std.text.grapheme_count(text)
+    if total == 0u64 { return "" }
+    let lo: u64 = 0
+    let hi: u64 = total
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        let end = rail_end(text, mid)
+        let cand: str = ""
+        cand.push(text[0..end])
+        cand.push("…")
+        if v.measure_text(cand, font) <= max_w { lo = mid } else { hi = mid - 1u64 }
+    }
+    if lo == 0u64 { return "…" }
+    let end = rail_end(text, lo)
+    let out: str = ""
+    out.push(text[0..end])
+    out.push("…")
+    out
+}
+
+priv fn draw_holder(t: hades.core.Task, s: hades.core.Station, step: f32, team: Team, give_open: bool, color: ui.Color, mut v: ui.View<Msg>) {
+    let actor = sign_actor(t, s)
+    let has_face = holder_actor(t, s) is .Some(_)
+    let max_w = if has_face { step - 26.0 } else { step }
+    let font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let shown = rail_fit(mut v, team.name(actor), max_w, font)
+    let spoken = team.spoken(actor)
+    let who_st = ink(mut v, color, 12.0, ui.FACE_REGULAR)
+    if s is .Build && can_give(t) {
+        let hit = v.style(ui.Style {
+            bg: .Some(side().with_alpha(0.0))
+            hover_bg: .Some(raised())
+            pressed_bg: .Some(raised().with_alpha(0.7))
+            radius: 5.0
+            pad: ui.Insets.zero()
+            animate: true
+        })
+        v.row("who", ui.Box { w: .Fixed { pt: step }, h: .Fixed { pt: 22.0 }, gap: 4.0, align: .Center, style: hit }) { mut v =>
+            v.describe(0u8, spoken.clone())
+            if has_face { portrait(team, actor.clone(), "portrait", 22.0, mut v) }
+            v.text_box("name", shown.clone(), .Fill, .Hug, who_st)
+        }
+        v.on_click(if give_open { .CloseGive } else { .OpenGive })
+        return
+    }
+    v.row("who", ui.Box { w: .Fixed { pt: step }, h: .Fixed { pt: 22.0 }, gap: 4.0, align: .Center }) { mut v =>
+        v.describe(0u8, spoken.clone())
+        if has_face { portrait(team, actor.clone(), "portrait", 22.0, mut v) }
+        v.text_box("name", shown.clone(), .Fill, .Hug, who_st)
+    }
+}
+
+priv fn draw_signs(t: hades.core.Task, step: f32, total: f32, team: Team, give: Option<u64>, mut v: ui.View<Msg>) {
     let here = station_index(t.station)
     v.row("signs", ui.Box {}) { mut v =>
         for i in 0..6 {
             let st = STATIONS[i]
             let on = i == here && !t.is_finished()
             let sign = ink(mut v, if on { text() } else { muted() }, 15.0, FACE_SIGN)
-            let who = ink(mut v, if on { move_color(t) } else { muted() }, 12.0, ui.FACE_REGULAR)
-            v.col_ix(i, ui.Box { w: .Fixed { pt: step }, gap: 1.0 }) { mut v =>
+            // The last station starts 72 points from the right edge, so its sign gets only that room.
+            let cw = if i == 5u64 { total - 5.0 * step } else { step }
+            v.col_ix(i, ui.Box { w: .Fixed { pt: cw }, gap: 1.0 }) { mut v =>
+                if st is .Build && give is .Some(_) && can_give(t) { give_keys(mut v) }
                 v.text("name", station_name(st), sign)
-                v.text("who", holder_name(t, st), who)
+                draw_holder(t, st, cw, team, give is .Some(_), if on { move_color(t) } else { muted() }, mut v)
+                if st is .Build && give is .Some(at) && can_give(t) { draw_give_menu(t, team, at, mut v) }
             }
         }
     }
 }
 
 /// The open task's track with the names of its stations and who works at each. `w` is its width.
-pub fn draw_rail(t: hades.core.Task, w: f32, still: bool, mut v: ui.View<Msg>) {
+pub fn draw_rail(t: hades.core.Task, w: f32, still: bool, mut v: ui.View<Msg>, team: Team = Team {}, give: Option<u64> = .None) {
     // The last name needs room to the right of the last station.
     let step = (w - 72.0) / 5.0
-    v.col("rail", ui.Box { gap: 4.0 }) { mut v =>
+    v.col("rail", ui.Box { gap: 2.0 }) { mut v =>
         let at = v.spring("at", station_index(t.station).to_f32(), ui.motion.DRIFT)
         let k = Track { at, color: blood(), working: !still && t.status is .Running && !needs_person(t), done: t.status is .Merged }
         v.canvas("track", ui.Size { w, h: RAIL_H }, |mut c, _| paint_track(k, step, mut c))
         v.decorative()
-        draw_signs(t, step, mut v)
+        draw_signs(t, step, w, team, give, mut v)
     }
 }
 

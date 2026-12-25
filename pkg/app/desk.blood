@@ -154,6 +154,50 @@ priv fn agent_for(s: hades.core.Station) -> hades.core.Actor {
     hades.core.agent(match s { .Spec | .Plan => "planner", .Review => "reviewer", _ => "builder" })
 }
 
+/// The owner a log gives a station before `upto`, when the log can be replayed.
+priv fn owner_before(events: Vec<hades.core.Event>, station: hades.core.Station, upto: u64) -> Option<hades.core.Actor> {
+    let prefix: Vec<hades.core.Event> = []
+    for i in 0..upto { prefix.push(events[i].clone()) }
+    try {
+        let t = hades.core.replay(prefix)?
+        if t.owner_of(station).kind is .Agent { .Some(t.owner_of(station)) } else { .None }
+    } catch {
+        hades.core.RuleError.NotCreated | hades.core.RuleError.AlreadyCreated | hades.core.RuleError.Finished
+        | hades.core.RuleError.TaskPaused | hades.core.RuleError.WrongStation | hades.core.RuleError.WrongActor
+        | hades.core.RuleError.SelfApproval | hades.core.RuleError.StaleCommit | hades.core.RuleError.NoCriteria
+        | hades.core.RuleError.UncoveredCriterion | hades.core.RuleError.EmptyValue | hades.core.RuleError.NotApproved
+        | hades.core.RuleError.UnknownVersion | hades.core.RuleError.NotReady => .None
+    }
+}
+
+/// The teammate who held a station before the person took over, read from the log.
+pub fn prior_agent(events: Vec<hades.core.Event>, station: hades.core.Station) -> Option<hades.core.Actor> {
+    let i = events.len()
+    while i > 0u64 {
+        i -= 1u64
+        match events[i].body {
+            .OwnerChanged { station: st, owner } => {
+                if st == station && owner.kind is .Person {
+                    if owner_before(events, station, i) is .Some(a) { return .Some(a) }
+                    break
+                }
+            }
+            _ => {}
+        }
+    }
+    let j = events.len()
+    while j > 0u64 {
+        j -= 1u64
+        match events[j].body {
+            .OwnerChanged { station: st, owner } => {
+                if st == station && owner.kind is .Agent { return .Some(owner.clone()) }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
 priv fn Desk.setup(d: Desk, w: Wires) needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
     tell(w, .Setup { config: d.config.clone(), keys: keys_held(d.config)? })
     tell(w, .PlanEmail { email: plan_email()? })
@@ -313,7 +357,12 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
         .TakeOver { task } => d.note(task, .OwnerChanged { station: d.find(task)?.station, owner: d.me() })?
         .HandBack { task } => {
             let s = d.find(task)?.station
-            d.decide(w, task, .OwnerChanged { station: s, owner: agent_for(s) })?
+            let before = prior_agent(hades.engine.load(task)?, s) ?? agent_for(s)
+            d.decide(w, task, .OwnerChanged { station: s, owner: before })?
+        }
+        .GiveTo { task, station, owner } => {
+            let who = if owner.is_empty() { d.me() } else { hades.core.agent(owner) }
+            d.decide(w, task, .OwnerChanged { station, owner: who })?
         }
         .FinishBuild { task } => d.finish_build(w, task)?
         .SubmitSpec { task, goal, criteria, test_command } =>
@@ -424,6 +473,7 @@ fn Desk.try_act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sql
         hades.core.RuleError.NoCriteria => "Name at least one thing that must be true when the task is done."
         hades.core.RuleError.UncoveredCriterion => "Every criterion needs a step that meets it, and every number must be a real criterion."
         hades.core.RuleError.EmptyValue => "Something is still empty."
+        hades.core.RuleError.SelfApproval => "One agent cannot both build and approve the same change. Give one of those stations to someone else."
         hades.core.RuleError.WrongActor => "This station is not yours. Take it over first."
         hades.core.RuleError.NotApproved => "That question was already answered."
         hades.core.RuleError.WrongStation | hades.core.RuleError.NotReady => "The task has moved on. Look again."
