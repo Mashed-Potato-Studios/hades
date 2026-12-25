@@ -1,0 +1,93 @@
+/// What Hades reads from a project to run its app, and what it reads from an app's output.
+namespace hades.engine
+
+bundle AppRig = { std.sys.SystemFs, std.sys.SystemEnv }
+
+test "Vite's coloured output reads as plain text and names its address" {
+    let vite = "\x1b[2K\x1b[1G  \x1b[32m➜\x1b[39m  \x1b[1mLocal\x1b[22m:   \x1b[36mhttp://localhost:\x1b[1m5173\x1b[22m/\x1b[39m\n"
+    assert plain_output(vite) == "  ➜  Local:   http://localhost:5173/\n"
+    assert printed_address(vite) == .Some("http://localhost:5173/")
+}
+
+test "Next's line names its address, and an address split over two pieces is found whole" {
+    let next = "   ▲ Next.js 15\n\n   - Local:        http://localhost:3000\n\n ✓ Ready\n"
+    assert printed_address(next) == .Some("http://localhost:3000")
+    let a = "ready on http://localhost:"
+    let b = "5173/\n"
+    assert printed_address("$a$b") == .Some("http://localhost:5173/")
+}
+
+test "only this computer's addresses are taken, never another host or credentials" {
+    for text in [
+        "http://localhost.evil.com/", "http://localhost:3000@evil.com", "http://user:pass@localhost:3000/",
+        "http://127.0.0.2:3000/", "https://example.com/", "file:///localhost/x", "http://localhost:abc/",
+        "ftp://localhost:21/", "//localhost:3000/", "http://[::1]@evil.com/", "http://localhost:/", "http://localhost%2f@evil.com/",
+    ] {
+        assert printed_address(text) is .None
+    }
+    assert printed_address("http://127.0.0.1:5173/x") == .Some("http://127.0.0.1:5173/x")
+    assert printed_address("http://[::1]:5173/") == .Some("http://[::1]:5173/")
+    assert printed_address("https://localhost:8443/a?b=1#c") == .Some("https://localhost:8443/a?b=1#c")
+    assert printed_address("http://0.0.0.0:3000/") == .Some("http://localhost:3000/")
+    assert printed_address("see <http://localhost:3000/x> now") == .Some("http://localhost:3000/x")
+    assert printed_address("at http://localhost:3000/foo\"bar") == .Some("http://localhost:3000/foo")
+    assert printed_address("nothing here") is .None
+}
+
+test "app_plan picks the tool from the lock file and dev, or else start" {
+    provide { AppRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-app-plan")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.write_text("$root/package.json", r#"{"scripts":{"start":"node x","dev":"vite"},"dependencies":{"react":"19"}}"#)?
+        assert app_plan(root) == AppPlan { command: "npm run dev", install: "npm install" }
+        let _ = std.sys.write_text("$root/package-lock.json", "{}")?
+        assert app_plan(root) == AppPlan { command: "npm run dev", install: "npm ci" }
+        std.sys.Fs.remove("$root/package-lock.json")?
+        let _ = std.sys.write_text("$root/pnpm-lock.yaml", "lockfileVersion: 9\n")?
+        assert app_plan(root) == AppPlan { command: "pnpm run dev", install: "pnpm install --frozen-lockfile" }
+        std.sys.Fs.remove("$root/pnpm-lock.yaml")?
+        let _ = std.sys.write_text("$root/yarn.lock", "yarn lockfile\n")?
+        assert app_plan(root) == AppPlan { command: "yarn run dev", install: "yarn install --frozen-lockfile" }
+        std.sys.Fs.remove("$root/yarn.lock")?
+        let _ = std.sys.write_text("$root/bun.lock", "bun lockfile\n")?
+        assert app_plan(root) == AppPlan { command: "bun run dev", install: "bun install --frozen-lockfile" }
+        std.sys.Fs.remove("$root/bun.lock")?
+        let _ = std.sys.write_text("$root/bun.lockb", "binary\n")?
+        assert app_plan(root) == AppPlan { command: "bun run dev", install: "bun install --frozen-lockfile" }
+        let _ = std.sys.write_text("$root/package.json", r#"{"scripts":{"start":"node x"}}"#)?
+        assert app_plan(root) == AppPlan { command: "bun run start", install: "" }
+        let _ = std.sys.write_text("$root/package.json", r#"{"scripts":{"test":"node t.js"}}"#)?
+        assert app_plan(root) == AppPlan { command: "", install: "" }
+    }
+}
+
+test "app_plan installs only missing packages named in package.json" {
+    provide { AppRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-app-plan")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let _ = std.sys.write_text("$root/package.json", r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"8"}}"#)?
+        assert app_plan(root) == AppPlan { command: "npm run dev", install: "npm install" }
+        std.sys.Fs.make_dir_all("$root/node_modules")?
+        assert app_plan(root) == AppPlan { command: "npm run dev", install: "" }
+        let _ = std.sys.write_text("$root/package.json", r#"{"scripts":{"dev":"vite"},"dependencies":{}}"#)?
+        std.sys.Fs.remove_tree("$root/node_modules")?
+        assert app_plan(root) == AppPlan { command: "npm run dev", install: "" }
+    }
+}
+
+test "a broken package.json and a link instead of one are not read" {
+    provide { AppRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-app-plan")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let _ = std.sys.write_text("$root/real.json", r#"{"scripts":{"dev":"vite"},"dependencies":{"react":"19"}}"#)?
+        std.sys.Fs.symlink("$root/real.json", "$root/package.json")?
+        assert app_plan(root) == AppPlan {}
+        std.sys.Fs.remove("$root/package.json")?
+        let _ = std.sys.write_text("$root/package.json", "{ this is not json")?
+        assert app_plan(root) == AppPlan {}
+        assert app_plan("$root/missing") == AppPlan {}
+    }
+}
