@@ -37,10 +37,14 @@ priv struct Session {
     turns: Vec<Turn>
     /// How many of the task's notes the agent has been given.
     told: u64
+    /// How many pictures this session has sent to the model.
+    pictures: u64
+    /// Set after a provider refuses a picture; none is sent again in this session.
+    no_pictures: bool
 }
 
 /// What using a tool led to. `Over` means the session has ended.
-priv enum Did { Result { output: str, failed: bool }, Over }
+priv enum Did { Result { output: str, failed: bool, picture: str = "" }, Over }
 
 priv fn Settings.secrets(c: Settings) -> Vec<str> {
     let out: Vec<str> = [a.model.key.clone() for a in c.agents]
@@ -171,9 +175,23 @@ priv fn Session.submit(mut s: Session, config: Settings, call: ToolCall) -> Did 
     }
 }
 
-priv fn Session.use_tool(mut s: Session, config: Settings, call: ToolCall) -> Did needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
+/// Keeps a picture only while the model takes pictures and the session is under its limit.
+priv fn Session.with_picture(mut s: Session, looked: Looked) -> Did {
+    if looked.failed { return .Result { output: looked.output.clone(), failed: true } }
+    if looked.picture.is_empty() { return .Result { output: looked.output.clone(), failed: false } }
+    if s.no_pictures { return .Result { output: "${looked.output}\n${NO_PICTURES_NOTE}", failed: false } }
+    if s.pictures >= PICTURE_LIMIT { return .Result { output: "${looked.output}\n${PICTURE_LIMIT_NOTE}", failed: false } }
+    s.pictures += 1
+    .Result { output: looked.output.clone(), failed: false, picture: looked.picture.clone() }
+}
+
+priv fn Session.use_tool(mut s: Session, config: Settings, call: ToolCall) -> Did needs { sql.Db, Page, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
     if call.name == "submit" { return s.submit(config, call)? }
     if call.name == "run_command" { return s.command(config, call)? }
+    if call.name == "look_at_page" {
+        let looked = look_page(s.t.id, call)
+        return s.with_picture(looked)
+    }
     try { .Result { output: use_file_tool(s.w, s.policy, call)?, failed: false } } catch {
         ToolError.Failed(d) => .Result { output: d, failed: true }
         _ => ?
@@ -181,16 +199,16 @@ priv fn Session.use_tool(mut s: Session, config: Settings, call: ToolCall) -> Di
 }
 
 /// Runs the reply's tools in order. Returns `false` once the session is over.
-priv fn Session.use_tools(mut s: Session, config: Settings, calls: Vec<ToolCall>) -> bool needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
+priv fn Session.use_tools(mut s: Session, config: Settings, calls: Vec<ToolCall>) -> bool needs { sql.Db, Page, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
     let results: Vec<ToolResult> = []
     for c in calls {
         if !s.log(.ToolCalled { call_id: c.id.clone(), name: c.name.clone(), input: shorten(without_keys(config, c.input), CLIP_HALF) })? { return false }
         match s.use_tool(config, c)? {
             .Over => return false
-            .Result { output, failed } => {
+            .Result { output, failed, picture } => {
                 let safe = without_keys(config, output)
                 if !s.log(.ToolFinished { call_id: c.id.clone(), output: shorten(safe, CLIP_HALF), failed })? { return false }
-                results.push(ToolResult { call_id: c.id.clone(), output: shorten(safe, SHOWN_HALF), failed })
+                results.push(ToolResult { call_id: c.id.clone(), output: shorten(safe, SHOWN_HALF), failed, picture })
             }
         }
     }
@@ -198,13 +216,69 @@ priv fn Session.use_tools(mut s: Session, config: Settings, calls: Vec<ToolCall>
     true
 }
 
-/// One request and what follows from it. Returns `false` once the session is over.
-priv fn Session.turn(mut s: Session, config: Settings, a: Agent, system: str, on_text: LiveText -> ()) -> bool needs { Working } fails { sql.Error, StoreError, hades.core.RuleError, ModelError, std.sys.IoError, SandboxError } {
+/// The tools for this station. Build and Review may look at the app they build.
+priv fn Session.tools(s: Session) -> Vec<ToolSpec> {
     let tools = worktree_tools(s.policy.worktree_writable)
+    if look_tool(s.t.station) is .Some(spec) { tools.push(spec) }
     tools.push(submit_tool(s.t.station))
+    tools
+}
+
+/// Whether the conversation holds any picture.
+priv fn Session.has_pictures(s: Session) -> bool {
+    for t in s.turns {
+        match t {
+            .Results { results, .. } => { for r in results { if !r.picture.is_empty() { return true } } }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Removes every picture and tells the model in the text of the turn that held one.
+priv fn Session.drop_pictures(mut s: Session, note: str) {
+    let kept: Vec<Turn> = []
+    for t in move std.mem.take(mut s.turns) {
+        match t {
+            .Results { results, note: old } => {
+                let had = results.any { r => !r.picture.is_empty() }
+                let clean: Vec<ToolResult> = [ToolResult { call_id: r.call_id.clone(), output: r.output.clone(), failed: r.failed, picture: "" } for r in results]
+                let merged = if had && !old.is_empty() { "${old}\n$note" } else if had { note.clone() } else { old }
+                kept.push(.Results { results: move clean, note: merged })
+            }
+            other => kept.push(other)
+        }
+    }
+    s.turns = move kept
+}
+
+/// Asks once. A client refusal of a picture is tried once more without any, then never again.
+priv fn Session.ask(mut s: Session, a: Agent, tools: Vec<ToolSpec>, system: str, on_text: LiveText -> ()) -> Reply needs { Model, sql.Db, std.sys.Clock } fails { ModelError, std.sys.IoError } {
     let next_look: u64 = 0
     let now = s.t.clone()
-    let r = Model.ask(a.model, Request { system: system.clone(), tools: move tools, turns: s.turns.clone(), session: s.id.clone() }, on_text, { => still_running(now, mut next_look) })?
+    let first = Request { system: system.clone(), tools: tools.clone(), turns: s.turns.clone(), session: s.id.clone() }
+    try {
+        Model.ask(a.model, first, on_text, { => still_running(now, mut next_look) })?
+    } catch {
+        ModelError.Rejected { status, detail } => {
+            if s.no_pictures || status < 400 || status >= 500 || !s.has_pictures() {
+                fail .Rejected { status: status, detail: detail }
+            }
+            s.no_pictures = true
+            s.drop_pictures(NO_PICTURES_NOTE)
+            let next_retry: u64 = 0
+            let again = s.t.clone()
+            let second = Request { system: system.clone(), tools: tools.clone(), turns: s.turns.clone(), session: s.id.clone() }
+            Model.ask(a.model, second, on_text, { => still_running(again, mut next_retry) })?
+        }
+        _ => ?
+    }
+}
+
+/// One request and what follows from it. Returns `false` once the session is over.
+priv fn Session.turn(mut s: Session, config: Settings, a: Agent, system: str, on_text: LiveText -> ()) -> bool needs { Working } fails { sql.Error, StoreError, hades.core.RuleError, ModelError, std.sys.IoError, SandboxError } {
+    let tools = s.tools()
+    let r = s.ask(a, tools, system, on_text)?
     if !s.log(.TokensUsed { input: r.input_tokens, output: r.output_tokens })? { return false }
     if !r.text.trim().is_empty() && !s.log(.MessageSent(without_keys(config, r.text)))? { return false }
     match r.stop {
@@ -264,7 +338,7 @@ pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Se
     if found is .Some(a) {
         let policy = SandboxPolicy { worktree_writable: t.station is .Build, ..policy_of(w, t, config.toolchains) }
         let running = record(device, t, me, .StationStarted(t.station))?
-        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, turns: [] }
+        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, turns: [], pictures: 0, no_pictures: false }
         let problem = try {
             s.run(config, a, on_text)?
             ""

@@ -121,6 +121,33 @@ test "a reply that breaks off is not a reply" {
     assert bad == "overloaded_error: Overloaded"
 }
 
+test "a request without a picture is the same bytes as before" {
+    let c = claude_body(a_model(.Claude), a_request())
+    assert c == r#"{"model":"m\"1","max_tokens":32000,"stream":true,"cache_control":{"type":"ephemeral"},"system":"Be \"brief\"","tools":[{"name":"look","description":"Looks","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"Hi\n"},{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"s=="}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","is_error":true,"content":"out"},{"type":"text","text":"and hurry"}]}]}"#
+    let open = Request { turns: [.User("Hi"), .Model(r#"{"role":"assistant","content":"x"}"#), .Results { results: [ToolResult { call_id: "c1", output: "out", failed: false, picture: "" }], note: "and hurry" }], ..a_request() }
+    assert openai_body(a_model(.OpenAi), open) == r#"{"model":"m\"1","stream":true,"stream_options":{"include_usage":true},"tools":[{"type":"function","function":{"name":"look","description":"Looks","parameters":{"type":"object"}}}],"messages":[{"role":"system","content":"Be \"brief\""},{"role":"user","content":"Hi"},{"role":"assistant","content":"x"},{"role":"tool","tool_call_id":"c1","content":"out"},{"role":"user","content":"and hurry"}]}"#
+    let answer = Request { turns: [.User("Hi"), .Model(r#"{"role":"assistant","content":"x"}"#), .Results { results: [ToolResult { call_id: "c1", output: "out", failed: false, picture: "" }], note: "and hurry" }], ..a_request() }
+    assert responses_body(a_model(.Responses), answer) == r#"{"model":"m\"1","instructions":"Be \"brief\"","input":[{"role":"user","content":"Hi"},{"role":"assistant","content":"x"},{"type":"function_call_output","call_id":"c1","output":"out"},{"role":"user","content":"and hurry"}],"tools":[{"type":"namespace","name":"hades","description":"Hades' tools.","tools":[{"type":"function","name":"look","description":"Looks","parameters":{"type":"object"}}]}],"store":false,"stream":true}"#
+}
+
+test "a picture sits inside each provider's tool result, and in a user message after chat tool messages" {
+    let shown = ToolResult { call_id: "c1", output: "the page", failed: false, picture: "QUJD" }
+    let one = Request { turns: [.User("Hi"), .Model(r#"{"role":"assistant","content":"x"}"#), .Results { results: [shown.clone()], note: "and hurry" }], ..a_request() }
+    let c = claude_body(a_model(.Claude), one)
+    assert c.contains(r#"{"type":"tool_result","tool_use_id":"c1","is_error":false,"content":[{"type":"text","text":"the page"},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"QUJD"}}]}"#)
+    let _ = std.json.decode<std.json.Value>(c)?
+    let s = responses_body(a_model(.Responses), one)
+    assert s.contains(r#"{"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"the page"},{"type":"input_image","image_url":"data:image/jpeg;base64,QUJD"}]}"#)
+    let _ = std.json.decode<std.json.Value>(s)?
+    let o = openai_body(a_model(.OpenAi), one)
+    assert o.contains(r#"{"role":"tool","tool_call_id":"c1","content":"the page"},{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,QUJD"}}]},{"role":"user","content":"and hurry"}"#)
+    let _ = std.json.decode<std.json.Value>(o)?
+    let two = ToolResult { call_id: "c2", output: "second", failed: true, picture: "REVG" }
+    let pair = Request { turns: [.Results { results: [shown, two], note: "" }], ..a_request() }
+    let both = openai_body(a_model(.OpenAi), pair)
+    assert both.contains(r#"{"role":"tool","tool_call_id":"c1","content":"the page"},{"role":"tool","tool_call_id":"c2","content":"second"},{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,QUJD"}},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,REVG"}}]}]}"#)
+}
+
 test "requests are valid JSON with the conversation in order" {
     let c = std.json.decode<std.json.Value>(claude_body(a_model(.Claude), a_request()))?
     assert c.encode().contains(r#"{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"s=="}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","is_error":true,"content":"out"},{"type":"text","text":"and hurry"}]}"#)
