@@ -1,0 +1,173 @@
+/// Goal planners, checked parts, the brief a part sees, and the builder a part keeps.
+namespace hades.engine
+
+priv fn goal_reply(name: str, input: str) -> Reply {
+    Reply { text: "Working", calls: [ToolCall { id: "c", name: name.clone(), input: input.clone() }], stop: .Tools, input_tokens: 10, output_tokens: 1, raw: "[]" }
+}
+
+priv fn goal_replies(r: Request) -> u64 {
+    let n = 0u64
+    for t in r.turns { match t { .Model(_) => n += 1u64, _ => {} } }
+    n
+}
+
+priv fn goal_agent(id: str, model: str = "m") -> Agent {
+    Agent {
+        id: id.clone()
+        model: ModelRef { api: .Claude, base_url: "https://x", model: model.clone(), key: "sk-test-0123456789" }
+    }
+}
+
+priv fn goal_staff(model: str, ids: Vec<str>) -> Settings {
+    let agents: Vec<Agent> = [goal_agent(id, model) for id in ids]
+    Settings { agents: move agents }
+}
+
+/// A scripted model for goal work: broken lists first and corrected later, or a plan naming a designer.
+priv layer GoalModel: Model {
+    fn ask(m: ModelRef, r: Request, _text: LiveText -> (), _keep: () -> bool) -> Reply fails { ModelError, std.sys.IoError } {
+        let n = goal_replies(r)
+        if m.model == "bad_parts" {
+            if n == 0 { return goal_reply("submit", r#"{"parts":[{"title":"Data","brief":"Use one table","builder":"plumber","after":[]}]}"#) }
+            if n == 1 { return goal_reply("submit", r#"{"parts":[{"title":"Data","brief":"Use one table","builder":"back_end","after":[0]}]}"#) }
+            return goal_reply("submit", r#"{"parts":[{"title":"Data","brief":"Use one table","builder":"back_end","after":[]},{"title":"Screen","brief":"Show the table","builder":"builder","after":[0]},{"title":"Check","brief":"Check it","builder":"designer","after":[1]}]}"#)
+        }
+        if m.model == "plan_designer" {
+            return goal_reply("submit", r#"{"steps":[{"text":"do","files":["b.txt"],"meets":[0]}],"builder":"designer"}"#)
+        }
+        fail .Rejected { status: 401, detail: "no script" }
+    }
+}
+
+test "a goal planner gets its own text, and its submit takes parts" {
+    let staffed = goal_staff("m", ["planner", "builder", "back_end", "designer"])
+    let goal = role_text(.Spec, goal_agent("planner"), false, true)
+    assert goal.contains("for a goal") && goal.contains("fewest") && goal.contains("alone") && goal.contains("brief")
+    assert goal.contains("builder") && goal.contains("earlier") && goal.contains("after")
+    let spec = role_text(.Spec, goal_agent("planner"))
+    assert spec.contains("criteria") && !spec.contains("for a goal")
+    let schema = submit_tool(.Spec, staffed, true).schema
+    let _ = std.json.decode<std.json.Value>(schema)?
+    assert schema.contains("\"parts\"") && schema.contains("\"title\"") && schema.contains("\"brief\"")
+    assert schema.contains("\"builder\"") && schema.contains("\"after\"") && schema.contains("\"minimum\":0")
+    let bare = submit_tool(.Spec, goal_staff("m", ["planner"]), true).schema
+    let _ = std.json.decode<std.json.Value>(bare)?
+    assert bare.contains("\"builder\"") && !bare.contains("\"enum\"")
+    let parts = parts_submitted(r#"{"parts":[{"title":"Data","brief":"Use one table","builder":"back_end","after":[]},{"title":"Screen","brief":"Show it","builder":"builder","after":[0]}]}"#, staffed)?
+    assert parts.len() == 2 && parts[0].title == "Data" && parts[0].brief == "Use one table" && parts[0].builder == "back_end"
+    assert parts[1].after == [0]
+}
+
+priv fn goal_error(input: str, config: Settings) -> str {
+    try {
+        let _ = parts_submitted(input, config)?
+        ""
+    } catch {
+        ToolError.Failed(detail) => detail.clone()
+    }
+}
+
+test "a broken goal list comes back as a sentence the planner can act on" {
+    let staffed = goal_staff("m", ["planner", "builder", "back_end", "designer"])
+    assert goal_error("not json", staffed).contains("schema")
+    assert goal_error(r#"{"parts":[]}"#, staffed).contains("at least one")
+    assert goal_error(r#"{"parts":[{"title":" ","brief":"b","builder":"builder","after":[]}]}"#, staffed).contains("title")
+    assert goal_error(r#"{"parts":[{"title":"One","brief":"b","builder":"builder","after":[0]}]}"#, staffed).contains("earlier")
+    let many: Vec<str> = []
+    for i in 0..hades.core.MAX_PARTS + 1u64 {
+        many.push(r#"{"title":"P$i","brief":"b","builder":"builder","after":[]}"#)
+    }
+    let too_many = "{\"parts\":[${std.text.join(many, ",")}]}"
+    assert goal_error(too_many, staffed).contains("at most")
+    let bad_builder = r#"{"parts":[{"title":"One","brief":"b","builder":"plumber","after":[]}]}"#
+    assert goal_error(bad_builder, staffed) == builder_problem("plumber", staffed)
+    let judge = r#"{"parts":[{"title":"One","brief":"b","builder":"reviewer","after":[]}]}"#
+    assert goal_error(judge, staffed) == builder_problem("reviewer", staffed)
+    assert !goal_error(bad_builder, staffed).is_empty()
+    let bare = goal_staff("m", ["planner"])
+    assert goal_error(bad_builder, bare) == builder_problem("plumber", bare)
+}
+
+test "a goal planner can correct a broken list and the session goes on" {
+    provide { Flow, GoalModel, NoPage } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-goal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        open_store()?
+        let l = make_lab(tmp.path())?
+        let base = head_of(l, "main")?
+        let pat = hades.core.person("pat")
+        let first = append("dev", "g1", pat, .GoalCreated { title: "Add accounts", repo: l.repo.clone(), base_branch: "main", base_commit: base, local_network: false })?
+        let t = hades.core.apply(.None, first)?
+        let w = open_workspace(l.data, t)?
+        let cfg = goal_staff("bad_parts", ["planner", "builder", "back_end", "designer"])
+        let done = run_station("dev", w, t, cfg.clone(), { _ => () })?
+        assert done.is_goal && done.station == .Spec && done.status == .WaitingForPerson
+        assert done.parts.len() == 3 && done.parts[1].after == [0] && done.parts[1].builder == "builder"
+        let log = load("g1")?
+        let submitted = 0u64
+        let refused = 0u64
+        let said = ""
+        for e in log {
+            match e.body {
+                .PartsSubmitted(_) => submitted += 1u64
+                .ToolFinished { output, failed, .. } => if failed {
+                    refused += 1u64
+                    said = "$said $output"
+                }
+                _ => {}
+            }
+        }
+        assert submitted == 1u64 && refused == 2u64
+        assert said.contains("plumber") && said.contains("earlier")
+        assert hades.core.replay(log)? == done
+    }
+}
+
+test "a part's opening carries the goal's brief as information about the task" {
+    let part = hades.core.Task {
+        id: "g1-1", title: "Table", repo: "/r", base_branch: "main", base_commit: "b0"
+        part_of: "g1", brief: "Use the accounts table."
+    }
+    let seen = opening(part, "")
+    assert seen.contains("Task: Table") && seen.contains("Use the accounts table.")
+    let plain = hades.core.Task { id: "t2", title: "Plain", repo: "/r", base_branch: "main", base_commit: "b0" }
+    assert !opening(plain, "").contains("Brief")
+}
+
+test "a part's plan cannot replace the builder the goal named" {
+    provide { Flow, GoalModel, NoPage } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-goal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        open_store()?
+        let l = make_lab(tmp.path())?
+        let base = head_of(l, "main")?
+        let pat = hades.core.person("pat")
+        let planner = hades.core.agent("planner")
+        let first = append("dev", "g1-1", hades.core.engine(), .PartCreated {
+            title: "Table", repo: l.repo.clone(), base_branch: "main", base_commit: base
+            local_network: false, goal: "g1", brief: "Use one table", builder: "back_end"
+        })?
+        let t0 = hades.core.apply(.None, first)?
+        let t1 = record("dev", t0, planner, .SpecSubmitted { goal: "g", criteria: ["c0"], test_command: "true" })?
+        let t2 = record("dev", t1, pat, .Approved { station: .Spec, commit: "" })?
+        assert t2.station == .Plan && t2.owner_of(.Build) == hades.core.agent("back_end")
+        let w = open_workspace(l.data, t2)?
+        let cfg = goal_staff("plan_designer", ["planner", "builder", "back_end", "designer"])
+        let done = run_station("dev", w, t2, cfg, { _ => () })?
+        assert done.station == .Build && done.status == .Queued
+        assert done.owner_of(.Build) == hades.core.agent("back_end")
+        let log = load("g1-1")?
+        let plans = 0u64
+        let changed = 0u64
+        let failed = false
+        for e in log {
+            match e.body {
+                .PlanSubmitted(_) => plans += 1u64
+                .OwnerChanged { station, .. } => if e.actor == planner && station is .Build { changed += 1u64 }
+                .ToolFinished { failed: bad, .. } => if bad { failed = true }
+                _ => {}
+            }
+        }
+        assert plans == 1u64 && changed == 0u64 && !failed
+    }
+}

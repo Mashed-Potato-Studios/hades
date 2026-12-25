@@ -139,12 +139,21 @@ priv fn follow_title(text: str) -> str {
     out
 }
 
-/// Starts a new task from a merged task's branch, keeping the link to it.
-priv fn Desk.follow_up(mut d: Desk, w: Wires, t: hades.core.Task, text: str) needs { Desking } fails { sql.Error, std.sys.IoError, hades.core.RuleError } {
+/// Starts a new task from a merged task's branch, keeping the link to it. A finished goal starts
+/// from the newest commit of its base branch, since its parts merged after it was made.
+priv fn Desk.follow_up(mut d: Desk, w: Wires, t: hades.core.Task, text: str) needs { Desking } fails { sql.Error, std.sys.IoError, hades.core.RuleError, hades.engine.GitError } {
     let title = follow_title(text)
     if title.is_empty() { return }
     let id = "t${std.sys.Clock.wall().ns / 1_000_000}"
-    let base = if !t.merge_commit.is_empty() { t.merge_commit.clone() } else if !t.head.is_empty() { t.head.clone() } else { t.base_commit.clone() }
+    let base = if t.is_goal {
+        hades.engine.commit_id(hades.engine.repo_place(t.repo), "refs/heads/${t.base_branch}")?
+    } else if !t.merge_commit.is_empty() {
+        t.merge_commit.clone()
+    } else if !t.head.is_empty() {
+        t.head.clone()
+    } else {
+        t.base_commit.clone()
+    }
     let made = hades.engine.append(d.config.device, id, d.me(), .FollowUpCreated {
         title: title.clone(), repo: t.repo.clone(), base_branch: t.base_branch.clone()
         base_commit: base, local_network: t.local_network, parent: t.id.clone()
@@ -420,8 +429,9 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
         .SideTabs { on } => d.remember(Workspaces { side_tabs: on, ..d.places.clone() })?,
         .TerminalNotice { show } => d.remember(Workspaces { terminal_notice: show, ..d.places.clone() })?
         .WatchWork { task } => tell_work(w, .Watch { task: task.clone() })
-        // Task 3 of docs/superpowers/plans/2026-12-25-ai-team-steps-3-and-4.md fills these in.
-        .CreateGoal { .. } | .SubmitParts { .. } | .ApproveSpecs { .. } => {}
+        .CreateGoal { repo, title, branch, local_network } => desk_create_goal(mut d, w, repo, title, branch, local_network)?
+        .SubmitParts { task, parts } => desk_submit_parts(d, task, parts)?
+        .ApproveSpecs { specs } => desk_approve_specs(d, w, specs)?
         // `Wires.send` takes the first two to the services thread.
         .Ask(_) | .Wish(_) | .Quit => {}
     }
@@ -439,14 +449,16 @@ priv fn say_day(mut d: Desk, w: Wires) needs { sql.Db, std.sys.Clock } fails { s
     tell(w, .Day { used })
 }
 
-/// Passes on everything recorded since the last look, by either thread.
-priv fn Desk.look(mut d: Desk, w: Wires) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+/// Passes on everything recorded since the last look, by either thread, and starts due parts.
+fn Desk.look(mut d: Desk, w: Wires) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    let changed = false
     for id in hades.engine.task_ids()? {
         let known: Option<hades.core.Task> = .None
         for t in d.tasks { if t.id == id { known = .Some(t.clone()) } }
         let since: u64 = if known is .Some(k) { k.events } else { 0 }
         let added = hades.engine.load_after(id, since)?
         if added.len() == 0 { continue }
+        changed = true
         let tool_done = added.any { e => e.body is .ToolFinished { .. } }
         for e in added { known = .Some(hades.core.apply(known, e)?) }
         if known is .Some(t) {
@@ -458,6 +470,7 @@ priv fn Desk.look(mut d: Desk, w: Wires) needs { Desking } fails { sql.Error, ha
             }
         }
     }
+    if changed { start_due_parts(mut d, w)? }
     say_day(mut d, w)?
 }
 
