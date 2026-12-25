@@ -141,7 +141,7 @@ priv fn Session.submission(s: Session, input: str) -> Submitted needs { std.sys.
     try {
         match s.t.station {
             .Spec => spec_submitted(input)?
-            .Plan => Submitted { body: .PlanSubmitted(std.json.decode<PlanArgs>(input)?.steps.clone()), visual: [] }
+            .Plan => plan_submitted(input)?
             .Review => {
                 let a = std.json.decode<ReviewArgs>(input)?
                 let body: hades.core.Body = if a.approve { .Approved { station: .Review, commit: s.t.head.clone() } } else { .Rejected { station: .Review, reason: a.reason.clone() } }
@@ -168,6 +168,8 @@ priv fn Session.submit(mut s: Session, config: Settings, call: ToolCall) -> Did 
     }
     let body = sub.body.clone()
     let visual = sub.visual.clone()
+    let why = builder_problem(sub.builder, config)
+    if !why.is_empty() { return .Result { output: why, failed: true } }
     try {
         let _ = s.log(body)?
         if !visual.is_empty() {
@@ -176,6 +178,9 @@ priv fn Session.submit(mut s: Session, config: Settings, call: ToolCall) -> Did 
                 .Some(next) => { s.t = next }
                 .None => { s.t = catch_up(base) ?? s.t.clone() }
             }
+        }
+        if !sub.builder.is_empty() {
+            s.t = record_builder(s.device, s.t, s.me, sub.builder)
         }
         .Over
     } catch {
@@ -227,10 +232,10 @@ priv fn Session.use_tools(mut s: Session, config: Settings, calls: Vec<ToolCall>
 }
 
 /// The tools for this station. Build and Review may look at the app they build.
-priv fn Session.tools(s: Session) -> Vec<ToolSpec> {
+priv fn Session.tools(s: Session, config: Settings) -> Vec<ToolSpec> {
     let tools = worktree_tools(s.policy.worktree_writable)
     if look_tool(s.t.station) is .Some(spec) { tools.push(spec) }
-    tools.push(submit_tool(s.t.station))
+    tools.push(submit_tool(s.t.station, config))
     tools
 }
 
@@ -287,7 +292,7 @@ priv fn Session.ask(mut s: Session, a: Agent, tools: Vec<ToolSpec>, system: str,
 
 /// One request and what follows from it. Returns `false` once the session is over.
 priv fn Session.turn(mut s: Session, config: Settings, a: Agent, system: str, on_text: LiveText -> ()) -> bool needs { Working } fails { sql.Error, StoreError, hades.core.RuleError, ModelError, std.sys.IoError, SandboxError } {
-    let tools = s.tools()
+    let tools = s.tools(config)
     let r = s.ask(a, tools, system, on_text)?
     if !s.log(.TokensUsed { input: r.input_tokens, output: r.output_tokens })? { return false }
     if !r.text.trim().is_empty() && !s.log(.MessageSent(without_keys(config, r.text)))? { return false }
@@ -323,7 +328,8 @@ priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveTex
         "${listed("Existing tests this change edits or deletes:", tests)}${listed("Every changed file:", files)}\n\nThe change:\n${shorten(without_keys(config, diff_text(s.w, s.t.base_branch)?), DIFF_HALF)}"
     } else { "" }
     s.turns.push(.User(without_keys(config, opening(s.t, extra))))
-    let system = "$COMMON\n${role_text(s.t.station)}\n${a.instructions}".trim()
+    let designer_built = s.t.authors.any { x => x.kind is .Agent && x.id == DESIGNER_ID }
+    let system = "$COMMON\n${role_text(s.t.station, a, designer_built)}\n${a.instructions}".trim()
     // A turn budget is a batch, not the end of the work. Keep starting fresh batches while the
     // agent is still using tokens; only the token limit or a person stops it.
     loop {
@@ -376,6 +382,7 @@ pub fn drive(device: str, w: Workspace, known: hades.core.Task, config: Settings
     let tried: Vec<str> = []
     loop {
         let before = t.events
+        t = ensure_designer(device, t, config)
         let round = proof_round(t)
         if !round.is_empty() && !tried.contains(round.clone()) {
             tried.push(round)

@@ -1,0 +1,370 @@
+/// The team at work: the planner names who builds, the engine names the designer, and the prompts
+/// tell each teammate its craft.
+namespace hades.engine
+
+priv fn team_agent(id: str) -> Agent {
+    Agent {
+        id: id.clone()
+        model: ModelRef { api: .Claude, base_url: "https://x", model: "m", key: "sk-test-0123456789" }
+    }
+}
+
+priv fn team_staff(model: str, ids: Vec<str>) -> Settings {
+    let agents: Vec<Agent> = [
+        Agent { id: id.clone(), model: ModelRef { api: .Claude, base_url: "https://x", model: model.clone(), key: "sk-test-0123456789" } }
+        for id in ids
+    ]
+    Settings { agents: move agents }
+}
+
+priv fn team_calls(words: std.sync.Channel<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    while words.try_recv() is .Ok(line) { out.push(line.clone()) }
+    out
+}
+
+/// A scripted model that picks its script from `m.model`. Each session reports its system prompt
+/// and first user turn once, so the tests can check what each teammate was told.
+priv layer TeamModel(words: std.sync.Channel<str>): Model {
+    fn ask(m: ModelRef, r: Request, _text: LiveText -> (), _keep: () -> bool) -> Reply fails { ModelError, std.sys.IoError } {
+        let n = proof_replies(r)
+        let v = seen(r)
+        if n == 0 { let _ = words.try_send("${m.model}|${r.system}|${v.first}") }
+        let sys = r.system
+        if sys.contains("at Spec") {
+            if m.model == "visual" || m.model == "designer_rejects" || m.model == "no_designer" || m.model == "designer_built" {
+                return proof_reply("submit", r#"{"goal":"See it","criteria":["c0","c1"],"test_command":"true","visual":[{"criterion":0,"page":"/shop"}]}"#)
+            }
+            return proof_reply("submit", r#"{"goal":"g","criteria":["c0"],"test_command":"true"}"#)
+        }
+        if sys.contains("at Plan") {
+            if m.model == "bad_builder" {
+                if v.replies == 0 { return proof_reply("submit", r#"{"steps":[{"text":"do","files":["b.txt"],"meets":[0]}],"builder":"plumber"}"#) }
+                return proof_reply("submit", r#"{"steps":[{"text":"do","files":["b.txt"],"meets":[0]}]}"#)
+            }
+            if m.model == "names_back_end" || m.model == "lead_wins" {
+                return proof_reply("submit", r#"{"steps":[{"text":"do","files":["b.txt"],"meets":[0]}],"builder":"back_end"}"#)
+            }
+            if m.model == "designer_built" {
+                return proof_reply("submit", r#"{"steps":[{"text":"do","files":["b.txt"],"meets":[0,1]}],"builder":"designer"}"#)
+            }
+            if m.model == "visual" || m.model == "designer_rejects" || m.model == "no_designer" {
+                return proof_reply("submit", r#"{"steps":[{"text":"do","files":["b.txt"],"meets":[0,1]}]}"#)
+            }
+            return proof_reply("submit", r#"{"steps":[{"text":"do","files":["b.txt"],"meets":[0]}]}"#)
+        }
+        if sys.contains("You are the builder") {
+            if v.replies == 0 {
+                let name = if v.first.contains("fix it") { "b2.txt" } else { "b1.txt" }
+                return proof_reply("edit_file", "{\"path\":\"$name\",\"old\":\"\",\"new\":\"x\\n\"}")
+            }
+            return proof_reply("submit", r#"{"summary":"done"}"#)
+        }
+        if sys.contains("You are the designer") {
+            if v.first.contains("fix it") { return proof_reply("submit", r#"{"approve":true,"reason":"ok now"}"#) }
+            if m.model == "designer_rejects" { return proof_reply("submit", r#"{"approve":false,"reason":"fix it"}"#) }
+            return proof_reply("submit", r#"{"approve":true,"reason":"seen"}"#)
+        }
+        if sys.contains("the reviewer") { return proof_reply("submit", r#"{"approve":true,"reason":"good"}"#) }
+        proof_say("nothing", .Refused)
+    }
+}
+
+test "the plan schema offers only the building teammates that are set up" {
+    let all = team_staff("m", ["planner", "builder", "back_end", "designer", "reviewer"])
+    let schema = submit_tool(.Plan, all).schema
+    assert schema.contains("\"builder\":") && schema.contains("\"enum\":[\"builder\",\"back_end\",\"designer\"]")
+    let one = team_staff("m", ["planner", "builder", "reviewer"])
+    assert !submit_tool(.Plan, one).schema.contains("\"enum\"")
+    let none = team_staff("m", ["planner", "reviewer"])
+    assert !submit_tool(.Plan, none).schema.contains("\"enum\"")
+    let two = team_staff("m", ["planner", "back_end", "designer"])
+    assert submit_tool(.Plan, two).schema.contains("\"enum\":[\"back_end\",\"designer\"]")
+    let old = std.json.decode<PlanArgs>(r#"{"steps":[{"text":"do","files":[],"meets":[0]}]}"#)?
+    assert old.builder.is_empty() && old.steps.len() == 1
+    let made = std.json.decode<PlanArgs>(r#"{"steps":[],"builder":"back_end"}"#)?
+    assert made.builder == "back_end"
+}
+
+test "role text tells each builder its craft and tells the designer what to judge" {
+    let plan = role_text(.Plan, team_agent("planner"))
+    assert plan.contains("screens and what people touch") && plan.contains("data, rules and servers") && plan.contains("what is visible")
+    let made = role_text(.Build, team_agent("builder"))
+    assert made.contains("You are the builder") && made.contains("screens and what people touch")
+    let data = role_text(.Build, team_agent("back_end"))
+    assert data.contains("You are the builder") && data.contains("data, rules and servers") && !data.contains("screens and what people touch")
+    let seen_by = role_text(.Build, team_agent("designer"))
+    assert seen_by.contains("You are the builder") && seen_by.contains("what is visible")
+    let judge = role_text(.Review, team_agent("designer"))
+    assert judge.contains("judge only what can be seen") && judge.contains("look_at_page") && judge.contains("narrow")
+    assert judge.contains("reject") && judge.contains("reasons the builder can act on")
+    assert judge.contains("no page can be opened") && judge.contains("approve only what the change itself shows")
+    let review = role_text(.Review, team_agent("reviewer"))
+    assert review.contains("the reviewer") && !review.contains("look at the pages yourself")
+    let built = role_text(.Review, team_agent("reviewer"), true)
+    assert built.contains("the reviewer") && built.contains("look at the pages yourself")
+    assert role_text(.Test, team_agent("builder")).is_empty() && role_text(.Merge, team_agent("builder")).is_empty()
+}
+
+test "the planner names back_end and that agent commits" {
+    let words = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move words)
+    provide { Flow, TeamModel(words), NoPage } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-team")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_spec_task(tmp.path())?
+        let cfg = team_staff("names_back_end", ["planner", "builder", "back_end", "reviewer"])
+        let pat = hades.core.person("pat")
+        let t = drive("dev", r.w, r.t, cfg, { _ => () })?.task
+        assert t.station is .Spec && t.status is .WaitingForPerson
+        let t = drive("dev", r.w, record("dev", t, pat, .Approved { station: .Spec, commit: "" })?, cfg, { _ => () })?.task
+        assert t.station is .Merge && t.status is .WaitingForPerson
+        assert t.authors == [hades.core.agent("back_end")]
+        let log = load("t1")?
+        let plan_at: i64 = -1
+        let owner_at: i64 = -1
+        let commit_actor = ""
+        for i in 0..log.len() {
+            let e = log[i].clone()
+            match e.body {
+                .PlanSubmitted(_) => plan_at = i.to_i64()
+                .OwnerChanged { station, owner } => if e.actor == hades.core.agent("planner") && station is .Build {
+                    owner_at = i.to_i64()
+                    assert owner == hades.core.agent("back_end")
+                }
+                .Committed(_) => commit_actor = e.actor.id.clone()
+                _ => {}
+            }
+        }
+        assert plan_at >= 0 && owner_at == plan_at + 1 && commit_actor == "back_end"
+        let said = team_calls(words)
+        assert said.any { line => line.contains("at Plan") && line.contains("screens and what people touch") && line.contains("data, rules and servers") && line.contains("what is visible") }
+        assert said.any { line => line.contains("You are the builder") && line.contains("data, rules and servers") }
+        assert !said.any { line => line.contains("You are the builder") && line.contains("screens and what people touch") }
+        let t = drive("dev", r.w, record("dev", t, pat, .Approved { station: .Merge, commit: t.head.clone() })?, cfg, { _ => () })?.task
+        assert t.status is .Merged && head_of(r.lab, "main")? == t.head
+    }
+}
+
+test "a visual task goes to the reviewer, the designer and then merge" {
+    let words = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move words)
+    provide { Flow, TeamModel(words), NoPage } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-team")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_spec_task(tmp.path())?
+        let cfg = team_staff("visual", ["planner", "builder", "reviewer", "designer"])
+        let pat = hades.core.person("pat")
+        let t = drive("dev", r.w, r.t, cfg, { _ => () })?.task
+        assert t.station is .Spec && t.status is .WaitingForPerson
+        let t = drive("dev", r.w, record("dev", t, pat, .Approved { station: .Spec, commit: "" })?, cfg, { _ => () })?.task
+        assert t.station is .Merge && t.status is .WaitingForPerson
+        assert t.designer == "designer" && t.reviewed_commit == t.head && !t.head.is_empty()
+        let c = t.head.clone()
+        let log = load("t1")?
+        let steps: Vec<str> = []
+        for e in log {
+            match e.body {
+                .Committed(_) => steps.push("commit:${e.actor.id}")
+                .DesignerNamed { designer } => steps.push("named:${designer.id}")
+                .StationStarted { station } => if station is .Review { steps.push("start:${e.actor.id}") }
+                .Approved { station, commit } => if station is .Review { steps.push("yes:${e.actor.id}:$commit") }
+                _ => {}
+            }
+        }
+        let expected: Vec<str> = [
+            "commit:builder"
+            "named:designer"
+            "start:reviewer"
+            "yes:reviewer:$c"
+            "start:designer"
+            "yes:designer:$c"
+        ]
+        assert steps == expected
+        let said = team_calls(words)
+        assert said.any { line => line.contains("You are the designer") && line.contains("judge only what can be seen") && line.contains("narrow") }
+        assert !said.any { line => line.contains("the reviewer") && line.contains("look at the pages yourself") }
+        let t = drive("dev", r.w, record("dev", t, pat, .Approved { station: .Merge, commit: t.head.clone() })?, cfg, { _ => () })?.task
+        assert t.status is .Merged && head_of(r.lab, "main")? == t.head
+    }
+}
+
+test "the designer rejects and both approve the next commit" {
+    let words = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move words)
+    provide { Flow, TeamModel(words), NoPage } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-team")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_rig(tmp.path(), ["c0", "c1"], [hades.core.VisualPage { criterion: 0, path: "/shop" }])?
+        let cfg = team_staff("designer_rejects", ["planner", "builder", "reviewer", "designer"])
+        let t = drive("dev", r.w, r.t, cfg, { _ => () })?.task
+        assert t.station is .Merge && t.status is .WaitingForPerson
+        assert t.designer == "designer" && t.rounds == 1 && t.reviewed_commit == t.head
+        let log = load("t1")?
+        let named: u64 = 0
+        let commits: u64 = 0
+        let first_commit = ""
+        let reviewer_yes: u64 = 0
+        let designer_yes: u64 = 0
+        let designer_no: u64 = 0
+        for e in log {
+            match e.body {
+                .DesignerNamed { .. } => named += 1
+                .Committed(c) => {
+                    if commits == 0 { first_commit = c.clone() }
+                    commits += 1
+                }
+                .Rejected { station, reason } => if station is .Review && e.actor == hades.core.agent("designer") && reason == "fix it" { designer_no += 1 }
+                .Approved { station, commit } => if station is .Review {
+                    if e.actor == hades.core.agent("reviewer") { reviewer_yes += 1 }
+                    else if e.actor == hades.core.agent("designer") { designer_yes += 1; assert commit == t.head }
+                }
+                _ => {}
+            }
+        }
+        assert named == 1 && commits == 2 && designer_no == 1 && reviewer_yes == 2 && designer_yes == 1
+        assert t.head != first_commit && t.authors == [hades.core.agent("builder")]
+        let said = team_calls(words)
+        assert said.any { line => line.contains("You are the builder") && line.contains("fix it") }
+        let pat = hades.core.person("pat")
+        let t = drive("dev", r.w, record("dev", t, pat, .Approved { station: .Merge, commit: t.head.clone() })?, cfg, { _ => () })?.task
+        assert t.status is .Merged
+    }
+}
+
+test "a designer who built is not asked to approve" {
+    let words = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move words)
+    provide { Flow, TeamModel(words), NoPage } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-team")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_spec_task(tmp.path())?
+        let cfg = team_staff("designer_built", ["planner", "builder", "designer", "reviewer"])
+        let pat = hades.core.person("pat")
+        let t = drive("dev", r.w, r.t, cfg, { _ => () })?.task
+        assert t.station is .Spec && t.status is .WaitingForPerson
+        let t = drive("dev", r.w, record("dev", t, pat, .Approved { station: .Spec, commit: "" })?, cfg, { _ => () })?.task
+        assert t.station is .Merge && t.status is .WaitingForPerson
+        assert t.designer.is_empty() && !t.needs_designer()
+        assert t.authors == [hades.core.agent("designer")]
+        let log = load("t1")?
+        assert !log.any { e => e.body is .DesignerNamed { .. } }
+        let approved: u64 = 0
+        let commit_actor = ""
+        for e in log {
+            match e.body {
+                .Approved { station, .. } => if station is .Review && e.actor == hades.core.agent("reviewer") { approved += 1 }
+                .Committed(_) => commit_actor = e.actor.id.clone()
+                _ => {}
+            }
+        }
+        assert approved == 1 && commit_actor == "designer"
+        let said = team_calls(words)
+        assert said.any { line => line.contains("You are the builder") && line.contains("what is visible") }
+        assert said.any { line => line.contains("the reviewer") && line.contains("look at the pages yourself") }
+        assert !said.any { line => line.contains("You are the designer") }
+        let t = drive("dev", r.w, record("dev", t, pat, .Approved { station: .Merge, commit: t.head.clone() })?, cfg, { _ => () })?.task
+        assert t.status is .Merged
+    }
+}
+
+test "without a designer in the settings the reviewer alone approves" {
+    let words = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move words)
+    provide { Flow, TeamModel(words), NoPage } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-team")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_spec_task(tmp.path())?
+        let cfg = team_staff("visual", ["planner", "builder", "reviewer"])
+        let pat = hades.core.person("pat")
+        let t = drive("dev", r.w, r.t, cfg, { _ => () })?.task
+        assert t.station is .Spec && t.status is .WaitingForPerson
+        let t = drive("dev", r.w, record("dev", t, pat, .Approved { station: .Spec, commit: "" })?, cfg, { _ => () })?.task
+        assert t.station is .Merge && t.status is .WaitingForPerson && t.designer.is_empty()
+        let log = load("t1")?
+        assert !log.any { e => e.body is .DesignerNamed { .. } }
+        let approved: u64 = 0
+        for e in log {
+            match e.body {
+                .Approved { station, .. } => if station is .Review {
+                    assert e.actor == hades.core.agent("reviewer")
+                    approved += 1
+                }
+                _ => {}
+            }
+        }
+        assert approved == 1
+        let said = team_calls(words)
+        assert !said.any { line => line.contains("You are the designer") }
+        assert !said.any { line => line.contains("look at the pages yourself") }
+    }
+}
+
+test "a lead's choice wins over the planner's" {
+    let words = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move words)
+    provide { Flow, TeamModel(words), NoPage } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-team")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_spec_task(tmp.path())?
+        let cfg = team_staff("lead_wins", ["planner", "builder", "back_end", "designer", "reviewer"])
+        let pat = hades.core.person("pat")
+        let t = drive("dev", r.w, r.t, cfg, { _ => () })?.task
+        assert t.station is .Spec && t.status is .WaitingForPerson
+        let approved = record("dev", t, pat, .Approved { station: .Spec, commit: "" })?
+        let led = record("dev", approved, pat, .OwnerChanged { station: .Build, owner: hades.core.agent("builder") })?
+        assert led.owner_of(.Build) == hades.core.agent("builder")
+        let t = drive("dev", r.w, led, cfg, { _ => () })?.task
+        assert t.station is .Merge && t.status is .WaitingForPerson
+        assert t.authors == [hades.core.agent("builder")]
+        let log = load("t1")?
+        let plan_at: i64 = -1
+        let lead_owner: u64 = 0
+        let planner_owner: u64 = 0
+        let commit_actor = ""
+        for i in 0..log.len() {
+            let e = log[i].clone()
+            match e.body {
+                .PlanSubmitted(_) => plan_at = i.to_i64()
+                .OwnerChanged { station, .. } => if station is .Build {
+                    if e.actor == pat { lead_owner += 1 }
+                    if e.actor == hades.core.agent("planner") { planner_owner += 1 }
+                }
+                .Committed(_) => commit_actor = e.actor.id.clone()
+                _ => {}
+            }
+        }
+        assert plan_at >= 0 && lead_owner == 1 && planner_owner == 0 && commit_actor == "builder"
+    }
+}
+
+test "an unknown builder name is refused before anything is recorded" {
+    let words = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move words)
+    provide { Flow, TeamModel(words), NoPage } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-team")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_spec_task(tmp.path())?
+        let cfg = team_staff("bad_builder", ["planner", "builder", "back_end", "reviewer"])
+        let pat = hades.core.person("pat")
+        let t = drive("dev", r.w, r.t, cfg, { _ => () })?.task
+        assert t.station is .Spec && t.status is .WaitingForPerson
+        let t = drive("dev", r.w, record("dev", t, pat, .Approved { station: .Spec, commit: "" })?, cfg, { _ => () })?.task
+        assert t.station is .Merge && t.status is .WaitingForPerson
+        assert t.authors == [hades.core.agent("builder")]
+        let log = load("t1")?
+        let plans: u64 = 0
+        let owners: u64 = 0
+        let refused = ""
+        for e in log {
+            match e.body {
+                .PlanSubmitted(_) => plans += 1
+                .OwnerChanged { .. } => if e.actor == hades.core.agent("planner") { owners += 1 }
+                .ToolFinished { output, failed, .. } => if failed && output.contains("plumber") { refused = output.clone() }
+                _ => {}
+            }
+        }
+        assert plans == 1 && owners == 0
+        assert refused.contains("plumber") && refused.contains("builder")
+    }
+}
