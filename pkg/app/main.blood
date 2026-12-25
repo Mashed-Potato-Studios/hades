@@ -80,7 +80,8 @@ priv const NEWS_MS: u64 = 100
 
 /// The account's parts: the wires to its screens, whether its server is up, what ends the server, and the key
 /// that only the server and the client know.
-struct Account { wires: charon.client.Wires, up: hades.accounts.Up, stop: std.sync.Channel<bool>, key: str }
+/// `servers` tells the client that it should go on with another server.
+struct Account { wires: charon.client.Wires, up: hades.accounts.Up, stop: std.sync.Channel<bool>, servers: std.sync.Channel<str>, key: str }
 
 /// Runs the accounts server and tells the window why nobody can sign in, or that people can.
 priv fn serve_accounts(dir: str, a: Account, w: hades.app.Wires) needs { hades.accounts.Machine } {
@@ -93,11 +94,38 @@ priv fn serve_accounts(dir: str, a: Account, w: hades.app.Wires) needs { hades.a
     a.up.set(false)
 }
 
+/// The first line a program writes, or nothing if it fails.
+priv fn line_from(program: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } {
+    let said = ""
+    let spec = hades.engine.RunSpec { program: program.clone(), args: args.clone(), timeout_ns: 5_000_000_000 }
+    let _ = hades.engine.run_streaming(spec, { bytes => said.push(std.text.from_utf8_lossy(bytes)); said.len() < 1_000 }) catch { std.sys.IoError { kind: _, path: _ } => return "" }
+    charon.core.one_line(said, 60)
+}
+
+/// What the person called this computer, for the page that asks before a sign-in and for the list of devices.
+priv fn computer_name() -> str needs { std.sys.Process, std.sys.Clock } {
+    let given = line_from("/usr/sbin/scutil", ["--get", "ComputerName"])
+    if !given.is_empty() { return given }
+    let host = line_from("/bin/hostname", [])
+    if host.is_empty() { hades.app.DEVICE_NAME.clone() } else { host }
+}
+
+/// The client for one server, until it is told to end. The key is only for the server inside this app.
+priv fn work_with(a: Account, server: str, device: str) needs { charon.client.Working } {
+    let ours = server == hades.accounts.ADDRESS
+    let set = charon.client.Settings { app: "Hades", server: server.clone(), device: device.clone(), key: if ours { a.key.clone() } else { "" } }
+    if ours { provide { hades.accounts.OnlyOurs(a.up) } { charon.client.work(set, a.wires) } } else { charon.client.work(set, a.wires) }
+}
+
 /// Runs the client. Without the server it still knows who was signed in last.
-priv fn keep_account(a: Account) needs { ui.desktop.CredentialHost, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn keep_account(a: Account, first: str) needs { ui.desktop.CredentialHost, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     provide { charon.curl.Curl, charon.client.MacBrowser, charon.client.MacClipboard } {
-        provide { hades.accounts.OnlyOurs(a.up) } {
-            charon.client.work(charon.client.Settings { app: "Hades", server: hades.accounts.ADDRESS, device: hades.app.DEVICE_NAME, key: a.key.clone() }, a.wires)
+        let device = computer_name()
+        let server = first.clone()
+        loop {
+            work_with(a, server, device)
+            // It ends when Hades closes, or because there is another server to go on with.
+            match a.servers.try_recv() { .Ok(next) => server = next.clone(), .Err(_) => return }
         }
     }
 }
@@ -140,8 +168,10 @@ priv fn open_outside(mut s: hades.app.State) needs { ui.desktop.Host } {
     try { ui.desktop.open_url(s.browser.address)? } catch { e => s.problem = "The browser did not open: $e" }
 }
 
-priv fn open_window(move s: hades.app.State, w: hades.app.Wires, account: charon.client.Wires, avatars: hades.app.Avatars) needs { ui.WindowHost, ui.desktop.Host, hades.app.TitleBar, hades.app.WebPane, Shells } {
+priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, avatars: hades.app.Avatars) needs { ui.WindowHost, ui.desktop.Host, hades.app.TitleBar, hades.app.WebPane, Shells } {
     let still = s.still
+    let account = a.wires
+    let server = hades.app.server_of(s.settings.config)
     let r = ui.app.Runner.open<ui.app.Main, hades.app.Msg>()
     r.set_fonts(hades.app.fonts())
     r.set_idle_wait_ms(NEWS_MS)
@@ -166,7 +196,7 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, account: charon
             if s.gate(m) is .Some(go) {
                 if go is .Quit && s.ask_to_quit() { cmds.quit() }
                 if go is .TitleBarDoubleClick { hades.app.TitleBar.double_click() }
-                if go is .Auth(a) { s.auth.update(a, account) }
+                if go is .Auth(auth_msg) { s.auth.update(auth_msg, account) }
                 if go is .ChooseFolder { choose_folder(mut s, w) }
                 if go is .ManageUsage { manage_usage(mut s) }
                 if go is .Browser(.FocusAddress) { cmds.focus(hades.app.browser_address_id(s)) }
@@ -185,6 +215,14 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, account: charon
         if now >= look_at {
             look_at = now + NEWS_MS * 1_000_000
             if take_outside(mut s, w, account) { r.invalidate(ui.app.MAIN) }
+        }
+        let chosen = hades.app.server_of(s.saved ?? s.settings.config)
+        if s.saved is .Some(_) && chosen != server {
+            server = chosen.clone()
+            // What is shown belongs to the server before.
+            s.auth = charon.client.Auth {}
+            let _ = a.servers.try_send(chosen)
+            charon.client.stop(account)
         }
         avatars.refresh(mut r, mut s)
         hades.app.keep_window(mut follow, mut r, mut s)
@@ -255,7 +293,7 @@ priv fn run_app(dir: str) needs { Mac, hades.app.WebLook, hades.accounts.Machine
         hades.engine.open_store()?
         let key = try { charon.core.new_secret()? } catch { _ => fail std.sys.IoError { kind: .Invalid, path: "/dev/urandom" } }
         let w = hades.app.new_wires()
-        let a = Account { wires: charon.client.new_wires(), up: hades.accounts.new_up(), stop: std.sync.Channel.unbounded<bool>(), key }
+        let a = Account { wires: charon.client.new_wires(), up: hades.accounts.new_up(), stop: std.sync.Channel.unbounded<bool>(), servers: std.sync.Channel.unbounded<str>(), key }
         let avatars = hades.app.new_avatars()
         scope {
             let avatar = fork { avatars.work() }
@@ -269,8 +307,8 @@ priv fn run_app(dir: str) needs { Mac, hades.app.WebLook, hades.accounts.Machine
             let work = fork { part_thread(.Work, dir, w) }
             let preview = fork { part_thread(.Preview, dir, w) }
             let accounts = fork { serve_accounts(dir, a, w) }
-            let account = fork { keep_account(a) }
-            open_window(hades.app.State { screen: .Splash, settings: hades.app.draft_of(config), still, terminal: hades.app.TerminalState { root: dir.clone() } }, w, a.wires, avatars)
+            let account = fork { keep_account(a, hades.app.server_of(config)) }
+            open_window(hades.app.State { screen: .Splash, settings: hades.app.draft_of(config), still, terminal: hades.app.TerminalState { root: dir.clone() } }, w, a, avatars)
             avatars.requests.close()
             hades.app.close_services(w)
             charon.client.stop(a.wires)
@@ -288,10 +326,11 @@ priv fn run_app(dir: str) needs { Mac, hades.app.WebLook, hades.accounts.Machine
             avatar.join_ok()
         }
         hades.app.drop_avatars(move avatars)
-        let Account { wires, up, stop, key: _ } = move a
+        let Account { wires, up, stop, servers, key: _ } = move a
         charon.client.drop_wires(move wires)
         hades.accounts.drop_up(move up)
         std.sync.Channel.release(move stop)
+        std.sync.Channel.release(move servers)
         hades.app.drop_wires(move w)
     }
 }
