@@ -16,6 +16,18 @@ priv fn knock(url: str) needs { std.sys.Process } {
     let _ = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } => return, std.sys.Nonzero { .. } => return }
 }
 
+/// A browser that opens the page an open server shows before a sign-in, and presses its button.
+priv layer OpenBrowser(who: str): Browser needs { http.Call, std.sys.Process } {
+    fn open(url: str) fails { BrowserError } {
+        let tab = charon.testing.Tab {}
+        let page = try { tab.visit(url)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail BrowserError.Failed }
+        let provider = if page.status == 200 { try { tab.press(url)? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail BrowserError.Failed } } else { page }
+        if who == "away" { return }
+        let back = try { tab.visit(charon.testing.agree(provider.to, who))? } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => fail BrowserError.Failed }
+        knock(back.to)
+    }
+}
+
 /// A browser in which `who` agrees at the provider. Empty stops there. `away` never comes back.
 /// `first` is what a stranger sends to the port before the person's own answer.
 priv layer FakeBrowser(who: str, first: str): Browser needs { http.Call, std.sys.Process } {
@@ -298,6 +310,26 @@ test "every way a sign-in can fail is told apart" {
             assert k.shown.trouble == .Some(.Taken) && name_in(k) == "Tomás Reyes"
             provide { Down, FakeBrowser("maya", "") } { assert k.sign_in(w, "google") }
             assert k.shown.trouble == .Some(.NoServer) && name_in(k) == "Tomás Reyes"
+        }
+    }
+}
+
+test "a sign-in refused with 403 asks to sign in again, and the person stays signed in" {
+    let open = "https://accounts.example.com"
+    let open_set = Settings { app: "Fernway", server: open.clone(), device: "Test Mac" }
+    let open_accounts = charon.server.Settings { address: open.clone(), providers: [charon.testing.pretend_google("http://127.0.0.1:4401"), charon.testing.pretend_github("http://127.0.0.1:4401")] }
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, ui.desktop.CredentialHost.Memory, NoClipboard, sql.sqlite.Memory, charon.testing.Pretend(charon.testing.people(), app_keys()), charon.testing.PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(open_accounts) } {
+        charon.server.open_store()?
+        let w = new_wires()
+        defer drop_wires(move w)
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let k = new_worker(open_set)
+            k.look()
+            provide { OpenBrowser("maya") } { assert k.sign_in(w, "google") }
+            assert name_in(k) == "Maya Odunsi"
+            let _ = sql"UPDATE sessions SET begun_ms = 0".exec()?
+            provide { OpenBrowser("maya") } { assert k.sign_in(w, "github") }
+            assert k.shown.trouble == .Some(.SignInAgain) && name_in(k) == "Maya Odunsi" && k.shown.me is .Some(_)
         }
     }
 }

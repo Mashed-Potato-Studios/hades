@@ -5,8 +5,7 @@ own computer, so signing in works for you alone. You can always choose **Work wi
 
 Once you are signed in, the account button at the top right also opens **Devices**, where you sign out other
 sessions, and your team, where you make teams, invite people with a link that works once, and give them roles.
-A teammate on another computer cannot reach your accounts server yet. That comes with part 3, which puts the
-server on the internet.
+A teammate on another computer cannot reach the server inside your Hades. For that your team needs [a server of its own](server.md).
 
 Google and GitHub only let registered apps sign people in, and only you can register one. You need at least
 one of the two. GitHub is the quicker one.
@@ -55,4 +54,5 @@ later, open it again. Never put this file into Git or send it to anyone.
 | Your session | This Mac's Keychain, under "Hades sign-in" |
 | Your name, address and connected accounts | `accounts.db` in the Hades data folder. It holds fingerprints of sessions, never the sessions themselves |
 | The keys from Google and GitHub | `accounts-keys.env` in the same folder |
+| What your computer is called | In the list of devices on the server you sign in to. Only you see it there |
 | Your password | Nowhere. Only Google or GitHub ever sees it |
