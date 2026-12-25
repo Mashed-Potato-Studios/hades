@@ -100,44 +100,123 @@ test "Edit starts only at Build and says why when it is off" {
     assert build.files.editing is .None
 }
 
-test "unsaved text asks before another file, another task and Quit" {
-    let s = fs_state()
+/// What the window does with a message: the gate first, then the update.
+priv fn fs_do(mut s: State, m: Msg) -> Vec<Command> {
+    match s.gate(m) { .Some(go) => update(mut s, go), .None => [] }
+}
+
+/// A task at Build with `a.txt` open and "mine" typed over "one".
+priv fn fs_typed() -> State {
+    let s = State { tasks: [fs_task(.Build, .Running), hades.core.Task { id: "t2", ..fs_task(.Build, .Running) }], ..fs_state() }
     let _ = update(mut s, .Tick)
-    let _ = take_file_jobs(mut s)
     fs_list(mut s, "t1", ["a.txt", "b.txt"])
     fs_open(mut s, "a.txt", "one\n")
     let _ = update(mut s, .Files(.StartEdit))
-    assert fs_set_editor_text(mut s, "mine\n")
-    assert s.files_dirty()
-    let _ = update(mut s, .Files(.Open { path: "b.txt" }))
-    assert s.files.ask is .Some(_) && s.files.path == "a.txt"
-    let _ = update(mut s, .Files(.AskCancel))
-    assert s.files.ask is .None && s.files_dirty()
-    let _ = update(mut s, .Files(.Open { path: "b.txt" }))
-    let _ = update(mut s, .Files(.AskDiscard))
-    assert s.files.ask is .None && !s.files_dirty() && s.files.path == "b.txt"
-    let _ = update(mut s, .Files(.Open { path: "a.txt" }))
+    assert fs_set_editor_text(mut s, "mine\n") && s.files_dirty()
     let _ = take_file_jobs(mut s)
-    take_news(mut s, .FileRead { task: "t1", project: "", path: "a.txt", result: FilesReadResult.Text { text: "one\n" } })
-    let _ = update(mut s, .Files(.StartEdit))
-    assert fs_set_editor_text(mut s, "mine\n")
-    let _ = update(mut s, .OpenTask { id: "t2" })
-    assert s.files.ask is .Some(_) && s.open == "t1"
-    let out = update(mut s, .Files(.AskDiscard))
-    assert out == [.Open { task: "t2" }] && s.open == "t2"
-    let _ = update(mut s, .OpenTask { id: "t1" })
+    s
+}
+
+test "everything that would put a file away asks first while its text is not saved" {
+    let leaving: Vec<Msg> = [
+        .Quit, .ChooseFolder, .CreateTask, .OpenTask { id: "t2" }, .OpenFile { path: "b.txt" },
+        .Files(.Open { path: "b.txt" }), .Files(.StopEdit), .Panel(.ShowProject { repo: "/other" }),
+    ]
+    for m in leaving {
+        let s = fs_typed()
+        assert s.gate(m) is .None && s.files.ask == .Some(m.clone())
+        let _ = fs_do(mut s, .Files(.AskCancel))
+        assert s.files.ask is .None && s.files_dirty() && s.open == "t1"
+        assert s.gate(m) is .None
+        assert s.gate(.Files(.AskDiscard)) == .Some(m.clone()) && !s.files_dirty()
+    }
+    let staying: Vec<Msg> = [.ShowSettings, .Tick, .OpenTask { id: "t1" }, .OpenFile { path: "a.txt" }, .Files(.Open { path: "a.txt" })]
+    let s = fs_typed()
+    for m in staying {
+        let _ = fs_do(mut s, m)
+        assert s.files.ask is .None && s.files_dirty() && s.files.path == "a.txt"
+    }
+    let clean = fs_state()
+    assert clean.gate(.Quit) == .Some(.Quit)
+}
+
+test "closing the project on show asks first, and closing another one does not" {
+    let place = Workspace { repo: "/r", task: "t1" }
+    let other = Workspace { repo: "/other" }
+    let s = fs_typed()
+    s.places = Workspaces { open: "/r", list: [place, other] }
+    s.files.project = "/r"
+    assert s.gate(.Panel(.CloseProject { repo: "/other" })) is .Some(_)
+    // Its tasks still run, so the window asks about them first.
+    assert s.gate(.Panel(.CloseProject { repo: "/r" })) is .Some(_)
+    s.window.ask_close = "/r"
+    assert s.gate(.Panel(.ConfirmClose)) is .None && s.files.ask is .Some(_)
+}
+
+test "Save in the question saves, and only then does what waited" {
+    let s = fs_typed()
+    assert fs_do(mut s, .OpenTask { id: "t2" }).is_empty()
+    let _ = fs_do(mut s, .Files(.AskSave))
+    assert s.files.ask is .None && s.open == "t1"
+    assert take_file_jobs(mut s).any { j => j is .SaveFile { after: "mine\n", .. } }
+    take_news(mut s, .FileSaved { task: "t1", project: "", path: "a.txt", result: .Saved { text: "mine\n" } })
+    assert s.open == "t1"
+    assert fs_do(mut s, .Tick) == [.Open { task: "t2" }] && s.open == "t2"
+}
+
+test "a save that fails keeps the text, does nothing that waited, and shows why" {
+    let results: Vec<FilesSaveResult> = [.Changed { now: "agent\n" }, .Refused { why: "No." }, .Failed { why: "Full." }]
+    for result in results {
+        let s = fs_typed()
+        s.screen = .Settings
+        let _ = fs_do(mut s, .Quit)
+        let _ = fs_do(mut s, .Files(.AskSave))
+        take_news(mut s, .FileSaved { task: "t1", project: "", path: "a.txt", result: result.clone() })
+        assert s.screen is .Line && s.files_dirty()
+        assert s.gate(.Tick) == .Some(.Tick)
+        assert !s.files.error.is_empty() || s.files.conflict is .Some(_)
+    }
+    let late = fs_typed()
+    late.tasks = [fs_task(.Test, .Running)]
+    let _ = fs_do(mut late, .Quit)
+    let _ = fs_do(mut late, .Files(.AskSave))
+    assert late.files_dirty() && late.files.error == "Files can be changed while the task is at Build."
+    assert take_file_jobs(mut late).is_empty() && late.gate(.Tick) == .Some(.Tick)
+}
+
+test "text typed while a save runs is asked about again" {
+    let s = fs_typed()
+    let _ = fs_do(mut s, .Quit)
+    let _ = fs_do(mut s, .Files(.AskSave))
+    assert fs_set_editor_text(mut s, "mine and more\n")
+    take_news(mut s, .FileSaved { task: "t1", project: "", path: "a.txt", result: .Saved { text: "mine\n" } })
+    assert s.gate(.Tick) is .None && s.files.ask == .Some(.Quit) && s.files_dirty()
+}
+
+test "a new task does not replace a file with text that is not saved" {
+    let s = fs_typed()
+    take_news(mut s, .Created { task: "t2" })
+    assert s.open == "t1" && s.files_dirty()
+    let clean = fs_state()
+    take_news(mut clean, .Created { task: "t2" })
+    assert clean.open == "t2"
+}
+
+test "a file read again while the editor is open is still shown after Stop editing" {
+    let s = fs_state()
     let _ = update(mut s, .Tick)
-    let _ = take_file_jobs(mut s)
     fs_list(mut s, "t1", ["a.txt"])
     fs_open(mut s, "a.txt", "one\n")
     let _ = update(mut s, .Files(.StartEdit))
-    assert fs_set_editor_text(mut s, "mine\n")
-    let _ = update(mut s, .Quit)
-    assert s.files.ask is .Some(_) && !take_quit(mut s)
-    let _ = update(mut s, .Files(.AskCancel))
-    let _ = update(mut s, .Quit)
-    let _ = update(mut s, .Files(.AskDiscard))
-    assert take_quit(mut s)
+    s.files_tool_done()
+    let _ = update(mut s, .Tick)
+    assert s.files.shown is .Text { .. } && s.files.code.len() == 1u64
+    take_news(mut s, .FileRead { task: "t1", project: "", path: "a.txt", result: .Text { text: "one\n" } })
+    let _ = take_file_jobs(mut s)
+    let _ = update(mut s, .Files(.StopEdit))
+    assert s.files.shown is .Text { text: "one\n" } && s.files.code.len() == 1u64
+    // What the agent wrote meanwhile comes in now.
+    assert take_file_jobs(mut s).any { j => fs_job_is_read(j, "a.txt") }
 }
 
 test "Save sends the task's path and conflict answers load or keep the disk version" {

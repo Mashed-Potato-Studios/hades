@@ -1,0 +1,282 @@
+/// What the person does in Browser, and when its native page may show.
+namespace hades.app
+
+/// One thing to ask the native web view to do.
+@derive(Eq, Show)
+pub enum BrowserAct {
+    Load { url: str }
+    Back
+    Forward
+    Reload
+    Stop
+}
+
+/// The Browser tool's own state. Nothing here touches a system.
+@derive(Eq, Show)
+pub struct BrowserState {
+    /// The real address of the page on show, or the one asked for while it loads.
+    pub address: str = ""
+    /// What is in the field while the person types in it.
+    pub typed: str = ""
+    pub typing: bool = false
+    pub loading: bool = false
+    /// From the page, cut to 200 characters and made one safe line.
+    pub title: str = ""
+    pub can_back: bool = false
+    pub can_forward: bool = false
+    /// Errors in plain words, or empty.
+    pub error: str = ""
+    /// The native error last shown, or 0. Local address errors keep this 0.
+    pub error_code: i64 = 0i64
+    pub error_url: str = ""
+    /// The project whose page this state is for.
+    pub project: str = ""
+    /// Whether this system has a real web view.
+    pub works: bool = true
+    /// Calls for the WebPane service, drained by `flush_browser`.
+    pub acts: Vec<BrowserAct> = []
+}
+
+@derive(Eq, Show)
+pub enum BrowserMsg {
+    /// Opens an address (from a terminal link, another tool, or the address field).
+    Open { address: str }
+    DraftAddress { text: str }
+    CommitAddress
+    Back
+    Forward
+    Reload
+    Stop
+    OpenInBrowser
+    FocusAddress
+    StopTyping
+    News { state: WebState }
+}
+
+priv fn open_into(st: BrowserState, raw: str) -> BrowserState {
+    let out = st.clone()
+    match clean_address(raw) {
+        .Some(url) => {
+            out.address = url.clone()
+            out.typed = url.clone()
+            out.typing = false
+            out.error = ""
+            out.error_code = 0i64
+            out.error_url = ""
+            out.title = ""
+            out.loading = true
+            out.acts.push(BrowserAct.Load { url })
+        }
+        .None => {
+            out.error = ADDRESS_REFUSED
+            out.error_code = 0i64
+            out.error_url = ""
+            out.typing = true
+            out.typed = raw.clone()
+            out.loading = false
+        }
+    }
+    out
+}
+
+pub fn BrowserState.news(st: BrowserState, ws: WebState) -> BrowserState {
+    let out = st.clone()
+    if !out.typing && ws.error == 0i64 && !ws.url.is_empty() { out.address = ws.url.clone() }
+    out.title = page_text(ws.title, 200u64)
+    out.loading = if ws.url.is_empty() && out.loading && out.error_code == 0i64 { out.loading } else { ws.loading }
+    out.can_back = ws.back
+    out.can_forward = ws.forward
+    if ws.error != 0i64 {
+        out.error_code = ws.error
+        out.error = error_words(ws.error, ws.error_url)
+        out.error_url = ws.error_url.clone()
+    } else if out.error_code != 0i64 {
+        out.error_code = 0i64
+        out.error = ""
+        out.error_url = ""
+    }
+    out
+}
+
+/// Applies one Browser message. No system access: `acts` remembers what to ask the web view.
+pub fn BrowserState.take(st: BrowserState, m: BrowserMsg) -> BrowserState {
+    let out = st.clone()
+    match m {
+        .Open { address } => out = open_into(out, address),
+        .DraftAddress { text } => {
+            out.typed = text.clone()
+            out.typing = true
+            out.error = ""
+            out.error_code = 0i64
+            out.error_url = ""
+        }
+        .CommitAddress => {
+            let typed = if out.typing { out.typed.clone() } else { out.address.clone() }
+            out = open_into(out, typed)
+        }
+        .Back => {
+            out.error = ""
+            out.error_code = 0i64
+            out.error_url = ""
+            out.acts.push(BrowserAct.Back)
+        }
+        .Forward => {
+            out.error = ""
+            out.error_code = 0i64
+            out.error_url = ""
+            out.acts.push(BrowserAct.Forward)
+        }
+        // The page that failed never came, so there is nothing to load again but its address.
+        .Reload if !out.error.is_empty() && !out.address.is_empty() => out = open_into(out, out.address.clone()),
+        .Reload => {
+            out.error = ""
+            out.error_code = 0i64
+            out.error_url = ""
+            out.loading = true
+            out.acts.push(BrowserAct.Reload)
+        }
+        .Stop => {
+            out.loading = false
+            out.acts.push(BrowserAct.Stop)
+        }
+        .OpenInBrowser => {}
+        .FocusAddress => {}
+        .StopTyping => {
+            out.typing = false
+            out.typed = out.address.clone()
+        }
+        .News { state } => out = out.news(state)
+    }
+    out
+}
+
+/// The project a browser page belongs to.
+pub fn browser_project(s: State) -> str {
+    match s.places.now() {
+        .Some(p) => p.repo.clone()
+        .None => match s.task() {
+            .Some(t) => t.repo.clone()
+            .None => s.places.open.clone()
+        }
+    }
+}
+
+priv fn saved_address(s: State, repo: str) -> str {
+    for w in s.places.list { if w.repo == repo { return w.browser.clone() } }
+    ""
+}
+
+pub fn State.remember_browser(mut s: State) {
+    let repo = browser_project(s)
+    if repo.is_empty() || s.browser.address.is_empty() { return }
+    let url = s.browser.address.clone()
+    // This runs after every turn, and the address is nearly always the same.
+    if !(s.places.list.any { w => w.repo == repo && w.browser != url }) { return }
+    let list: Vec<Workspace> = []
+    for w in s.places.list {
+        if w.repo == repo { list.push(Workspace { browser: url.clone(), ..w.clone() }) } else { list.push(w.clone()) }
+    }
+    s.places = Workspaces { list, ..s.places.clone() }
+    s.window.keep_repo = repo
+    s.window.keep_page = true
+    s.window.keep_in = KEEP_AFTER
+}
+
+pub fn State.take_browser(mut s: State, m: BrowserMsg) {
+    let st = BrowserState.take(s.browser, m)
+    if st.project.is_empty() { s.browser = BrowserState { project: browser_project(s), ..st.clone() } } else { s.browser = st }
+    s.remember_browser()
+}
+
+pub fn State.take_web_state(mut s: State, ws: WebState) {
+    s.browser = s.browser.news(ws)
+    s.remember_browser()
+}
+
+/// Whether the native page may be over the dock: Browser is on screen and nothing covers it.
+pub fn State.browser_shown(s: State) -> bool {
+    if !(s.screen is .Line) || s.task() is .None { return false }
+    if !s.visible_layout().shows(.Browser) { return false }
+    if !(s.window.menu is .Closed) { return false }
+    if s.auth.menu_open || !(s.auth.page is .Closed) { return false }
+    if s.window.drag is .Some(_) { return false }
+    if !s.window.ask_close.is_empty() || !s.ask_cancel.is_empty() || !s.ask_remove.is_empty() || !s.ask_disconnect.is_empty() || s.files.ask is .Some(_) { return false }
+    if s.browser.project != browser_project(s) { return false }
+    true
+}
+
+/// Executes what the state asked of the native web view, and empties the queue.
+pub fn State.flush_browser(mut s: State, host: u64) needs { WebPane } {
+    let acts = std.mem.take(mut s.browser.acts)
+    for a in acts {
+        match a {
+            .Load { url } => WebPane.load(host, url)
+            .Back => WebPane.back(host)
+            .Forward => WebPane.forward(host)
+            .Reload => WebPane.reload(host)
+            .Stop => WebPane.stop(host)
+        }
+    }
+}
+
+pub fn State.place_browser(mut s: State, host: u64, x: f32, y: f32, w: f32, h: f32, surface_visible: bool) needs { WebPane } {
+    let shown = surface_visible && s.browser_shown() && s.browser.works && s.browser.error.is_empty() && !s.browser.address.is_empty()
+    WebPane.place(host, BROWSER_SLOT, x, y, w, h, shown)
+}
+
+/// The field of the address bar, wherever Browser is drawn right now.
+pub fn browser_address_id(s: State) -> ui.Id {
+    let base = if s.visible_layout().filled is .Some(.Browser) {
+        ui.key("root").child("filled").child("body")
+    } else {
+        let l = s.visible_layout()
+        let at: u64 = 0u64
+        for i in 0..l.groups.len() {
+            if (l.groups[i].tools.any { t => t == .Browser }) { at = i; break }
+        }
+        ui.key("root").child("dock").child("group_${at}").child("body")
+    }
+    base.child("browser_tool").child("bar").child("address").child("box").child("input")
+}
+
+/// Clears a page of another project and loads what this one remembers.
+fn State.enter_browser_project(mut s: State, host: u64) needs { WebPane } {
+    let repo = browser_project(s)
+    if s.browser.project == repo { return }
+    if host != 0u64 { WebPane.close(host) }
+    let saved = clean_address(saved_address(s, repo)) ?? ""
+    let out = BrowserState {
+        address: saved.clone(), typed: saved.clone(), project: repo
+        works: s.browser.works
+    }
+    if !saved.is_empty() { out.acts.push(BrowserAct.Load { url: saved }) }
+    s.browser = out
+}
+
+/// After each turn: keeps the native page under the Browser tool's slot, in step with its state.
+pub fn keep_browser(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { WebPane } {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    let slot = r.take_slot(ix)
+    if move slot is .Some(lw) {
+        let host = lw.sh.host_handle()
+        let focused = lw.session.scene.focused()
+        let placed = lw.session.scene.surface(BROWSER_SLOT)
+        s.browser.works = WebPane.works()
+        s.enter_browser_project(host)
+        if s.browser.typing && focused != browser_address_id(s) {
+            s.browser.typing = false
+            s.browser.typed = s.browser.address.clone()
+        }
+        if host != 0u64 && s.browser_shown() && s.browser.acts.len() == 0 {
+            let ws = WebPane.state(host)
+            s.take_web_state(ws)
+        }
+        match placed {
+            .Some(p) => s.place_browser(host, p.rect.x, p.rect.y, p.rect.w, p.rect.h, p.visible)
+            .None => WebPane.place(host, BROWSER_SLOT, 0.0, 0.0, 0.0, 0.0, false)
+        }
+        // A page remembered from last time loads when Browser is looked at, not before.
+        if s.browser_shown() { s.flush_browser(host) }
+        r.restore_slot(ix, move lw)
+    }
+}

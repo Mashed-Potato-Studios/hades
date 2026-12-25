@@ -1,4 +1,4 @@
-/// File jobs run on the diff thread so the window never waits for disk or Git.
+/// File jobs run on the work thread so the window never waits for disk or Git.
 namespace hades.app
 
 priv fn file_problem(e: hades.engine.FileError) -> str {
@@ -69,8 +69,16 @@ priv fn save_job(root: str, path: str, before: str, after: str) -> FilesSaveResu
     }
 }
 
+/// The open task as the log has it now, which may be newer than what this thread was last told, or why it
+/// cannot be known.
+priv fn newest_task(s: Worker, id: str) -> std.Result<hades.core.Task, str> needs { sql.Db } {
+    let .Some(t) = s.open else { return .Err("The task is not open, so nothing was saved.") }
+    if t.id != id { return .Err("Another task is open, so nothing was saved.") }
+    try { .Ok(hades.engine.catch_up(t)?) } catch { _ => .Err("The task's log could not be read, so nothing was saved.") }
+}
+
 /// Answers one file job with news for the window.
-priv fn run_file_job(dir: str, w: Wires, mut s: Worker, move job: WorkJob) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+priv fn run_file_job(dir: str, w: Wires, mut s: Worker, move job: WorkJob) needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     match job {
         .ListFiles { task, project, state } => {
             let root = job_root(dir, task.clone(), project.clone(), state)
@@ -95,17 +103,21 @@ priv fn run_file_job(dir: str, w: Wires, mut s: Worker, move job: WorkJob) needs
             }
         }
         .SaveFile { task, project, path, before, after } => {
-            let allowed = if task.is_empty() {
-                false
-            } else if s.open is .Some(t) {
-                t.id == task && t.station is .Build && !t.is_finished()
-            } else { false }
-            if !allowed {
-                let why = if task.is_empty() { "Open a task to change files." } else { "Files can be changed while the task is at Build." }
-                tell(w, .FileSaved { task, project, path, result: FilesSaveResult.Refused { why: why.clone() } })
+            if task.is_empty() {
+                tell(w, .FileSaved { task, project, path, result: .Refused { why: "Open a task to change files." } })
                 return
             }
-            let .Some(t) = s.open else { return }
+            let t = match newest_task(s, task) {
+                .Ok(t) => t.clone()
+                .Err(why) => {
+                    tell(w, .FileSaved { task, project, path, result: .Failed { why: why.clone() } })
+                    return
+                }
+            }
+            if !(t.station is .Build) || t.is_finished() {
+                tell(w, .FileSaved { task, project, path, result: .Refused { why: "Files can be changed while the task is at Build." } })
+                return
+            }
             let root = job_root(dir, task.clone(), project.clone(), .Some(t.clone()))
             let result = match root {
                 .Ok(real) => save_job(real, path.clone(), before, after)
