@@ -22,7 +22,7 @@ and the daily limit test in `pkg/app/line_more_tests.blood`.
 - [ ] A task **has begun** when any of these is true: its station is not Spec; it has used tokens; `part_of`
   is not empty; its log holds a `Resumed` or `Reopened`. Read the log only when the others are false and the
   limit is reached. One small function, with a test for each of the cases.
-- [ ] `day_limit_words`: "The team used today's limit of 5,000,000 tokens, so nothing new starts. Resume to start this anyway, or wait until tomorrow."
+- [ ] `day_limit_words`: "The team used today's limit of 5,000,000 tokens, so nothing new starts. Resume to start this anyway, or resume it tomorrow."
 - [ ] Settings, under "Used today": the hint `used_hint` becomes "At the limit nothing new starts, but work that has begun is finished. Text a service still remembers and reads again is not counted, though it may cost a little."
   `turns_hint` becomes "Agents continue in fresh batches automatically; only the tokens per task or Stop pauses them."
   Both wrap in a narrow window.
