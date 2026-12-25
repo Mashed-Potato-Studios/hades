@@ -137,22 +137,21 @@ priv fn Session.command(mut s: Session, config: Settings, call: ToolCall) -> Did
 }
 
 /// The event a submission stands for, or why it cannot be accepted.
-priv fn Session.submission(s: Session, input: str) -> hades.core.Body needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { ToolError, std.sys.IoError } {
+priv fn Session.submission(s: Session, input: str) -> Submitted needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { ToolError, std.sys.IoError } {
     try {
         match s.t.station {
-            .Spec => {
-                let a = std.json.decode<SpecArgs>(input)?
-                .SpecSubmitted { goal: a.goal.clone(), criteria: a.criteria.clone(), test_command: a.test_command.clone() }
-            }
-            .Plan => .PlanSubmitted(std.json.decode<PlanArgs>(input)?.steps.clone())
+            .Spec => spec_submitted(input)?
+            .Plan => Submitted { body: .PlanSubmitted(std.json.decode<PlanArgs>(input)?.steps.clone()), visual: [] }
             .Review => {
                 let a = std.json.decode<ReviewArgs>(input)?
-                if a.approve { .Approved { station: .Review, commit: s.t.head.clone() } } else { .Rejected { station: .Review, reason: a.reason.clone() } }
+                let body: hades.core.Body = if a.approve { .Approved { station: .Review, commit: s.t.head.clone() } } else { .Rejected { station: .Review, reason: a.reason.clone() } }
+                Submitted { body, visual: [] }
             }
             _ => {
                 let since = if s.t.head.is_empty() { s.t.base_commit.clone() } else { s.t.head.clone() }
                 let made = commit_work(s.w, since, s.t.title, s.me)?
-                if made is .Some(c) { .Committed(c.clone()) } else { fail ToolError.Failed("Nothing in the worktree has changed, so there is nothing to submit.") }
+                let body: hades.core.Body = if made is .Some(c) { .Committed(c.clone()) } else { fail ToolError.Failed("Nothing in the worktree has changed, so there is nothing to submit.") }
+                Submitted { body, visual: [] }
             }
         }
     } catch {
@@ -163,12 +162,21 @@ priv fn Session.submission(s: Session, input: str) -> hades.core.Body needs { st
 }
 
 priv fn Session.submit(mut s: Session, config: Settings, call: ToolCall) -> Did needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError } {
-    let body = try { s.submission(without_keys(config, call.input))? } catch {
+    let sub = try { s.submission(without_keys(config, call.input))? } catch {
         ToolError.Failed(d) => return .Result { output: d, failed: true }
         _ => ?
     }
+    let body = sub.body.clone()
+    let visual = sub.visual.clone()
     try {
         let _ = s.log(body)?
+        if !visual.is_empty() {
+            let base = catch_up(s.t) ?? s.t.clone()
+            match record_visual(s.device, base, s.me, visual) {
+                .Some(next) => { s.t = next }
+                .None => { s.t = catch_up(base) ?? s.t.clone() }
+            }
+        }
         .Over
     } catch {
         hades.core.RuleError.UncoveredCriterion => .Result { output: "Every criterion needs a step that meets it, and `meets` may only hold existing criterion numbers, starting at 0.", failed: true }
@@ -365,8 +373,14 @@ pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Se
 /// when nothing else is working on the task.
 pub fn drive(device: str, w: Workspace, known: hades.core.Task, config: Settings, on_text: LiveText -> ()) -> Advanced needs { Working } fails { sql.Error, StoreError, hades.core.RuleError } {
     let t = recover(device, w, catch_up(known)?)?
+    let tried: Vec<str> = []
     loop {
         let before = t.events
+        let round = proof_round(t)
+        if !round.is_empty() && !tried.contains(round.clone()) {
+            tried.push(round)
+            t = take_proof(device, w, t, config.pictures)
+        }
         if t.station is .Test | .Merge {
             let a = advance(device, w, t, config.toolchains, config.secrets(), config.limits.command_ns)?
             if !a.waiting.is_empty() { return a }

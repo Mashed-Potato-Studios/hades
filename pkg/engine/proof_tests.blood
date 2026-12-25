@@ -1,0 +1,398 @@
+/// Proof pictures: what the spec asks for, when they are taken, and where they go.
+namespace hades.engine
+priv fn proof_reply(name: str, input: str) -> Reply { Reply { text: "Working", calls: [ToolCall { id: "c", name: name.clone(), input: input.clone() }], stop: .Tools, input_tokens: 10, output_tokens: 1, raw: "[]" } }
+priv fn proof_say(text: str, stop: StopReason) -> Reply { Reply { text: text.clone(), calls: [], stop, input_tokens: 10, output_tokens: 1, raw: "[]" } }
+priv fn proof_replies(r: Request) -> u64 {
+    let n: u64 = 0
+    for t in r.turns { match t { .Model(_) => n += 1, _ => {} } }
+    n
+}
+/// A scripted model with a name for each test.
+priv layer ProofModel: Model {
+    fn ask(m: ModelRef, r: Request, _text: LiveText -> (), _keep: () -> bool) -> Reply fails { ModelError, std.sys.IoError } {
+        let n = proof_replies(r)
+        if m.model == "pick" {
+            if n == 0 { return proof_reply("submit", r#"{"goal":"g","criteria":["c0","c1"],"test_command":"true","visual":[{"criterion":9,"page":"/"}]}"#) }
+            if n == 1 { return proof_reply("submit", r#"{"goal":"g","criteria":["c0","c1"],"test_command":"true","visual":[{"criterion":0,"page":"/"},{"criterion":0,"page":"/x"}]}"#) }
+            if n == 2 { return proof_reply("submit", r#"{"goal":"g","criteria":["c0","c1"],"test_command":"true","visual":[{"criterion":0,"page":"/a b"}]}"#) }
+            if n == 3 { return proof_reply("submit", r#"{"goal":"g","criteria":["c0","c1"],"test_command":"true","visual":[{"criterion":0,"page":"/shop"}]}"#) }
+            return proof_say("done", .Refused)
+        }
+        if r.system.contains("at Spec") {
+            return proof_reply("submit", r#"{"goal":"See it","criteria":["c0","c1"],"test_command":"true","visual":[{"criterion":0,"page":"/shop"}]}"#)
+        }
+        if r.system.contains("at Plan") {
+            return proof_reply("submit", r#"{"steps":[{"text":"do","files":["b.txt"],"meets":[0,1]}]}"#)
+        }
+        if r.system.contains("the reviewer") {
+            return proof_reply("submit", r#"{"approve":true,"reason":"good"}"#)
+        }
+        if n == 0 { return proof_reply("edit_file", r#"{"path":"b.txt","old":"","new":"b\n"}"#) }
+        proof_reply("submit", r#"{"summary":"done"}"#)
+    }
+}
+/// A page that records each look and answers with the same picture, or fails.
+priv layer ProofPage(calls: std.sync.Channel<str>, picture: str, broken: bool): Page {
+    fn look(task: str, path: str, width: u64) -> PageLook fails { PageError } {
+        let _ = calls.try_send("$task $path $width")
+        if broken { fail .Failed("The app is not running.") }
+        PageLook { picture: picture.clone(), text: "", errors: [] }
+    }
+}
+/// A page that pauses the task while the look is going on.
+priv layer PausingPage(calls: std.sync.Channel<str>, picture: str): Page needs { sql.Db, std.sys.Clock } {
+    fn look(task: str, path: str, width: u64) -> PageLook fails { PageError } {
+        let _ = calls.try_send("$task $path $width")
+        let fallback = hades.core.Event { event_id: "", task_id: "t1", actor: hades.core.person("pat"), at_ms: 0, version: 1, body: .Paused("Stopped by you") }
+        let _ = append("dev", "t1", hades.core.person("pat"), .Paused("Stopped by you")) ?? fallback
+        PageLook { picture: picture.clone(), text: "", errors: [] }
+    }
+}
+priv fn proof_calls(calls: std.sync.Channel<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    while calls.try_recv() is .Ok(line) { out.push(line.clone()) }
+    out
+}
+priv fn proof_jpeg() -> Vec<u8> {
+    let out: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x00u8, 0x10u8, 0x4Au8, 0x46u8, 0x49u8, 0x46u8]
+    out
+}
+priv fn proof_picture() -> str {
+    let bytes = proof_jpeg()
+    std.enc.base64_str(bytes.view_of(), .Standard)
+}
+priv fn proof_hash(bytes: Vec<u8>) -> str {
+    "${std.enc.hex_32(std.crypto.sha256(bytes.view_of()))}.jpg"
+}
+priv fn proof_settings(model: str, pictures: str) -> Settings {
+    let base = staff(model)
+    Settings { pictures: pictures.clone(), ..base }
+}
+/// A task at Spec before its first station has started.
+priv fn proof_spec_task(root: str) -> Rig needs { std.r#test.Asserts, sql.Db, sql.sqlite.Sqlite, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, GitError, sql.Error, hades.core.RuleError } {
+    open_store()?
+    let l = make_lab(root)?
+    let base = head_of(l, "main")?
+    let pat = hades.core.person("pat")
+    let first = append("dev", "t1", pat, .TaskCreated { title: "Try it", repo: l.repo.clone(), base_branch: "main", base_commit: base, local_network: false })?
+    let t0 = hades.core.apply(.None, first)?
+    let w = open_workspace(l.data, t0)?
+    Rig { lab: l, w, t: t0 }
+}
+/// A task at Build with the criteria and visual pages given.
+priv fn proof_rig(root: str, criteria: Vec<str>, pages: Vec<hades.core.VisualPage>) -> Rig needs { std.r#test.Asserts, sql.Db, sql.sqlite.Sqlite, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, GitError, sql.Error, StoreError, hades.core.RuleError } {
+    open_store()?
+    let l = make_lab(root)?
+    let base = head_of(l, "main")?
+    let pat = hades.core.person("pat")
+    let first = append("dev", "t1", pat, .TaskCreated { title: "Try it", repo: l.repo.clone(), base_branch: "main", base_commit: base, local_network: false })?
+    let t0 = hades.core.apply(.None, first)?
+    let w = open_workspace(l.data, t0)?
+    let planner = hades.core.agent("planner")
+    let t1 = record("dev", t0, planner, .SpecSubmitted { goal: "g", criteria: criteria.clone(), test_command: "true" })?
+    let t2 = if pages.is_empty() { t1 } else { record("dev", t1, planner, .VisualSet { pages: pages.clone() })? }
+    let t3 = record("dev", t2, pat, .Approved { station: .Spec, commit: "" })?
+    let meets: Vec<u64> = []
+    for i in 0..criteria.len() { meets.push(i) }
+    let steps: Vec<hades.core.PlanStep> = [hades.core.PlanStep { text: "s", files: [], meets }]
+    let t = record("dev", t3, planner, .PlanSubmitted(steps))?
+    Rig { lab: l, w, t }
+}
+priv fn proof_spec_error(input: str) -> str {
+    try { let _ = spec_submitted(input)?; "" } catch { ToolError.Failed(d) => d.clone() }
+}
+priv fn proof_spec_ok(input: str) -> Option<Submitted> {
+    try { .Some(spec_submitted(input)?) } catch { ToolError.Failed(_) => .None }
+}
+test "the Spec prompt and submit tool ask for pages, and old specs still decode" {
+    let words = role_text(.Spec)
+    assert words.contains("visual") && words.contains("page")
+    let spec = submit_tool(.Spec)
+    assert spec.schema.contains("\"visual\"") && spec.schema.contains("\"criterion\"") && spec.schema.contains("\"page\"")
+    let .Some(old) = proof_spec_ok(r#"{"goal":"g","criteria":["c0"],"test_command":"true"}"#) else { assert false; return }
+    assert old.visual.is_empty() && old.body == .SpecSubmitted { goal: "g", criteria: ["c0"], test_command: "true" }
+    let .Some(good) = proof_spec_ok(r#"{"goal":"g","criteria":["c0"],"test_command":"true","visual":[{"criterion":0,"page":"/shop"}]}"#) else { assert false; return }
+    assert good.visual == [hades.core.VisualPage { criterion: 0, path: "/shop" }]
+    assert proof_spec_error(r#"{"goal":"g","criteria":["c0"],"test_command":"true","visual":[{"criterion":1,"page":"/"}]}"#).contains("criterion")
+    assert proof_spec_error(r#"{"goal":"g","criteria":["c0"],"test_command":"true","visual":[{"criterion":0,"page":"/"},{"criterion":0,"page":"/x"}]}"#).contains("one page")
+    assert proof_spec_error(r#"{"goal":"g","criteria":["c0"],"test_command":"true","visual":[{"criterion":0,"page":"/a b"}]}"#).contains("`/`")
+}
+test "a planner can correct a bad visual list and the spec is recorded once" {
+    provide { Flow, ProofModel, NoPage } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_spec_task(tmp.path())?
+        let t = run_station("dev", r.w, r.t, staff("pick"), { _ => () })?
+        assert t.station is .Spec && t.status is .WaitingForPerson
+        assert t.criteria == ["c0", "c1"] && t.visual == [hades.core.VisualPage { criterion: 0, path: "/shop" }]
+        let log = load("t1")?
+        let specs: u64 = 0
+        let visual_sets: u64 = 0
+        let failed: u64 = 0
+        let said = ""
+        for e in log {
+            match e.body {
+                .SpecSubmitted { .. } => specs += 1
+                .VisualSet { .. } => {
+                    visual_sets += 1
+                    assert e.actor == hades.core.agent("planner")
+                }
+                .ToolFinished { output, failed: bad, .. } => if bad { failed += 1; said.push("$output|") }
+                _ => {}
+            }
+        }
+        assert specs == 1 && visual_sets == 1 && failed == 3
+        assert said.contains("criterion") && said.contains("one page") && said.contains("`/`")
+    }
+}
+test "a visual set that cannot be recorded leaves the spec standing and reports nothing" {
+    provide { Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        open_store()?
+        let l = make_lab(tmp.path())?
+        let base = head_of(l, "main")?
+        let pat = hades.core.person("pat")
+        let first = append("dev", "t1", pat, .TaskCreated { title: "Try it", repo: l.repo.clone(), base_branch: "main", base_commit: base, local_network: false })?
+        let t0 = hades.core.apply(.None, first)?
+        let planner = hades.core.agent("planner")
+        let t1 = record("dev", t0, planner, .SpecSubmitted { goal: "g", criteria: ["c0"], test_command: "true" })?
+        let approved = record("dev", t1, pat, .Approved { station: .Spec, commit: "" })?
+        let got = record_visual("dev", t1, planner, [hades.core.VisualPage { criterion: 0, path: "/shop" }])
+        assert got is .None
+        let now = hades.core.replay(load("t1")?)? == approved && approved.visual.is_empty()
+        assert now
+    }
+}
+test "drive takes a before picture before the builder and an after picture before the tests" {
+    let calls = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move calls)
+    let picture = proof_picture()
+    provide { Flow, ProofPage(calls, picture.clone(), false), ProofModel } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_rig(tmp.path(), ["c0", "c1"], [hades.core.VisualPage { criterion: 0, path: "/shop" }])?
+        let pictures = "${r.lab.data}/pictures"
+        let t = drive("dev", r.w, r.t, proof_settings("prove", pictures), { _ => () })?.task
+        assert t.station is .Merge && t.status is .WaitingForPerson
+        let seen = proof_calls(calls)
+        assert seen == ["t1 /shop 1280", "t1 /shop 1280"]
+        let before = t.picture_of("/shop", true) ?? hades.core.Picture { path: "", commit: "", file: "", before: true }
+        let after = t.picture_of("/shop", false) ?? hades.core.Picture { path: "", commit: "", file: "", before: false }
+        assert before.path == "/shop" && before.commit == t.base_commit && before.before
+        assert after.path == "/shop" && after.commit == t.head && !after.before
+        assert before.file == proof_hash(proof_jpeg()) && after.file == before.file
+        assert std.sys.Fs.exists("$pictures/${before.file}")?
+        let bytes = std.sys.Fs.read("$pictures/${before.file}")?
+        assert bytes == proof_jpeg()
+        let log = load("t1")?
+        let before_at: i64 = -1
+        let build_at: i64 = -1
+        let commit_at: i64 = -1
+        let after_at: i64 = -1
+        let test_at: i64 = -1
+        let done_at: i64 = -1
+        for i in 0..log.len() {
+            let at = i.to_i64()
+            match log[i].body {
+                .PictureTaken { path, before: is_before, .. } => if path == "/shop" { if is_before { before_at = at } else { after_at = at } }
+                .StationStarted(.Build) => build_at = at
+                .Committed(_) => commit_at = at
+                .StationStarted(.Test) => test_at = at
+                .TestFinished { .. } => done_at = at
+                _ => {}
+            }
+        }
+        assert before_at >= 0 && before_at < build_at && build_at < commit_at
+        assert commit_at < after_at && after_at < test_at && test_at < done_at
+    }
+}
+test "two criteria on one page give one picture, and no visual gives no look" {
+    let calls = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move calls)
+    let picture = proof_picture()
+    provide { Flow, ProofPage(calls, picture.clone(), false) } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_rig(tmp.path(), ["c0", "c1"], [
+            hades.core.VisualPage { criterion: 0, path: "/shop" }, hades.core.VisualPage { criterion: 1, path: "/shop" }
+        ])?
+        let pictures = "${r.lab.data}/pictures"
+        let t = take_proof("dev", r.w, r.t, pictures)
+        assert t.pictures.len() == 1 && t.picture_of("/shop", true) is .Some(_)
+        assert proof_calls(calls).len() == 1
+    }
+    let calls2 = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move calls2)
+    provide { Flow, ProofPage(calls2, picture.clone(), false) } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_rig(tmp.path(), ["c0", "c1"], [])?
+        let pictures = "${r.lab.data}/pictures"
+        let t = take_proof("dev", r.w, r.t, pictures)
+        assert t.pictures.is_empty() && proof_calls(calls2).is_empty()
+    }
+}
+test "a failing page stops the rest of its round, logs nothing and does not pause the task" {
+    let calls = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move calls)
+    let picture = proof_picture()
+    provide { Flow, ProofPage(calls, picture.clone(), true), ProofModel } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_rig(tmp.path(), ["c0", "c1"], [
+            hades.core.VisualPage { criterion: 0, path: "/a" }, hades.core.VisualPage { criterion: 1, path: "/b" }
+        ])?
+        let pictures = "${r.lab.data}/pictures"
+        let t = drive("dev", r.w, r.t, proof_settings("prove", pictures), { _ => () })?.task
+        assert t.station is .Merge && t.status is .WaitingForPerson && t.pictures.is_empty()
+        assert proof_calls(calls) == ["t1 /a 1280", "t1 /a 1280"]
+        let log = load("t1")?
+        let pictures_taken: u64 = 0
+        let said = ""
+        for e in log {
+            match e.body {
+                .PictureTaken { .. } => pictures_taken += 1
+                .ToolFinished { output, .. } => said.push(output)
+                _ => {}
+            }
+        }
+        assert pictures_taken == 0 && !said.contains("The app is not running.")
+    }
+}
+test "a dirty worktree gives no picture before the commit" {
+    let calls = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move calls)
+    let picture = proof_picture()
+    provide { Flow, ProofPage(calls, picture.clone(), false) } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_rig(tmp.path(), ["c0"], [hades.core.VisualPage { criterion: 0, path: "/shop" }])?
+        let pictures = "${r.lab.data}/pictures"
+        std.sys.write_text("${r.w.worktree}/dirty.txt", "x")?
+        let t = take_proof("dev", r.w, r.t, pictures)
+        assert t.pictures.is_empty() && proof_calls(calls).is_empty()
+    }
+}
+test "a dirty worktree gives no picture after the commit" {
+    let calls = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move calls)
+    let picture = proof_picture()
+    provide { Flow, ProofPage(calls, picture.clone(), false) } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_rig(tmp.path(), ["c0"], [hades.core.VisualPage { criterion: 0, path: "/shop" }])?
+        let pictures = "${r.lab.data}/pictures"
+        let committed = build(r, r.t, "b.txt", "b\n")?
+        std.sys.write_text("${r.w.worktree}/dirty.txt", "x")?
+        let t = take_proof("dev", r.w, committed, pictures)
+        assert t.pictures.is_empty() && proof_calls(calls).is_empty()
+    }
+}
+test "a picture is not taken twice after a pause, and a rework keeps the before picture" {
+    let calls = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move calls)
+    let picture = proof_picture()
+    provide { Flow, ProofPage(calls, picture.clone(), false) } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_rig(tmp.path(), ["c0"], [hades.core.VisualPage { criterion: 0, path: "/shop" }])?
+        let pictures = "${r.lab.data}/pictures"
+        let t1 = take_proof("dev", r.w, r.t, pictures)
+        assert t1.pictures.len() == 1 && proof_calls(calls).len() == 1
+        let paused = record("dev", t1, hades.core.person("pat"), .Paused("wait"))?
+        let resumed = record("dev", paused, hades.core.person("pat"), .Resumed(""))?
+        let same = take_proof("dev", r.w, resumed, pictures)
+        assert same.pictures == resumed.pictures && proof_calls(calls).is_empty()
+        let c1 = build(r, same, "b.txt", "b\n")?
+        let after1 = take_proof("dev", r.w, c1, pictures)
+        let first_after = after1.picture_of("/shop", false) ?? hades.core.Picture { path: "", commit: "", file: "", before: false }
+        assert first_after.commit == c1.head
+        let failed = record("dev", after1, hades.core.engine(), .TestFinished { commit: c1.head.clone(), exit_code: 1, output: "" })?
+        let c2 = build(r, failed, "ok.txt", "ok\n")?
+        let after2 = take_proof("dev", r.w, c2, pictures)
+        let before = after2.picture_of("/shop", true) ?? hades.core.Picture { path: "", commit: "", file: "", before: true }
+        let second_after = after2.picture_of("/shop", false) ?? hades.core.Picture { path: "", commit: "", file: "", before: false }
+        assert before.commit == r.t.base_commit && second_after.commit == c2.head && second_after.commit != first_after.commit
+        assert after2.pictures.len() == 2
+        assert proof_calls(calls).len() == 2
+    }
+}
+test "a picture that is not a JPEG is not written or recorded, and an existing file is kept" {
+    let calls = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move calls)
+    provide { Flow, ProofPage(calls, "aGVsbG8=", false) } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_rig(tmp.path(), ["c0"], [hades.core.VisualPage { criterion: 0, path: "/shop" }])?
+        let pictures = "${r.lab.data}/pictures"
+        let t = take_proof("dev", r.w, r.t, pictures)
+        assert t.pictures.is_empty() && proof_calls(calls).len() == 1
+        let log = load("t1")?
+        assert !log.any { e => e.body is .PictureTaken { .. } }
+    }
+    let calls2 = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move calls2)
+    let picture = proof_picture()
+    provide { Flow, ProofPage(calls2, picture.clone(), false) } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_rig(tmp.path(), ["c0"], [hades.core.VisualPage { criterion: 0, path: "/shop" }])?
+        let pictures = "${r.lab.data}/pictures"
+        std.sys.Fs.make_dir_all(pictures)?
+        let file = proof_hash(proof_jpeg())
+        std.sys.write_text("$pictures/$file", "sentinel")?
+        let t = take_proof("dev", r.w, r.t, pictures)
+        let got = t.picture_of("/shop", true) ?? hades.core.Picture { path: "", commit: "", file: "", before: true }
+        assert got.file == file
+        assert std.sys.Fs.read_text("$pictures/$file")? == "sentinel"
+    }
+}
+test "a pause during a look stands and no picture is recorded" {
+    let calls = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move calls)
+    let picture = proof_picture()
+    provide { Flow, PausingPage(calls, picture.clone()), Model.Scripted } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_rig(tmp.path(), ["c0"], [hades.core.VisualPage { criterion: 0, path: "/shop" }])?
+        let pictures = "${r.lab.data}/pictures"
+        let a = drive("dev", r.w, r.t, proof_settings("worker", pictures), { _ => () })?
+        assert a.task.status is .Paused && a.task.last_reason == "Stopped by you"
+        assert a.task.pictures.is_empty()
+        assert proof_calls(calls).len() == 1
+        let log = load("t1")?
+        assert !log.any { e => e.body is .PictureTaken { .. } }
+        assert hades.core.replay(log)? == a.task
+    }
+}
+test "an empty pictures folder means no look, and a picture over 8 MB is refused" {
+    let calls = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move calls)
+    let picture = proof_picture()
+    provide { Flow, ProofPage(calls, picture.clone(), false) } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_rig(tmp.path(), ["c0"], [hades.core.VisualPage { criterion: 0, path: "/shop" }])?
+        let t = take_proof("dev", r.w, r.t, "")
+        assert t.pictures.is_empty() && proof_calls(calls).is_empty()
+    }
+    let big = "/9j/"
+    big.push(std.text.repeat("////", 2_796_203u64))
+    assert jpeg_of(big) is .None
+}
+test "a worktree not at the task's head gives no after picture" {
+    let calls = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move calls)
+    let picture = proof_picture()
+    provide { Flow, ProofPage(calls, picture.clone(), false) } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = proof_rig(tmp.path(), ["c0"], [hades.core.VisualPage { criterion: 0, path: "/shop" }])?
+        let pictures = "${r.lab.data}/pictures"
+        let committed = build(r, r.t, "b.txt", "b\n")?
+        r.lab.run("cd '${r.w.worktree}'; echo x > x.txt; git add .; git commit -qm other")?
+        let t = take_proof("dev", r.w, committed, pictures)
+        assert t.pictures.is_empty() && proof_calls(calls).is_empty()
+    }
+}

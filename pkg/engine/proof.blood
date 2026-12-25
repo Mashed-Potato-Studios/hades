@@ -1,0 +1,122 @@
+/// Pictures that prove a criterion a person can see, taken before the work and at each tested commit.
+namespace hades.engine
+
+/// The largest picture that is kept, in bytes.
+priv const MAX_PICTURE: u64 = 8 * 1024 * 1024
+
+/// The proof round a task is waiting for, so one call of `drive` tries each round once.
+pub fn proof_round(t: hades.core.Task) -> str {
+    if t.status is .Queued && t.station is .Build && t.head.is_empty() { return "before" }
+    if t.status is .Queued && t.station is .Test { return "after:${t.head}" }
+    ""
+}
+
+priv fn proof_when(t: hades.core.Task) -> Option<bool> {
+    if t.status is .Queued && t.station is .Build && t.head.is_empty() { return .Some(true) }
+    if t.status is .Queued && t.station is .Test { return .Some(false) }
+    .None
+}
+
+/// Paths in `visual` whose picture is missing for this round, each once.
+priv fn missing_paths(t: hades.core.Task, before: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in t.visual {
+        let seen = false
+        for p in out { if p == v.path { seen = true } }
+        if seen { continue }
+        let have = if before {
+            t.picture_of(v.path, true) is .Some(_)
+        } else {
+            match t.picture_of(v.path, false) {
+                .Some(p) => p.commit == t.head,
+                .None => false
+            }
+        }
+        if !have { out.push(v.path.clone()) }
+    }
+    out
+}
+
+/// Whether the worktree holds exactly what the round should photograph.
+priv fn proof_clean_ok(w: Workspace, t: hades.core.Task, before: bool) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    try {
+        if before { w.is_clean()? } else { (mismatch(w, t.head)? is .None) }
+    } catch {
+        GitError.Failed { .. } => false
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// A decoded base64 JPEG no larger than 8 MB.
+priv fn jpeg_of(picture: str) -> Option<Vec<u8>> {
+    let bytes = try { std.enc.base64_decode_vec(picture, .Standard)? } catch {
+        std.Malformed { .. } => return .None
+    }
+    if bytes.len() < 3u64 || bytes.len() > MAX_PICTURE { return .None }
+    if bytes[0] != 0xFFu8 || bytes[1] != 0xD8u8 || bytes[2] != 0xFFu8 { return .None }
+    .Some(bytes)
+}
+
+/// Writes the picture under its hash unless that name is already there.
+priv fn store_picture(pictures: str, bytes: Vec<u8>) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let digest = std.crypto.sha256(bytes.view_of())
+        let file = "${std.enc.hex_32(digest)}.jpg"
+        let path = "$pictures/$file"
+        if !std.sys.Fs.exists(path)? { std.sys.Fs.write_atomic(path, bytes.view_of())? }
+        .Some(file)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn ensure_pictures(dir: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Records an event unless the task moved on or the log failed, which is never a fault here.
+priv fn record_quiet(device: str, t: hades.core.Task, by: hades.core.Actor, body: hades.core.Body) -> Option<hades.core.Task> needs { sql.Db, std.sys.Clock } {
+    try {
+        .Some(record(device, t, by, body)?)
+    } catch {
+        hades.core.RuleError.NotCreated | hades.core.RuleError.AlreadyCreated | hades.core.RuleError.Finished
+        | hades.core.RuleError.TaskPaused | hades.core.RuleError.WrongStation | hades.core.RuleError.WrongActor
+        | hades.core.RuleError.SelfApproval | hades.core.RuleError.StaleCommit | hades.core.RuleError.NoCriteria
+        | hades.core.RuleError.UncoveredCriterion | hades.core.RuleError.EmptyValue | hades.core.RuleError.NotApproved
+        | hades.core.RuleError.UnknownVersion | hades.core.RuleError.NotReady => .None
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation
+        | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound
+        | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage
+        | sql.Error.Internal => .None
+        StoreError.Unreadable { .. } => .None
+    }
+}
+
+/// Records the planner's pages after its spec, unless the task has already moved on.
+pub fn record_visual(device: str, t: hades.core.Task, by: hades.core.Actor, pages: Vec<hades.core.VisualPage>) -> Option<hades.core.Task> needs { sql.Db, std.sys.Clock } {
+    record_quiet(device, t, by, .VisualSet { pages: pages.clone() })
+}
+
+/// Takes the pictures that are missing for the task's current round. A failure never stops the task.
+pub fn take_proof(device: str, w: Workspace, known: hades.core.Task, pictures: str) -> hades.core.Task needs { Page, sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let t = catch_up(known) ?? known.clone()
+    let before = match proof_when(t) { .Some(b) => b, .None => return t }
+    if pictures.is_empty() || !proof_clean_ok(w, t, before) { return t }
+    let paths = missing_paths(t, before)
+    if paths.is_empty() || !ensure_pictures(pictures) { return t }
+    let commit = if before { t.base_commit.clone() } else { t.head.clone() }
+    let cur = t
+    for path in paths {
+        let look = try { Page.look(cur.id, path, 1280u64)? } catch {
+            PageError.Failed { .. } => break
+        }
+        if look.picture.is_empty() { break }
+        let bytes = match jpeg_of(look.picture) { .Some(b) => b, .None => continue }
+        let file = match store_picture(pictures, bytes) { .Some(f) => f, .None => continue }
+        match record_quiet(device, cur, hades.core.engine(), .PictureTaken { path: path.clone(), commit: commit.clone(), file, before }) {
+            .Some(next) => { cur = next }
+            .None => { return catch_up(cur) ?? cur.clone() }
+        }
+    }
+    cur
+}
