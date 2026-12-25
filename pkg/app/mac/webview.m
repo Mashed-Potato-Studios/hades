@@ -3,11 +3,14 @@
 #import <Security/Security.h>
 #import <WebKit/WebKit.h>
 #import <QuartzCore/QuartzCore.h>
+#include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 
 extern void *blood_mac_nswindow(uint64_t host);
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+extern void hades_weblook_shutdown(void);
 
 // The port of Hades's accounts server, which no page may reach.
 #ifndef HADES_ACCOUNTS_PORT
@@ -28,6 +31,13 @@ static NSString *g_waiting_url = nil;
 static NSInteger g_error_code = 0;
 static NSString *g_error_url = nil;
 static NSString *g_request_url = nil;
+static _Atomic bool g_closing = false;
+static BOOL g_pointing = NO;
+static NSData *g_picked_data = nil;
+static WKContentWorld *g_picker_world = nil;
+static id g_picker_handler = nil;
+
+bool hades_webview_closing(void) { return atomic_load(&g_closing); }
 static void hades_set_error(NSInteger code, NSString *url) {
     if (code == NSURLErrorCancelled) return;
     g_error_code = code; g_error_url = url ? [url copy] : nil;
@@ -56,6 +66,262 @@ static NSString *hades_cut(NSString *s, NSUInteger max_chars) {
     if (!s) return @"";
     if (s.length <= max_chars) return s;
     return [s substringWithRange:[s rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, max_chars)]];
+}
+
+static NSString *hades_picker_core_script(void) {
+    static NSString *part = nil;
+    if (part) return part;
+    part = [@[
+        @"(function () {",
+        @"  if (window.__hadesPickerReady) return;",
+        @"  window.__hadesPickerReady = true;",
+        @"  var active = false;",
+        @"  var outlined = null;",
+        @"  var savedValue = '';",
+        @"  var savedPriority = '';",
+        @"  function post(value) {",
+        @"    try { window.webkit.messageHandlers.hades.postMessage(value); } catch (e) {}",
+        @"  }",
+        @"  function cut(value, max) {",
+        @"    if (typeof value !== 'string') return '';",
+        @"    try { return Array.from(value.replace(/\\s+/g, ' ').trim()).slice(0, max).join(''); } catch (e) { return ''; }",
+        @"  }",
+        @"  function elementOf(event) {",
+        @"    var path = event.composedPath ? event.composedPath() : null;",
+        @"    var el = path && path.length ? path[0] : event.target;",
+        @"    while (el && el.nodeType !== 1) el = el.parentNode;",
+        @"    if (!el && typeof document.elementFromPoint === 'function') {",
+        @"      el = document.elementFromPoint(event.clientX, event.clientY);",
+        @"    }",
+        @"    return el && el.nodeType === 1 ? el : null;",
+        @"  }",
+        @"  function clearOutline() {",
+        @"    if (outlined && outlined.style) {",
+        @"      try {",
+        @"        if (savedValue) outlined.style.setProperty('outline', savedValue, savedPriority);",
+        @"        else outlined.style.removeProperty('outline');",
+        @"      } catch (e) {}",
+        @"    }",
+        @"    outlined = null;",
+        @"    savedValue = '';",
+        @"    savedPriority = '';",
+        @"  }",
+        @"  function outline(el) {",
+        @"    if (el === outlined) return;",
+        @"    clearOutline();",
+        @"    if (!el || !el.style) return;",
+        @"    outlined = el;",
+        @"    savedValue = el.style.getPropertyValue('outline');",
+        @"    savedPriority = el.style.getPropertyPriority('outline');",
+        @"    el.style.setProperty('outline', '2px solid #0a84ff', 'important');",
+        @"  }",
+    ] componentsJoinedByString:@"\n"];
+    return part;
+}
+
+static NSString *hades_picker_describe_script(void) {
+    static NSString *part = nil;
+    if (part) return part;
+    part = [@[
+        @"  function tagOf(el) { return String(el.tagName || '').toLowerCase(); }",
+        @"  function isPassword(el) {",
+        @"    return tagOf(el) === 'input' && String(el.getAttribute('type') || '').toLowerCase() === 'password';",
+        @"  }",
+        @"  function describe(el) {",
+        @"    var tag = tagOf(el);",
+        @"    var text = '';",
+        @"    if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') {",
+        @"      try { text = el.innerText; } catch (e) { text = ''; }",
+        @"      if (typeof text !== 'string' || !text) {",
+        @"        try { text = el.textContent || ''; } catch (e) { text = ''; }",
+        @"      }",
+        @"    }",
+        @"    var id = '';",
+        @"    try { id = el.id && typeof el.id === 'string' ? el.id : (el.getAttribute('id') || ''); } catch (e) {}",
+        @"    var classes = '';",
+        @"    try { classes = el.getAttribute('class') || (typeof el.className === 'string' ? el.className : ''); } catch (e) {}",
+        @"    var path = '/';",
+        @"    try { path = location.pathname || '/'; } catch (e) {}",
+        @"    var rect = el.getBoundingClientRect();",
+        @"    var sx = window.scrollX || window.pageXOffset || 0;",
+        @"    var sy = window.scrollY || window.pageYOffset || 0;",
+        @"    var round = function (v) { return Math.round(v * 100) / 100; };",
+        @"    return {",
+        @"      tag: cut(tag, 32),",
+        @"      text: cut(text, 200),",
+        @"      id: cut(String(id), 200),",
+        @"      classes: cut(String(classes), 200),",
+        @"      path: cut(String(path), 2048),",
+        @"      x: round(rect.left + sx),",
+        @"      y: round(rect.top + sy),",
+        @"      w: round(rect.width),",
+        @"      h: round(rect.height)",
+        @"    };",
+        @"  }",
+    ] componentsJoinedByString:@"\n"];
+    return part;
+}
+
+static NSString *hades_picker_events_script(void) {
+    static NSString *part = nil;
+    if (part) return part;
+    part = [@[
+        @"  window.__hadesPickerSet = function (on) {",
+        @"    active = !!on;",
+        @"    if (!active) clearOutline();",
+        @"  };",
+        @"  function trusted(event) { return event && event.isTrusted === true; }",
+        @"  function swallow(event) {",
+        @"    event.preventDefault();",
+        @"    event.stopPropagation();",
+        @"    if (event.stopImmediatePropagation) event.stopImmediatePropagation();",
+        @"  }",
+        @"  function hover(event) {",
+        @"    if (!active || !trusted(event)) return;",
+        @"    var el = elementOf(event);",
+        @"    if (el) outline(el); else clearOutline();",
+        @"  }",
+        @"  window.addEventListener('mousemove', hover, true);",
+        @"  window.addEventListener('pointermove', hover, true);",
+        @"  window.addEventListener('mouseout', function (event) {",
+        @"    if (active && trusted(event) && !event.relatedTarget) clearOutline();",
+        @"  }, true);",
+    ] componentsJoinedByString:@"\n"];
+    return part;
+}
+
+static NSString *hades_picker_listeners_script(void) {
+    static NSString *part = nil;
+    if (part) return part;
+    part = [@[
+        @"  window.addEventListener('click', function (event) {",
+        @"    if (!active) return;",
+        @"    swallow(event);",
+        @"    if (!trusted(event)) return;",
+        @"    var el = elementOf(event);",
+        @"    active = false;",
+        @"    clearOutline();",
+        @"    if (!el) { post('cancel'); return; }",
+        @"    if (isPassword(el)) post({ tag: tagOf(el) });",
+        @"    else post(describe(el));",
+        @"  }, true);",
+        @"  ['mousedown', 'mouseup', 'pointerdown', 'pointerup', 'auxclick', 'contextmenu'].forEach(function (name) {",
+        @"    window.addEventListener(name, function (event) {",
+        @"      if (!active) return;",
+        @"      swallow(event);",
+        @"    }, true);",
+        @"  });",
+        @"  window.addEventListener('submit', function (event) {",
+        @"    if (!active) return;",
+        @"    swallow(event);",
+        @"  }, true);",
+        @"  window.addEventListener('keydown', function (event) {",
+        @"    if (!active || !trusted(event)) return;",
+        @"    if (event.key === 'Escape' || event.keyCode === 27) {",
+        @"      swallow(event);",
+        @"      active = false;",
+        @"      clearOutline();",
+        @"      post('cancel');",
+        @"    }",
+        @"  }, true);",
+        @"})();"
+    ] componentsJoinedByString:@"\n"];
+    return part;
+}
+
+static NSString *hades_picker_script(void) {
+    static NSString *script = nil;
+    if (script) return script;
+    script = [NSString stringWithFormat:@"%@\n%@\n%@\n%@",
+        hades_picker_core_script(), hades_picker_describe_script(),
+        hades_picker_events_script(), hades_picker_listeners_script()];
+    return script;
+}
+
+static NSString *hades_text_field(id value, NSUInteger max_chars) {
+    if (![value isKindOfClass:[NSString class]]) return @"";
+    return hades_cut((NSString *)value, max_chars);
+}
+
+static double hades_number_field(id value) {
+    if (![value isKindOfClass:[NSNumber class]]) return 0.0;
+    double n = [(NSNumber *)value doubleValue];
+    return isfinite(n) ? n : 0.0;
+}
+
+@interface HadesPickerHandler : NSObject <WKScriptMessageHandler>
+@end
+
+@implementation HadesPickerHandler
+- (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
+    (void)userContentController;
+    if (!g_pointing) return;
+    id body = message.body;
+    if ([body isKindOfClass:[NSString class]] && [(NSString *)body isEqualToString:@"cancel"]) {
+        g_pointing = NO;
+        return;
+    }
+    if (![body isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *d = (NSDictionary *)body;
+    NSString *tag = hades_text_field(d[@"tag"], 64);
+    if (tag.length == 0) return;
+    if ([d count] == 1) {
+        NSData *justTag = [NSJSONSerialization dataWithJSONObject:@{@"tag": tag} options:0 error:NULL];
+        if (justTag) {
+            g_picked_data = justTag;
+            g_pointing = NO;
+        }
+        return;
+    }
+    NSMutableDictionary *safe = [NSMutableDictionary dictionary];
+    safe[@"tag"] = tag;
+    safe[@"text"] = hades_text_field(d[@"text"], 200);
+    safe[@"id"] = hades_text_field(d[@"id"], 200);
+    safe[@"classes"] = hades_text_field(d[@"classes"], 200);
+    safe[@"path"] = hades_text_field(d[@"path"], 2048);
+    safe[@"x"] = @(hades_number_field(d[@"x"]));
+    safe[@"y"] = @(hades_number_field(d[@"y"]));
+    safe[@"w"] = @(hades_number_field(d[@"w"]));
+    safe[@"h"] = @(hades_number_field(d[@"h"]));
+    NSData *data = [NSJSONSerialization dataWithJSONObject:safe options:0 error:NULL];
+    if (!data) return;
+    g_picked_data = data;
+    g_pointing = NO;
+}
+@end
+
+static void hades_install_picker(WKWebView *view) {
+    if (@available(macOS 11.0, *)) {
+        WKUserContentController *ucc = view.configuration.userContentController;
+        g_picker_world = [WKContentWorld worldWithName:@"hades"];
+        g_picker_handler = [[HadesPickerHandler alloc] init];
+        [ucc addScriptMessageHandler:g_picker_handler contentWorld:g_picker_world name:@"hades"];
+        WKUserScript *script = [[WKUserScript alloc] initWithSource:hades_picker_script()
+            injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:g_picker_world];
+        [ucc addUserScript:script];
+    }
+}
+
+static void hades_remove_picker(WKWebView *view) {
+    if (@available(macOS 11.0, *)) {
+        if (view && g_picker_world) {
+            [view.configuration.userContentController removeScriptMessageHandlerForName:@"hades" contentWorld:g_picker_world];
+        }
+    }
+    g_picker_handler = nil;
+    g_picker_world = nil;
+    g_pointing = NO;
+    g_picked_data = nil;
+}
+
+static BOOL hades_page_local(NSURL *url) {
+    if (!url || !url.scheme || !url.host) return NO;
+    NSString *scheme = url.scheme.lowercaseString;
+    if (!([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])) return NO;
+    if (url.user || url.password || hades_is_blocked(url)) return NO;
+    NSString *host = url.host.lowercaseString;
+    return [host isEqualToString:@"localhost"] || [host isEqualToString:@"127.0.0.1"]
+        || [host isEqualToString:@"::1"] || [host isEqualToString:@"[::1]"];
 }
 
 /// Asks WebKit for the rule that keeps pages, and everything they load, away from the accounts server.
@@ -123,7 +389,12 @@ static void hades_ask_rules(void) {
     }
     decisionHandler(WKNavigationResponsePolicyAllow);
 }
-- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation { (void)webView; (void)navigation; hades_clear_error(); }
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    hades_clear_error();
+    g_pointing = NO;
+    g_picked_data = nil;
+}
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     (void)webView; (void)navigation;
     NSString *url = error.userInfo[NSURLErrorFailingURLStringErrorKey];
@@ -250,6 +521,9 @@ static void hades_ensure_webview(uint64_t host) {
     if (g_rules) [view.configuration.userContentController addContentRuleList:g_rules];
     g_webview = view;
     g_host = host;
+    g_pointing = NO;
+    g_picked_data = nil;
+    hades_install_picker(view);
     hades_install_monitor();
 }
 
@@ -257,6 +531,7 @@ void hades_webview_place(uint64_t host, uint32_t slot, float x, float y, float w
     @autoreleasepool {
         if (host == 0ULL) return;
         if (g_webview && g_host != host) {
+            hades_remove_picker(g_webview);
             [g_webview removeFromSuperview];
             [g_webview stopLoading];
             g_webview = nil;
@@ -303,6 +578,8 @@ void hades_webview_load(uint64_t host, const uint8_t *url_bytes, uint64_t url_le
         if (host == 0ULL || !url_bytes || url_len == 0ULL) return;
         hades_ensure_webview(host);
         if (host != g_host) return;
+        g_pointing = NO;
+        g_picked_data = nil;
         NSString *s = [[NSString alloc] initWithBytes:url_bytes length:(NSUInteger)url_len encoding:NSUTF8StringEncoding];
         if (!s) return;
         NSURL *url = [NSURL URLWithString:s];
@@ -327,6 +604,8 @@ void hades_webview_forward(uint64_t host) {
 }
 void hades_webview_reload(uint64_t host) {
     if (host != g_host || !g_webview) return;
+    g_pointing = NO;
+    g_picked_data = nil;
     hades_clear_error(); if (g_webview.URL) [g_webview reload];
 }
 void hades_webview_stop(uint64_t host) {
@@ -375,14 +654,21 @@ uint64_t hades_webview_state(uint64_t host, uint8_t *out, uint64_t cap) {
 void hades_webview_close(uint64_t host) {
     @autoreleasepool {
         if (host != 0ULL && host != g_host) return;
+        if (host == 0ULL) {
+            atomic_store(&g_closing, true);
+            hades_weblook_shutdown();
+        }
         g_waiting_url = nil;
         if (g_webview) {
             hades_give_keys_back();
+            hades_remove_picker(g_webview);
             [g_webview stopLoading];
             g_webview.navigationDelegate = nil;
             g_webview.UIDelegate = nil;
             [g_webview removeFromSuperview];
             g_webview = nil;
+        } else {
+            hades_remove_picker(nil);
         }
         if (g_monitor) {
             [NSEvent removeMonitor:g_monitor];
@@ -394,3 +680,36 @@ void hades_webview_close(uint64_t host) {
     }
 }
 uint64_t hades_webview_works(void) { return 1ULL; }
+
+void hades_webview_point(uint64_t host, uint64_t on) {
+    @autoreleasepool {
+        if (host == 0ULL || host != g_host || !g_webview) return;
+        if (@available(macOS 11.0, *)) {
+            BOOL want = on != 0ULL && g_picker_world != nil && !g_webview.isLoading && !hades_webview_closing() && hades_page_local(g_webview.URL);
+            g_pointing = want;
+            WKWebView *view = g_webview;
+            NSString *call = want ? @"window.__hadesPickerSet && window.__hadesPickerSet(true)"
+                                  : @"window.__hadesPickerSet && window.__hadesPickerSet(false)";
+            [view evaluateJavaScript:call inFrame:nil inContentWorld:g_picker_world completionHandler:^(id result, NSError *error) {
+                (void)result;
+                if (error && view == g_webview) g_pointing = NO;
+            }];
+        }
+    }
+}
+
+uint64_t hades_webview_pointing(uint64_t host) {
+    if (host == 0ULL || host != g_host || !g_webview) return 0ULL;
+    return g_pointing ? 1ULL : 0ULL;
+}
+
+uint64_t hades_webview_picked(uint64_t host, uint8_t *out, uint64_t cap) {
+    @autoreleasepool {
+        if (host == 0ULL || host != g_host || !g_webview || !g_picked_data) return 0ULL;
+        NSUInteger n = g_picked_data.length;
+        if (!out || cap == 0ULL || (uint64_t)n > cap) return 0ULL;
+        memcpy(out, g_picked_data.bytes, n);
+        g_picked_data = nil;
+        return (uint64_t)n;
+    }
+}

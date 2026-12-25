@@ -10,9 +10,61 @@ pub service WebLook {
     fn shot(url: str, width: u64) -> std.Result<WebShot, str>
 }
 
-pub layer WebLook.Mac: WebLook {
+@target(os = "macos")
+pub shareable extern service WebLookSys {
+    fn shot(url: [u8], width: u64, mut meta: [u8], mut jpeg: [u8]) -> u64 = "hades_weblook_shot"
+}
+
+@derive(std.Json)
+priv struct WireShot {
+    ok: bool = false
+    why: str = ""
+    text: str = ""
+    errors: Vec<str> = []
+    jpeg_len: u64 = 0u64
+}
+
+priv const MAX_LOOK_WIDTH: u64 = 4096u64
+priv const META_BYTES: u64 = 262_144u64
+priv const JPEG_BYTES: u64 = 8_388_608u64
+
+priv fn look_width_ok(width: u64) -> bool { width > 0u64 && width <= MAX_LOOK_WIDTH }
+
+priv fn decode_shot(meta_text: str, jpeg: Vec<u8>) -> std.Result<WebShot, str> {
+    if meta_text.is_empty() { return .Err("The picture could not be taken.") }
+    let wire = try { std.json.decode<WireShot>(meta_text)? } catch {
+        std.json.Bad { .. } => return .Err("The picture could not be taken.")
+    }
+    if !wire.ok {
+        if wire.why.is_empty() { return .Err("The picture could not be taken.") }
+        return .Err(page_text(wire.why, 300u64))
+    }
+    if wire.jpeg_len == 0u64 || wire.jpeg_len > jpeg.len() { return .Err("The picture could not be taken.") }
+    let errors: Vec<str> = []
+    for e in wire.errors {
+        if errors.len() >= 20u64 { break }
+        let safe = page_text(e, 300u64)
+        if !safe.is_empty() { errors.push(safe) }
+    }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(wire.jpeg_len)
+    let view: [u8] = jpeg.view_of()
+    for i in 0..wire.jpeg_len { bytes.push(view[i]) }
+    .Ok(WebShot { jpeg: bytes, text: page_text(wire.text, 20_000u64), errors })
+}
+
+pub layer WebLook.Mac: WebLook needs { WebLookSys } {
     fn shot(url: str, width: u64) -> std.Result<WebShot, str> {
-        let _ = (url.len(), width)
-        .Err("Pictures of pages are not ready yet.")
+        if !(std.os.target() is .MacOs) { return .Err("Pictures of pages are only on macOS.") }
+        let .Some(address) = local_page_address(url) else { return .Err("Only pages on this computer can be looked at.") }
+        if !look_width_ok(width) { return .Err("The page width is not one Hades can show.") }
+        let meta = Vec.filled<u8>(META_BYTES, 0u8)
+        let jpeg = Vec.filled<u8>(JPEG_BYTES, 0u8)
+        let n = WebLookSys.shot(address, width, mut meta, mut jpeg)
+        if n == 0u64 || n >= META_BYTES { return .Err("The picture could not be taken.") }
+        let meta_bytes: [u8] = meta.view_of()
+        let meta_text = try { std.text.from_utf8_slice(meta_bytes[0..n])? } catch {
+            std.Malformed { .. } => return .Err("The picture could not be taken.")
+        }
+        decode_shot(meta_text, jpeg)
     }
 }
