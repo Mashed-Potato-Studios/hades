@@ -229,6 +229,57 @@ priv fn Desk.find_places(mut d: Desk, w: Wires) needs { std.sys.Fs } {
     tell(w, .Places { places: d.places.clone() })
 }
 
+/// The line that names where a picked element is in the code, or empty for none.
+pub fn picked_place_line(places: Vec<str>) -> str {
+    if places.len() == 1u64 {
+        let out = "In the code: "
+        out.push(places[0].clone())
+        return out
+    }
+    if places.len() > 1u64 {
+        let kept: Vec<str> = []
+        for i in 0..std.num.min<u64>(places.len(), 3u64) { kept.push(places[i].clone()) }
+        let out = "It can be one of these places in the code: "
+        out.push(std.text.join(kept, ", "))
+        return out
+    }
+    ""
+}
+
+/// The element's place in the task's copy of the code, when there is one.
+priv fn element_places(dir: str, t: hades.core.Task, p: Picked) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    try {
+        let root = std.path.resolve(dir)?
+        if !std.sys.Fs.exists("$root/worktrees/${t.id}")? { return [] }
+        let w = hades.engine.open_workspace(dir, t)?
+        hades.engine.find_element(w.place(), p.id, p.classes, p.text)
+    } catch {
+        hades.engine.GitError.Failed { .. } => [],
+        std.sys.IoError { .. } => [],
+    }
+}
+
+/// What the log keeps for a person's message, with the pointed block and any code place.
+priv fn say_words(dir: str, t: hades.core.Task, written: str, picked: Option<Picked>) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    match picked {
+        .None => written.clone(),
+        .Some(raw) => {
+            let p = clean_picked(raw)
+            let full = picked_message(p)
+            let code = picked_place_line(element_places(dir, t, p))
+            if !code.is_empty() {
+                full.push("\n")
+                full.push(code)
+            }
+            if written.is_empty() { return full }
+            let out = written.clone()
+            out.push("\n\n")
+            out.push(full)
+            out
+        }
+    }
+}
+
 priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, std.sys.IoError, hades.engine.GitError, ui.desktop.CredentialError, BadConfig } {
     match c {
         .Open { task } => {
@@ -239,14 +290,15 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
         .Create { repo, title, branch, local_network } => d.create(w, repo, title, branch, local_network)?
         .Approve { task, station, commit } => d.decide(w, task, .Approved { station, commit: commit.clone() })?
         .Reject { task, station, reason } => d.decide(w, task, .Rejected { station, reason: reason.clone() })?
-        .Say { task, text } => {
+        .Say { task, text, picked } => {
             let t = d.find(task)?
+            let full = say_words(d.dir, t, text, picked)
             if t.status is .Cancelled {
-                d.decide(w, task, .Reopened { note: text.clone() })?
+                d.decide(w, task, .Reopened { note: full.clone() })?
             } else if t.status is .Merged {
-                d.follow_up(w, t, text)?
+                d.follow_up(w, t, full)?
             } else {
-                d.note(task, .MessageSent(text.clone()))?
+                d.note(task, .MessageSent(full.clone()))?
                 // A paused task waits for the person; speaking to it is the sign to go on.
                 if t.status is .Paused { d.decide(w, task, .Resumed(""))? }
             }

@@ -1,0 +1,230 @@
+/// Finds where a picked element can be written in a task's own copy of the project.
+namespace hades.engine
+
+priv const FIND_TIMEOUT_NS: u64 = 2_000_000_000u64
+
+/// The same safe git settings as `git.blood`, so a project cannot run its own programs.
+priv const FIND_SAFE: [str; 10] = [
+    "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false",
+    "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+]
+
+@derive(Eq, Show)
+priv struct FeTerm { pub patterns: Vec<str> }
+
+@derive(Eq, Show)
+priv struct FeMatch { pub path: str, pub line: u64 }
+
+/// One safe line: line breaks and runs of spaces become one space.
+priv fn fe_line(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in std.text.chars(text) {
+        let cp: u32 = c
+        if cp <= 32u32 || cp == 127u32 {
+            if !out.is_empty() { gap = true }
+        } else {
+            if gap {
+                out.push(" ")
+                gap = false
+            }
+            out.push(std.text.from_scalar(cp))
+        }
+    }
+    out
+}
+
+priv fn fe_id_patterns(id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if id.is_empty() { return out }
+    out.push("id=\"$id\"")
+    out.push("id='$id'")
+    out.push("id={\"$id\"}")
+    out
+}
+
+priv fn fe_class_patterns(classes: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if classes.is_empty() { return out }
+    out.push("class=\"$classes\"")
+    out.push("class='$classes'")
+    out.push("class={\"$classes\"}")
+    out.push("className=\"$classes\"")
+    out.push("className='$classes'")
+    out.push("className={\"$classes\"}")
+    out
+}
+
+priv fn fe_base(path: str) -> str {
+    let at = path.rfind("/") ?? path.len
+    if at >= path.len { return path.clone() }
+    path[at + 1u64..path.len].clone()
+}
+
+priv fn fe_is_lock(path: str) -> bool {
+    let name = std.text.lower(fe_base(path))
+    name == "package-lock.json" || name == "npm-shrinkwrap.json" || name == "pnpm-lock.yaml"
+    || name == "yarn.lock" || name == "bun.lock" || name == "bun.lockb"
+    || name.ends_with(".lock") || name.ends_with(".lockb") || name.contains("-lock.")
+}
+
+priv fn fe_is_minified(path: str) -> bool {
+    let name = std.text.lower(fe_base(path))
+    name.contains(".min.") || name.ends_with(".min.js") || name.ends_with(".min.css")
+}
+
+priv fn fe_is_test_or_story(path: str) -> bool {
+    let low = std.text.lower(path)
+    let name = fe_base(low)
+    if name.contains(".test.") || name.contains(".spec.") || name.contains(".stories.") || name.contains(".story.") { return true }
+    if name.contains("_test.") || name.contains("_tests.") || name.contains("_spec.") || name.starts_with("test_") { return true }
+    for part in low.split("/") {
+        if part == "tests" || part == "test" || part == "__tests__" || part == "stories" || part == "__stories__" || part == ".storybook" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fe_noisy(path: str) -> bool { fe_is_lock(path) || fe_is_minified(path) || fe_is_test_or_story(path) }
+
+/// Keeps normal source files; when only noisy files match, those are the places left.
+priv fn fe_prefer(matches: Vec<FeMatch>) -> Vec<FeMatch> {
+    let clean: Vec<FeMatch> = []
+    for m in matches {
+        if !fe_noisy(m.path) { clean.push(m.clone()) }
+    }
+    if !clean.is_empty() { return clean }
+    matches.clone()
+}
+
+priv fn fe_digits(b: [u8], from: u64, to: u64) -> Option<u64> {
+    if from >= to { return .None }
+    let n: u64 = 0
+    for i in from..to {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        n = n * 10u64 + (c - 48u8).to_u64()
+    }
+    .Some(n)
+}
+
+/// `git grep -n -z` writes path NUL line NUL text LF for each match.
+priv fn fe_parse(data: [u8]) -> Vec<FeMatch> {
+    let out: Vec<FeMatch> = []
+    let i: u64 = 0
+    let n = data.len
+    while i < n {
+        let path_end = i
+        while path_end < n && data[path_end] != 0u8 { path_end += 1 }
+        if path_end >= n { break }
+        let line_start = path_end + 1
+        let line_end = line_start
+        while line_end < n && data[line_end] != 0u8 { line_end += 1 }
+        if line_end >= n { break }
+        let text_end = line_end + 1
+        while text_end < n && data[text_end] != 10u8 { text_end += 1 }
+        if path_end > i {
+            if fe_digits(data, line_start, line_end) is .Some(ln) {
+                let path = std.text.from_utf8_lossy(data[i..path_end])
+                out.push(FeMatch { path, line: ln })
+            }
+        }
+        if text_end >= n { break }
+        i = text_end + 1
+    }
+    out
+}
+
+priv fn fe_grep(place: GitPlace, patterns: Vec<str>, timeout_ns: u64) -> Option<Vec<FeMatch>> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if patterns.is_empty() { return .Some([]) }
+    if place.work_tree.is_empty() || timeout_ns == 0 { return .None }
+    let all: Vec<str> = []
+    for s in FIND_SAFE { all.push(s.clone()) }
+    if !place.git_dir.is_empty() { all.push("--git-dir=${place.git_dir}") }
+    all.push("--work-tree=${place.work_tree}")
+    all.push("grep")
+    all.push("-F")
+    all.push("-n")
+    all.push("-z")
+    all.push("--untracked")
+    all.push("--no-color")
+    for pat in patterns {
+        all.push("-e")
+        all.push(pat.clone())
+    }
+    all.push("--")
+    all.push(".")
+    let home = std.sys.Env.var("HOME") ?? "/var/empty"
+    let env: Vec<str> = ["HOME=$home", "PATH=/opt/homebrew/bin:/usr/bin:/bin", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=true"]
+    let out = std.bytes.Bytes.new()
+    let spec = RunSpec { program: "/usr/bin/git", args: all, cwd: place.work_tree.clone(), timeout_ns: timeout_ns, drop_stderr: true, env }
+    let end = try { run_streaming(spec) { b =>
+        out.push_bytes(b)
+        true
+    }? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    match end {
+        .Exited(code) => if code == 0u8 || code == 1u8 { .Some(fe_parse(out.view_of())) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn fe_near(m: FeMatch, others: Vec<FeMatch>) -> bool {
+    for o in others {
+        if o.path == m.path {
+            let d = if m.line > o.line { m.line - o.line } else { o.line - m.line }
+            if d <= 5u64 { return true }
+        }
+    }
+    false
+}
+
+priv fn fe_place_list(matches: Vec<FeMatch>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in matches { out.push("${m.path}:${m.line}") }
+    out
+}
+
+/// Finds up to three `path:line` places in a task's copy where the element can be written.
+pub fn find_element(place: GitPlace, id: str, classes: str, text: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    find_element_within(place, id, classes, text, FIND_TIMEOUT_NS)
+}
+
+priv fn find_element_within(place: GitPlace, id: str, classes: str, text: str, timeout_ns: u64) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let terms: Vec<FeTerm> = []
+    let ids = fe_id_patterns(fe_line(id))
+    if !ids.is_empty() { terms.push(FeTerm { patterns: ids }) }
+    let visible = fe_line(text)
+    let visible_n = std.text.char_count(visible)
+    if visible_n >= 2u64 && visible_n <= 80u64 { terms.push(FeTerm { patterns: [visible.clone()] }) }
+    let cls = fe_line(classes)
+    let cps = fe_class_patterns(cls)
+    if !cps.is_empty() { terms.push(FeTerm { patterns: cps }) }
+    if terms.is_empty() { return [] }
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let all: Vec<Vec<FeMatch>> = []
+    for term in terms {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return [] }
+        match fe_grep(place, term.patterns, deadline - now) {
+            .None => return [],
+            .Some(found) => all.push(found),
+        }
+    }
+    for i in 0..all.len() {
+        let candidates = fe_prefer(all[i].clone())
+        if candidates.is_empty() { continue }
+        if candidates.len() <= 3u64 { return fe_place_list(candidates) }
+        let kept: Vec<FeMatch> = []
+        for m in candidates {
+            let near = for j in 0..all.len() {
+                if j != i && fe_near(m, all[j]) { break true }
+            } else { false }
+            if near { kept.push(m.clone()) }
+        }
+        if !kept.is_empty() && kept.len() <= 3u64 { return fe_place_list(kept) }
+    }
+    []
+}
