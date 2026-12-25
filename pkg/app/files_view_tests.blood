@@ -170,3 +170,153 @@ test "every Files control stays inside the window at both sizes" {
         }
     }
 }
+
+priv fn fv_spot(s: State, actor: str, path: str) -> State {
+    State {
+        spot: .Some(Spot { actor: hades.core.agent(actor), tool: "edit_file", path: path.clone(), meets: [] }),
+        ..s.clone()
+    }
+}
+
+priv fn fv_rows() -> ui.Id {
+    at(["filled", "body", "files_tool", "split", "tree_col", "tree", "rows"])
+}
+
+priv fn fv_row_of(rows: Vec<hades.app.FilesRow>, path: str) -> u64 {
+    rows.find_index { r => r.path == path } ?? 999u64
+}
+
+test "the file being worked on and the open file show portraits at the right end of the row" {
+    let s = fv_spot(fv_wide(fv_loaded()), "builder", "Sources/Export.swift")
+    let (_, w) = fv_open(s, 1360.0, 860.0)
+    let ri = fv_row_of(s.files.rows, "Sources/Export.swift")
+    let row = fv_rows().index(ri)
+    let mine = w.rect_of(row.child("mine").child("at")) ?? ui.Rect.zero()
+    let mate = w.rect_of(row.child("mate").child("at")) ?? ui.Rect.zero()
+    assert mine.w == 18.0 && mine.h == 18.0 && mate.w == 18.0 && mate.h == 18.0
+    assert mine.x < mate.x
+    let text = w.rect_of(row.child("row")) ?? ui.Rect.zero()
+    assert text.x + text.w <= mine.x + 0.05
+    assert w.a11y.speak(row.child("mate").child("at").child("peek")).contains("Theo, AI front end developer")
+    let plain = fv_wide(fv_loaded())
+    let (_, w0) = fv_open(plain, 1360.0, 860.0)
+    let h0 = (w0.rect_of(row) ?? ui.Rect.zero()).h
+    let h1 = (w.rect_of(row) ?? ui.Rect.zero()).h
+    assert h0 == h1 && (h1 - 24.0).abs() < 0.05
+}
+
+test "search results show the portrait and a path outside the project matches no row" {
+    let s = fv_wide(fv_loaded())
+    let _ = update(mut s, .Files(.Search { text: "Export" }))
+    let s = fv_spot(s, "builder", "Sources/Export.swift")
+    let (_, w) = fv_open(s, 1360.0, 860.0)
+    assert w.a11y.speak(fv_rows().index(0).child("mate").child("at").child("peek")).contains("Theo")
+    let outside = fv_spot(fv_wide(fv_loaded()), "builder", "/Users/pat/elsewhere/Export.swift")
+    let (_, wo) = fv_open(outside, 1360.0, 860.0)
+    for i in 0..outside.files.rows.len() {
+        assert wo.rect_of(fv_rows().index(i).child("mate")) is .None
+    }
+}
+
+test "a file inside folded folders puts the portrait on the deepest folder on screen" {
+    let files: Vec<str> = ["README.md", "Sources/UI/Export.swift", "Sources/UI/TideTable.swift", "Tests/ExportTests.swift"]
+    let dirs: Vec<str> = ["Sources"]
+    let rows = tree_rows(files, [], dirs, "")
+    let base = fv_loaded()
+    let folded = hades.app.FilesState {
+        path: "README.md", rows, all: files, changed: [],
+        open_dirs: [hades.app.FilesDirSet { key: "task:t1", dirs }],
+        ..base.files.clone()
+    }
+    let s = State {
+        files: folded, spot: .Some(Spot { actor: hades.core.agent("builder"), tool: "edit_file", path: "Sources/UI/Export.swift", meets: [] }),
+        ..fv_wide(base)
+    }
+    let (_, w) = fv_open(s, 1360.0, 860.0)
+    let folder = fv_row_of(s.files.rows, "Sources/UI")
+    let top = fv_row_of(s.files.rows, "Sources")
+    let readme = fv_row_of(s.files.rows, "README.md")
+    assert folder < 999u64 && w.a11y.speak(fv_rows().index(folder).child("mate").child("at").child("peek")).contains("Theo")
+    assert w.rect_of(fv_rows().index(top).child("mate")) is .None
+    assert w.rect_of(fv_rows().index(readme).child("mate")) is .None
+}
+
+test "a pointer on a file row portrait peeks, and beside it opens the file" {
+    let s = fv_spot(fv_wide(fv_loaded()), "builder", "README.md")
+    let (x, w) = fv_open(s, 1360.0, 860.0)
+    let ri = fv_row_of(s.files.rows, "README.md")
+    let row = fv_rows().index(ri)
+    let pr = w.rect_of(row.child("mate").child("at")) ?? ui.Rect.zero()
+    let (cx, cy) = (pr.x + pr.w * 0.5, pr.y + pr.h * 0.5)
+    w.input_with(mut x, .Move { x: cx, y: cy }, fv_show, fv_take)
+    w.input_with(mut x, .Down { x: cx, y: cy }, fv_show, fv_take)
+    w.input_with(mut x, .Up { x: cx, y: cy }, fv_show, fv_take)
+    assert x.sent == [Msg.Peek { task: "t1", who: "builder" }]
+    let (y, wy) = fv_open(s, 1360.0, 860.0)
+    let row_r = wy.rect_of(row.child("row")) ?? ui.Rect.zero()
+    let (bx, by) = (row_r.x + 12.0, row_r.y + row_r.h * 0.5)
+    wy.input_with(mut y, .Move { x: bx, y: by }, fv_show, fv_take)
+    wy.input_with(mut y, .Down { x: bx, y: by }, fv_show, fv_take)
+    wy.input_with(mut y, .Up { x: bx, y: by }, fv_show, fv_take)
+    assert y.sent.any { m => m is .Files(.Open { path }) && path == "README.md" }
+}
+
+test "changing the spot moves the file portrait on the next draw" {
+    let (x, w) = fv_open(fv_spot(fv_wide(fv_loaded()), "builder", "README.md"), 1360.0, 860.0)
+    let readme = fv_row_of(x.s.files.rows, "README.md")
+    let export = fv_row_of(x.s.files.rows, "Sources/Export.swift")
+    assert w.rect_of(fv_rows().index(readme).child("mate").child("at")) is .Some(_)
+    x.s.spot = .Some(Spot { actor: hades.core.agent("builder"), tool: "edit_file", path: "Sources/Export.swift", meets: [] })
+    w.invalidate()
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, fv_show)
+    assert w.rect_of(fv_rows().index(readme).child("mate").child("at")) is .None
+    assert w.a11y.speak(fv_rows().index(export).child("mate").child("at").child("peek")).contains("Theo")
+}
+
+test "a file portrait glides unless motion is reduced, and settles without asking for another frame" {
+    let s = fv_spot(fv_wide(fv_loaded()), "builder", "README.md")
+    let export = fv_row_of(s.files.rows, "Sources/Export.swift")
+    for (prefer, glides) in [(ui.MotionPref.Full, true), (ui.MotionPref.Reduced, false)] {
+        let x = FvWin { s: s.clone() }
+        let w = ui.Scene.open<Msg>(16384u64, 1360.0, 860.0)
+        w.prefer(prefer)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(x, mut sh, ui.OutlineText {}, fv_show)
+        w.input_with(mut x, .Tick { now_ns: 100_000_000 }, fv_show, fv_take)
+        let _ = w.step_with(x, mut sh, ui.OutlineText {}, fv_show)
+        x.s.spot = .Some(Spot { actor: hades.core.agent("builder"), tool: "edit_file", path: "Sources/Export.swift", meets: [] })
+        w.invalidate()
+        w.input_with(mut x, .Tick { now_ns: 116_000_000 }, fv_show, fv_take)
+        let _ = w.step_with(x, mut sh, ui.OutlineText {}, fv_show)
+        let id = fv_rows().index(export).child("mate").child("at")
+        assert (w.motion.at(id, .Shared, 116_000_000).x < 0.5) == glides
+        assert w.motion.at(id, .Shared, 1_116_000_000).x > 0.99
+        w.input_with(mut x, .Tick { now_ns: 1_200_000_000 }, fv_show, fv_take)
+        let _ = w.step_with(x, mut sh, ui.OutlineText {}, fv_show)
+        assert !w.wants_frame()
+    }
+}
+
+test "file rows keep their height and leave room for text and portraits in a narrow dock" {
+    let base = fv_spot(fv_wide(fv_loaded()), "builder", "Sources/Export.swift")
+    let rows = base.files.rows
+    let l = hades.panels.Layout { dock: 0.2, ..hades.panels.open(hades.panels.standard(), .Files) }
+    let s = State {
+        files: hades.app.FilesState { narrow_tree: true, ..base.files.clone() },
+        window: Panes { loose: .Some(l) }, ..base.clone()
+    }
+    let ri = fv_row_of(rows, "Sources/Export.swift")
+    let sizes: Vec<(f32, f32)> = [(1080.0, 700.0), (1360.0, 860.0)]
+    for sz in sizes {
+        let (_, w) = fv_open(s, sz.0, sz.1)
+        let row = at(["dock", "group_0", "body", "files_tool", "tree", "rows"]).index(ri)
+        let rr = w.rect_of(row) ?? ui.Rect.zero()
+        let text = w.rect_of(row.child("row")) ?? ui.Rect.zero()
+        let mine = w.rect_of(row.child("mine").child("at")) ?? ui.Rect.zero()
+        let mate = w.rect_of(row.child("mate").child("at")) ?? ui.Rect.zero()
+        assert (rr.h - 24.0).abs() < 0.05
+        assert text.x + text.w <= mine.x + 0.05 && mine.x + mine.w <= mate.x + 0.05
+        assert mate.x + mate.w <= sz.0 + 0.05 && mine.y >= rr.y - 0.05 && mate.y + mate.h <= rr.y + rr.h + 0.05
+    }
+}

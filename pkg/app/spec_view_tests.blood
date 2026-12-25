@@ -128,3 +128,135 @@ test "the spec count tells the truth at review and merge" {
     let review_failed = sp_state(sp_task(.Review, .Running, "c1"), [sp_event(.TestFinished { commit: "c1", exit_code: 1, output: "boom" })])
     assert sp_text(review_failed, progress).starts_with("0 of 3 criteria complete")
 }
+
+priv fn sp_work_task() -> hades.core.Task {
+    let step = hades.core.PlanStep { text: "Write a", files: ["src/a.txt"], meets: [0, 2] }
+    let step_b = hades.core.PlanStep { text: "Write b", files: ["src/b.txt"], meets: [1] }
+    hades.core.Task { steps: [step, step_b], ..sp_task(.Build, .Running, "c1") }
+}
+
+priv fn sp_work_state() -> State {
+    let t = sp_work_task()
+    State {
+        spot: .Some(Spot { actor: hades.core.agent("builder"), tool: "edit_file", path: "src/a.txt", meets: [0, 2] }),
+        ..sp_state(t, [])
+    }
+}
+
+priv struct SpWin { s: State, sent: Vec<Msg> = [] }
+
+priv fn spw_show(x: SpWin, mut v: ui.View<Msg>) { sp_show(Shown { s: x.s.clone() }, mut v) }
+
+priv fn spw_take(mut x: SpWin, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    x.sent.push(move m)
+    cmds
+}
+
+priv fn spw_open(s: State, w: f32, h: f32) -> (SpWin, ui.Scene<Msg>) {
+    let x = SpWin { s: s.clone() }
+    let scene = ui.Scene.open<Msg>(8192u64, w, h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(x, mut sh, ui.OutlineText {}, spw_show)
+    (x, move scene)
+}
+
+priv fn spw_card(i: u64) -> ui.Id {
+    at(["main", "spec", "when", "criteria"]).index(i).child("face").child("top").child("words").child("meta")
+}
+
+priv fn spw_click(mut x: SpWin, mut w: ui.Scene<Msg>, r: ui.Rect) {
+    let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    w.input_with(mut x, .Move { x: cx, y: cy }, spw_show, spw_take)
+    w.input_with(mut x, .Down { x: cx, y: cy }, spw_show, spw_take)
+    w.input_with(mut x, .Up { x: cx, y: cy }, spw_show, spw_take)
+}
+
+test "the first criterion worked on shows the portrait and the other cards say at work" {
+    let (x, w) = spw_open(sp_work_state(), 1360.0, 860.0)
+    let _ = x
+    let first = spw_card(0)
+    assert w.a11y.speak(first.child("at").child("peek")).contains("Theo, AI front end developer")
+    assert w.rect_of(first.child("at_work")) is .None
+    assert w.rect_of(spw_card(1).child("at")) is .None && w.rect_of(spw_card(1).child("at_work")) is .None
+    let third = spw_card(2)
+    assert w.rect_of(third.child("at")) is .None
+    assert w.a11y.speak(third.child("at_work")).contains("at work")
+    let pr = w.rect_of(first.child("at")) ?? ui.Rect.zero()
+    let pill = w.rect_of(first.child("state_pill")) ?? ui.Rect.zero()
+    assert pr.w == 20.0 && pr.h == 20.0 && pr.x > pill.x
+    assert w.rect_of(at(["main", "spec", "when", "criteria"]).index(1).child("at")) is .None
+}
+
+test "a spot coming and going does not change a criterion card's height or move it" {
+    let t = sp_work_task()
+    let plain = sp_state(t, [])
+    let (_, w0) = spw_open(plain, 1360.0, 860.0)
+    let (_, w1) = spw_open(sp_work_state(), 1360.0, 860.0)
+    let id = at(["main", "spec", "when", "criteria"]).index(0)
+    let r0 = w0.rect_of(id) ?? ui.Rect.zero()
+    let r1 = w1.rect_of(id) ?? ui.Rect.zero()
+    assert (r0.h - r1.h).abs() < 0.05 && (r0.y - r1.y).abs() < 0.05
+}
+
+test "a pointer on the portrait peeks, and elsewhere on the card toggles it" {
+    let (x, w) = spw_open(sp_work_state(), 1360.0, 860.0)
+    let pr = w.rect_of(spw_card(0).child("at")) ?? ui.Rect.zero()
+    spw_click(mut x, mut w, pr)
+    assert x.sent == [Msg.Peek { task: "t1", who: "builder" }]
+    x.sent = []
+    let card = w.rect_of(at(["main", "spec", "when", "criteria"]).index(0)) ?? ui.Rect.zero()
+    let word = w.rect_of(spw_card(0).child("state_pill").child("word")) ?? ui.Rect.zero()
+    let _ = card
+    spw_click(mut x, mut w, word)
+    assert x.sent == [Msg.ToggleSpecItem { at: 0 }]
+}
+
+test "changing the spot moves the criterion portrait on the next draw" {
+    let (x, w) = spw_open(sp_work_state(), 1360.0, 860.0)
+    assert w.a11y.speak(spw_card(0).child("at").child("peek")).contains("Theo")
+    x.s = State {
+        spot: .Some(Spot { actor: hades.core.agent("back_end"), tool: "read_file", path: "src/b.txt", meets: [1] }),
+        ..x.s.clone()
+    }
+    w.invalidate()
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, spw_show)
+    assert w.rect_of(spw_card(0).child("at")) is .None
+    assert w.a11y.speak(spw_card(1).child("at").child("peek")).contains("Ines, AI back end developer")
+    assert w.rect_of(spw_card(2).child("at_work")) is .None
+}
+
+priv fn spw_app_show(x: SpWin, mut v: ui.View<Msg>) { draw(x.s, mut v) }
+
+test "a criterion portrait fits in a narrow dock without covering its pills or chevron" {
+    let l = hades.panels.Layout { dock: 0.2, ..hades.panels.open(hades.panels.standard(), .Spec) }
+    let s = State { tool_picked: true, window: Panes { loose: .Some(l) }, ..sp_work_state() }
+    let plain = State { spot: .None, ..s.clone() }
+    let sizes: Vec<(f32, f32)> = [(1080.0, 700.0), (1360.0, 860.0)]
+    for sz in sizes {
+        let x = SpWin { s: s.clone() }
+        let w = ui.Scene.open<Msg>(16384u64, sz.0, sz.1)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(x, mut sh, ui.OutlineText {}, spw_app_show)
+        let card = at(["dock", "group_0", "body", "spec_tool", "spec", "when", "criteria"]).index(0)
+        let meta = card.child("face").child("top").child("words").child("meta")
+        let pr = w.rect_of(meta.child("at")) ?? ui.Rect.zero()
+        let mr = w.rect_of(meta) ?? ui.Rect.zero()
+        let pill = w.rect_of(meta.child("state_pill")) ?? ui.Rect.zero()
+        let chev = w.rect_of(meta.child("chevron")) ?? ui.Rect.zero()
+        assert pr.w == 20.0 && pr.h == 20.0 && mr.h >= 20.0
+        assert pill.x + pill.w <= pr.x + 0.05 && pr.x + pr.w <= chev.x + 0.05
+        assert pr.x >= mr.x - 0.05 && pr.x + pr.w <= mr.x + mr.w + 0.05
+        assert pr.x + pr.w <= sz.0 + 0.05
+        let y = SpWin { s: plain.clone() }
+        let w0 = ui.Scene.open<Msg>(16384u64, sz.0, sz.1)
+        let sh0 = ui.Window.headless(.Dark)
+        let _ = w0.step_with(y, mut sh0, ui.OutlineText {}, spw_app_show)
+        let cards = at(["dock", "group_0", "body", "spec_tool", "spec", "when", "criteria"])
+        for i in 0..3u64 {
+            let h = (w.rect_of(cards.index(i)) ?? ui.Rect.zero()).h
+            let h0 = (w0.rect_of(cards.index(i)) ?? ui.Rect.zero()).h
+            assert (h - h0).abs() < 0.05
+        }
+    }
+}

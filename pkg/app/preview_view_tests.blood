@@ -221,3 +221,101 @@ test "the last lines of a long output stand on their own, because the reason is 
     let short = pvv_state(PreviewState { run: .Failed { why: "It ended." }, output: "one\ntwo" }, "http://localhost:3000/")
     assert says(short, failed.child("last_scroll").child("last")) == ""
 }
+
+priv fn pvv_spot(s: State, page: str) -> State {
+    State {
+        spot: .Some(Spot { actor: hades.core.agent("builder"), tool: "look_at_page", page: page.clone(), meets: [] }),
+        ..s.clone()
+    }
+}
+
+priv fn pvv_narrow(s: State) -> State {
+    let l = hades.panels.Layout { dock: 0.2, ..hades.panels.open(hades.panels.standard(), .Browser) }
+    State { places: s.places.keep_layout("/r", l), ..s.clone() }
+}
+
+test "the Browser bar shows the worker looking at a page, cut to the room, only while the bar is shown" {
+    let s = pvv_spot(pvv_state(PreviewState {}, "http://localhost:3000/"), "/about")
+    let w = pvv_scene(s, 1360.0, 860.0)
+    let bar = pvv_id(["preview_bar"])
+    let ats = bar.child("at")
+    assert w.a11y.speak(ats.child("peek")).contains("Theo, AI front end developer")
+    assert w.a11y.speak(bar.child("doing")).starts_with("Looking at /about")
+    let pr = w.rect_of(ats) ?? ui.Rect.zero()
+    let txt = w.rect_of(bar.child("doing")) ?? ui.Rect.zero()
+    assert pr.w == 22.0 && pr.h == 22.0 && pr.x + pr.w <= 1360.0
+    assert txt.x + txt.w <= pr.x + 0.05
+    let empty = pvv_spot(pvv_state(PreviewState {}, "http://localhost:3000/"), "")
+    let we = pvv_scene(empty, 1360.0, 860.0)
+    assert we.rect_of(bar.child("at")) is .None
+    let plain = pvv_scene(pvv_state(PreviewState {}, "http://localhost:3000/"), 1360.0, 860.0)
+    assert plain.rect_of(bar.child("at")) is .None
+    let asking = pvv_spot(pvv_state(PreviewState { asking: true, command: "npm run dev" }, "http://localhost:3000/"), "/about")
+    let wa = pvv_scene(asking, 1360.0, 860.0)
+    assert wa.rect_of(bar.child("at")) is .None && wa.rect_of(bar) is .None
+    let finished = State { tasks: [hades.core.Task { status: .Merged, ..pvv_task() }], ..s.clone() }
+    let wf = pvv_scene(finished, 1360.0, 860.0)
+    assert wf.rect_of(bar.child("at")) is .None && wf.rect_of(bar) is .None
+}
+
+test "a long page is one line cut, and the bar pieces fit at both sizes and a narrow dock" {
+    let long = "/${std.text.repeat("a", 190u64)}"
+    let s = pvv_spot(pvv_state(PreviewState { run: .Running { address: "http://localhost:5173/" } }, "http://localhost:5173/"), long)
+    let sizes: Vec<(f32, f32)> = [(1080.0, 700.0), (1360.0, 860.0)]
+    for (vw, vh) in sizes {
+        for narrow in [false, true] {
+            let w = if narrow { pvv_scene(pvv_narrow(s), vw, vh) } else { pvv_scene(s, vw, vh) }
+            let bar = pvv_id(["preview_bar"])
+            let bar_r = w.rect_of(bar) ?? ui.Rect.zero()
+            let pr = w.rect_of(bar.child("at")) ?? ui.Rect.zero()
+            let tx = w.rect_of(bar.child("doing")) ?? ui.Rect.zero()
+            let stop = w.rect_of(bar.child("stop_app")) ?? ui.Rect.zero()
+            let point = w.rect_of(bar.child("point")) ?? ui.Rect.zero()
+            let words = w.a11y.speak(bar.child("doing"))
+            assert !words.contains("\n") && words.starts_with("Looking at /")
+            assert pr.w == 22.0 && pr.h == 22.0 && tx.w > 20.0 && tx.h > 0.0 && tx.h < 20.0
+            let wi = w.slab.shown.find(bar.child("doing")) ?? 0u64
+            let ws = w.slab.shown.style[wi]
+            assert ws.clip_children && ws.text_trim == ui.TextTrim.Cap
+            assert bar_r.x >= -0.05 && bar_r.x + bar_r.w <= vw + 0.05 && bar_r.y + bar_r.h <= vh + 0.05
+            assert stop.x + stop.w <= tx.x + 0.05 && tx.x + tx.w <= pr.x + 0.05
+            assert pr.x + pr.w <= bar_r.x + bar_r.w + 0.05
+            assert point.w > 0.0 && point.x + point.w <= tx.x + 0.05
+        }
+    }
+    let dirty = pvv_spot(pvv_state(PreviewState {}, "http://localhost:3000/"), "/a\nb")
+    let wd = pvv_scene(dirty, 1360.0, 860.0)
+    let words = wd.a11y.speak(pvv_id(["preview_bar"]).child("doing"))
+    assert !words.contains("\n") && words.starts_with("Looking at /a b")
+}
+
+test "changing the page spot updates the bar on the next draw" {
+    let s = pvv_spot(pvv_state(PreviewState {}, "http://localhost:3000/"), "/about")
+    let x = PVVWin { s }
+    let w = ui.Scene.open<Msg>(16384u64, 1360.0, 860.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pvv_show)
+    let doing = pvv_id(["preview_bar", "doing"])
+    assert w.a11y.speak(doing).starts_with("Looking at /about")
+    x.s.spot = .Some(Spot { actor: hades.core.agent("back_end"), tool: "look_at_page", page: "/pricing", meets: [] })
+    w.invalidate()
+    let sh2 = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh2, ui.OutlineText {}, pvv_show)
+    let speak = w.a11y.speak(doing)
+    assert speak.starts_with("Looking at /pricing") && !speak.contains("/about")
+    assert w.a11y.speak(pvv_id(["preview_bar", "at", "peek"])).contains("Ines")
+}
+
+test "the bar with Run this app and Point fits its words in a narrow dock" {
+    let long = "/${std.text.repeat("b", 190u64)}"
+    let s = pvv_spot(pvv_state(PreviewState {}, "http://localhost:3000/"), long)
+    let w = pvv_scene(pvv_narrow(s), 1080.0, 700.0)
+    let bar = pvv_id(["preview_bar"])
+    let run = w.rect_of(bar.child("run_app")) ?? ui.Rect.zero()
+    let point = w.rect_of(bar.child("point")) ?? ui.Rect.zero()
+    let tx = w.rect_of(bar.child("doing")) ?? ui.Rect.zero()
+    let pr = w.rect_of(bar.child("at")) ?? ui.Rect.zero()
+    assert run.w > 0.0 && point.w > 0.0 && tx.w > 20.0 && pr.w == 22.0
+    assert run.x + run.w <= point.x + 0.05 && point.x + point.w <= tx.x + 0.05
+    assert tx.x + tx.w <= pr.x + 0.05 && pr.x + pr.w <= 1080.0
+}
