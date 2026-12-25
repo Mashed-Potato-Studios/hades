@@ -1,0 +1,217 @@
+/// More line thread tests: closing, the daily limit, Clean, recovery and several writers.
+namespace hades.app
+
+test "Hades closes while two tasks work, and both are paused" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let events = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move events)
+        let go = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move go)
+        let (repo, dir, base) = lt_setup(tmp.path(), "slow", 2u64, 5_000_000u64)?
+        let _ = lt_add(repo, base, "p1", "One", "planner")?
+        let _ = lt_add(repo, base, "p2", "Two", "back_end")?
+        let w = new_wires()
+        scope {
+            let desk = fork { desk_part(dir, w) ?? false }
+            let jobs: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..hades.core.MAX_AT_ONCE { jobs.push_linear(fork { lt_worker(dir, w, events, go) ?? false }) }
+            jobs.push_linear(fork { lt_errands(dir, w, events, go) ?? false })
+            assert lt_wait("p1", .Spec, .Running, 8_000u64)
+            assert lt_wait("p2", .Spec, .Running, 8_000u64)
+            let _ = w.commands.try_send(.Quit)
+            assert desk.join_ok()
+            for j in move jobs { assert std.tasks.Task.join_ok<bool>(move j) }
+        }
+        drop_wires(move w)
+        for id in ["p1", "p2"] {
+            let t = lt_task(id)
+            assert t.status is .Paused && t.last_reason == "Hades was closed."
+        }
+    }
+}
+
+test "the daily limit stops both tasks and nothing new starts" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let events = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move events)
+        let go = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move go)
+        let (repo, dir, base) = lt_setup(tmp.path(), "limit", 2u64, 11u64)?
+        let l1 = lt_at_build(lt_add(repo, base, "l1", "One", "")?)?
+        let l2 = lt_at_build(lt_add(repo, base, "l2", "Two", "")?)?
+        let l3 = lt_at_build(lt_add(repo, base, "l3", "Three", "")?)?
+        let pat = hades.core.person("dev")
+        let _ = hades.engine.record("dev", l1, pat, .OwnerChanged { station: .Build, owner: hades.core.agent("builder") })?
+        let _ = hades.engine.record("dev", l2, pat, .OwnerChanged { station: .Build, owner: hades.core.agent("back_end") })?
+        let _ = hades.engine.record("dev", l3, pat, .OwnerChanged { station: .Build, owner: hades.core.agent("designer") })?
+        let w = new_wires()
+        scope {
+            let desk = fork { desk_part(dir, w) ?? false }
+            let jobs: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..hades.core.MAX_AT_ONCE { jobs.push_linear(fork { lt_worker(dir, w, events, go) ?? false }) }
+            jobs.push_linear(fork { lt_errands(dir, w, events, go) ?? false })
+            let starts = 0u64
+            let end = std.sys.Clock.now() + 8_000_000_000u64
+            while starts < 2u64 && std.sys.Clock.now() < end {
+                match events.recv_timeout(50_000_000u64) { .Ok(_) => starts += 1u64, .Err(_) => {} }
+            }
+            assert starts == 2u64
+            let _ = go.try_send("go")
+            let _ = go.try_send("go")
+            let paused = false
+            let end2 = std.sys.Clock.now() + 8_000_000_000u64
+            while !paused && std.sys.Clock.now() < end2 {
+                let n = 0u64
+                for id in ["l1", "l2", "l3"] { if lt_task(id).status is .Paused { n += 1u64 } }
+                paused = n == 2u64
+                if !paused { lt_pause(20u64) }
+            }
+            assert paused
+            let sentence = "The team used today's limit of 11 tokens. Raise it in Settings or go on tomorrow, then resume."
+            let queued = 0u64
+            for id in ["l1", "l2", "l3"] {
+                let t = lt_task(id)
+                if t.status is .Paused {
+                    assert t.station is .Build && t.last_reason == sentence && t.tokens == 11u64
+                } else {
+                    queued += 1u64
+                    assert t.station is .Build && t.status is .Queued
+                    assert !lt_log(id).any { e => e.body is .StationStarted { .. } }
+                }
+            }
+            assert queued == 1u64
+            let _ = w.commands.try_send(.Quit)
+            assert desk.join_ok()
+            for j in move jobs { assert std.tasks.Task.join_ok<bool>(move j) }
+        }
+        drop_wires(move w)
+    }
+}
+
+test "Clean waits until the cancelled task's thread has ended" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let events = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move events)
+        let go = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move go)
+        let (repo, dir, base) = lt_setup(tmp.path(), "sleepy", 2u64, 5_000_000u64)?
+        let _ = lt_add(repo, base, "c1", "One", "planner")?
+        let w = new_wires()
+        scope {
+            let desk = fork { desk_part(dir, w) ?? false }
+            let jobs: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..hades.core.MAX_AT_ONCE { jobs.push_linear(fork { lt_worker(dir, w, events, go) ?? false }) }
+            jobs.push_linear(fork { lt_errands(dir, w, events, go) ?? false })
+            assert lt_wait("c1", .Spec, .Running, 8_000u64)
+            let _ = w.commands.try_send(.Cancel { task: "c1" })
+            assert lt_wait("c1", .Spec, .Cancelled, 8_000u64)
+            let tree = "$dir/worktrees/c1"
+            assert std.sys.Fs.exists(tree) ?? false
+            lt_pause(100u64)
+            assert std.sys.Fs.exists(tree) ?? false
+            let gone = false
+            let end = std.sys.Clock.now() + 8_000_000_000u64
+            while !gone && std.sys.Clock.now() < end {
+                gone = !(std.sys.Fs.exists(tree) ?? true)
+                if !gone { lt_pause(20u64) }
+            }
+            assert gone
+            let _ = w.commands.try_send(.Quit)
+            assert desk.join_ok()
+            for j in move jobs { assert std.tasks.Task.join_ok<bool>(move j) }
+        }
+        drop_wires(move w)
+    }
+}
+
+test "a task left Running in the log is paused when Hades opens" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let events = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move events)
+        let go = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move go)
+        let (repo, dir, base) = lt_setup(tmp.path(), "worker", 2u64, 5_000_000u64)?
+        let t = lt_add(repo, base, "x1", "One", "")?
+        let _ = hades.engine.record("dev", t, hades.core.agent("planner"), .StationStarted(.Spec))?
+        let w = new_wires()
+        scope {
+            let desk = fork { desk_part(dir, w) ?? false }
+            let jobs: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..hades.core.MAX_AT_ONCE { jobs.push_linear(fork { lt_worker(dir, w, events, go) ?? false }) }
+            jobs.push_linear(fork { lt_errands(dir, w, events, go) ?? false })
+            assert lt_wait("x1", .Spec, .Paused, 8_000u64)
+            assert lt_task("x1").last_reason == "Interrupted when Hades stopped."
+            let _ = w.commands.try_send(.Quit)
+            assert desk.join_ok()
+            for j in move jobs { assert std.tasks.Task.join_ok<bool>(move j) }
+        }
+        drop_wires(move w)
+    }
+}
+
+test "a second Drive for a running task does not pause it" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let events = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move events)
+        let go = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move go)
+        let (repo, dir, base) = lt_setup(tmp.path(), "hold", 2u64, 5_000_000u64)?
+        let _ = lt_add(repo, base, "r1", "One", "planner")?
+        let w = new_wires()
+        scope {
+            let desk = fork { desk_part(dir, w) ?? false }
+            let jobs: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..hades.core.MAX_AT_ONCE { jobs.push_linear(fork { lt_worker(dir, w, events, go) ?? false }) }
+            jobs.push_linear(fork { lt_errands(dir, w, events, go) ?? false })
+            assert lt_wait("r1", .Spec, .Running, 8_000u64)
+            let _ = w.jobs.try_send(.Drive { task: "r1" })
+            lt_pause(150u64)
+            assert lt_task("r1").status is .Running
+            assert !lt_has_paused("r1")
+            let _ = go.try_send("go")
+            assert lt_wait("r1", .Spec, .WaitingForPerson, 8_000u64)
+            assert !lt_has_paused("r1")
+            let _ = w.commands.try_send(.Quit)
+            assert desk.join_ok()
+            for j in move jobs { assert std.tasks.Task.join_ok<bool>(move j) }
+        }
+        drop_wires(move w)
+    }
+}
+
+priv fn lt_burst(id: str) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let n = 0u64
+    for j in 0..10u64 {
+        let _ = hades.engine.append("dev", id, hades.core.person("dev"), .Paused("$j"))?
+        n += 1u64
+    }
+    n
+}
+
+test "several writers append to the store without losing or repeating a sequence number" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        hades.engine.open_store()?
+        scope {
+            let jobs: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear()
+            for i in 0..4u64 {
+                jobs.push_linear(fork { lt_burst("s$i") ?? 0u64 })
+            }
+            let total = 0u64
+            for job in move jobs { total += std.tasks.Task.join_ok<u64>(move job) }
+            assert total == 40u64
+        }
+        let ids = hades.engine.task_ids()?
+        assert ids.len() == 4u64
+        for i in 0..4u64 { assert ids.contains("s$i") && hades.engine.load("s$i")?.len() == 10u64 }
+    }
+}

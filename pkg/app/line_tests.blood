@@ -1,0 +1,388 @@
+/// Several line threads, one shared floor, the daily limit, merges and clean.
+namespace hades.app
+
+priv fn lt_call(name: str, input: str) -> hades.engine.Reply {
+    hades.engine.Reply { text: "Working", calls: [hades.engine.ToolCall { id: "c", name: name.clone(), input: input.clone() }], stop: .Tools, input_tokens: 10, output_tokens: 1, raw: "[]" }
+}
+
+priv fn lt_tokens(name: str, input: str, input_tokens: u64, output_tokens: u64) -> hades.engine.Reply {
+    hades.engine.Reply { text: "Working", calls: [hades.engine.ToolCall { id: "c", name: name.clone(), input: input.clone() }], stop: .Tools, input_tokens, output_tokens, raw: "[]" }
+}
+
+priv fn lt_first(r: hades.engine.Request) -> str {
+    let first = ""
+    for t in r.turns {
+        match t { .User(text) => if first.is_empty() { first = text.clone() }, _ => {} }
+    }
+    first
+}
+
+priv fn lt_replies(r: hades.engine.Request) -> u64 {
+    let n = 0u64
+    for t in r.turns { match t { .Model(_) => n += 1u64, _ => {} } }
+    n
+}
+
+priv fn lt_file(first: str) -> str {
+    if first.contains("Task: A") { return "a.txt" }
+    if first.contains("Task: B") { return "b.txt" }
+    if first.contains("Task: C") { return "c.txt" }
+    "out.txt"
+}
+
+priv const LT_SPEC: str = r#"{"goal":"g","criteria":["c"],"test_command":"true"}"#
+
+priv fn lt_good(first: str, system: str, n: u64) -> hades.engine.Reply {
+    if system.contains("at Spec") { return lt_call("submit", LT_SPEC) }
+    if system.contains("at Plan") {
+        let file = lt_file(first)
+        return lt_call("submit", "{\"steps\":[{\"text\":\"write\",\"files\":[\"$file\"],\"meets\":[0]}]}")
+    }
+    if system.contains("the reviewer") { return lt_call("submit", "{\"approve\":true,\"reason\":\"ok\"}") }
+    if n == 0u64 {
+        let file = lt_file(first)
+        return lt_call("edit_file", "{\"path\":\"$file\",\"old\":\"\",\"new\":\"x\\n\"}")
+    }
+    lt_call("submit", "{\"summary\":\"done\"}")
+}
+
+priv fn lt_wait_go(go: std.sync.Channel<str>, keep: () -> bool) -> bool needs { std.sys.Clock } {
+    while keep() {
+        match go.try_recv() {
+            .Ok(_) => return true,
+            .Err(.Empty) | .Err(.Closed) => std.sys.Clock.sleep(std.time.millis(10)),
+        }
+    }
+    false
+}
+
+priv layer LineModel(events: std.sync.Channel<str>, go: std.sync.Channel<str>): hades.engine.Model needs { std.sys.Clock } {
+    fn ask(m: hades.engine.ModelRef, r: hades.engine.Request, _text: hades.engine.LiveText -> (), keep_going: () -> bool) -> hades.engine.Reply fails { hades.engine.ModelError, std.sys.IoError } {
+        let first = lt_first(r)
+        let n = lt_replies(r)
+        let model = m.model
+        if model == "worker" { return lt_good(first, r.system, n) }
+        if model == "slow" {
+            while keep_going() { std.sys.Clock.sleep(std.time.millis(20)) }
+            fail .Stopped
+        }
+        if model == "sleepy" {
+            std.sys.Clock.sleep(std.time.millis(1200))
+            fail .Stopped
+        }
+        if model == "hold" {
+            if r.system.contains("at Spec") {
+                if !lt_wait_go(go, keep_going) { fail .Stopped }
+                return lt_call("submit", LT_SPEC)
+            }
+            return lt_good(first, r.system, n)
+        }
+        if model == "mixed" {
+            if r.system.contains("at Spec") {
+                let _ = events.try_send("start:Bad")
+                if !lt_wait_go(go, keep_going) { fail .Stopped }
+                fail .Rejected { status: 401, detail: "no" }
+            }
+            if n == 0u64 && first.contains("Task: A") && r.system.contains("You are the builder") {
+                let _ = events.try_send("start:Good")
+                if !lt_wait_go(go, keep_going) { fail .Stopped }
+                return lt_call("edit_file", "{\"path\":\"a.txt\",\"old\":\"\",\"new\":\"x\\n\"}")
+            }
+            return lt_good(first, r.system, n)
+        }
+        if model == "limit" {
+            if !r.system.contains("the reviewer") && !r.system.contains("at Spec") && !r.system.contains("at Plan") {
+                let _ = events.try_send("start:limit")
+                if !lt_wait_go(go, keep_going) { fail .Stopped }
+                return lt_tokens("edit_file", "{\"path\":\"out.txt\",\"old\":\"\",\"new\":\"x\\n\"}", 10u64, 1u64)
+            }
+            return lt_good(first, r.system, n)
+        }
+        if model == "place" {
+            let _ = events.try_send("start:${lt_file(first)}")
+            std.sys.Clock.sleep(std.time.millis(160))
+            let _ = events.try_send("end:${lt_file(first)}")
+            if r.system.contains("at Spec") { return lt_call("submit", LT_SPEC) }
+            return lt_good(first, r.system, n)
+        }
+        fail .Rejected { status: 401, detail: "unknown model" }
+    }
+}
+
+priv fn lt_config(model: str, at_once: u64, day_tokens: u64) -> Config {
+    let r = RoleModel { provider: "local", model: model.clone(), instructions: "" }
+    Config {
+        device: "dev"
+        providers: [Provider { id: "local", api: .OpenAi, base_url: "http://localhost:1/v1" }]
+        planner: r.clone(), builder: r.clone(), reviewer: r.clone(), back_end: .Some(r.clone()), designer: .Some(r.clone())
+        at_once, day_tokens, ..default_config("dev")
+    }
+}
+
+priv fn lt_setup(root: str, model: str, at_once: u64, day_tokens: u64) -> (str, str, str) needs { Parts, sql.sqlite.Sqlite, std.r#test.Asserts } fails { std.sys.IoError, BadConfig, sql.Error, hades.engine.GitError } {
+    let repo = make_repo(root)?
+    let dir = "$root/data"
+    std.sys.Fs.make_dir_all(dir)?
+    save_config(dir, lt_config(model, at_once, day_tokens))?
+    hades.engine.open_store()?
+    let base = hades.engine.commit_id(hades.engine.repo_place(repo), "refs/heads/main")?
+    (repo, dir, base)
+}
+
+priv fn lt_add(repo: str, base: str, id: str, title: str, owner: str) -> hades.core.Task needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    let pat = hades.core.person("dev")
+    let e = hades.engine.append("dev", id, pat, .TaskCreated { title: title.clone(), repo: repo.clone(), base_branch: "main", base_commit: base.clone(), local_network: false })?
+    let t = hades.core.apply(.None, e)?
+    if owner.is_empty() { return t }
+    hades.engine.record("dev", t, pat, .OwnerChanged { station: .Spec, owner: hades.core.agent(owner) })?
+}
+
+priv fn lt_at_build(t: hades.core.Task) -> hades.core.Task needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    let pat = hades.core.person("dev")
+    let planner = hades.core.agent("planner")
+    let one = hades.engine.record("dev", t, planner, .SpecSubmitted { goal: "g", criteria: ["c"], test_command: "true" })?
+    let two = hades.engine.record("dev", one, pat, .Approved { station: .Spec, commit: "" })?
+    let steps: Vec<hades.core.PlanStep> = [hades.core.PlanStep { text: "write", files: ["a.txt"], meets: [0] }]
+    hades.engine.record("dev", two, planner, .PlanSubmitted(steps))?
+}
+
+priv fn lt_task(id: str) -> hades.core.Task needs { sql.Db } {
+    let events: Vec<hades.core.Event> = hades.engine.load(id) ?? []
+    let fallback = hades.core.Task { id: id.clone(), title: "missing", repo: "", base_branch: "", base_commit: "" }
+    hades.core.replay(events) ?? fallback
+}
+
+priv fn lt_lock_status(id: str, station: hades.core.Station, status: hades.core.Status) -> bool needs { sql.Db } {
+    let t = lt_task(id)
+    t.station == station && t.status == status
+}
+
+priv fn lt_wait(id: str, station: hades.core.Station, status: hades.core.Status, ms: u64) -> bool needs { sql.Db, std.sys.Clock } {
+    let end = std.sys.Clock.now() + ms * 1_000_000u64
+    let ok = false
+    while !ok && std.sys.Clock.now() < end {
+        ok = lt_lock_status(id, station, status)
+        if !ok { std.sys.Clock.sleep(std.time.millis(20)) }
+    }
+    ok
+}
+
+priv fn lt_log(id: str) -> Vec<hades.core.Event> needs { sql.Db } {
+    let out: Vec<hades.core.Event> = hades.engine.load(id) ?? []
+    out
+}
+
+priv fn lt_has_paused(id: str) -> bool needs { sql.Db } {
+    lt_log(id).any { e => e.body is .Paused { .. } }
+}
+
+priv fn lt_pause(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+priv fn lt_drain(events: std.sync.Channel<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    while events.try_recv() is .Ok(line) { out.push(line.clone()) }
+    out
+}
+
+priv fn lt_done(w: Wires) {
+    if w.done.finish() { w.news.close() }
+}
+
+priv fn lt_worker(dir: str, w: Wires, events: std.sync.Channel<str>, go: std.sync.Channel<str>) -> bool needs { Parts } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    let shift = share_shift_lock(w.shift)
+    defer drop_shift_lock(move shift)
+    defer lt_done(w)
+    provide { LineModel(events, go), hades.engine.NoPage } { run_line_worker(dir, w, shift)? }
+    true
+}
+
+priv fn lt_errands(dir: str, w: Wires, events: std.sync.Channel<str>, go: std.sync.Channel<str>) -> bool needs { Parts } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    let shift = share_shift_lock(w.shift)
+    defer drop_shift_lock(move shift)
+    defer lt_done(w)
+    provide { LineModel(events, go) } { run_errands(dir, w, shift)? }
+    true
+}
+
+test "two tasks run at once, one fails, and the other goes on" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let events = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move events)
+        let go = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move go)
+        let (repo, dir, base) = lt_setup(tmp.path(), "mixed", 2u64, 5_000_000u64)?
+        let _ = lt_add(repo, base, "bad", "Bad task", "")?
+        let good0 = lt_add(repo, base, "good", "A good task", "")?
+        let _ = lt_at_build(good0)?
+        let w = new_wires()
+        scope {
+            let desk = fork { desk_part(dir, w) ?? false }
+            let jobs: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..hades.core.MAX_AT_ONCE { jobs.push_linear(fork { lt_worker(dir, w, events, go) ?? false }) }
+            jobs.push_linear(fork { lt_errands(dir, w, events, go) ?? false })
+            let starts = 0u64
+            let end = std.sys.Clock.now() + 8_000_000_000u64
+            while starts < 2u64 && std.sys.Clock.now() < end {
+                match events.recv_timeout(50_000_000u64) { .Ok(_) => starts += 1u64, .Err(_) => {} }
+            }
+            assert starts == 2u64
+            let _ = go.try_send("go")
+            let _ = go.try_send("go")
+            assert lt_wait("good", .Merge, .WaitingForPerson, 8_000u64)
+            assert lt_wait("bad", .Spec, .Paused, 8_000u64)
+            assert lt_task("bad").last_reason == "The model provider refused: no"
+            assert lt_task("good").last_reason.is_empty()
+            let _ = w.commands.try_send(.Quit)
+            assert desk.join_ok()
+            for j in move jobs { assert std.tasks.Task.join_ok<bool>(move j) }
+        }
+        drop_wires(move w)
+    }
+}
+
+test "two tasks of one teammate go one after the other" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let events = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move events)
+        let go = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move go)
+        let (repo, dir, base) = lt_setup(tmp.path(), "place", 2u64, 5_000_000u64)?
+        let _ = lt_add(repo, base, "one", "One", "")?
+        let _ = lt_add(repo, base, "two", "Two", "")?
+        let w = new_wires()
+        scope {
+            let desk = fork { desk_part(dir, w) ?? false }
+            let jobs: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..hades.core.MAX_AT_ONCE { jobs.push_linear(fork { lt_worker(dir, w, events, go) ?? false }) }
+            jobs.push_linear(fork { lt_errands(dir, w, events, go) ?? false })
+            assert lt_wait("one", .Spec, .WaitingForPerson, 8_000u64)
+            assert lt_wait("two", .Spec, .WaitingForPerson, 8_000u64)
+            let lines = lt_drain(events)
+            let active = 0i64
+            let most = 0i64
+            for line in lines {
+                if line.starts_with("start:") { active += 1i64 } else if line.starts_with("end:") { active -= 1i64 }
+                if active > most { most = active }
+            }
+            assert most == 1i64 && lines.len() == 4u64
+            let _ = w.commands.try_send(.Quit)
+            assert desk.join_ok()
+            for j in move jobs { assert std.tasks.Task.join_ok<bool>(move j) }
+        }
+        drop_wires(move w)
+    }
+}
+
+test "five wishes with two places never run three" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let events = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move events)
+        let go = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move go)
+        let (repo, dir, base) = lt_setup(tmp.path(), "place", 2u64, 5_000_000u64)?
+        let owners = ["planner", "builder", "back_end", "designer", "reviewer"]
+        for i in 0..5u64 { let _ = lt_add(repo, base, "w$i", "Wish $i", owners[i])? }
+        let w = new_wires()
+        scope {
+            let desk = fork { desk_part(dir, w) ?? false }
+            let jobs: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..hades.core.MAX_AT_ONCE { jobs.push_linear(fork { lt_worker(dir, w, events, go) ?? false }) }
+            jobs.push_linear(fork { lt_errands(dir, w, events, go) ?? false })
+            for i in 0..5u64 { assert lt_wait("w$i", .Spec, .WaitingForPerson, 8_000u64) }
+            let lines = lt_drain(events)
+            let active = 0i64
+            let most = 0i64
+            for line in lines {
+                if line.starts_with("start:") { active += 1i64 } else if line.starts_with("end:") { active -= 1i64 }
+                if active > most { most = active }
+            }
+            assert most == 2i64 && lines.len() == 10u64
+            let _ = w.commands.try_send(.Quit)
+            assert desk.join_ok()
+            for j in move jobs { assert std.tasks.Task.join_ok<bool>(move j) }
+        }
+        drop_wires(move w)
+    }
+}
+
+priv fn lt_to_merge(repo: str, dir: str, base: str, id: str, title: str, file: str) -> hades.core.Task needs { Parts } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, hades.engine.GitError, std.sys.IoError } {
+    let t = lt_add(repo, base, id, title, "")?
+    let pat = hades.core.person("dev")
+    let planner = hades.core.agent("planner")
+    let builder = hades.core.agent("builder")
+    let reviewer = hades.core.agent("reviewer")
+    let one = hades.engine.record("dev", t, planner, .SpecSubmitted { goal: "g", criteria: ["c"], test_command: "true" })?
+    let two = hades.engine.record("dev", one, pat, .Approved { station: .Spec, commit: "" })?
+    let steps: Vec<hades.core.PlanStep> = [hades.core.PlanStep { text: "write", files: [file.clone()], meets: [0] }]
+    let three = hades.engine.record("dev", two, planner, .PlanSubmitted(steps))?
+    let ws = hades.engine.open_workspace(dir, three)?
+    std.sys.write_text("${ws.worktree}/$file", "x\n")?
+    let c = hades.engine.commit_work(ws, base, title, builder)? ?? ""
+    let four = hades.engine.record("dev", three, builder, .Committed(c.clone()))?
+    let five = hades.engine.record("dev", four, hades.core.engine(), .TestFinished { commit: c.clone(), exit_code: 0, output: "" })?
+    hades.engine.record("dev", five, reviewer, .Approved { station: .Review, commit: c })?
+}
+
+test "two merges into one project happen one after another, and the second is tested again" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let events = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move events)
+        let go = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move go)
+        let (repo, dir, base) = lt_setup(tmp.path(), "worker", 2u64, 5_000_000u64)?
+        let a = lt_to_merge(repo, dir, base, "a", "A one", "a.txt")?
+        let b = lt_to_merge(repo, dir, base, "b", "B two", "b.txt")?
+        let w = new_wires()
+        scope {
+            let desk = fork { desk_part(dir, w) ?? false }
+            let jobs: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..hades.core.MAX_AT_ONCE { jobs.push_linear(fork { lt_worker(dir, w, events, go) ?? false }) }
+            jobs.push_linear(fork { lt_errands(dir, w, events, go) ?? false })
+            let _ = w.commands.try_send(.Approve { task: "a", station: .Merge, commit: a.head.clone() })
+            let _ = w.commands.try_send(.Approve { task: "b", station: .Merge, commit: b.head.clone() })
+            // One lands, the other meets the moved base and goes back through the tests and review.
+            let any_done = false
+            let end = std.sys.Clock.now() + 8_000_000_000u64
+            while !any_done && std.sys.Clock.now() < end {
+                any_done = lt_task("a").status is .Merged || lt_task("b").status is .Merged
+                if !any_done { lt_pause(20u64) }
+            }
+            assert any_done
+            let other = if lt_task("a").status is .Merged { "b" } else { "a" }
+            let old_head = if other == "b" { b.head.clone() } else { a.head.clone() }
+            let again = false
+            let end2 = std.sys.Clock.now() + 8_000_000_000u64
+            while !again && std.sys.Clock.now() < end2 {
+                let t = lt_task(other)
+                again = t.status is .Merged || ((t.status is .WaitingForPerson) && (t.station is .Merge) && t.head != old_head)
+                if !again { lt_pause(20u64) }
+            }
+            assert again
+            if !(lt_task(other).status is .Merged) {
+                let now = lt_task(other)
+                let _ = w.commands.try_send(.Approve { task: other.clone(), station: .Merge, commit: now.head.clone() })
+                assert lt_wait(other, .Merge, .Merged, 8_000u64)
+            }
+            assert lt_task("a").status is .Merged && lt_task("b").status is .Merged
+            assert (std.sys.Fs.exists("$repo/a.txt") ?? false) && (std.sys.Fs.exists("$repo/b.txt") ?? false)
+            let tests_a = lt_log("a").any { e => e.body is .TestFinished { .. } }
+            let tests_b = lt_log("b").any { e => e.body is .TestFinished { .. } }
+            assert tests_a && tests_b
+            let retested = lt_log("a").filter { e => e.body is .TestFinished { .. } }.len() > 1u64
+                || lt_log("b").filter { e => e.body is .TestFinished { .. } }.len() > 1u64
+            assert retested
+            let _ = w.commands.try_send(.Quit)
+            assert desk.join_ok()
+            for j in move jobs { assert std.tasks.Task.join_ok<bool>(move j) }
+        }
+        drop_wires(move w)
+    }
+}
