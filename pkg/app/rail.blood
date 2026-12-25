@@ -35,7 +35,37 @@ pub fn holder_name(t: hades.core.Task, s: hades.core.Station, team: Team = Team 
 }
 
 priv const NODE: f32 = 9.0
-priv const RAIL_H: f32 = 24.0
+priv const RAIL_H: f32 = 32.0
+priv const FACE: f32 = 24.0
+priv const RING_R: f32 = 14.0
+priv const RING_W: f32 = 2.5
+
+/// What the move looks like on the line.
+@derive(Copy, Eq, Show)
+pub enum LineMood { Turn, Wait, Quiet }
+
+/// Who is at the current station, and how its mark looks.
+@derive(Eq, Show)
+pub struct LineFace { pub actor: hades.core.Actor, pub mood: LineMood }
+
+priv fn line_color(m: LineMood) -> Option<ui.Color> {
+    match m {
+        .Turn => .Some(blood())
+        .Wait => .Some(bright())
+        .Quiet => .None
+    }
+}
+
+/// The portrait on the track, or none at Test and once the task is finished.
+priv fn line_face(t: hades.core.Task) -> Option<LineFace> {
+    if t.is_finished() || t.station is .Test { return .None }
+    let actor = if needs_person(t) { hades.core.person("") } else { t.owner_of(t.station) }
+    let mood: LineMood = if t.status is .Queued | .Paused { .Quiet }
+        else if needs_person(t) { .Wait }
+        else if t.status is .Running { .Turn }
+        else { .Quiet }
+    .Some(LineFace { actor, mood })
+}
 
 priv fn line(mut c: ui.canvas.Ctx, x0: f32, x1: f32, y: f32, st: ui.canvas.StrokeStyle) {
     c.line(ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x1, y), st)
@@ -47,7 +77,7 @@ priv fn dot(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, st: ui.canvas.StrokeSt
 
 /// What the track shows, apart from its size. `at` moves smoothly from station to station.
 @derive(Copy)
-priv struct Track { at: f32, color: ui.Color, working: bool, done: bool }
+priv struct Track { at: f32, color: ui.Color, working: bool, done: bool, face: bool, spin: bool, ring: Option<ui.Color> }
 
 priv fn paint_track(k: Track, step: f32, mut c: ui.canvas.Ctx) {
     let y = RAIL_H * 0.5
@@ -58,16 +88,31 @@ priv fn paint_track(k: Track, step: f32, mut c: ui.canvas.Ctx) {
     line(mut c, x0, end, y, ui.canvas.StrokeStyle { width: 4.0, ink: edge(), caps: round })
     if k.at > 0.01 { line(mut c, x0, here, y, ui.canvas.StrokeStyle { width: 4.0, ink: passed(), caps: round }) }
     if k.working && k.at < 4.99 {
-        line(mut c, here + NODE, here + step - NODE, y, ui.canvas.StrokeStyle { width: 4.0, ink: k.color, s1: 0.35, tail_feather_px: 40.0, caps: round, drift: .Slide { period_ns: 1_800_000_000 } })
+        let from = if k.face { here + RING_R + 1.0 } else { here + NODE }
+        if from < here + step - NODE {
+            line(mut c, from, here + step - NODE, y, ui.canvas.StrokeStyle { width: 4.0, ink: k.color, s1: 0.35, tail_feather_px: 40.0, caps: round, drift: .Slide { period_ns: 1_800_000_000 } })
+        }
     }
     for i in 0..6 {
         let x = x0 + step * i.to_f32()
+        if k.face && (i.to_f32() - k.at).abs() < 0.25 { continue }
         let behind = k.done || i.to_f32() < k.at - 0.5
         // A disc is a ring as wide as its radius. The ground-coloured one cuts the track around it.
         dot(mut c, x, y, 5.0, ui.canvas.StrokeStyle { width: 10.0, ink: ground() })
         dot(mut c, x, y, if behind { 3.5 } else { 6.0 }, ui.canvas.StrokeStyle { width: if behind { 7.0 } else { 3.0 }, ink: if behind { passed() } else { edge() } })
     }
     if k.done { return }
+    if k.face {
+        dot(mut c, here, y, 6.5, ui.canvas.StrokeStyle { width: 13.0, ink: ground() })
+        if k.ring is .Some(ink) {
+            if k.spin {
+                c.arc(ui.canvas.Pt.new(here, y), RING_R, 0.0, 4.4, ui.canvas.StrokeStyle { width: RING_W, ink, caps: round, drift: .Spin { rad_per_s: 3.2 } })
+            } else {
+                dot(mut c, here, y, RING_R, ui.canvas.StrokeStyle { width: RING_W, ink })
+            }
+        }
+        return
+    }
     dot(mut c, here, y, 5.0, ui.canvas.StrokeStyle { width: 10.0, ink: ground() })
     dot(mut c, here, y, 2.5, ui.canvas.StrokeStyle { width: 5.0, ink: k.color })
     if k.working {
@@ -113,10 +158,8 @@ priv fn rail_fit(mut v: ui.View<Msg>, text: str, max_w: f32, font: ui.Font) -> s
 
 priv fn draw_holder(t: hades.core.Task, s: hades.core.Station, step: f32, team: Team, give_open: bool, color: ui.Color, mut v: ui.View<Msg>) {
     let actor = sign_actor(t, s)
-    let has_face = holder_actor(t, s) is .Some(_)
-    let max_w = if has_face { step - 26.0 } else { step }
     let font = ui.Font.sized(12.0, ui.FACE_REGULAR)
-    let shown = rail_fit(mut v, team.name(actor), max_w, font)
+    let shown = rail_fit(mut v, team.name(actor), step, font)
     let spoken = team.spoken(actor)
     let who_st = ink(mut v, color, 12.0, ui.FACE_REGULAR)
     if s is .Build && can_give(t) {
@@ -130,7 +173,6 @@ priv fn draw_holder(t: hades.core.Task, s: hades.core.Station, step: f32, team: 
         })
         v.row("who", ui.Box { w: .Fixed { pt: step }, h: .Fixed { pt: 22.0 }, gap: 4.0, align: .Center, style: hit }) { mut v =>
             v.describe(0u8, spoken.clone())
-            if has_face { portrait(team, actor.clone(), "portrait", 22.0, mut v) }
             v.text_box("name", shown.clone(), .Fill, .Hug, who_st)
         }
         v.on_click(if give_open { .CloseGive } else { .OpenGive })
@@ -138,7 +180,6 @@ priv fn draw_holder(t: hades.core.Task, s: hades.core.Station, step: f32, team: 
     }
     v.row("who", ui.Box { w: .Fixed { pt: step }, h: .Fixed { pt: 22.0 }, gap: 4.0, align: .Center }) { mut v =>
         v.describe(0u8, spoken.clone())
-        if has_face { portrait(team, actor.clone(), "portrait", 22.0, mut v) }
         v.text_box("name", shown.clone(), .Fill, .Hug, who_st)
     }
 }
@@ -166,11 +207,31 @@ priv fn draw_signs(t: hades.core.Task, step: f32, total: f32, team: Team, give: 
 pub fn draw_rail(t: hades.core.Task, w: f32, still: bool, mut v: ui.View<Msg>, team: Team = Team {}, give: Option<u64> = .None) {
     // The last name needs room to the right of the last station.
     let step = (w - 72.0) / 5.0
+    let face = line_face(t)
+    let who = match face.clone() {
+        .Some(f) => if f.actor.kind is .Person { "you" } else if f.actor.kind is .Engine { "engine" } else { f.actor.id.clone() },
+        .None => "none"
+    }
+    let ring = match face.clone() { .Some(f) => line_color(f.mood), .None => Option<ui.Color>.None }
+    let spin = !still && face is .Some(f) && f.mood is .Turn
     v.col("rail", ui.Box { gap: 2.0 }) { mut v =>
-        let at = v.spring("at", station_index(t.station).to_f32(), ui.motion.DRIFT)
-        let k = Track { at, color: blood(), working: !still && t.status is .Running && !needs_person(t), done: t.status is .Merged }
-        v.canvas("track", ui.Size { w, h: RAIL_H }, |mut c, _| paint_track(k, step, mut c))
-        v.decorative()
+        let at = v.spring("at-$who", station_index(t.station).to_f32(), ui.motion.DRIFT)
+        let moving = t.status is .Running && !needs_person(t)
+        let k = Track { at, color: blood(), working: !still && moving, done: t.status is .Merged, face: face is .Some(_), spin, ring }
+        v.stack("track", ui.Box { w: .Fill, h: .Fixed { pt: RAIL_H } }) { mut v =>
+            v.canvas("road", ui.Size { w, h: RAIL_H }, |mut c, _| paint_track(k, step, mut c))
+            v.decorative()
+            if face is .Some(f) {
+                let left = std.num.max((NODE + 3.0) + step * at - FACE * 0.5, 0.0)
+                let dim = v.style(ui.Style { opacity: if f.mood is .Quiet { 0.45 } else { 1.0 } })
+                v.row("marker", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center }) { mut v =>
+                    v.spacer("before", .Fixed { pt: left }, .Fixed { pt: 0.0 })
+                    v.stack("stand", ui.Box { w: .Fixed { pt: FACE }, h: .Fixed { pt: FACE }, style: dim }) { mut v =>
+                        stand(team, f.actor.clone(), .Line, t.id.clone(), FACE, mut v)
+                    }
+                }
+            }
+        }
         draw_signs(t, step, w, team, give, mut v)
     }
 }
