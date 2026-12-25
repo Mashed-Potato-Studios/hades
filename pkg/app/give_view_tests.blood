@@ -1,0 +1,134 @@
+/// The menu for choosing who builds a task, and the messages it sends.
+namespace hades.app
+
+priv fn gv_team() -> Team {
+    let c = default_config("mac-1")
+    Team { mates: [c.mate(r) for r in TEAM], me: "Pat", color: 2 }
+}
+
+priv fn gv_build_task() -> hades.core.Task {
+    hades.core.Task { station: .Build, status: .Queued, ..a_task("t1") }
+}
+
+priv struct GvWin { s: State, sent: Vec<Msg> = [], cmds: Vec<Command> = [] }
+
+priv fn gv_show(x: GvWin, mut v: ui.View<Msg>) {
+    let .Some(t) = x.s.task() else { return }
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        draw_rail(t, 520.0, true, mut v, x.s.team(), x.s.give)
+    }
+}
+
+priv fn gv_take(mut x: GvWin, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    x.sent.push(m.clone())
+    for c in update(mut x.s, m) { x.cmds.push(c.clone()) }
+    cmds
+}
+
+priv fn gv_click(mut x: GvWin, mut w: ui.Scene<Msg>, id: ui.Id) {
+    let r = w.rect_of(id) ?? ui.Rect.zero()
+    let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    w.input_with(mut x, .Move { x: cx, y: cy }, gv_show, gv_take)
+    w.input_with(mut x, .Down { x: cx, y: cy }, gv_show, gv_take)
+    w.input_with(mut x, .Up { x: cx, y: cy }, gv_show, gv_take)
+}
+
+test "the lead may choose a builder only before the first commit and while nobody works at Build" {
+    let base = a_task("t1")
+    assert can_give(hades.core.Task { station: .Build, status: .Queued, ..base.clone() })
+    assert !can_give(hades.core.Task { station: .Build, status: .Running, ..base.clone() })
+    assert !can_give(hades.core.Task { station: .Build, status: .Queued, head: "c1", ..base.clone() })
+    assert can_give(hades.core.Task { station: .Spec, status: .Queued, ..base.clone() })
+    assert !can_give(hades.core.Task { station: .Merge, status: .Merged, ..base.clone() })
+}
+
+test "the menu lists the three builders in line order and then the person, with the current holder marked" {
+    let team = gv_team()
+    let t = gv_build_task()
+    let items = give_items(team, t)
+    assert items.len() == 4u64
+    assert items[0] == GiveItem { owner: "builder", name: "Theo", current: true }
+    assert items[1] == GiveItem { owner: "back_end", name: "Ines", current: false }
+    assert items[2] == GiveItem { owner: "designer", name: "Kofi", current: false }
+    assert items[3] == GiveItem { owner: "", name: "You", current: false }
+    assert give_open_at(team, t) == 0u64
+    let other = hades.core.Task { owners: [hades.core.StationOwner { station: .Build, owner: hades.core.agent("designer") }], ..t.clone() }
+    assert give_open_at(team, other) == 2u64
+    let mine = hades.core.Task { owners: [hades.core.StationOwner { station: .Build, owner: hades.core.person("me") }], ..t.clone() }
+    let mine_items = give_items(team, mine)
+    assert mine_items[3].current && !mine_items[0].current
+    assert give_open_at(team, mine) == 3u64
+}
+
+test "the give menu opens, steps, sends GiveTo and closes" {
+    let s = State { tasks: [gv_build_task()], open: "t1", ..a_state() }
+    assert update(mut s, .OpenGive).is_empty() && s.give == .Some(0)
+    let _ = update(mut s, .GiveStep { down: true })
+    assert s.give == .Some(1)
+    let _ = update(mut s, .GiveStep { down: true })
+    assert s.give == .Some(2)
+    let _ = update(mut s, .GiveStep { down: false })
+    assert s.give == .Some(1)
+    assert update(mut s, .GiveTo { owner: "back_end" }) == [.GiveTo { task: "t1", station: .Build, owner: "back_end" }]
+    assert s.give == .None
+    let _ = update(mut s, .OpenGive)
+    assert s.give == .Some(0)
+    assert update(mut s, .CloseGive).is_empty() && s.give == .None
+    let done = State { tasks: [hades.core.Task { head: "c1", ..gv_build_task() }], open: "t1", ..a_state() }
+    assert update(mut done, .OpenGive).is_empty() && done.give == .None
+}
+
+test "a real click opens the menu and chooses a builder, and after a commit it is not there" {
+    let s = State { tasks: [gv_build_task()], open: "t1", ..a_state() }
+    let x = GvWin { s: s.clone() }
+    let w = ui.Scene.open<Msg>(4096, 520.0, 420.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, gv_show)
+    let signs = at(["rail", "signs"])
+    let build_btn = signs.index(2).child("who")
+    let r = w.rect_of(build_btn) ?? ui.Rect.zero()
+    assert r.w > 0.0 && r.h > 0.0
+    gv_click(mut x, mut w, build_btn)
+    assert x.sent.contains(Msg.OpenGive) && x.s.give == .Some(0)
+    w.invalidate()
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, gv_show)
+    let pick = signs.index(2).child("give").index(1).child("pick")
+    assert w.rect_of(pick) is .Some(_)
+    gv_click(mut x, mut w, pick)
+    assert x.sent.contains(Msg.GiveTo { owner: "back_end" })
+    assert x.cmds == [Command.GiveTo { task: "t1", station: .Build, owner: "back_end" }]
+    assert x.s.give == .None
+    let committed = State { tasks: [hades.core.Task { head: "c1", ..gv_build_task() }], open: "t1", give: .Some(0), ..a_state() }
+    let y = GvWin { s: committed }
+    let w2 = ui.Scene.open<Msg>(4096, 520.0, 420.0)
+    w2.prefer(.Instant)
+    let sh2 = ui.Window.headless(.Dark)
+    let _ = w2.step_with(y, mut sh2, ui.OutlineText {}, gv_show)
+    assert w2.rect_of(signs.index(2).child("give")) is .None
+    assert !w2.a11y.speak(build_btn).clone().contains("button")
+}
+
+test "arrow keys and Escape work while the Build name is focused" {
+    let s = State { tasks: [gv_build_task()], open: "t1", give: .Some(0), ..a_state() }
+    let x = GvWin { s }
+    let w = ui.Scene.open<Msg>(4096, 520.0, 420.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, gv_show)
+    let signs = at(["rail", "signs"])
+    let build_btn = signs.index(2).child("who")
+    w.input_with(mut x, .Focus { id: build_btn }, gv_show, gv_take)
+    w.input_with(mut x, .Key { key: .Down, mods: ui.Mods {} }, gv_show, gv_take)
+    assert x.sent.contains(Msg.GiveStep { down: true }) && x.s.give == .Some(1)
+    w.input_with(mut x, .Key { key: .Enter, mods: ui.Mods {} }, gv_show, gv_take)
+    assert x.cmds == [Command.GiveTo { task: "t1", station: .Build, owner: "back_end" }]
+    let e = GvWin { s: State { tasks: [gv_build_task()], open: "t1", give: .Some(0), ..a_state() } }
+    let w2 = ui.Scene.open<Msg>(4096, 520.0, 420.0)
+    w2.prefer(.Instant)
+    let sh2 = ui.Window.headless(.Dark)
+    let _ = w2.step_with(e, mut sh2, ui.OutlineText {}, gv_show)
+    w2.input_with(mut e, .Focus { id: build_btn }, gv_show, gv_take)
+    w2.input_with(mut e, .Key { key: .Escape, mods: ui.Mods {} }, gv_show, gv_take)
+    assert e.sent.contains(Msg.CloseGive) && e.s.give == .None
+}

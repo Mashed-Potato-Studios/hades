@@ -26,7 +26,7 @@ priv fn line_ink(mut v: ui.View<Msg>) -> LineInk {
 
 priv fn above_space(kind: LineKind, heading: bool) -> f32 {
     if heading { return 20.0 }
-    match kind { .Said => 14.0, .Did => 4.0, .Mark => 10.0, .Bad => 10.0 }
+    match kind { .Said => 4.0, .Did => 4.0, .Mark => 10.0, .Bad => 10.0 }
 }
 
 /// Whether this line is a tool step that can open to show its input and output.
@@ -44,6 +44,33 @@ priv fn stopped_failure(t: hades.core.Task, lines: Vec<Line>, at: u64) -> bool {
     true
 }
 
+/// Gives the first message of each run by one author the portrait.
+priv fn mark_runs(mut lines: Vec<Line>) {
+    let last: Option<hades.core.Actor> = .None
+    let shown = false
+    for line in mut lines {
+        let actor = line.actor.clone()
+        let same = actor == last
+        if !same { last = actor.clone(); shown = false }
+        let want = line.kind is .Said && !line.who.is_empty() && !shown
+        line.show_face = want
+        if want { shown = true }
+    }
+}
+
+priv fn tests_text(exit_code: i64) -> str {
+    if exit_code == 0 { "ran the tests, which passed" } else { "ran the tests, which failed with exit code ${exit_code}" }
+}
+priv fn approved_text(station: hades.core.Station, commit: str) -> str {
+    if commit.is_empty() { return "approved ${station_name(station)}" }
+    "approved ${station_name(station)} ${short_text(commit, 12)}"
+}
+
+priv fn resumed_text(note: str) -> str {
+    if note.trim().is_empty() { return "resumed" }
+    "resumed: $note"
+}
+
 priv fn step_rev(line: Line, open: bool, card: bool) -> u64 {
     let h = ui.stamp_mix(0x51u64, ui.Stamp.stamp(line.who))
     let h = ui.stamp_mix(h, ui.Stamp.stamp(line.text))
@@ -58,14 +85,27 @@ priv fn step_rev(line: Line, open: bool, card: bool) -> u64 {
     let h = ui.stamp_mix(h, ui.Stamp.stamp(if line.heading { 1u64 } else { 0u64 }))
     let h = ui.stamp_mix(h, ui.Stamp.stamp(if open { 1u64 } else { 0u64 }))
     let h = ui.stamp_mix(h, ui.Stamp.stamp(if card { 1u64 } else { 0u64 }))
+    let h = ui.stamp_mix(h, ui.Stamp.stamp(if line.show_face { 1u64 } else { 0u64 }))
     let kind = match line.kind { .Said => 1u64, .Did => 2u64, .Mark => 3u64, .Bad => 4u64 }
     ui.stamp_mix(h, ui.Stamp.stamp(kind))
 }
 
-priv fn draw_said(line: Line, st: LineInk, mut v: ui.View<Msg>) {
+priv fn draw_said(team: Team, line: Line, st: LineInk, mut v: ui.View<Msg>) {
     let name_st = if line.who == "You" { st.you } else { st.agent }
-    v.text("who", line.who.clone(), name_st)
     let box_st = if line.who == "You" { st.bubble } else { ui.StyleId.none() }
+    let spoken = match line.actor { .Some(a) => team.spoken(a), .None => line.who.clone() }
+    v.row("who", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.describe(0u8, spoken)
+        if line.show_face {
+            match line.actor.clone() {
+                .Some(a) => portrait(team, a, "portrait", 24.0, mut v)
+                .None => v.spacer("portrait_gap", .Fixed { pt: 24.0 }, .Fixed { pt: 0.0 })
+            }
+        } else {
+            v.spacer("portrait_gap", .Fixed { pt: 24.0 }, .Fixed { pt: 0.0 })
+        }
+        v.text("name", line.who.clone(), name_st)
+    }
     v.col("body", ui.Box { w: .Fill, h: .Hug, style: box_st }) { mut v =>
         v.text_box("line", line.text.clone(), .Fill, .Hug, st.body)
     }
@@ -219,7 +259,7 @@ priv fn draw_step_line(line: Line, open: bool, st: LineInk, mut v: ui.View<Msg>)
     if open { draw_detail(line, mut v) }
 }
 
-priv fn draw_line_body(line: Line, open: bool, card: bool, st: LineInk, mut v: ui.View<Msg>) {
+priv fn draw_line_body(line: Line, open: bool, card: bool, team: Team, st: LineInk, mut v: ui.View<Msg>) {
     let above = above_space(line.kind, line.heading)
     v.col_ix(line.place, ui.Box { h: .Hug, gap: 4.0, style: v.style(ui.Style {
         pad: ui.Insets { top: above }
@@ -231,7 +271,7 @@ priv fn draw_line_body(line: Line, open: bool, card: bool, st: LineInk, mut v: u
             if card { draw_failure_card(line.clone(), open, mut v) } else { draw_step_line(line.clone(), open, st, mut v) }
         } else {
             match line.kind {
-                .Said => draw_said(line.clone(), st, mut v),
+                .Said => draw_said(team, line.clone(), st, mut v),
                 .Did => draw_symbol_line(line.text.clone(), line.symbol.clone(), muted(), st.quiet, mut v),
                 .Mark => draw_mark(line.clone(), st, mut v),
                 .Bad => draw_symbol_line("${line.who} ${line.text}", "xmark.circle", bright(), st.bad, mut v),
@@ -240,8 +280,8 @@ priv fn draw_line_body(line: Line, open: bool, card: bool, st: LineInk, mut v: u
     }
 }
 
-priv fn line_chunk_rev(s: State, t: hades.core.Task, lines: Vec<Line>, from: u64, to: u64) -> u64 {
-    let h = 0x77u64
+priv fn line_chunk_rev(s: State, t: hades.core.Task, team: Team, lines: Vec<Line>, from: u64, to: u64) -> u64 {
+    let h = ui.stamp_mix(0x77u64, team_stamp(team))
     let i = from
     while i < to {
         let line = lines[i]
@@ -254,13 +294,13 @@ priv fn line_chunk_rev(s: State, t: hades.core.Task, lines: Vec<Line>, from: u64
 }
 
 /// Draws the log lines in chunks, so unchanged lines keep their layout while live words or a tick pass.
-priv fn draw_lines(s: State, t: hades.core.Task, lines: Vec<Line>, prefix: str, st: LineInk, mut v: ui.View<Msg>) {
+priv fn draw_lines(s: State, t: hades.core.Task, lines: Vec<Line>, prefix: str, team: Team, st: LineInk, mut v: ui.View<Msg>) {
     let start: u64 = 0
     while start < lines.len() {
         let end = std.num.min<u64>(start + 8u64, lines.len())
-        let rev = line_chunk_rev(s, t, lines, start, end)
+        let rev = line_chunk_rev(s, t, team, lines, start, end)
         if v.begin_memo_prefixed(prefix, start, rev) is .Some(g) {
-            for i in start..end { draw_line_body(lines[i].clone(), s.steps_open.contains(lines[i].place), stopped_failure(t, lines, i), st, mut v) }
+            for i in start..end { draw_line_body(lines[i].clone(), s.steps_open.contains(lines[i].place), stopped_failure(t, lines, i), team, st, mut v) }
             v.end_memo(move g)
         }
         start = end
