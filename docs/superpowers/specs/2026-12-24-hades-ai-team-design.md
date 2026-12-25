@@ -31,7 +31,8 @@ It should feel like a team at work, and everything it shows must be true.
   same file. Different tasks run side by side, each in its own copy of the project, also across projects.
 - At most two tasks run at once at first. The lead can set one to five.
 - Merges happen one after another. A task whose base has moved is brought up to date and tested again.
-- A daily token limit covers the whole team. At the limit everyone pauses and Hades says so.
+- A daily token limit covers the whole team. At the limit nothing new starts, and Hades says so. Work that has
+  begun, and every part of an approved goal, is finished. (Changed on 2026-12-25; before, everyone paused.)
 
 ## 3. Giving the team a goal
 
