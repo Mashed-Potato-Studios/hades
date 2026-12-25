@@ -1,7 +1,7 @@
 # Live teammates
 
 - **Date:** 2026-12-25
-- **Status:** written for the person to read; not approved yet
+- **Status:** approved by the person on 2026-12-25. Experiments done, part 1 planned
 
 Several people and their AI teammates work in one project and see each other's work as it happens.
 
@@ -194,6 +194,11 @@ rests on them.
 first try from this Mac failed for missing system files. (b) 200 open connections to a Blood server, each getting an
 entry within a second through `curl`. If that fails, the app asks again every second instead, with the same calls.
 (c) A log copied entry by entry gives exactly the same task as the original.
+
+**Results, 2026-12-25: all three hold.** (a) The server builds on this Mac as one file for Linux, ARM and Intel, and a
+whole sign-in ran there. (b) 200 connections behind Caddy: none missed an entry, the slowest took 41 ms, so asking every
+second is not needed. (c) 354 entries of the real goal, copied one by one and each sent twice, gave the same task after
+every entry. The numbers are in the plan for part 1, `docs/superpowers/plans/2026-12-25-live-teammates-part-1-get-online.md`.
 
 1. **Get online.** `hades.server` for Linux with HTTPS, backups each night and a tried restore, limits for each
    address, a page that says which device is signing in, and the setting for the server. Everything is built and
