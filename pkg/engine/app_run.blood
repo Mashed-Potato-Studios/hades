@@ -1,0 +1,230 @@
+/// Reads a project's `package.json` and the address an app prints. Pure, so every rule can be tested alone.
+namespace hades.engine
+
+/// What Hades can run for a project: the command its dev script names, and the install it needs.
+@derive(Eq, Show)
+pub struct AppPlan { pub command: str = "", pub install: str = "" }
+
+@derive(std.Json)
+priv struct AppScripts { dev: Option<str> = .None, start: Option<str> = .None }
+
+@derive(std.Json)
+priv struct AppPackage {
+    scripts: Option<AppScripts> = .None
+    dependencies: Option<std.json.Value> = .None
+    devDependencies: Option<std.json.Value> = .None
+    optionalDependencies: Option<std.json.Value> = .None
+    peerDependencies: Option<std.json.Value> = .None
+}
+
+/// Where the terminal code that starts at `at` ends. A code cut off at the end takes the rest.
+priv fn code_end(text: str, at: u64) -> u64 {
+    let i = at + 1
+    if i >= text.len { return text.len }
+    let b: [u8] = text
+    let first = b[i]
+    i += 1
+    if first == '[' {
+        while i < b.len() {
+            i += 1
+            if b[i - 1] >= 0x40u8 && b[i - 1] <= 0x7eu8 { return i }
+        }
+        return i
+    }
+    // A title or a link runs to a bell or to ESC and a backslash.
+    if first == ']' {
+        while i < b.len() {
+            if b[i] == 7u8 { return i + 1 }
+            if b[i] == 27u8 { return std.num.min<u64>(i + 2, b.len()) }
+            i += 1
+        }
+        return i
+    }
+    std.text.next_grapheme(text, at + 1)
+}
+
+/// Without colour and cursor codes.
+pub fn plain_output(raw: str) -> str {
+    if !raw.contains("\x1b") { return raw.clone() }
+    let out = ""
+    let b: [u8] = raw
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == 27u8 {
+            out.push(raw[from..i].clone())
+            i = code_end(raw, i)
+            from = i
+        } else { i += 1 }
+    }
+    out.push(raw[from..raw.len].clone())
+    out
+}
+
+priv fn lower_byte(c: u8) -> u8 { if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c } }
+
+priv fn eq_ci(s: str, word: str) -> bool {
+    let a: [u8] = s
+    let b: [u8] = word
+    if a.len != b.len { return false }
+    for i in 0..a.len { if lower_byte(a[i]) != b[i] { return false } }
+    true
+}
+
+priv fn is_ci(b: [u8], at: u64, word: str) -> bool {
+    let w: [u8] = word
+    if at + w.len > b.len { return false }
+    for i in 0..w.len { if lower_byte(b[at + i]) != w[i] { return false } }
+    true
+}
+
+/// How long the scheme is, or `0` when no `http://` or `https://` starts at `at`.
+priv fn scheme_len(b: [u8], at: u64) -> u64 {
+    if at + 7 <= b.len && is_ci(b, at, "http") && b[at + 4] == 58u8 && b[at + 5] == 47u8 && b[at + 6] == 47u8 { return 4u64 }
+    if at + 8 <= b.len && is_ci(b, at, "https") && b[at + 5] == 58u8 && b[at + 6] == 47u8 && b[at + 7] == 47u8 { return 5u64 }
+    0u64
+}
+
+priv fn valid_port(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0 || b.len > 5 { return false }
+    let n: u64 = 0
+    for c in b {
+        if c < 48u8 || c > 57u8 { return false }
+        n = n * 10 + (c - 48u8).to_u64()
+    }
+    n <= 65535
+}
+
+/// The authority with `0.0.0.0` changed to `localhost`, or `.None` for any other host or credentials.
+priv fn local_authority(auth: str) -> Option<str> {
+    let b: [u8] = auth
+    if b.len == 0 { return .None }
+    if b[0] == 91u8 {
+        let close = 1u64
+        while close < b.len && b[close] != 93u8 { close += 1 }
+        if close != 4 || !is_ci(b, 1, "::1") { return .None }
+        if close + 1 == b.len { return .Some("[::1]") }
+        if b[close + 1] != 58u8 || !valid_port(auth[close + 2..b.len].clone()) { return .None }
+        let out = "[::1]"
+        out.push(auth[close + 1..b.len].clone())
+        return .Some(out)
+    }
+    let colon = auth.find(":") ?? b.len
+    let host = auth[0..colon].clone()
+    let name = if eq_ci(host, "localhost") || eq_ci(host, "0.0.0.0") { "localhost" }
+        else if eq_ci(host, "127.0.0.1") { "127.0.0.1" }
+        else { return .None }
+    if colon < b.len && !valid_port(auth[colon + 1..b.len].clone()) { return .None }
+    let out = name.clone()
+    if colon < b.len { out.push(auth[colon..b.len].clone()) }
+    .Some(out)
+}
+
+priv fn address_byte(c: u8) -> bool {
+    if (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) { return true }
+    c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8
+    || c == 58u8 || c == 47u8 || c == 63u8 || c == 35u8 || c == 64u8
+    || c == 33u8 || c == 36u8 || c == 38u8 || c == 39u8 || c == 42u8
+    || c == 43u8 || c == 44u8 || c == 59u8 || c == 61u8 || c == 37u8
+}
+
+/// The address starting at `at`, cut where it can no longer be one.
+priv fn address_at(plain: str, b: [u8], at: u64, slen: u64) -> Option<str> {
+    let start = at + slen + 3
+    let mut_end = start
+    while mut_end < b.len && b[mut_end] != 47u8 && b[mut_end] != 63u8 && b[mut_end] != 35u8 && (address_byte(b[mut_end]) || b[mut_end] == 91u8 || b[mut_end] == 93u8) { mut_end += 1 }
+    let authority = plain[start..mut_end].clone()
+    if authority.contains("@") { return .None }
+    let .Some(fixed) = local_authority(authority) else { return .None }
+    let end = mut_end
+    while end < b.len && address_byte(b[end]) { end += 1 }
+    let out = if slen == 4u64 { "http://" } else { "https://" }
+    out.push(fixed)
+    out.push(plain[mut_end..end].clone())
+    .Some(out)
+}
+
+/// The first address on this computer that `output` names, or `.None`.
+pub fn printed_address(output: str) -> Option<str> {
+    let plain = plain_output(output)
+    let b: [u8] = plain
+    let i: u64 = 0
+    while i < b.len {
+        let slen = scheme_len(b, i)
+        if slen > 0 {
+            match address_at(plain, b, i, slen) {
+                .Some(found) => return .Some(found)
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn package_of(root: str) -> Option<AppPackage> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow("$root/package.json", 1_048_576u64)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    try { .Some(std.json.decode_bytes<AppPackage>(bytes.view_of())?) } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn names_any(v: Option<std.json.Value>) -> bool {
+    match v {
+        .Some(found) => match found {
+            .Object { keys, .. } => keys.len() > 0,
+            _ => false,
+        }
+        .None => false,
+    }
+}
+
+priv fn has_dependencies(p: AppPackage) -> bool {
+    names_any(p.dependencies) || names_any(p.devDependencies) || names_any(p.optionalDependencies) || names_any(p.peerDependencies)
+}
+
+priv fn tool_of(root: str) -> str needs { std.sys.Fs } {
+    if exists_quiet("$root/pnpm-lock.yaml") { return "pnpm" }
+    if exists_quiet("$root/yarn.lock") { return "yarn" }
+    if exists_quiet("$root/bun.lock") || exists_quiet("$root/bun.lockb") { return "bun" }
+    "npm"
+}
+
+priv fn install_of(tool: str, root: str) -> str needs { std.sys.Fs } {
+    if tool == "pnpm" {
+        return if exists_quiet("$root/pnpm-lock.yaml") { "pnpm install --frozen-lockfile" } else { "pnpm install" }
+    }
+    if tool == "yarn" {
+        return if exists_quiet("$root/yarn.lock") { "yarn install --frozen-lockfile" } else { "yarn install" }
+    }
+    if tool == "bun" {
+        return if exists_quiet("$root/bun.lock") || exists_quiet("$root/bun.lockb") { "bun install --frozen-lockfile" } else { "bun install" }
+    }
+    if exists_quiet("$root/package-lock.json") { "npm ci" } else { "npm install" }
+}
+
+priv fn script_of(s: AppScripts) -> str {
+    if s.dev is .Some(dev) && !dev.trim().is_empty() { return "dev" }
+    if s.start is .Some(start) && !start.trim().is_empty() { return "start" }
+    ""
+}
+
+/// Reads `package.json` in `root`. `dev`, or else `start`.
+pub fn app_plan(root: str) -> AppPlan needs { std.sys.Fs } {
+    let .Some(pkg) = package_of(root) else { return AppPlan {} }
+    let tool = tool_of(root)
+    let script = match pkg.scripts {
+        .Some(s) => script_of(s),
+        .None => "",
+    }
+    let command = if script.is_empty() { "" } else { "$tool run $script" }
+    let install = if has_dependencies(pkg) && !exists_quiet("$root/node_modules") { install_of(tool, root) } else { "" }
+    AppPlan { command, install }
+}

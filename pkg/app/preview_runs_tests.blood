@@ -1,0 +1,392 @@
+/// Running a task's app in its sandbox, and what an agent sees of it.
+namespace hades.app
+
+bundle PreviewRig = { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, ui.desktop.CredentialHost.Memory, sql.sqlite.Memory }
+
+priv layer FakeLook(log: std.sync.Channel<str>, bytes: Vec<u8>, text: str, why: str, errs: Vec<str>): WebLook {
+    fn shot(url: str, width: u64) -> std.Result<WebShot, str> {
+        let _ = log.try_send("$url $width")
+        if !why.is_empty() { return .Err(why.clone()) }
+        .Ok(WebShot { jpeg: bytes.clone(), text: text.clone(), errors: errs.clone() })
+    }
+}
+
+priv fn pv_sh(cwd: str, script: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let env: Vec<str> = ["HOME=$cwd", "TMPDIR=$cwd", "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C"]
+    let spec = hades.engine.RunSpec { program: "/bin/sh", args: ["-ec", script.clone()], cwd: cwd.clone(), env }
+    let end = hades.engine.run_streaming(spec) { b =>
+        out.push_bytes(b)
+        true
+    }?
+    if end != .Exited(0) { std.r#test.fail_msg("$script: ${std.text.from_utf8_lossy(out.view_of())}") }
+}
+
+priv fn pv_repo(root: str, pkg: str, script: str) -> (str, str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, hades.engine.GitError } {
+    std.sys.Fs.make_dir_all("$root/repo")?
+    std.sys.write_text("$root/repo/package.json", pkg)?
+    std.sys.write_text("$root/repo/start.sh", script)?
+    pv_sh("$root/repo", "git init -q -b main && git add . && git -c user.name=t -c user.email=t@t.invalid commit -qm start")?
+    let repo = hades.engine.find_repo("$root/repo")?
+    let base = hades.engine.commit_id(hades.engine.repo_place(repo), "refs/heads/main")?
+    (repo, base)
+}
+
+priv fn pv_task(id: str, repo: str, base: str) -> hades.core.Task {
+    hades.core.Task { id: id.clone(), title: "Preview $id", repo: repo.clone(), base_branch: "main", base_commit: base.clone(), station: .Build, status: .Running }
+}
+
+priv fn pv_state_name(r: AppRun) -> str {
+    match r { .Off => "off", .Installing => "installing", .Starting => "starting", .Running { .. } => "running", .Failed { .. } => "failed" }
+}
+
+priv fn pv_wait(w: Wires, task: str, state: str, needle: str) -> PreviewNews needs { std.sys.Clock, std.r#test.Asserts } {
+    let end = std.sys.Clock.now() + 8_000_000_000u64
+    while std.sys.Clock.now() < end {
+        match w.news.recv_timeout(50_000_000u64) {
+            .Ok(.Preview(PreviewNews.Changed { task: t, run, output })) => {
+                let said = match run.clone() { .Failed { why } => output.contains(needle) || why.contains(needle), _ => output.contains(needle) }
+                if t == task && pv_state_name(run.clone()) == state && (needle.is_empty() || said) {
+                    return PreviewNews.Changed { task: t, run, output }
+                }
+            }
+            _ => {}
+        }
+    }
+    std.r#test.fail_msg("no $state for $task holding \"$needle\"")
+    PreviewNews.Planned { task: task.clone(), command: "", install: "" }
+}
+
+priv fn pv_gone(pid: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } {
+    let probe = "for i in $$(seq 40); do kill -0 $pid 2>/dev/null || exit 0; sleep 0.05; done; exit 1"
+    let spec = hades.engine.RunSpec { program: "/bin/sh", args: ["-c", probe.clone()], env: ["PATH=/usr/bin:/bin"] }
+    let end = hades.engine.run_streaming(spec) { _ => true } ?? .Lost
+    if end != .Exited(0) { std.r#test.fail_msg("process $pid is still running") }
+}
+
+priv fn pv_pid(path: str) -> str needs { std.r#test.Asserts, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.trim().is_empty() { std.r#test.fail_msg("no pid in $path") }
+    text.trim().clone()
+}
+
+priv fn pv_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn pv_look(task: str, path: str, width: u64) -> std.Result<hades.engine.PageLook, str> needs { hades.engine.Page } {
+    try { .Ok(hades.engine.Page.look(task, path, width)?) } catch {
+        hades.engine.PageError.Failed { why } => .Err(why.clone())
+    }
+}
+
+test "Plan answers the command and install from the task's copy, and nothing of another project" {
+    provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let (repo, base) = pv_repo(root, r#"{"scripts":{"dev":"vite"},"dependencies":{"react":"19"}}"#, "#!/bin/sh\n")?
+        let dir = "$root/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let w = new_wires()
+        scope {
+            let pv = fork { hades.app.run_previews(dir, w); true }
+            let t = pv_task("t1", repo.clone(), base.clone())
+            let _ = w.preview.try_send(PreviewJob.Plan { task: t })
+            match w.news.recv_timeout(5_000_000_000) {
+                .Ok(.Preview(PreviewNews.Planned { task, command, install })) => {
+                    assert task == "t1" && command == "npm run dev" && install == "npm install"
+                }
+                _ => std.r#test.fail_msg("no plan arrived")
+            }
+            std.sync.Channel.close(w.preview)
+            assert pv.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+test "Run installs first, reads an address from two pieces, and Stop leaves no process behind" {
+    provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let script = r#"(trap '' TERM HUP; sleep 30) &
+echo $! > child.pid
+echo $$ > main.pid
+printf 'Local: http://localhost:'
+sleep 0.2
+printf '4781/\n'
+while true; do sleep 1; done"#
+        let (repo, base) = pv_repo(root, "{}", script)?
+        let dir = "$root/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let w = new_wires()
+        scope {
+            let pv = fork { hades.app.run_previews(dir, w); true }
+            let t = pv_task("t1", repo.clone(), base.clone())
+            let _ = w.preview.try_send(PreviewJob.Run { task: t, command: "sh start.sh", install: "printf 'installed\\n'" })
+            match pv_wait(w, "t1", "installing", "") { .Changed { run: .Installing, .. } => {}, _ => std.r#test.fail_msg("did not start installing") }
+            match pv_wait(w, "t1", "running", "") {
+                .Changed { run: .Running { address }, output, .. } => {
+                    assert address == "http://localhost:4781/"
+                    assert output.contains("installed") && output.contains("Local: http://localhost:4781/")
+                }
+                _ => std.r#test.fail_msg("did not reach running")
+            }
+            let main = pv_pid("${dir}/worktrees/t1/main.pid")
+            let child = pv_pid("${dir}/worktrees/t1/child.pid")
+            let _ = w.preview.try_send(PreviewJob.Stop { task: "t1" })
+            match pv_wait(w, "t1", "off", "") { .Changed { run: .Off, .. } => {}, _ => std.r#test.fail_msg("did not stop") }
+            pv_gone(main.clone())
+            pv_gone(child.clone())
+            std.sync.Channel.close(w.preview)
+            assert pv.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+test "a new Run ends the old app, an ending app fails with its exit code, and a failed install says so" {
+    provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let (repo, base) = pv_repo(root, "{}", "#!/bin/sh\n")?
+        let dir = "$root/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let w = new_wires()
+        scope {
+            let pv = fork { hades.app.run_previews(dir, w); true }
+            let t = pv_task("t1", repo.clone(), base.clone())
+            let one = "echo $$$$ > old.pid; printf 'http://localhost:5001/\\n'; while true; do sleep 1; done"
+            let _ = w.preview.try_send(PreviewJob.Run { task: t.clone(), command: one, install: "" })
+            match pv_wait(w, "t1", "running", "5001") { .Changed { run: .Running { address }, .. } => assert address == "http://localhost:5001/", _ => std.r#test.fail_msg("first run did not start") }
+            let old = pv_pid("${dir}/worktrees/t1/old.pid")
+            let two = "echo $$$$ > new.pid; printf 'http://localhost:5002/\\n'; while true; do sleep 1; done"
+            let _ = w.preview.try_send(PreviewJob.Run { task: t.clone(), command: two, install: "" })
+            match pv_wait(w, "t1", "running", "5002") { .Changed { run: .Running { address }, .. } => assert address == "http://localhost:5002/", _ => std.r#test.fail_msg("second run did not start") }
+            pv_gone(old)
+            let fresh = pv_pid("${dir}/worktrees/t1/new.pid")
+            let _ = w.preview.try_send(PreviewJob.Run { task: t.clone(), command: "echo bye; exit 7", install: "" })
+            match pv_wait(w, "t1", "failed", "exit code 7") {
+                .Changed { run: .Failed { why }, output, .. } => assert why == "The app ended with exit code 7." && output.contains("bye")
+                _ => std.r#test.fail_msg("did not fail with the exit code")
+            }
+            pv_gone(fresh.clone())
+            let _ = w.preview.try_send(PreviewJob.Run { task: t.clone(), command: "sleep 30", install: "echo nope; exit 4" })
+            match pv_wait(w, "t1", "failed", "exit code 4") {
+                .Changed { run: .Failed { why }, output, .. } => assert why == "Installing the packages ended with exit code 4." && output.contains("nope")
+                _ => std.r#test.fail_msg("did not fail with the install exit code")
+            }
+            std.sync.Channel.close(w.preview)
+            assert pv.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+test "keys never reach the output, and five apps leave no process when the channel ends" {
+    provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let key = "sk-preview-secret-0123456789"
+        let script = r#"printf 'key %s\n' sk-preview-secret-0123456789
+printf 'http://localhost:5199/\n'
+while true; do sleep 1; done"#
+        let (repo, base) = pv_repo(root, "{}", script)?
+        let dir = "$root/data"
+        std.sys.Fs.make_dir_all(dir)?
+        store_key("p1", key)?
+        save_config(dir, Config { providers: [Provider { id: "p1", api: .Claude, base_url: "https://api.example.com" }], ..default_config("mac-1") })?
+        let w = new_wires()
+        scope {
+            let pv = fork { hades.app.run_previews(dir, w); true }
+            let t1 = pv_task("t1", repo.clone(), base.clone())
+            let _ = w.preview.try_send(PreviewJob.Run { task: t1.clone(), command: "sh start.sh", install: "" })
+            match pv_wait(w, "t1", "running", "") {
+                .Changed { output, .. } => assert !output.contains(key) && output.contains("key [key removed]")
+                _ => std.r#test.fail_msg("no running output")
+            }
+            let many: Vec<hades.core.Task> = [t1.clone(), pv_task("t2", repo.clone(), base.clone()), pv_task("t3", repo.clone(), base.clone()), pv_task("t4", repo.clone(), base.clone()), pv_task("t5", repo.clone(), base.clone())]
+            for t in many {
+                let _ = w.preview.try_send(PreviewJob.Run { task: t.clone(), command: "sh start.sh", install: "" })
+            }
+            let _ = pv_wait(w, "t5", "running", "")
+            let six = pv_task("t6", repo.clone(), base.clone())
+            let _ = w.preview.try_send(PreviewJob.Run { task: six, command: "sh start.sh", install: "" })
+            match pv_wait(w, "t6", "failed", "Five apps") { .Changed { run: .Failed { why }, .. } => assert why.contains("Five apps can run at once"), _ => std.r#test.fail_msg("sixth app was not refused") }
+            for id in ["t1", "t2", "t3", "t4", "t5"] { let _ = w.preview.try_send(PreviewJob.Stop { task: id.clone() }) }
+            std.sync.Channel.close(w.preview)
+            assert pv.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+test "closing the channel ends a silent app and all it started" {
+    provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let script = r#"(trap '' TERM HUP; sleep 30) &
+echo $! > child.pid
+echo $$ > main.pid
+printf 'http://localhost:5200/\n'
+while true; do sleep 1; done"#
+        let (repo, base) = pv_repo(root, "{}", script)?
+        let dir = "$root/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let w = new_wires()
+        scope {
+            let pv = fork { hades.app.run_previews(dir, w); true }
+            let t = pv_task("t1", repo.clone(), base.clone())
+            let _ = w.preview.try_send(PreviewJob.Run { task: t, command: "sh start.sh", install: "" })
+            let _ = pv_wait(w, "t1", "running", "")
+            let main = pv_pid("${dir}/worktrees/t1/main.pid")
+            let child = pv_pid("${dir}/worktrees/t1/child.pid")
+            std.sync.Channel.close(w.preview)
+            assert pv.join_ok()
+            pv_gone(main)
+            pv_gone(child)
+        }
+        drop_wires(move w)
+    }
+}
+
+test "a silent app's output arrives within a second and only its last 20,000 characters are kept" {
+    provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let script = r#"i=0
+while [ $i -lt 3000 ]; do printf '0123456789'; i=$((i+1)); done
+printf 'END'
+sleep 30"#
+        let (repo, base) = pv_repo(root, "{}", script)?
+        let dir = "$root/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let w = new_wires()
+        scope {
+            let pv = fork { hades.app.run_previews(dir, w); true }
+            let t = pv_task("t1", repo.clone(), base.clone())
+            let _ = w.preview.try_send(PreviewJob.Run { task: t, command: "sh start.sh", install: "" })
+            match pv_wait(w, "t1", "starting", "END") {
+                .Changed { output, .. } => assert output.char_count() == 20_000 && output.ends_with("END")
+                _ => std.r#test.fail_msg("no output arrived from the quiet app")
+            }
+            std.sync.Channel.close(w.preview)
+            assert pv.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+priv fn pv_save_places(dir: str, repo: str, run: str) needs { std.r#test.Asserts, std.sys.Fs } {
+    let why = try {
+        hades.app.save_workspaces(dir, Workspaces { open: repo.clone(), list: [Workspace { repo: repo.clone(), run: run.clone() }] })?
+        ""
+    } catch { std.sys.IoError { kind, path } => "$path: $kind" }
+    if !why.is_empty() { std.r#test.fail_msg(why) }
+}
+
+test "AgentPage looks at the running app, starts an agreed command, and checks the path" {
+    provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let script = r#"printf 'Local: http://localhost:'
+sleep 0.2
+printf '4781/\n'
+sleep 30"#
+        let (repo, base) = pv_repo(root, r#"{"scripts":{"dev":"vite"}}"#, script)?
+        let dir = "$root/data"
+        std.sys.Fs.make_dir_all(dir)?
+        hades.engine.open_store()?
+        let _ = hades.engine.append("dev", "t1", hades.core.person("pat"), .TaskCreated { title: "Preview", repo: repo.clone(), base_branch: "main", base_commit: base.clone(), local_network: false })?
+        save_config(dir, default_config("mac-1"))?
+        pv_save_places(dir, repo.clone(), "sh start.sh")
+        let w = new_wires()
+        let log = std.sync.Channel.unbounded<str>()
+        scope {
+            let pv = fork { hades.app.run_previews(dir, w); true }
+            provide { hades.app.AgentPage(dir, w), FakeLook(log, [1u8, 2u8, 3u8], "Hello page", "", ["boom"]) } {
+                match pv_look("t1", "/deep/page", 820u64) {
+                    .Ok(got) => assert got.picture == "AQID" && got.text == "Hello page" && got.errors == ["boom"],
+                    .Err(why) => std.r#test.fail_msg(why),
+                }
+                match pv_look("t1", "/", 1280u64) {
+                    .Ok(again) => assert again.picture == "AQID" && again.text == "Hello page" && again.errors == ["boom"],
+                    .Err(why) => std.r#test.fail_msg(why),
+                }
+                let bad = match pv_look("t1", "//evil.com/x", 1280u64) { .Ok(_) => "", .Err(why) => why.clone() }
+                assert !bad.is_empty() && bad.contains("path")
+                let bad2 = match pv_look("t1", "page", 1280u64) { .Ok(_) => "", .Err(why) => why.clone() }
+                assert !bad2.is_empty() && bad2.contains("path")
+            }
+            match log.try_recv() { .Ok(line) => assert line == "http://localhost:4781/deep/page 820", _ => std.r#test.fail_msg("no shot was asked for") }
+            match log.try_recv() { .Ok(line) => assert line == "http://localhost:4781/ 1280", _ => std.r#test.fail_msg("no second shot was asked for") }
+            assert log.try_recv() is .Err(_)
+            std.sync.Channel.close(w.preview)
+            assert pv.join_ok()
+        }
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "AgentPage says a person must press Run this app when there is no command or packages are missing" {
+    provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let (repo, base) = pv_repo(root, r#"{"scripts":{"dev":"vite"},"dependencies":{"react":"19"}}"#, "#!/bin/sh\n")?
+        let dir = "$root/data"
+        std.sys.Fs.make_dir_all(dir)?
+        hades.engine.open_store()?
+        let _ = hades.engine.append("dev", "t1", hades.core.person("pat"), .TaskCreated { title: "Preview", repo: repo.clone(), base_branch: "main", base_commit: base.clone(), local_network: false })?
+        save_config(dir, default_config("mac-1"))?
+        let w = new_wires()
+        let log = std.sync.Channel.unbounded<str>()
+        provide { hades.app.AgentPage(dir, w), FakeLook(log, [], "", "", []) } {
+            pv_save_places(dir, repo.clone(), "")
+            let none = match pv_look("t1", "/", 1280u64) { .Ok(_) => "", .Err(why) => why.clone() }
+            assert none.contains("Run this app") && none.contains("Browser")
+            pv_save_places(dir, repo.clone(), "sh start.sh")
+            let need = match pv_look("t1", "/", 1280u64) { .Ok(_) => "", .Err(why) => why.clone() }
+            assert need.contains("Run this app") && need.contains("Browser") && need.contains("installed")
+        }
+        assert log.try_recv() is .Err(_)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "AgentPage gives the browser's sentence when a picture cannot be taken" {
+    provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let script = r#"printf 'http://localhost:4782/\n'
+sleep 30"#
+        let (repo, base) = pv_repo(root, "{}", script)?
+        let dir = "$root/data"
+        std.sys.Fs.make_dir_all(dir)?
+        hades.engine.open_store()?
+        let _ = hades.engine.append("dev", "t1", hades.core.person("pat"), .TaskCreated { title: "Preview", repo: repo.clone(), base_branch: "main", base_commit: base.clone(), local_network: false })?
+        save_config(dir, default_config("mac-1"))?
+        pv_save_places(dir, repo.clone(), "sh start.sh")
+        let w = new_wires()
+        let log = std.sync.Channel.unbounded<str>()
+        scope {
+            let pv = fork { hades.app.run_previews(dir, w); true }
+            provide { hades.app.AgentPage(dir, w), FakeLook(log, [], "", "No picture today.", []) } {
+                let why = match pv_look("t1", "/", 390u64) { .Ok(_) => "", .Err(why) => why.clone() }
+                assert why == "No picture today."
+            }
+            std.sync.Channel.close(w.preview)
+            assert pv.join_ok()
+        }
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}

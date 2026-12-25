@@ -1,18 +1,399 @@
 /// The preview thread: runs the apps that tasks are building, each in the task's own sandbox.
 namespace hades.app
-
-/// Runs until the channel closes. Then every app it started has ended.
-pub fn run_previews(dir: str, w: Wires) needs { Desking } {
-    let _ = dir.len()
-    loop {
-        let _ = try { w.preview.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+/// Whether an active child is installing packages or running the app.
+@derive(Copy, Eq, Show)
+priv enum RunPhase { Install, App }
+@derive(std.Json)
+priv struct SavedRun { state: str = "off", address: str = "", why: str = "" }
+/// One app being followed: its output and state, and the child still producing it.
+priv struct Active {
+    track: AppTrack, phase: RunPhase, policy: hades.engine.SandboxPolicy, command: str, install: str, child: std.sys.IoChild,
+}
+/// What is kept about one run between output chunks.
+priv struct AppTrack {
+    task: str, gen: u64, secrets: Vec<str>, run: AppRun, raw: str, scan: str, output: str, last: u64, started: u64, sent: bool, found: bool, sixty: bool, dirty: bool,
+}
+priv fn preview_dir(dir: str) -> str { "$dir/preview" }
+priv fn status_file(dir: str, task: str) -> str { let bytes: [u8] = task; "$dir/preview/run-${std.enc.hex_str(bytes)}.json" }
+/// The last `max` characters of `s`, without cutting one in half.
+priv fn tail_chars(s: str, max: u64) -> str {
+    if s.len <= max { return s.clone() }
+    let b: [u8] = s
+    let i = b.len
+    let n: u64 = 0
+    while i > 0 && n < max {
+        i -= 1
+        while i > 0 && (b[i] & 0xc0u8) == 0x80u8 { i -= 1 }
+        n += 1
+    }
+    if i == 0 { s.clone() } else { s[i..b.len].clone() }
+}
+priv fn save_status(dir: str, task: str, run: AppRun) needs { std.sys.Fs } {
+    let saved = match run {
+        .Off => SavedRun {}, .Installing => SavedRun { state: "installing" }, .Starting => SavedRun { state: "starting" }
+        .Running { address } => SavedRun { state: "running", address: address.clone() }
+        .Failed { why } => SavedRun { state: "failed", why: why.clone() }
+    }
+    let text = std.json.encode<SavedRun>(saved)
+    let _ = try { std.sys.Fs.write_atomic(status_file(dir, task), text)?; true } catch { std.sys.IoError { .. } => false }
+}
+priv fn load_status(dir: str, task: str) -> AppRun needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(status_file(dir, task))? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .Off
+    }
+    let got = try { std.json.decode<SavedRun>(text)? } catch { std.json.Bad { .. } => return .Off }
+    match got.state { "installing" => .Installing, "starting" => .Starting, "running" => .Running { address: got.address.clone() }, "failed" => .Failed { why: got.why.clone() }, _ => .Off }
+}
+priv fn exit_words(what: str, exit: std.sys.Exit) -> str {
+    match exit { .Code { code } => "$what ended with exit code ${code}.", .Signal { number } => "$what ended with signal ${number}.", .Unknown => "$what ended without a status." }
+}
+priv fn AppTrack.show(t: AppTrack) -> str { tail_chars(hades.engine.redact(hades.engine.plain_output(t.raw), t.secrets), 20_000u64) }
+priv fn send_changed(w: Wires, task: str, run: AppRun, output: str) {
+    let _ = w.news.try_send(News.Preview(PreviewNews.Changed { task: task.clone(), run: run.clone(), output: output.clone() }))
+}
+priv fn report(dir: str, w: Wires, mut t: AppTrack, now: u64) needs { std.sys.Fs } {
+    t.output = t.show()
+    save_status(dir, t.task.clone(), t.run.clone())
+    send_changed(w, t.task.clone(), t.run.clone(), t.output.clone())
+    t.last = now
+    t.sent = true
+    t.dirty = false
+}
+priv fn fail_run(dir: str, w: Wires, task: str, why: str) needs { std.sys.Fs } {
+    save_status(dir, task.clone(), .Failed { why: why.clone() })
+    send_changed(w, task, .Failed { why: why.clone() }, "")
+}
+/// Takes in output, finds the first local address, and reports at most twice a second.
+priv fn push_output(dir: str, w: Wires, mut t: AppTrack, bytes: [u8], installing: bool, now: u64) needs { std.sys.Fs } {
+    if bytes.len > 0 {
+        let chunk = std.text.from_utf8_lossy(bytes)
+        t.raw.push(chunk)
+        if t.raw.len > 300_000 { t.raw = tail_chars(t.raw, 262_144u64) }
+        if !installing {
+            t.scan.push(chunk)
+            if t.scan.len > 65_536 { t.scan = tail_chars(t.scan, 32_768u64) }
+        }
+        t.dirty = true
+    }
+    if bytes.len > 0 && !installing && !t.found && (t.run is .Starting) {
+        match hades.engine.printed_address(t.scan) {
+            .Some(address) => { t.found = true; t.run = .Running { address }; report(dir, w, mut t, now); return }
+            .None => {}
+        }
+    }
+    if (t.run is .Starting) && !t.found && !t.sixty && now >= t.started + 60_000_000_000u64 {
+        t.sixty = true; report(dir, w, mut t, now); return
+    }
+    if t.dirty && (!t.sent || now >= t.last + 500_000_000u64) { report(dir, w, mut t, now) }
+}
+/// Starts `/bin/sh` with `script` under the sandbox policy, its output merged (what run_job does).
+priv fn spawn_sandboxed(p: hades.engine.SandboxPolicy, script: str) -> std.Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let profile = try { hades.engine.sandbox_profile(p)? } catch {
+        hades.engine.SandboxError.BadPath => return .Err("a folder name has a character the sandbox cannot accept")
+    }
+    let cmd = std.sys.command("/usr/bin/sandbox-exec")
+    for a in ["-p", profile, "/bin/sh", "-c", script.clone(), "sh"] { std.sys.arg(mut cmd, a) }
+    cmd.cwd = p.worktree.clone()
+    cmd.env = .Some([
+        "HOME=${p.private_dir}", "TMPDIR=${p.private_dir}", "PATH=${hades.engine.SANDBOX_PATH}", "LANG=en_US.UTF-8",
+        "SDKROOT=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+        "CLANG_MODULE_CACHE_PATH=${p.private_dir}/clang-modules",
+    ])
+    cmd.timeout_ns = 0u64
+    let opts = std.sys.SpawnOptions { stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { kind, path } => return .Err("$path: $kind") }
+    child.close_stdin()
+    .Ok(child)
+}
+/// Reads the output ready now, up to `limit` chunks. Answers whether the pipe closed.
+priv fn read_child(mut c: std.sys.IoChild, mut into: std.bytes.Bytes, limit: u64) -> std.Result<bool, str> {
+    let reads: u64 = 0
+    while reads < limit {
+        let got = try { c.read_stdout_within(mut into, 0u64)? }
+        match got {
+            .Ok(0u64) => return .Ok(true), .Ok(_) => reads += 1,
+            .Err(e) => if e.kind is .TimedOut { return .Ok(false) } else { return .Err("${e.path}: ${e.kind}") }
+        }
+    }
+    .Ok(false)
+}
+priv fn with_network(p: hades.engine.SandboxPolicy, n: hades.engine.NetworkAccess) -> hades.engine.SandboxPolicy {
+    hades.engine.SandboxPolicy { worktree: p.worktree.clone(), private_dir: p.private_dir.clone(), worktree_writable: p.worktree_writable, toolchains: p.toolchains.clone(), network: n }
+}
+/// The keys and toolchain folders the person's settings hold, or nothing when settings cannot be read.
+priv fn settings_for(dir: str) -> (Vec<str>, Vec<str>) needs { Desking } {
+    let secrets: Vec<str> = []
+    let tools: Vec<str> = []
+    let made: Option<hades.engine.Settings> = try { .Some(engine_settings(load_config(dir)?)?) } catch {
+        std.sys.IoError { kind: _, path: _ } => .None
+        BadConfig.Field(_) => .None
+        ui.desktop.CredentialError.NotFound | ui.desktop.CredentialError.AccessDenied | ui.desktop.CredentialError.InvalidKey
+        | ui.desktop.CredentialError.InvalidSecret | ui.desktop.CredentialError.Unsupported | ui.desktop.CredentialError.Failed => .None
+    }
+    if made is .Some(s) {
+        for a in s.agents { secrets.push(a.model.key.clone()) }
+        for k in s.keys { secrets.push(k.clone()) }
+        for t in s.toolchains { tools.push(t.clone()) }
+    }
+    (secrets, tools)
+}
+priv fn find_active(a: Vec<Active>, task: str) -> Option<u64> {
+    for i in 0..a.len() { if a[i].track.task == task { return .Some(i) } }
+    .None
+}
+/// Ends a task's app and every process it started, and forgets it.
+priv fn stop_active(dir: str, w: Wires, mut active: Vec<Active>, task: str, tell_off: bool) needs { Desking } {
+    let .Some(ix) = find_active(active, task) else { return }
+    let old = try { active.remove(ix)? } catch { std.NotFound { .. } => return }
+    let Active { track, child, .. } = move old
+    child.abort()
+    save_status(dir, task.clone(), .Off)
+    if tell_off { send_changed(w, task.clone(), .Off, track.output.clone()) }
+}
+/// Hands a finished child's exit to its run: an install may lead to the app, and an app ends failed.
+priv fn finish_child(dir: str, w: Wires, mut active: Vec<Active>, move old: Active, exit: std.sys.Exit, now: u64) needs { Desking } {
+    let Active { track, phase, policy, command, install, child } = move old
+    child.abort()
+    if phase is .Install {
+        match exit {
+            .Code { code: 0 } => match spawn_sandboxed(policy, command.clone()) {
+                .Ok(got) => {
+                    track.run = .Starting; track.started = now; track.scan = ""; track.found = false; track.sixty = false
+                    report(dir, w, mut track, now)
+                    active.push(Active { track, phase: .App, policy, command, install, child: got })
+                }
+                .Err(detail) => { track.run = .Failed { why: "The app could not run: $detail." }; report(dir, w, mut track, now) }
+            }
+            _ => { track.run = .Failed { why: exit_words("Installing the packages", exit) }; report(dir, w, mut track, now) }
+        }
+    } else {
+        track.run = .Failed { why: exit_words("The app", exit) }
+        report(dir, w, mut track, now)
     }
 }
-
+/// Starts the person's or an agent's agreed command on the task's own copy of the project.
+priv fn start_task(dir: str, w: Wires, mut active: Vec<Active>, task: hades.core.Task, command: str, install: str, gen: u64) needs { Desking } {
+    if command.trim().is_empty() { fail_run(dir, w, task.id, "There is no command to run."); return }
+    if active.len() >= 5u64 { fail_run(dir, w, task.id, "Five apps can run at once. Stop one before starting another."); return }
+    let (secrets, toolchains) = settings_for(dir)
+    let now = std.sys.Clock.now()
+    let ws = try { hades.engine.open_workspace(dir, task.clone())? } catch {
+        hades.engine.GitError.Failed { command: cmd, detail } => {
+            fail_run(dir, w, task.id.clone(), "The task's folder could not be opened: git $cmd: $detail."); return
+        }
+        std.sys.IoError { kind, path } => { fail_run(dir, w, task.id.clone(), "The task's folder could not be opened: $path: $kind."); return }
+    }
+    let policy = with_network(hades.engine.policy_of(ws, task, toolchains), .Local)
+    let installing = !install.trim().is_empty()
+    let track = AppTrack {
+        task: task.id.clone(), gen, secrets, run: if installing { .Installing } else { .Starting },
+        raw: "", scan: "", output: "", last: 0u64, started: now, sent: false, found: false, sixty: false, dirty: false,
+    }
+    report(dir, w, mut track, now)
+    let made = if installing { spawn_sandboxed(with_network(policy.clone(), .Full), install.clone()) } else { spawn_sandboxed(policy.clone(), command.clone()) }
+    match made {
+        .Ok(child) => active.push(Active { track, phase: if installing { .Install } else { .App }, policy, command: command.clone(), install: install.clone(), child }),
+        .Err(detail) => {
+            track.run = .Failed { why: if installing { "The packages could not be installed: $detail." } else { "The app could not run: $detail." } }
+            report(dir, w, mut track, now)
+        }
+    }
+}
+/// Removes the active app at `i`, or `.None` when it is already gone.
+priv fn take_active(mut active: Vec<Active>, i: u64) -> Option<Active> {
+    try { .Some(active.remove(i)?) } catch { std.NotFound { .. } => .None }
+}
+/// Reads what every active app has printed and ends the ones whose command exited.
+priv fn poll_active(dir: str, w: Wires, mut active: Vec<Active>) needs { Desking } {
+    let buf = std.bytes.Bytes.new()
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < active.len() {
+        buf.clear()
+        let reading = read_child(mut active[i].child, mut buf, 16u64)
+        match reading {
+            .Err(detail) => {
+                let old = match take_active(mut active, i) { .Some(a) => a, .None => break }
+                let Active { track, child, .. } = move old
+                child.abort()
+                track.run = .Failed { why: "The app's output could not be read: $detail." }
+                report(dir, w, mut track, now)
+                continue
+            }
+            .Ok(_) => {}
+        }
+        push_output(dir, w, mut active[i].track, buf.view_of(), active[i].phase is .Install, now)
+        let waited: std.Result<Option<std.sys.Exit>, std.sys.IoError> = try { active[i].child.try_wait()? }
+        match waited {
+            .Err(e) => {
+                let old = match take_active(mut active, i) { .Some(a) => a, .None => break }
+                let Active { track, child, .. } = move old
+                child.abort()
+                track.run = .Failed { why: "The app could not be watched: ${e.path}: ${e.kind}." }
+                report(dir, w, mut track, now)
+                continue
+            }
+            .Ok(.None) => {}
+            .Ok(.Some(exit)) => {
+                buf.clear()
+                let _ = read_child(mut active[i].child, mut buf, 128u64)
+                if buf.len() > 0 { push_output(dir, w, mut active[i].track, buf.view_of(), active[i].phase is .Install, now) }
+                let old = match take_active(mut active, i) { .Some(a) => a, .None => break }
+                finish_child(dir, w, mut active, move old, exit, now)
+                continue
+            }
+        }
+        i += 1
+    }
+}
+pub fn run_previews(dir: str, w: Wires) needs { Desking } {
+    let _ = try { std.sys.Fs.remove_tree(preview_dir(dir))?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.make_dir_all(preview_dir(dir))?; true } catch { std.sys.IoError { .. } => false }
+    let active: Vec<Active> = Vec.new_linear<Active>()
+    let next_gen: u64 = 1u64
+    let keep = true
+    while keep {
+        let wait_ns: u64 = if active.len() == 0 { 500_000_000u64 } else { 20_000_000u64 }
+        match w.preview.recv_timeout(wait_ns) {
+            .Ok(job) => match job {
+                .Plan { task } => {
+                    let command = ""
+                    let install = ""
+                    let _ = try {
+                        let ws = hades.engine.open_workspace(dir, task.clone())?
+                        let plan = hades.engine.app_plan(ws.worktree)
+                        command = plan.command.clone()
+                        install = plan.install.clone()
+                        true
+                    } catch {
+                        hades.engine.GitError.Failed { .. } | std.sys.IoError { .. } => false
+                    }
+                    let _ = w.news.try_send(News.Preview(PreviewNews.Planned { task: task.id.clone(), command, install }))
+                }
+                .Stop { task } => stop_active(dir, w, mut active, task, true),
+                .Run { task: t, command, install } => {
+                    stop_active(dir, w, mut active, t.id.clone(), false)
+                    let gen = next_gen
+                    next_gen += 1u64
+                    start_task(dir, w, mut active, t, command, install, gen)
+                }
+            }
+            .Err(.Timeout) => {}
+            .Err(.Closed) => keep = false,
+        }
+        poll_active(dir, w, mut active)
+    }
+    while active.len() > 0 {
+        let task = active[0].track.task.clone()
+        stop_active(dir, w, mut active, task, false)
+    }
+    std.Vec.drain_with<Active>(move active) { move a => {
+        let Active { child, .. } = move a
+        child.abort()
+    } }
+    let _ = try { std.sys.Fs.remove_tree(preview_dir(dir))?; true } catch { std.sys.IoError { .. } => false }
+}
+/// Where a saved run's address begins, without its last slash, and with `path` added.
+priv fn page_url(address: str, path: str) -> str {
+    let out = if address.ends_with("/") { address[0..address.len - 1].clone() } else { address.clone() }
+    out.push(path.clone())
+    out
+}
+priv fn page_path_ok(path: str) -> bool {
+    if path.is_empty() || path.len > 2048 || !path.starts_with("/") || path.starts_with("//") { return false }
+    let b: [u8] = path
+    for c in b { if c <= 32u8 || c == 127u8 || c == 92u8 { return false } }; true
+}
+priv fn load_page_task(task: str) -> std.Result<hades.core.Task, str> needs { sql.Db } {
+    try {
+        let events = hades.engine.load(task)?
+        .Ok(hades.core.replay(events)?)
+    } catch {
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation
+        | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction
+        | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => .Err("The task's log could not be read.")
+        hades.engine.StoreError.Unreadable { .. } => .Err("The task's log holds an entry Hades cannot read.")
+        hades.core.RuleError.NotCreated | hades.core.RuleError.AlreadyCreated | hades.core.RuleError.Finished
+        | hades.core.RuleError.TaskPaused | hades.core.RuleError.WrongStation | hades.core.RuleError.WrongActor
+        | hades.core.RuleError.SelfApproval | hades.core.RuleError.StaleCommit | hades.core.RuleError.NoCriteria
+        | hades.core.RuleError.UncoveredCriterion | hades.core.RuleError.EmptyValue | hades.core.RuleError.NotApproved
+        | hades.core.RuleError.UnknownVersion | hades.core.RuleError.NotReady => .Err("The task's log breaks the rules of the line.")
+    }
+}
+@derive(std.Json)
+priv struct StoredPlace { repo: str = "", run: str = "" }
+@derive(std.Json)
+priv struct StoredPlaces { list: Vec<StoredPlace> = [] }
+/// Reads the agreed command straight from `workspaces.json`, which holds it beside each project.
+priv fn agreed_command(dir: str, repo: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(dir, "workspaces.json")) ?? ""
+    let places = try { std.json.decode<StoredPlaces>(text)? } catch { std.json.Bad { .. } => return "" }
+    for p in places.list { if p.repo == repo { return p.run.clone() } }
+    ""
+}
+priv fn needs_install(dir: str, t: hades.core.Task) -> std.Result<bool, str> needs { Desking } {
+    try {
+        let ws = hades.engine.open_workspace(dir, t)?
+        .Ok(!hades.engine.app_plan(ws.worktree).install.is_empty())
+    } catch {
+        hades.engine.GitError.Failed { command, detail } => .Err("git $command: $detail"), std.sys.IoError { kind, path } => .Err("$path: $kind")
+    }
+}
+/// Waits for a task's app to print an address. Returns why when it stopped trying.
+priv fn wait_address(dir: str, task: str, started_by_us: bool, before: AppRun) -> std.Result<str, str> needs { std.sys.Clock, std.sys.Fs } {
+    let end = std.sys.Clock.now() + 60_000_000_000u64
+    let saw = !started_by_us
+    let old_why = match before { .Failed { why } => why.clone(), _ => "" }
+    while std.sys.Clock.now() < end {
+        let st = load_status(dir, task)
+        match st {
+            .Running { address } => return .Ok(address),
+            .Installing | .Starting => saw = true,
+            .Failed { why } => {
+                let is_old = !saw && !old_why.is_empty() && old_why == why
+                if !is_old { return .Err("The app did not start: $why A person has to press \"Run this app\" in Browser to start it again.") }
+            }
+            .Off => if saw { return .Err("The app was stopped. A person has to press \"Run this app\" in Browser to start it again.") }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    .Err("The app did not give an address within 60 seconds. A person has to press \"Run this app\" in Browser and type its address.")
+}
+priv fn start_page(dir: str, w: Wires, task: str, before: AppRun) -> std.Result<str, str> needs { Desking } {
+    let t = match load_page_task(task) {
+        .Ok(t) => t, .Err(why) => return .Err("$why A person has to press \"Run this app\" in Browser to start this app."),
+    }
+    if t.is_finished() { return .Err("This task is finished. A person has to press \"Run this app\" in Browser.") }
+    let command = agreed_command(dir, t.repo.clone())
+    if command.is_empty() { return .Err("This project has no saved command. A person has to press \"Run this app\" in Browser to start it.") }
+    match needs_install(dir, t.clone()) {
+        .Ok(true) => return .Err("The app's packages are not installed. A person has to press \"Run this app\" in Browser to install and start it."),
+        .Ok(false) => {}
+        .Err(why) => return .Err("The app's folder could not be read: $why. A person has to press \"Run this app\" in Browser."),
+    }
+    if !(std.sys.Fs.exists(preview_dir(dir)) ?? false) { return .Err("The app is not running. A person has to press \"Run this app\" in Browser.") }
+    match w.preview.try_send(PreviewJob.Run { task: t, command, install: "" }) {
+        .Ok(_) => {}
+        .Err(_) => return .Err("The app is not running. A person has to press \"Run this app\" in Browser."),
+    }
+    wait_address(dir, task, true, before)
+}
 /// What an agent sees of its task's app. It starts the app if the person agreed to its command before.
-pub layer AgentPage(dir: str, w: Wires): hades.engine.Page needs { WebLook, std.sys.Clock, std.sys.Fs } {
+pub layer AgentPage(dir: str, w: Wires): hades.engine.Page needs { Desking, WebLook } {
     fn look(task: str, path: str, width: u64) -> hades.engine.PageLook fails { hades.engine.PageError } {
-        let _ = (dir.len(), w.preview.is_closed(), task.len(), path.len(), width)
-        fail .Failed("The app is not running.")
+        if !page_path_ok(path) { fail .Failed("A page path must begin with one / and cannot lead to another host.") }
+        let status = load_status(dir, task)
+        let address = match status.clone() {
+            .Running { address } => address.clone(),
+            .Installing | .Starting => match wait_address(dir, task, false, .Off) { .Ok(address) => address, .Err(why) => fail .Failed(why) },
+            .Off | .Failed { .. } => match start_page(dir, w, task, status) { .Ok(address) => address, .Err(why) => fail .Failed(why) },
+        }
+        let url = page_url(address, path)
+        match WebLook.shot(url, width) {
+            .Ok(shot) => hades.engine.PageLook {
+                picture: std.enc.base64_str(shot.jpeg.view_of(), .Standard), text: shot.text.clone(), errors: shot.errors.clone()
+            }
+            .Err(why) => fail .Failed(why),
+        }
     }
 }
