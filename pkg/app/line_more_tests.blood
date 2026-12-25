@@ -32,7 +32,7 @@ test "Hades closes while two tasks work, and both are paused" {
     }
 }
 
-test "the daily limit stops both tasks and nothing new starts" {
+test "the daily limit pauses the tasks at work and the one that waits, and says why" {
     provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -40,7 +40,7 @@ test "the daily limit stops both tasks and nothing new starts" {
         defer std.sync.Channel.release(move events)
         let go = std.sync.Channel.unbounded<str>()
         defer std.sync.Channel.release(move go)
-        let (repo, dir, base) = lt_setup(tmp.path(), "limit", 2u64, 11u64)?
+        let (repo, dir, base) = lt_setup(tmp.path(), "limit", 2u64, 1000u64)?
         let l1 = lt_at_build(lt_add(repo, base, "l1", "One", "")?)?
         let l2 = lt_at_build(lt_add(repo, base, "l2", "Two", "")?)?
         let l3 = lt_at_build(lt_add(repo, base, "l3", "Three", "")?)?
@@ -62,31 +62,44 @@ test "the daily limit stops both tasks and nothing new starts" {
             assert starts == 2u64
             let _ = go.try_send("go")
             let _ = go.try_send("go")
-            let paused = false
-            let end2 = std.sys.Clock.now() + 8_000_000_000u64
-            while !paused && std.sys.Clock.now() < end2 {
-                let n = 0u64
-                for id in ["l1", "l2", "l3"] { if lt_task(id).status is .Paused { n += 1u64 } }
-                paused = n == 2u64
-                if !paused { lt_pause(20u64) }
-            }
-            assert paused
-            let sentence = "The team used today's limit of 11 tokens. Raise it in Settings or go on tomorrow, then resume."
-            let queued = 0u64
+            let sentence = "The team used today's limit of 1,000 tokens. Raise it in Settings or go on tomorrow, then resume."
             for id in ["l1", "l2", "l3"] {
-                let t = lt_task(id)
-                if t.status is .Paused {
-                    assert t.station is .Build && t.last_reason == sentence && t.tokens == 11u64
-                } else {
-                    queued += 1u64
-                    assert t.station is .Build && t.status is .Queued
-                    assert !lt_log(id).any { e => e.body is .StationStarted { .. } }
-                }
+                assert lt_wait(id, .Build, .Paused, 8_000u64)
+                assert lt_task(id).last_reason == sentence
             }
-            assert queued == 1u64
+            // The third never asked its model.
+            let unasked = 0u64
+            for id in ["l1", "l2", "l3"] { if lt_task(id).tokens == 0u64 { unasked += 1u64 } }
+            assert unasked == 1u64
             let _ = w.commands.try_send(.Quit)
             assert desk.join_ok()
             for j in move jobs { assert std.tasks.Task.join_ok<bool>(move j) }
+        }
+        drop_wires(move w)
+    }
+}
+
+test "a task whose project is gone is paused with the reason" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let events = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move events)
+        let go = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move go)
+        let (repo, dir, base) = lt_setup(tmp.path(), "worker", 2u64, 5_000_000u64)?
+        let _ = lt_add("$repo-gone", base, "g1", "One", "")?
+        let w = new_wires()
+        scope {
+            let desk = fork { desk_part(dir, w) ?? false }
+            let job = fork { lt_worker(dir, w, events, go) ?? false }
+            let _ = w.jobs.try_send(.Drive { task: "g1" })
+            assert lt_wait("g1", .Spec, .Paused, 4_000u64)
+            assert lt_task("g1").last_reason.starts_with("The worktree could not be opened: ")
+            let _ = w.commands.try_send(.Quit)
+            w.news.close()
+            assert desk.join_ok()
+            assert job.join_ok()
         }
         drop_wires(move w)
     }

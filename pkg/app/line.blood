@@ -35,9 +35,8 @@ priv fn drive_in(dir: str, w: Wires, t: hades.core.Task, shift: ShiftLock) -> ha
 priv fn drive_task(dir: str, w: Wires, id: str, shift: ShiftLock) -> Option<hades.core.Claim> needs { Lining } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
     let t = hades.core.replay(hades.engine.load(id)?)?
     if t.is_finished() || t.status is .Paused { return .None }
-    let why = ""
     let needs: Option<hades.core.Claim> = .None
-    try {
+    let why = try {
         let a = drive_in(dir, w, t, shift)?
         needs = a.needs
         ""
@@ -67,7 +66,10 @@ priv fn drive_task(dir: str, w: Wires, id: str, shift: ShiftLock) -> Option<hade
 
 /// Removes a cancelled task's worktree once no thread is still busy with the task.
 priv fn clean_task(dir: str, w: Wires, id: str, force: bool, shift: ShiftLock) needs { House } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
-    while shift.is_busy(id) { std.sys.Clock.sleep(std.time.millis(20)) }
+    while shift.is_busy(id) {
+        if w.chores.is_closed() { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
     let t = hades.core.replay(hades.engine.load(id)?)?
     if !(t.status is .Cancelled) { return }
     try {
@@ -125,25 +127,19 @@ priv fn check_role(dir: str, w: Wires, r: Role) needs { House } {
     tell(w, .Checked { role: r, why })
 }
 
-/// The next task the floor lets this thread have, unless the daily limit has been reached.
-priv fn next_task(dir: str, shift: ShiftLock) -> Option<str> needs { Lining } fails { sql.Error } {
+/// The next task the floor lets this thread have. With settings that cannot be read the task still
+/// starts, because that is what tells the person why it cannot go on.
+priv fn next_task(dir: str, shift: ShiftLock) -> Option<str> needs { Lining } {
     if !shift.has_waiting() { return .None }
-    let made: Option<Config> = try { .Some(load_config(dir)?) } catch {
-        std.sys.IoError { kind: _, path: _ } => .None
-        BadConfig.Field(_) => .None
-    }
-    if made is .Some(c) {
-        if hades.engine.used_today()? >= c.day_tokens { return .None }
-        return shift.take_next(c.at_once)
-    }
-    shift.take_next(2u64)
+    let at_once = try { load_config(dir)?.at_once } catch { std.sys.IoError { .. } | BadConfig.Field(_) => 1 }
+    shift.take_next(at_once)
 }
 
 /// One line thread for tasks: waits for a job, asks the floor, and works until nothing is free.
-pub fn run_line_worker(dir: str, w: Wires, shift: ShiftLock) needs { Lining } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+pub fn run_line(dir: str, w: Wires, shift: ShiftLock) needs { Lining } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
     loop {
         if w.jobs.is_closed() { return }
-        let got = next_task(dir, shift)?
+        let got = next_task(dir, shift)
         if got is .Some(id) {
             let needs = drive_task(dir, w, id, shift)?
             shift.leave(id, needs)
@@ -169,41 +165,6 @@ pub fn run_errands(dir: str, w: Wires, shift: ShiftLock) needs { House } fails {
                 .Clean { task, force } => clean_task(dir, w, task, force, shift)?,
                 .Check { role } => check_role(dir, w, role),
                 .Drive { .. } => { let _ = w.jobs.try_send(job.clone()) }
-            },
-            .Err(.Closed) => return,
-            .Err(.Timeout) => {}
-        }
-    }
-}
-
-/// Runs until the job channel closes. One thread that does both kinds of work, for tests.
-pub fn run_line(dir: str, w: Wires) needs { Lining } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
-    let shift = share_shift_lock(w.shift)
-    defer drop_shift_lock(move shift)
-    loop {
-        if w.jobs.is_closed() { return }
-        let got = next_task(dir, shift)?
-        if got is .Some(id) {
-            let needs = drive_task(dir, w, id, shift)?
-            shift.leave(id, needs)
-            continue
-        }
-        match w.chores.try_recv() {
-            .Ok(job) => {
-                match job {
-                    .Clean { task, force } => clean_task(dir, w, task, force, shift)?,
-                    .Check { role } => check_role(dir, w, role),
-                    .Drive { task } => shift.ask(task),
-                }
-                continue
-            }
-            .Err(.Empty) | .Err(.Closed) => {}
-        }
-        match w.jobs.recv_timeout(IDLE_NS) {
-            .Ok(job) => match job {
-                .Drive { task } => shift.ask(task),
-                .Clean { task, force } => clean_task(dir, w, task, force, shift)?,
-                .Check { role } => check_role(dir, w, role),
             },
             .Err(.Closed) => return,
             .Err(.Timeout) => {}
