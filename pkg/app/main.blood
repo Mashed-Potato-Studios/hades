@@ -55,6 +55,9 @@ priv fn part_thread(part: Part, dir: str, w: hades.app.Wires) needs { System } {
     if part is .Line { .. } { w.news.close() }
 }
 
+/// How often the window looks for news, and how long it sleeps at most.
+priv const NEWS_MS: u64 = 100
+
 /// The account's parts: the wires to its screens, whether its server is up, what ends the server, and the key
 /// that only the server and the client know.
 struct Account { wires: charon.client.Wires, up: hades.accounts.Up, stop: std.sync.Channel<bool>, key: str }
@@ -77,6 +80,17 @@ priv fn keep_account(a: Account) needs { ui.desktop.CredentialHost, std.sys.Proc
             charon.client.work(charon.client.Settings { app: "Hades", server: hades.accounts.ADDRESS, device: hades.app.DEVICE_NAME, key: a.key.clone() }, a.wires)
         }
     }
+}
+
+/// Takes in what the other threads have told since the last turn. Returns whether there was anything.
+priv fn take_outside(mut s: hades.app.State, w: hades.app.Wires, account: charon.client.Wires) -> bool {
+    let any = false
+    while w.news.try_recv() is .Ok(n) {
+        hades.app.take_news(mut s, n)
+        any = true
+    }
+    if s.take_auth(account) { any = true }
+    any
 }
 
 /// Asks for a project folder with the Mac's own picker. Nothing happens if the person cancels.
@@ -110,21 +124,23 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, account: charon
     let still = s.still
     let r = ui.app.Runner.open<ui.app.Main, hades.app.Msg>()
     r.set_fonts(hades.app.fonts())
+    r.set_idle_wait_ms(NEWS_MS)
     let follow = hades.app.Follow {}
     let shells = hades.app.new_terminal_shells()
+    let look_at: u64 = 0
     while r.next(
         mut s,
-        { _, mut sh =>
+        { s, mut sh =>
             sh.window_with(ui.app.MAIN, "Hades", hades.app.window_spec(still))
             sh.on_close(hades.app.Msg.Quit)
             sh.on_change { w => hades.app.Msg.Files(hades.app.FilesMsg.WindowFocus { on: w.focused }) }
-            sh.every("news", std.time.millis(100), .Tick)
+            // Every message draws the whole window again, so the clock runs only when something waits for it.
+            if s.wants_tick() { sh.every("news", std.time.millis(NEWS_MS.to_i64()), .Tick) }
             hades.app.declare_shells(shells, mut sh)
         },
         { _, s, mut v => hades.app.draw(s, mut v) },
         { mut s, move m, mut cmds =>
-            while w.news.try_recv() is .Ok(n) { hades.app.take_news(mut s, n) }
-            s.take_auth(account)
+            let _ = take_outside(mut s, w, account)
             // Nothing is done yet if it would lose text that is not saved: the window asks first.
             if s.gate(m) is .Some(go) {
                 if go is .Quit && s.ask_to_quit() { cmds.quit() }
@@ -140,6 +156,12 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, account: charon
             for j in hades.app.take_file_jobs(mut s) { let _ = w.work.try_send(j.clone()) }
         },
     ) {
+        // An agent's words come one by one and each look draws the window again, so they are taken in bunches.
+        let now = std.sys.Clock.now()
+        if now >= look_at {
+            look_at = now + NEWS_MS * 1_000_000
+            if take_outside(mut s, w, account) { r.invalidate(ui.app.MAIN) }
+        }
         avatars.refresh(mut r, mut s)
         hades.app.keep_window(mut follow, mut r, mut s)
         hades.app.keep_shells(mut r, mut s, mut shells, w)

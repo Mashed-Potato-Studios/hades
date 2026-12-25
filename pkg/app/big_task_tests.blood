@@ -1,0 +1,96 @@
+/// What a long real task needs: no redraw for nothing, tabs with big counts, and clean words.
+namespace hades.app
+
+priv fn bt_ev(actor: hades.core.Actor, body: hades.core.Body) -> hades.core.Event {
+    hades.core.Event { event_id: "e1", task_id: "t1", actor: actor.clone(), at_ms: 0, version: hades.core.EVENT_VERSION, body: body.clone() }
+}
+
+test "the clock runs only while something waits for it" {
+    let s = State { tasks: [a_task("t1")], open: "t1", ..a_state() }
+    let _ = update(mut s, .Tick)
+    assert !s.wants_tick()
+    take_news(mut s, .Notice { text: "hello" })
+    assert s.wants_tick()
+    let _ = update(mut s, .Tick)
+    assert !s.wants_tick()
+    assert State { screen: .Splash, ..s.clone() }.wants_tick() && State { screen: .Setup, ..s.clone() }.wants_tick()
+    let going = s.clone()
+    going.files.go = .Some(.Quit)
+    assert going.wants_tick()
+    let moved = s.clone()
+    moved.set_layout(hades.panels.toggle_side(moved.layout()))
+    assert moved.wants_tick() == (moved.window.keep_in > 0)
+}
+
+test "a kept list of lines says what the log says, and follows it" {
+    let s = State { tasks: [a_task("t1")], open: "t1", ..a_state() }
+    let one = bt_ev(hades.core.person("me"), .MessageSent { text: "first" })
+    let two = bt_ev(hades.core.person("me"), .MessageSent { text: "second" })
+    take_news(mut s, .Log { task: "t1", events: [one.clone()] })
+    assert s.lines == session_lines(s.log) && s.shown_lines().len() == 1
+    take_news(mut s, .TaskChanged { task: a_task("t1"), added: [two] })
+    assert s.lines == session_lines(s.log) && s.shown_lines()[1].text == "second"
+    s.clear_task("t2")
+    assert s.shown_lines().is_empty()
+    // A state made with a log alone, as in the gallery, reads it as it is.
+    assert State { log: [one], ..a_state() }.shown_lines().len() == 1
+}
+
+test "the Change tab has room for its word and a count of any length" {
+    for n in [3u64, 53u64, 1234u64] {
+        let s = State { diff_files: n, tasks: [hades.core.Task { station: .Merge, status: .WaitingForPerson, ..a_task("t1") }], open: "t1", ..a_state() }
+        let (_, w) = pv_open(s)
+        let face = at(["dock", "group_0", "tabs", "tab_change", "main", "face"])
+        let word = pv_rect(w, face.child("word"))
+        let sign = pv_rect(w, face.child("sign"))
+        let tab = pv_rect(w, at(["dock", "group_0", "tabs", "tab_change", "main"]))
+        assert word.h < 22.0 && sign.x >= word.x + word.w && sign.x + sign.w <= tab.x + tab.w + 0.5
+    }
+}
+
+test "why a task was sent back goes away once it has passed" {
+    let base = hades.core.Task { last_reason: "add docs", rounds: 1, ..a_task("t1") }
+    let reason = at(["main", "head", "reason_box", "scroll", "reason"])
+    for station in [hades.core.Station.Test, hades.core.Station.Review, hades.core.Station.Merge] {
+        let s = State { tasks: [hades.core.Task { station, status: .Running, ..base.clone() }], open: "t1", ..a_state() }
+        assert says(s, reason) == ""
+        let paused = State { tasks: [hades.core.Task { station, status: .Paused, ..base.clone() }], open: "t1", ..a_state() }
+        assert says(paused, reason).contains("add docs")
+    }
+    let back = State { tasks: [hades.core.Task { station: .Build, status: .Running, ..base.clone() }], open: "t1", ..a_state() }
+    assert says(back, reason).contains("add docs")
+}
+
+test "terminal codes do not reach the screen, and other text is not touched" {
+    assert without_codes("\x1b[1m\x1b[30m RUN \x1b[39m ok") == " RUN  ok"
+    assert without_codes("a\x1b]8;;http://x\x07link\x1b]8;;\x1b\\b") == "alinkb"
+    assert without_codes("東 [32m] é\n") == "東 [32m] é\n"
+    assert without_codes("end\x1b") == "end" && without_codes("end\x1b[3") == "end" && without_codes("") == ""
+    let log: Vec<hades.core.Event> = [bt_ev(hades.core.engine(), .TestFinished { commit: "c1", exit_code: 0, output: "\x1b[32mok\x1b[39m" })]
+    assert test_report(log).ends_with("\nok")
+    let ran: Vec<hades.core.Event> = [
+        bt_ev(hades.core.agent("builder"), .ToolCalled { call_id: "1", name: "run_command", input: r#"{"command":"make"}"# }),
+        bt_ev(hades.core.agent("builder"), .ToolFinished { call_id: "1", output: "\x1b[31mred\x1b[0m", failed: false }),
+    ]
+    assert session_lines(ran)[0].output == "red"
+}
+
+test "work handed in reads in plain words" {
+    assert tool_words("submit", r#"{"approve":true,"reason":"All fixed."}"#) == "Approved it: All fixed."
+    assert tool_words("submit", r#"{"approve":false,"reason":"Add docs."}"#) == "Asked for changes: Add docs."
+    assert tool_words("submit", r#"{"summary":"Finished."}"#) == "Handed in the work: Finished."
+    assert tool_words("submit", r#"{"goal":"Ship","criteria":["a"],"test_command":"make"}"#) == "Handed in the spec"
+    assert tool_words("submit", r#"{"steps":[{"text":"a","files":[],"meets":[1]}]}"#) == "Handed in the plan"
+}
+
+test "only a criterion that removes or breaks something is marked breaking" {
+    assert spec_tag_of("Remove gone.txt", false, false) is .Breaking && spec_tag_of("Migrate the data", false, false) is .Breaking
+    assert spec_tag_of("This is a breaking change to the API", false, false) is .Breaking
+    assert spec_tag_of("Every screen is restyled and the old tokens are removed", false, false) is .Standard
+    assert spec_tag_of("One token contract that replaces the old one", false, false) is .Standard
+    assert spec_tag_of("Keep a.txt", true, false) is .Breaking
+}
+
+test "crossed out text leaves its spaces alone, so it wraps like the text it was" {
+    assert spec_struck("a b") == "a̶ b̶"
+}
