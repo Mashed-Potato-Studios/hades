@@ -1,0 +1,305 @@
+/// Reading shells beside the window loop and keeping their panes and actions in step.
+namespace hades.app
+
+/// How long a stalled write or a full read waits before another turn tries it.
+priv const FLUSH_NS: u64 = 10_000_000u64
+
+@derive(Copy)
+priv struct ShellRead {
+    pub used: u64 = 0
+    pub changed: bool = false
+    pub more: bool = false
+}
+
+priv fn apply_output(move io: ShellIo, move out: Vec<ShellOutputAction>) -> ShellIo needs { pty.PtySys, std.os.Libc } {
+    let cur = move io
+    for a in move out {
+        let prev = move cur
+        cur = match move a {
+            .Send(bytes) => io_send(move prev, bytes.view_of())
+            .Resize { size, pixels } => io_resize(move prev, size, pixels)
+        }
+    }
+    move cur
+}
+
+priv fn feed_shell(mut s: State, ix: u64, move io: ShellIo, data: [u8], now_ns: u64) -> ShellIo needs { pty.PtySys, std.os.Libc } {
+    let acts: Vec<ui.terminal.PaneAction> = []
+    s.terminal.entries[ix].pane.feed(data, now_ns, mut acts)
+    let out = shell_output_actions(move acts)
+    apply_output(move io, move out)
+}
+
+priv fn feed_leftover(mut s: State, ix: u64, move io_in: ShellIo, move buf_in: std.bytes.Bytes, now_ns: u64, budget: u64) -> (ShellIo, std.bytes.Bytes, u64) needs { pty.PtySys, std.os.Libc } {
+    let io = move io_in
+    let buf = move buf_in
+    let used = 0u64
+    while buf.len() > 0u64 && budget - used > 0u64 {
+        let room = budget - used
+        let take = if buf.len() > room { room } else { buf.len() }
+        let data = buf.view_of()
+        io = feed_shell(mut s, ix, move io, data[0..take], now_ns)
+        buf.consume(take)
+        used += take
+    }
+    (move io, move buf, used)
+}
+
+priv fn read_chunks(mut s: State, ix: u64, move io_in: ShellIo, move buf_in: std.bytes.Bytes, now_ns: u64, budget: u64) -> (ShellIo, std.bytes.Bytes, u64, bool, bool) needs { pty.PtySys, std.os.Libc } {
+    let io = move io_in
+    let buf = move buf_in
+    let used = 0u64
+    let eof = false
+    let more = false
+    while budget - used > 0u64 {
+        let chunk = std.bytes.Bytes.new()
+        let (again, got) = io_poll(move io, mut chunk)
+        io = move again
+        match got {
+            .Ready(n) => {
+                if n == 0u64 { break }
+                let room = budget - used
+                let take = if n > room { room } else { n }
+                let view = chunk.view_of()
+                io = feed_shell(mut s, ix, move io, view[0..take], now_ns)
+                used += take
+                if n > take {
+                    chunk.consume(take)
+                    buf.push_bytes(chunk.view_of())
+                    more = true
+                    break
+                }
+            }
+            .Pending => break
+            .Eof => { eof = true; break }
+        }
+    }
+    if budget - used == 0u64 { more = true }
+    (move io, move buf, used, eof, more)
+}
+
+priv fn read_one(mut s: State, move run: ShellRun, mut shells: TerminalShells, now_ns: u64, visible_key: str, budget: u64) -> ShellRead needs { std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let ShellRun { key, folder, io: io_in, leftover: buf_in } = move run
+    let io_now = move io_in
+    let remain = move buf_in
+    let .Some(ix) = terminal_index_of(s, key) else {
+        kill_io(move io_now)
+        return ShellRead {}
+    }
+    if !folder_exists(folder) {
+        s.terminal.entries[ix].foreground = false
+        s.terminal.entries[ix].status = .MissingFolder
+        let changed = key == visible_key
+        kill_io(move io_now)
+        return ShellRead { changed }
+    }
+    let is_visible = key == visible_key
+    s.terminal.entries[ix].foreground = io_now.foreground()
+    let (after_left, after_buf, used1) = feed_leftover(mut s, ix, move io_now, move remain, now_ns, budget)
+    let io = move after_left
+    let buf = move after_buf
+    let leftover_more = buf.len() > 0u64
+    let (kept, waited) = io_exited(move io)
+    io = move kept
+    let (after_chunks, kept_buf, used2, eof, chunks_more) = read_chunks(mut s, ix, move io, move buf, now_ns, budget - used1)
+    io = move after_chunks
+    buf = move kept_buf
+    let used = used1 + used2
+    let more = leftover_more || chunks_more
+    let ticks: Vec<ui.terminal.PaneAction> = []
+    s.terminal.entries[ix].pane.tick(now_ns, mut ticks)
+    let out_ticks = shell_output_actions(move ticks)
+    io = apply_output(move io, move out_ticks)
+    let dirty = s.terminal.entries[ix].pane.dirty
+    if dirty { s.terminal.entries[ix].pane.dirty = false }
+    if io.has_pending_tx() {
+        let (flushed, _) = io_flush(move io)
+        io = move flushed
+        if io.has_pending_tx() { more = true }
+    }
+    let ended = eof || waited
+    if ended && !more {
+        s.terminal.entries[ix].status = .Ended
+        s.terminal.entries[ix].foreground = false
+        kill_io(move io)
+    } else {
+        shells.runs.push_linear(ShellRun { key, folder, io: move io, leftover: move buf })
+    }
+    ShellRead { used, changed: is_visible && (used > 0u64 || dirty || (ended && !more)), more }
+}
+
+/// Reads output from every shell into its own pane, ticking panes and watching for folders gone.
+pub fn read_shells(mut s: State, mut shells: TerminalShells, now_ns: u64, visible_key: str) -> ShellTurn
+    needs { std.sys.Fs, pty.PtySys, std.os.Libc }
+{
+    let total = 0u64
+    let changed = false
+    let more = false
+    let old = std.mem.replace(mut shells.runs, Vec.new_linear<ShellRun>())
+    for r in move old {
+        let one = read_one(mut s, move r, mut shells, now_ns, visible_key, MAX_READ_BYTES - total)
+        total += one.used
+        if one.changed { changed = true }
+        if one.more { more = true }
+    }
+    shells.wake_at = if more { now_ns.saturating_add(FLUSH_NS) } else { 0u64 }
+    ShellTurn { visible_changed: changed, read_bytes: total }
+}
+
+priv fn send_to_shell(mut shells: TerminalShells, key: str, bytes: [u8]) needs { pty.PtySys, std.os.Libc } {
+    let old = std.mem.replace(mut shells.runs, Vec.new_linear<ShellRun>())
+    for r in move old {
+        let ShellRun { key: k, folder, io, leftover } = move r
+        if k == key {
+            let io2 = io_send(move io, bytes)
+            shells.runs.push_linear(ShellRun { key: k, folder, io: move io2, leftover: move leftover })
+        } else {
+            shells.runs.push_linear(ShellRun { key: k, folder, io: move io, leftover: move leftover })
+        }
+    }
+}
+
+priv fn resize_shell(mut shells: TerminalShells, key: str, size: vt.GridSize, pixels: Option<vt.PixelSize>) needs { pty.PtySys } {
+    let old = std.mem.replace(mut shells.runs, Vec.new_linear<ShellRun>())
+    for r in move old {
+        let ShellRun { key: k, folder, io, leftover } = move r
+        if k == key {
+            let io2 = io_resize(move io, size, pixels)
+            shells.runs.push_linear(ShellRun { key: k, folder, io: move io2, leftover: move leftover })
+        } else {
+            shells.runs.push_linear(ShellRun { key: k, folder, io: move io, leftover: move leftover })
+        }
+    }
+}
+
+priv fn request_paste(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, key: str, now_ns: u64) needs { ui.WindowHost } {
+    let clip: Option<str> = .None
+    let _ = r.with_window(ui.app.MAIN, |mut win| {
+        if ui.Window.clipboard_read(win) is .Some(t) { clip = .Some(t.clone()) }
+    })
+    if clip is .Some(text) {
+        if terminal_index_of(s, key) is .Some(ix) {
+            let acts: Vec<ui.terminal.PaneAction> = []
+            s.terminal.entries[ix].pane.handle_input(ui.terminal.PaneInput.Paste(text.clone()), now_ns, mut acts)
+            for a in move acts {
+                s.terminal.pending.push(PendingAction { key: key.clone(), action: move a })
+            }
+        }
+    }
+}
+
+priv fn open_link(mut s: State, w: Wires, key: str, target: ui.terminal.LinkTarget) -> bool needs { ui.desktop.Host } {
+    let folder = if terminal_index_of(s, key) is .Some(ix) { s.terminal.entries[ix].folder.clone() } else { "" }
+    match terminal_link(target, folder) {
+        .Address(url) => {
+            for c in hades.app.update(mut s, Msg.OpenAddress { url: url.clone() }) { w.send(c) }
+            true
+        }
+        .File(path) => {
+            for c in hades.app.update(mut s, Msg.OpenFile { path: path.clone() }) { w.send(c) }
+            true
+        }
+        .Browser(url) => {
+            let _ = try { ui.desktop.open_url(url)?; true } catch {
+                ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. }
+                | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => false
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+priv fn drain_pending(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut shells: TerminalShells, w: Wires, now_ns: u64, changed_in: bool) -> bool
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, ui.desktop.Host }
+{
+    let changed = changed_in
+    let rounds = 0u64
+    while s.terminal.pending.len() > 0u64 && rounds < 8u64 {
+        rounds += 1u64
+        let batch = std.mem.replace(mut s.terminal.pending, Vec.new<PendingAction>())
+        for p in move batch {
+            let key = p.key
+            let linked = match move p.action {
+                .SendBytes(bytes) => { send_to_shell(mut shells, key, bytes.view_of()); false }
+                .ResizePty { size, pixels } => { resize_shell(mut shells, key, size, pixels); false }
+                .CopyText(text) => {
+                    let _ = r.with_window(ui.app.MAIN, |mut win| { let _ = ui.Window.clipboard_write(win, text); })
+                    false
+                }
+                .RequestPaste => { request_paste(mut r, mut s, key, now_ns); false }
+                .OpenLink(target) => open_link(mut s, w, key, target)
+                .Bell => false
+                .TitleChanged(_) | .CwdChanged(_) | .OscExt(_) | .TmuxControl(_) => false
+            }
+            if linked { changed = true }
+        }
+    }
+    changed
+}
+
+priv fn ensure_shell_entry(mut s: State, visible_key: str) -> bool {
+    if !(s.screen is .Line) || visible_key.is_empty() { return false }
+    let key = terminal_key(s)
+    if key.is_empty() || terminal_index_of(s, key) is .Some(_) { return false }
+    let folder = terminal_folder(s)
+    s.terminal.entries.push(terminal_entry(key, folder))
+    s.terminal.folder = folder
+    true
+}
+
+priv fn update_shell_runs(mut shells: TerminalShells, mut s: State, visible: str) -> bool needs { std.sys.Env, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let changed = false
+    for i in 0..s.terminal.entries.len() {
+        let ekey = s.terminal.entries[i].key.clone()
+        if s.terminal.entries[i].want_close {
+            s.terminal.entries[i].want_close = false
+            if has_shell(shells, ekey) { close_shell(mut shells, ekey) }
+            s.terminal.entries[i].status = .Ended
+            s.terminal.entries[i].foreground = false
+            if ekey == visible { changed = true }
+        }
+    }
+    let starts: Vec<str> = []
+    for i in 0..s.terminal.entries.len() {
+        let ekey = s.terminal.entries[i].key.clone()
+        if s.terminal.entries[i].status is .Starting && !has_shell(shells, ekey) { starts.push(ekey) }
+    }
+    for k in starts {
+        start_shell(mut shells, mut s, k)
+        if k == visible { changed = true }
+    }
+    changed
+}
+
+/// Starts shells when Terminal first shows, then reads, resizes and applies input actions.
+pub fn keep_shells(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut shells: TerminalShells, w: Wires)
+    needs { ui.WindowHost, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.Host }
+{
+    let now = std.sys.Clock.now()
+    let visible = terminal_visible_key(s)
+    let changed = ensure_shell_entry(mut s, visible)
+    if update_shell_runs(mut shells, mut s, visible) { changed = true }
+    if !visible.is_empty() && r.window(ui.app.MAIN) is .Some(info) {
+        let (bw, bh) = terminal_body_size(s, info.w, info.h)
+        if bw > 0.0 && bh > 0.0 && terminal_index_of(s, visible) is .Some(ix) {
+            let w0 = s.terminal.entries[ix].last_w
+            let h0 = s.terminal.entries[ix].last_h
+            if (w0 - bw).abs() > 0.5 || (h0 - bh).abs() > 0.5 {
+                s.terminal.entries[ix].last_w = bw
+                s.terminal.entries[ix].last_h = bh
+                let acts: Vec<ui.terminal.PaneAction> = []
+                s.terminal.entries[ix].pane.handle_input(ui.terminal.PaneInput.Resize { width_pt: bw, height_pt: bh }, now, mut acts)
+                for a in move acts {
+                    s.terminal.pending.push(PendingAction { key: visible.clone(), action: move a })
+                }
+                changed = true
+            }
+        }
+    }
+    if drain_pending(mut r, mut s, mut shells, w, now, changed) { changed = true }
+    let turn = read_shells(mut s, mut shells, now, visible)
+    if turn.visible_changed { changed = true }
+    if terminal_index_of(s, visible) is .Some(ix) { s.terminal.entries[ix].pane.mark_presented() }
+    if changed { r.invalidate(ui.app.MAIN) }
+}

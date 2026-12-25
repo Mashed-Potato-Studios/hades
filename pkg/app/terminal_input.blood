@@ -1,0 +1,276 @@
+/// Turning the window's input events into terminal pane input, and turning a link into an action.
+namespace hades.app
+
+@derive(Eq, Show)
+pub enum TerminalLinkAction { Address(str), Browser(str), File(str), None }
+
+priv fn term_mods(m: ui.Mods) -> vt.KeyMods {
+    vt.KeyMods {
+        shift: m.shift, alt: m.opt, ctrl: m.ctrl, super_key: m.cmd
+        caps_lock: false, num_lock: false, alt_side: .Either
+    }
+}
+
+priv fn term_button(b: ui.Button) -> vt.MouseButton {
+    match b {
+        .Left => vt.MouseButton.Left
+        .Right => vt.MouseButton.Right
+        .Middle => vt.MouseButton.Middle
+    }
+}
+
+priv fn term_click(n: u32) -> ui.terminal.ClickKind {
+    if n >= 3u32 { return .Triple }
+    if n == 2u32 { return .Double }
+    .Single
+}
+
+priv fn term_key(k: ui.KeyIn) -> Option<vt.Key> {
+    match k {
+        .Tab => .Some(.Tab)
+        .Enter => .Some(.Enter)
+        .Escape => .Some(.Escape)
+        .Backspace => .Some(.Backspace)
+        .Space => .Some(.Char(32u32))
+        .Delete => .Some(.Delete)
+        .Home => .Some(.Home)
+        .End => .Some(.End)
+        .PageUp => .Some(.PageUp)
+        .PageDown => .Some(.PageDown)
+        .Left => .Some(.Left)
+        .Right => .Some(.Right)
+        .Up => .Some(.Up)
+        .Down => .Some(.Down)
+        .F { n } => if n >= 1u8 && n <= 35u8 { .Some(.F(n)) } else { .None }
+        .Char { ch } => .Some(.Char(ch))
+        .Hotkey { .. } => .None
+    }
+}
+
+priv fn hades_key(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if mods.cmd && !mods.opt && !mods.ctrl && !mods.shift && key is .Char { ch } {
+        if ch == 113u32 || ch == 81u32 { return true }
+    }
+    if mods.cmd && mods.opt && !mods.ctrl && !mods.shift && key is .Char { ch } {
+        if ch >= 49u32 && ch <= 55u32 { return true }
+        if ch == 98u32 || ch == 66u32 { return true }
+    }
+    false
+}
+
+/// The window's key keeps the shortcuts that belong to Hades, and inside a filled tool Shift-Escape.
+pub fn terminal_reply(ev: ui.InputEvent, filled: bool) -> ui.Reply<Msg> {
+    let key_mods = ev.mods
+    let leave = ev.kind is .Leave
+    let input = terminal_input_of(ev)
+    let pass = leave || match input.kind {
+        .Key { key, .. } => hades_key(key, key_mods) || (filled && key is .Escape && key_mods.shift),
+        _ => false,
+    }
+    if pass { .Pass } else { .Send(.Terminal(.Input { input })) }
+}
+
+/// The part of one input event the terminal pane needs.
+pub fn terminal_input_of(ev: ui.InputEvent) -> TerminalInput {
+    let kind = match ev.kind {
+        .Down { button, clicks } => TerminalInputKind.Down { button, clicks }
+        .Move => TerminalInputKind.Move
+        .Up { button } => TerminalInputKind.Up { button }
+        .Cancel => TerminalInputKind.Cancel
+        .Leave => TerminalInputKind.Leave
+        .Wheel { dx, dy, precise } => TerminalInputKind.Wheel { dx, dy, precise }
+        .Key { key, repeat } => TerminalInputKind.Key { key, repeat }
+        .KeyUp { key } => TerminalInputKind.KeyUp { key }
+        .Mods => TerminalInputKind.Mods
+        .Text { text } => TerminalInputKind.Text { text: text.clone() }
+        .Composing { text, caret } => TerminalInputKind.Composing { text: text.clone(), caret }
+        .Focus => TerminalInputKind.Focus
+        .Blur => TerminalInputKind.Blur
+    }
+    TerminalInput { kind, x: ev.x, y: ev.y, mods: ev.mods, time_ns: ev.time_ns }
+}
+
+priv fn term_wheel_lines(mut e: TerminalEntry, dx: f32, dy: f32, precise: bool) -> i64 {
+    let _ = dx
+    let cell_h = e.pane.metrics.cell_h
+    let step: f32 = if std.f32.is_finite(cell_h) && cell_h >= 1.0 { cell_h } else { 18.0 }
+    if precise {
+        e.precise_scroll = e.precise_scroll - dy
+        let whole = (e.precise_scroll / step).to_i64()
+        e.precise_scroll = e.precise_scroll - whole.to_f32() * step
+        return whole
+    }
+    e.discrete_scroll = e.discrete_scroll - (dy / 40.0) * 3.0
+    let whole = e.discrete_scroll.to_i64()
+    e.discrete_scroll = e.discrete_scroll - whole.to_f32()
+    whole
+}
+
+priv fn pane_key(mods: ui.Mods, vm: vt.KeyMods, key: ui.KeyIn, repeat: bool) -> Option<ui.terminal.PaneInput> {
+    if mods.cmd && !mods.opt && !mods.ctrl && !mods.shift && key is .Char { ch } {
+        if ch == 99u32 || ch == 67u32 { return .Some(.Copy) }
+        if ch == 118u32 || ch == 86u32 { return .Some(.Paste("")) }
+        if ch == 102u32 || ch == 70u32 { return .Some(.OpenFind) }
+    }
+    let .Some(vk) = term_key(key) else { return .None }
+    let action = if repeat { vt.KeyAction.Repeat } else { vt.KeyAction.Press }
+    let text = if key is .Space && !mods.ctrl && !mods.opt && !mods.cmd { " " } else { "" }
+    .Some(.Key(vt.KeyEvent {
+        key: vk, mods: vm, action, text: text.clone(), shifted_key: .None, base_layout_key: .None
+    }))
+}
+
+/// One input event as the terminal pane understands it.
+pub fn TerminalEntry.pane_input(mut e: TerminalEntry, move input: TerminalInput) -> Option<ui.terminal.PaneInput> {
+    let TerminalInput { kind, x, y, mods, .. } = input
+    let vm = term_mods(mods)
+    let metrics = e.pane.metrics
+    let size = e.pane.term.size()
+    match kind {
+        .Key { key, repeat } => pane_key(mods, vm, key, repeat),
+        .KeyUp { key } => {
+            let .Some(vk) = term_key(key) else { return .None }
+            .Some(.Key(vt.KeyEvent {
+                key: vk, mods: vm, action: .Release, text: "", shifted_key: .None, base_layout_key: .None
+            }))
+        }
+        .Text { text } => .Some(.Commit { text: text.clone(), composed: false, repeat: false })
+        .Composing { text, caret } => .Some(.Preedit { text: text.clone(), cursor: caret })
+        .Focus => .Some(.Focus(true))
+        .Blur => .Some(.Focus(false))
+        .Down { button, clicks } => {
+            let (col, row) = metrics.hit_cell(x, y, size)
+            .Some(.PointerDown {
+                button: term_button(button), col, row, x_pt: x, y_pt: y
+                clicks: term_click(clicks), mods: vm
+            })
+        }
+        .Up { button } => {
+            let (col, row) = metrics.hit_cell(x, y, size)
+            .Some(.PointerUp { button: term_button(button), col, row, x_pt: x, y_pt: y, mods: vm })
+        }
+        .Move => {
+            let (col, row) = metrics.hit_cell(x, y, size)
+            .Some(.PointerMove { col, row, x_pt: x, y_pt: y, mods: vm })
+        }
+        .Wheel { dx, dy, precise } => {
+            let lines = term_wheel_lines(mut e, dx, dy, precise)
+            if lines == 0i64 { return .None }
+            let (col, row) = metrics.hit_cell(x, y, size)
+            .Some(.Scroll { delta_lines: lines, mods: vm, col, row, x_pt: x, y_pt: y })
+        }
+        .Cancel | .Leave | .Mods => .None
+    }
+}
+
+priv fn trim_slash(s: str) -> str {
+    let end = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    s[0..end].clone()
+}
+
+priv fn starts_http(uri: str, scheme: str) -> bool {
+    let n = scheme.len()
+    if uri.len() < n { return false }
+    std.text.eq_ignore_ascii_case(uri[0..n], scheme)
+}
+
+priv fn digits_after(s: str, start: u64) -> bool {
+    if start >= s.len() { return false }
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn url_host(rest: str) -> str {
+    let end = rest.len()
+    let i = 0u64
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 { end = i; break }
+        i += 1u64
+    }
+    let authority = rest[0..end]
+    let host_at = 0u64
+    let j = 0u64
+    while j < authority.len() {
+        if authority.byte(j) == 64u8 { host_at = j + 1u64 }
+        j += 1u64
+    }
+    let host = authority[host_at..authority.len()]
+    if host.is_empty() { return "" }
+    if host.byte(0u64) == 91u8 {
+        let close = 1u64
+        while close < host.len() && host.byte(close) != 93u8 { close += 1u64 }
+        if close >= host.len() { return "" }
+        let after = close + 1u64
+        if after < host.len() && (host.byte(after) != 58u8 || !digits_after(host, after + 1u64)) { return "" }
+        return host[0..after].clone()
+    }
+    let colon = host.len()
+    let k = 0u64
+    while k < host.len() {
+        if host.byte(k) == 58u8 { colon = k; break }
+        k += 1u64
+    }
+    if colon < host.len() && !digits_after(host, colon + 1u64) { return "" }
+    if colon == 0u64 { return "" }
+    host[0..colon].clone()
+}
+
+priv fn ci_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let ly = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if lx != ly { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn remote_host(address: str) -> bool {
+    ci_eq(address, "localhost") || address == "127.0.0.1" || address == "[::1]"
+}
+
+/// What a link in the terminal does. Local web addresses and files stay in Hades; other web
+/// addresses go to the person's browser; everything else does nothing.
+priv fn web_link(uri: str, scheme_len: u64) -> TerminalLinkAction {
+    let rest = uri[scheme_len..].clone()
+    let host = url_host(rest)
+    if host.is_empty() { return .None }
+    if remote_host(host) { .Address(uri.clone()) } else { .Browser(uri.clone()) }
+}
+
+pub fn terminal_link(target: ui.terminal.LinkTarget, folder: str) -> TerminalLinkAction {
+    match target {
+        .Url(uri) => {
+            if starts_http(uri, "http://") { return web_link(uri, 7u64) }
+            if starts_http(uri, "https://") { return web_link(uri, 8u64) }
+            .None
+        }
+        .File { path, .. } => {
+            let norm = std.path.normalize(path)
+            if norm.starts_with("/") {
+                let base = trim_slash(folder)
+                if base.is_empty() { return .None }
+                let root = std.path.normalize(base)
+                if !norm.starts_with("$root/") { return .None }
+                let rel = norm[root.len() + 1u64..].clone()
+                if rel.is_empty() { return .None }
+                return .File(rel)
+            }
+            if norm.is_empty() || norm.starts_with("../") || norm == ".." || norm.starts_with("/") {
+                return .None
+            }
+            .File(norm)
+        }
+    }
+}

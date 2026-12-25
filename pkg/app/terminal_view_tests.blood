@@ -1,0 +1,302 @@
+/// The Terminal tool: its state, drawing, input, links, notice and asks.
+namespace hades.app
+
+priv fn tv_state(status: TerminalStatus, notice: bool) -> State {
+    let t = hades.core.Task { station: .Build, status: .Running, ..a_task("t1") }
+    let entry = terminal_entry("t1", "/tmp/wt")
+    entry.status = status.clone()
+    let l = hades.panels.open(hades.panels.standard(), .Terminal)
+    State {
+        tasks: [t], open: "t1"
+        places: Workspaces { terminal_notice: notice, ..Workspaces {} }
+        terminal: TerminalState { root: "/tmp/data", entries: [entry] }
+        window: Panes { loose: .Some(l) }
+        tool_picked: true
+        ..a_state()
+    }
+}
+
+priv fn tv_filled(s: State) -> State {
+    let l = hades.panels.fill(hades.panels.open(hades.panels.standard(), .Terminal), .Terminal)
+    State { window: Panes { loose: .Some(l) }, ..s.clone() }
+}
+
+priv fn tv_key_event(key: ui.KeyIn, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect.zero(), mods, time_ns: 1u64 }
+}
+
+priv fn tv_root() -> ui.Id { at(["dock", "group_0", "body", "terminal_tool"]) }
+priv fn tv_pane() -> ui.Id { at(["dock", "group_0", "body", "terminal_tool", "pane"]) }
+
+test "the shell is ended or missing with the right words and buttons" {
+    let ended = tv_state(.Ended, false)
+    assert says(ended, tv_root().child("ended").child("message")).contains("The shell has ended.")
+    assert press(ended, tv_root().child("ended").child("start_again")) == [Msg.Terminal(.StartAgain)]
+    let gone = tv_state(.MissingFolder, false)
+    assert says(gone, tv_root().child("missing").child("message")).contains("This task's folder is gone.")
+    assert press(gone, tv_root().child("missing").child("start_again")).is_empty()
+    let failed = tv_state(.Failed { why: "The shell could not start: permission denied." }, false)
+    assert says(failed, tv_root().child("failed").child("message")).contains("permission denied")
+    assert press(failed, tv_root().child("failed").child("start_again")) == [Msg.Terminal(.StartAgain)]
+}
+
+test "a running shell has close in its head and its pane" {
+    let s = tv_state(.Running, false)
+    assert says(s, tv_root().child("head").child("close_shell")).contains("Close the shell")
+    assert press(s, tv_root().child("head").child("close_shell")) == [Msg.Terminal(.CloseShell)]
+    let (_, w) = pv_open(s)
+    let r = pv_rect(w, tv_pane())
+    assert r.w > 100.0 && r.h > 100.0
+}
+
+test "the first-time notice says what the shell is, and Got it is kept" {
+    let s = tv_state(.Running, true)
+    let line = says(s, tv_root().child("notice").child("text"))
+    assert line.contains("This is your own shell.")
+    assert line.contains("Commands run with your rights, also code an agent wrote.")
+    assert press(s, tv_root().child("notice").child("got_it")) == [Msg.Terminal(.GotIt)]
+    let again = s.clone()
+    let cmds = update(mut again, .Terminal(.GotIt))
+    assert !again.places.terminal_notice && cmds == [.TerminalNotice { seen: false }]
+    let after = tv_state(.Running, false)
+    assert says(after, tv_root().child("notice").child("text")) == ""
+    assert says(again, tv_root().child("notice").child("text")) == ""
+}
+
+test "the notice setting survives workspaces.json" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-term-notice")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ws = Workspaces { terminal_notice: false, ..Workspaces {} }.visit("/a", "main", "t1")
+        save_workspaces(tmp.path(), ws)?
+        let (back, why) = load_workspaces(tmp.path())?
+        assert why == "" && !back.terminal_notice && back.open == "/a"
+    }
+}
+
+test "asking to quit or close waits for the command and the dialog answers" {
+    let s = tv_state(.Running, false)
+    s.terminal.entries[0].foreground = true
+    let b = s.clone()
+    assert !b.ask_to_quit()
+    assert b.terminal.ask is .Quit
+    let close = s.clone()
+    assert press(close, tv_root().child("head").child("close_shell")) == [Msg.Terminal(.CloseShell)]
+    let asked = close.clone()
+    let _ = update(mut asked, .Terminal(.CloseShell))
+    assert asked.terminal.ask is .Close { key: "t1" }
+    let panel = at(["layer", "window", "terminal_ask", "middle", "panel"])
+    assert says(asked, panel.child("message")).contains("A command is still running in the terminal. Stop it?")
+    let sizes: Vec<(f32, f32)> = [(1360.0, 860.0), (1080.0, 700.0)]
+    for (vw, vh) in sizes {
+        let (_, w) = pv_open(asked, vw, vh)
+        let r = pv_rect(w, panel)
+        assert r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= vw + 0.5 && r.y + r.h <= vh + 0.5
+    }
+    assert press(asked, panel.child("buttons").child("yes")) == [Msg.Terminal(.StopConfirmed)]
+    assert press(asked, panel.child("buttons").child("no")) == [Msg.Terminal(.StopCancelled)]
+    assert press(asked, at(["layer", "window", "terminal_ask", "backdrop"])) == [Msg.Terminal(.StopCancelled)]
+    let (x, wx) = pv_open(asked)
+    pv_key(mut x, mut wx, .Escape, ui.Mods {})
+    assert x.sent == [Msg.Terminal(.StopCancelled)] && x.s.terminal.ask is .None
+    let stopped = asked.clone()
+    let _ = update(mut stopped, .Terminal(.StopConfirmed))
+    assert stopped.terminal.entries[0].want_close && stopped.terminal.ask is .None
+    let kept = asked.clone()
+    let _ = update(mut kept, .Terminal(.StopCancelled))
+    assert kept.terminal.ask is .None && !kept.terminal.entries[0].want_close
+    let q = s.clone()
+    assert !q.ask_to_quit()
+    let _ = update(mut q, .Terminal(.StopConfirmed))
+    assert q.take_quit()
+    assert !q.take_quit()
+    let bare = State {
+        tasks: [], open: ""
+        terminal: TerminalState { entries: [terminal_entry("/repo", "/repo")] }
+        ..a_state()
+    }
+    bare.terminal.entries[0].status = .Running
+    bare.terminal.entries[0].foreground = true
+    assert !bare.ask_to_quit()
+    let (_, wb) = pv_open(bare)
+    assert pv_rect(wb, panel).w > 0.0
+}
+
+test "links keep local addresses and files in Hades and others in the browser" {
+    for url in ["http://localhost:3000", "https://127.0.0.1:8080/x", "http://[::1]:5173/a?b=1"] {
+        let u: str = url.clone()
+        assert terminal_link(ui.terminal.LinkTarget.Url(u.clone()), "/tmp/wt") == .Address(u)
+    }
+    for url in ["http://example.com", "https://sub.localhost/x", "https://example.com:8443", "http://localhost:3000@example.com", "https://127.0.0.1.evil"] {
+        let u: str = url.clone()
+        assert terminal_link(ui.terminal.LinkTarget.Url(u.clone()), "/tmp/wt") == .Browser(u)
+    }
+    assert terminal_link(ui.terminal.LinkTarget.Url("http://user@localhost:3000"), "/tmp/wt") == .Address("http://user@localhost:3000")
+    for bad in ["http://", "http://[::1].evil.com", "http://localhost:nope", "http://:80/x", "file:///etc/passwd", "mailto:a@b.c"] {
+        let u: str = bad.clone()
+        assert terminal_link(ui.terminal.LinkTarget.Url(u), "/tmp/wt") is .None
+    }
+    assert terminal_link(ui.terminal.LinkTarget.Url("file:///etc/passwd"), "/tmp/wt") is .None
+    assert terminal_link(ui.terminal.LinkTarget.Url("mailto:a@b.c"), "/tmp/wt") is .None
+    let inside = ui.terminal.LinkTarget.File { path: "/tmp/wt/Sources/Export.swift", line: .Some(12u64), col: .None }
+    assert terminal_link(inside, "/tmp/wt") == .File("Sources/Export.swift")
+    let rel = ui.terminal.LinkTarget.File { path: "Sources/main.swift", line: .None, col: .None }
+    assert terminal_link(rel, "/tmp/wt") == .File("Sources/main.swift")
+    let outside = ui.terminal.LinkTarget.File { path: "/tmp/other/a.swift", line: .None, col: .None }
+    assert terminal_link(outside, "/tmp/wt") is .None
+    let sibling = ui.terminal.LinkTarget.File { path: "/tmp/wta/a.swift", line: .None, col: .None }
+    assert terminal_link(sibling, "/tmp/wt") is .None
+    let up = ui.terminal.LinkTarget.File { path: "../secret", line: .None, col: .None }
+    assert terminal_link(up, "/tmp/wt") is .None
+}
+
+test "keys, text, mouse and wheel become pane input" {
+    let e = terminal_entry("t1", "/tmp/wt")
+    let mut_e = e
+    let space = TerminalInput { kind: .Key { key: .Space, repeat: false }, x: 0.0, y: 0.0, mods: ui.Mods {}, time_ns: 1u64 }
+    let got = mut_e.pane_input(space)
+    assert got is .Some(ui.terminal.PaneInput.Key { .. })
+    match got {
+        .Some(.Key(ev)) => {
+            assert ev.text == " " && ev.action is vt.KeyAction.Press
+            match ev.key { .Char(ch) => assert ch == 32u32, _ => assert false }
+        }
+        _ => assert false
+    }
+    let ctrl_c = TerminalInput { kind: .Key { key: .Char { ch: 99u32 }, repeat: false }, x: 0.0, y: 0.0, mods: ui.Mods { ctrl: true }, time_ns: 2u64 }
+    match mut_e.pane_input(ctrl_c) {
+        .Some(.Key(ev)) => {
+            assert ev.mods.ctrl && !ev.mods.super_key
+            match ev.key { .Char(ch) => assert ch == 99u32, _ => assert false }
+        }
+        _ => assert false
+    }
+    let cmd_c = TerminalInput { kind: .Key { key: .Char { ch: 99u32 }, repeat: false }, x: 0.0, y: 0.0, mods: ui.Mods { cmd: true }, time_ns: 3u64 }
+    assert mut_e.pane_input(cmd_c) is .Some(ui.terminal.PaneInput.Copy)
+    let cmd_v = TerminalInput { kind: .Key { key: .Char { ch: 118u32 }, repeat: false }, x: 0.0, y: 0.0, mods: ui.Mods { cmd: true }, time_ns: 4u64 }
+    assert mut_e.pane_input(cmd_v) is .Some(ui.terminal.PaneInput.Paste(_))
+    let opt_a = TerminalInput { kind: .Key { key: .Char { ch: 97u32 }, repeat: false }, x: 0.0, y: 0.0, mods: ui.Mods { opt: true }, time_ns: 5u64 }
+    match mut_e.pane_input(opt_a) {
+        .Some(.Key(ev)) => assert ev.mods.alt && !ev.mods.ctrl
+        _ => assert false
+    }
+    let release = TerminalInput { kind: .KeyUp { key: .Enter }, x: 0.0, y: 0.0, mods: ui.Mods {}, time_ns: 6u64 }
+    match mut_e.pane_input(release) {
+        .Some(.Key(ev)) => assert ev.action is vt.KeyAction.Release && ev.key is vt.Key.Enter
+        _ => assert false
+    }
+    let text = TerminalInput { kind: .Text { text: "hello" }, x: 0.0, y: 0.0, mods: ui.Mods {}, time_ns: 7u64 }
+    match mut_e.pane_input(text) {
+        .Some(.Commit { text, .. }) => assert text == "hello"
+        _ => assert false
+    }
+    let ime = TerminalInput { kind: .Composing { text: "に", caret: 3u64 }, x: 0.0, y: 0.0, mods: ui.Mods {}, time_ns: 8u64 }
+    match mut_e.pane_input(ime) {
+        .Some(.Preedit { text, cursor }) => assert text == "に" && cursor == 3u64
+        _ => assert false
+    }
+    let down = TerminalInput { kind: .Down { button: .Left, clicks: 2u32 }, x: 12.0, y: 30.0, mods: ui.Mods {}, time_ns: 9u64 }
+    match mut_e.pane_input(down) {
+        .Some(.PointerDown { clicks, .. }) => assert clicks is ui.terminal.ClickKind.Double
+        _ => assert false
+    }
+    let wheel = TerminalInput { kind: .Wheel { dx: 0.0, dy: -40.0, precise: false }, x: 12.0, y: 30.0, mods: ui.Mods {}, time_ns: 10u64 }
+    match mut_e.pane_input(wheel) {
+        .Some(.Scroll { delta_lines, .. }) => assert delta_lines > 0i64
+        _ => assert false
+    }
+}
+
+test "Hades keeps its shortcuts and only Shift-Escape inside a filled terminal" {
+    for key in [ui.KeyIn.Char { ch: 49u32 }, ui.KeyIn.Char { ch: 55u32 }, ui.KeyIn.Char { ch: 98u32 }] {
+        let ev = tv_key_event(key, ui.Mods { cmd: true, opt: true })
+        assert terminal_reply(ev, false) is .Pass
+    }
+    let quit = tv_key_event(.Char { ch: 113u32 }, ui.Mods { cmd: true })
+    assert terminal_reply(quit, false) is .Pass
+    let esc = tv_key_event(.Escape, ui.Mods {})
+    assert terminal_reply(esc, true) is .Send(_)
+    let shift_esc = tv_key_event(.Escape, ui.Mods { shift: true })
+    assert terminal_reply(shift_esc, true) is .Pass
+    assert terminal_reply(shift_esc, false) is .Send(_)
+}
+
+test "Escape reaches the shell in a filled window and the button brings the tool back" {
+    let s = tv_filled(tv_state(.Running, false))
+    let (x, w) = pv_open(s)
+    let pane = at(["filled", "body", "terminal_tool", "pane"])
+    w.input_with(mut x, .Focus { id: pane }, pv_show, pv_take)
+    pv_key(mut x, mut w, .Escape, ui.Mods {})
+    assert x.s.layout().filled == .Some(.Terminal)
+    assert x.sent.len() > 0 && x.sent[x.sent.len() - 1] is .Terminal(.Input { .. })
+    let found = false
+    for p in x.s.terminal.pending { if p.action is .SendBytes(_) { found = true } }
+    assert found
+    let (y, wy) = pv_open(tv_filled(tv_state(.Running, false)))
+    wy.input_with(mut y, .Focus { id: pane }, pv_show, pv_take)
+    pv_key(mut y, mut wy, .Escape, ui.Mods { shift: true })
+    assert y.s.layout().filled is .None
+    assert press(tv_filled(tv_state(.Running, false)), at(["filled", "bar", "back"])) == [Msg.Panel(.FillTool { tool: .Terminal })]
+}
+
+test "pressing the pane focuses it and typing reaches the shell" {
+    let s = tv_state(.Running, false)
+    let (x, w) = pv_open(s)
+    let pane = tv_pane()
+    let r = pv_rect(w, pane)
+    w.input_with(mut x, .Down { x: r.x + 20.0, y: r.y + 20.0 }, pv_show, pv_take)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pv_show)
+    w.input_with(mut x, .Up { x: r.x + 20.0, y: r.y + 20.0 }, pv_show, pv_take)
+    w.input_with(mut x, .Commit { text: "ls\n" }, pv_show, pv_take)
+    let sent_bytes = false
+    for p in x.s.terminal.pending {
+        if p.action is .SendBytes(bytes) {
+            let view = bytes.view_of()
+            assert view.len() >= 2u64
+            sent_bytes = true
+        }
+    }
+    assert sent_bytes
+}
+
+test "the pane's size follows the box drawn for it at both window sizes" {
+    let sizes: Vec<(f32, f32)> = [(1360.0, 860.0), (1080.0, 700.0)]
+    for (vw, vh) in sizes {
+        let s = tv_state(.Running, true)
+        let (_, w) = pv_open(s, vw, vh)
+        let r = pv_rect(w, tv_pane())
+        let (pw, ph) = terminal_body_size(s, vw, vh)
+        assert (r.w - pw).abs() < 0.6 && (r.h - ph).abs() < 0.6
+        assert ph > 100.0 && r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= vw + 0.5 && r.y + r.h <= vh + 0.5
+        let bare = tv_state(.Running, false)
+        let (_, w0) = pv_open(bare, vw, vh)
+        let r0 = pv_rect(w0, tv_pane())
+        let (pw0, ph0) = terminal_body_size(bare, vw, vh)
+        assert (r0.w - pw0).abs() < 0.6 && (r0.h - ph0).abs() < 0.6
+        assert (ph0 - ph - 40.0).abs() < 0.1
+        let full = tv_filled(s)
+        let (_, wf) = pv_open(full, vw, vh)
+        let rf = pv_rect(wf, at(["filled", "body", "terminal_tool", "pane"]))
+        let (fw, fh) = terminal_body_size(full, vw, vh)
+        assert (rf.w - fw).abs() < 0.6 && (rf.h - fh).abs() < 0.6
+        assert (rf.x + rf.w <= vw + 0.5) && (rf.y + rf.h <= vh + 0.5)
+    }
+}
+
+test "shells are keyed by the task id, or the project path without a task" {
+    let s = tv_state(.Running, false)
+    assert terminal_key(s) == "t1"
+    assert terminal_folder(s) == "/tmp/data/worktrees/t1"
+    let p = State {
+        places: Workspaces { open: "/Users/pat/code/tidepool", list: [Workspace { repo: "/Users/pat/code/tidepool" }] }
+        terminal: TerminalState { root: "/tmp/data" }
+        ..a_state()
+    }
+    assert terminal_key(p.clone()) == "/Users/pat/code/tidepool"
+    assert terminal_folder(p) == "/Users/pat/code/tidepool"
+    let s = tv_state(.Running, false)
+    assert terminal_visible_key(s) == "t1"
+    assert terminal_visible_key(State { screen: .Settings, ..s.clone() }) == ""
+    assert terminal_visible_key(State { tasks: [], open: "", ..s }) == ""
+}

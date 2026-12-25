@@ -1,0 +1,291 @@
+/// The real shells behind the Terminal tools: one for each task or project, beside the window loop.
+namespace hades.app
+
+/// The most output one shell may add to a pane in one turn.
+pub const MAX_READ_BYTES: u64 = 262_144u64
+
+pub struct FakeSession {
+    pub data: Vec<u8>
+    pub pos: u64 = 0
+    pub sent: Vec<u8> = []
+    pub killed: bool = false
+    pub exited: bool = false
+    pub pid: i32 = 4242
+    pub foreground: bool = false
+}
+
+/// One shell's connection: a real PTY, or a fake for tests.
+pub linear enum ShellIo {
+    Real(ui.terminal.LocalSession)
+    Fake(FakeSession)
+}
+
+pub linear struct ShellRun {
+    pub key: str
+    pub folder: str
+    pub io: ShellIo
+    pub leftover: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub linear struct TerminalShells {
+    pub runs: Vec<ShellRun> = Vec.new_linear<ShellRun>()
+    /// When the window should be woken again to read more output or flush input.
+    pub wake_at: u64 = 0
+}
+
+@derive(Copy)
+pub struct ShellTurn {
+    pub visible_changed: bool
+    pub read_bytes: u64
+}
+
+/// A message from the shell that Hades may obey.
+pub enum ShellOutputAction {
+    Send(std.bytes.Bytes)
+    Resize { size: vt.GridSize, pixels: Option<vt.PixelSize> }
+}
+
+pub fn new_terminal_shells() -> TerminalShells { TerminalShells {} }
+
+/// Only these actions from shell output are obeyed. Copy, links and titles from the shell are dropped.
+pub fn shell_output_actions(move actions: Vec<ui.terminal.PaneAction>) -> Vec<ShellOutputAction> {
+    let out: Vec<ShellOutputAction> = []
+    for a in move actions {
+        match move a {
+            .SendBytes(bytes) => out.push(.Send(move bytes)),
+            .ResizePty { size, pixels } => out.push(.Resize { size, pixels }),
+            .CopyText(_) | .OpenLink(_) | .RequestPaste | .Bell | .TitleChanged(_)
+            | .CwdChanged(_) | .OscExt(_) | .TmuxControl(_) => {}
+        }
+    }
+    out
+}
+
+pub fn ShellIo.fd(io: ShellIo) -> Option<i32> {
+    match io {
+        .Real(s) => s.wait_handle().as_raw_fd()
+        .Fake(_) => .None
+    }
+}
+
+pub fn ShellIo.pid(io: ShellIo) -> i32 {
+    match io {
+        .Real(s) => s.handle.process_id().raw().to_i32()
+        .Fake(f) => f.pid
+    }
+}
+
+pub fn ShellIo.has_pending_tx(io: ShellIo) -> bool {
+    match io {
+        .Real(s) => s.has_pending_tx()
+        .Fake(_) => false
+    }
+}
+
+pub fn ShellIo.foreground(io: ShellIo) -> bool needs { std.os.Libc } {
+    match io {
+        .Fake(f) => f.foreground
+        .Real(s) => real_foreground(s)
+    }
+}
+
+priv fn real_foreground(s: ui.terminal.LocalSession) -> bool needs { std.os.Libc } {
+    let .Some(fd) = s.wait_handle().as_raw_fd() else { return false }
+    let req: u64 = if std.os.linux() { 0x540Fu64 } else { 0x40047477u64 }
+    let val = std.os.SockValue { bytes: [0u8; 128] }
+    let ok = (try std.os.Libc.ioctl(fd, req, mut val)).is_ok()
+    if !ok { return false }
+    let raw = std.os.SockValue.load_u32_le(val, 0u64)
+    if raw == 0u32 { return false }
+    let fg = raw.to_i32()
+    let shell = s.handle.process_id().raw().to_i32()
+    fg > 0i32 && fg != shell
+}
+
+priv fn io_send(move io: ShellIo, bytes: [u8]) -> ShellIo needs { pty.PtySys, std.os.Libc } {
+    match move io {
+        .Real(s) => {
+            let _ = try { s.send(bytes)?; true } catch { std.sys.IoError { .. } => false }
+            ShellIo.Real(move s)
+        }
+        .Fake(f) => {
+            let fs = move f
+            for b in bytes { fs.sent.push(b) }
+            ShellIo.Fake(move fs)
+        }
+    }
+}
+
+priv fn io_flush(move io: ShellIo) -> (ShellIo, u64) needs { pty.PtySys, std.os.Libc } {
+    match move io {
+        .Real(s) => {
+            let n = try { s.flush_tx()? } catch { std.sys.IoError { .. } => 0u64 }
+            (ShellIo.Real(move s), n)
+        }
+        .Fake(f) => (ShellIo.Fake(move f), 0u64)
+    }
+}
+
+priv fn io_resize(move io: ShellIo, size: vt.GridSize, pixels: Option<vt.PixelSize>) -> ShellIo needs { pty.PtySys } {
+    match move io {
+        .Real(s) => {
+            let _ = try { s.resize(size, pixels)?; true } catch { std.sys.IoError { .. } => false }
+            ShellIo.Real(move s)
+        }
+        .Fake(f) => ShellIo.Fake(move f)
+    }
+}
+
+priv fn io_exited(move io: ShellIo) -> (ShellIo, bool) needs { pty.PtySys } {
+    match move io {
+        .Real(s) => {
+            let yes = s.try_wait() is .Some(_)
+            (ShellIo.Real(move s), yes)
+        }
+        .Fake(f) => {
+            let yes = f.exited
+            (ShellIo.Fake(move f), yes)
+        }
+    }
+}
+
+priv fn io_poll(move io: ShellIo, mut out: std.bytes.Bytes) -> (ShellIo, ui.terminal.PollRead) needs { pty.PtySys, std.os.Libc } {
+    match move io {
+        .Real(s) => {
+            let got = try { s.poll_read(mut out)? } catch { std.sys.IoError { .. } => ui.terminal.PollRead.Eof }
+            (ShellIo.Real(move s), got)
+        }
+        .Fake(f) => {
+            let fs = move f
+            if fs.pos >= fs.data.len() {
+                return (ShellIo.Fake(move fs), .Pending)
+            }
+            let remain = fs.data.len() - fs.pos
+            let take = if remain > 65_536u64 { 65_536u64 } else { remain }
+            let a = fs.pos
+            let b = a + take
+            out.push_bytes(fs.data[a..b])
+            fs.pos = b
+            (ShellIo.Fake(move fs), .Ready(take))
+        }
+    }
+}
+
+pub fn kill_io(move io: ShellIo) needs { pty.PtySys, std.os.Libc } {
+    match move io {
+        .Real(s) => { let _ = s.kill_and_close() }
+        .Fake(f) => { f.killed = true }
+    }
+}
+
+/// Runs the program and arguments in `folder`, and adds its session under `key`.
+pub fn spawn_shell(mut shells: TerminalShells, key: str, folder: str, program: str, move args: Vec<str>) -> std.Result<(), std.sys.IoError> needs { pty.PtySys, std.os.Libc } {
+    let made: std.Result<ui.terminal.LocalSession, std.sys.IoError> = try {
+        .Ok(ui.terminal.LocalSession.spawn_with_env(program, args.view_of(), folder, vt.GridSize.new(24u64, 80u64), [], .None)?)
+    } catch { e => .Err(e) }
+    match made {
+        .Ok(session) => {
+            shells.runs.push_linear(ShellRun { key: key.clone(), folder: folder.clone(), io: ShellIo.Real(move session) })
+            .Ok(())
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Adds a fake session for tests.
+pub fn attach_fake(mut shells: TerminalShells, key: str, folder: str, move fake: FakeSession) {
+    shells.runs.push_linear(ShellRun { key: key.clone(), folder: folder.clone(), io: ShellIo.Fake(move fake) })
+}
+
+/// Adds a real session for tests that starts only the program they name.
+pub fn attach_real(mut shells: TerminalShells, key: str, folder: str, move session: ui.terminal.LocalSession) {
+    shells.runs.push_linear(ShellRun { key: key.clone(), folder: folder.clone(), io: ShellIo.Real(move session) })
+}
+
+/// The program `SHELL` names when it is an absolute path to an existing file, else `/bin/sh`.
+pub fn shell_program(shell_env: Option<str>) -> str needs { std.sys.Fs } {
+    let .Some(raw) = shell_env else { return "/bin/sh" }
+    if raw.is_empty() || !raw.starts_with("/") { return "/bin/sh" }
+    let ok = try {
+        let st = std.sys.Fs.stat(raw)?
+        st.kind is std.sys.FileKind.File
+    } catch { std.sys.IoError { .. } => false }
+    if ok { raw.clone() } else { "/bin/sh" }
+}
+
+/// A login shell.
+pub fn shell_args() -> Vec<str> { ["-l"] }
+
+pub fn folder_exists(folder: str) -> bool needs { std.sys.Fs } {
+    if folder.is_empty() { return false }
+    try {
+        let st = std.sys.Fs.stat(folder)?
+        st.kind is std.sys.FileKind.Dir
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Starts the shell for the entry `key`, chosen from `SHELL`.
+pub fn start_shell(mut shells: TerminalShells, mut s: State, key: str) needs { std.sys.Env, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let program = shell_program(std.sys.Env.var("SHELL"))
+    let args = shell_args()
+    start_shell_as(mut shells, mut s, key, program, move args)
+}
+
+/// Starts `program` with `args` for the entry `key`.
+pub fn start_shell_as(mut shells: TerminalShells, mut s: State, key: str, program: str, move args: Vec<str>) needs { std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let .Some(ix) = terminal_index_of(s, key) else { return }
+    let folder = s.terminal.entries[ix].folder.clone()
+    if !folder_exists(folder) {
+        s.terminal.entries[ix].status = .MissingFolder
+        s.terminal.entries[ix].foreground = false
+        return
+    }
+    let made = spawn_shell(mut shells, key, folder, program, move args)
+    match made {
+        .Ok(_) => {
+            s.terminal.entries[ix].status = .Running
+            s.terminal.entries[ix].foreground = false
+            s.terminal.folder = folder.clone()
+        }
+        .Err(e) => {
+            let where = if e.path.is_empty() { program.clone() } else { e.path.clone() }
+            s.terminal.entries[ix].status = .Failed { why: "The shell could not start: $where: ${e.kind}." }
+        }
+    }
+}
+
+/// Ends a shell by its key, ending its whole process group.
+pub fn close_shell(mut shells: TerminalShells, key: str) needs { pty.PtySys, std.os.Libc } {
+    let old = std.mem.replace(mut shells.runs, Vec.new_linear<ShellRun>())
+    for r in move old {
+        let ShellRun { key: run_key, folder, io, leftover } = move r
+        if run_key == key { kill_io(move io) }
+        else { shells.runs.push_linear(ShellRun { key: run_key, folder, io: move io, leftover: move leftover }) }
+    }
+}
+
+/// Ends every shell and its whole process group.
+pub fn close_all_shells(move shells: TerminalShells) needs { pty.PtySys, std.os.Libc } {
+    let TerminalShells { runs, wake_at: _ } = move shells
+    for r in move runs {
+        let ShellRun { key: _, folder: _, io, leftover: _ } = move r
+        kill_io(move io)
+    }
+}
+
+pub fn has_shell(shells: TerminalShells, key: str) -> bool {
+    for r in shells.runs { if r.key == key { return true } }
+    false
+}
+
+/// Declares the wakes of every live shell, and one more turn if output or writes were left over.
+pub fn declare_shells(shells: TerminalShells, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    for r in shells.runs {
+        if r.io.fd() is .Some(fd) { sh.fd(fd, .Terminal(.Wake)) }
+    }
+    if shells.wake_at > 0u64 { sh.at("terminal_more", shells.wake_at, .Terminal(.Wake)) }
+}
+
+pub fn drop_shells(move shells: TerminalShells) needs { pty.PtySys, std.os.Libc } {
+    close_all_shells(move shells)
+}

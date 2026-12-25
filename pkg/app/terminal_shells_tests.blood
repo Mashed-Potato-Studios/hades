@@ -1,0 +1,270 @@
+/// The shells behind Terminal: choosing, starting, reading with a fake, ending and safety.
+namespace hades.app
+
+bundle ShellRig = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, pty.PtySys, std.os.Libc, std.sys.SleepSys }
+
+priv fn ss_pane_text(pane: ui.terminal.PaneState) -> str {
+    let out = ""
+    for i in 0..pane.term.rows() {
+        out.push(pane.term.row_text(i))
+    }
+    out
+}
+
+priv fn ss_state(folder: str) -> State {
+    let t = hades.core.Task { repo: folder.clone(), ..a_task("t1") }
+    let entry = terminal_entry("t1", folder)
+    State {
+        tasks: [t], open: "t1"
+        terminal: TerminalState { root: "", entries: [entry] }
+        ..a_state()
+    }
+}
+
+priv fn ss_end(script: str, cwd: str) -> hades.engine.RunEnd needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let spec = hades.engine.RunSpec { program: "/bin/sh", cwd: cwd.clone(), args: ["-c", script.clone()], env: ["PATH=/usr/bin:/bin", "HOME=/var/empty"], timeout_ns: 1_000_000_000u64 }
+    hades.engine.run_streaming(spec) { _ => true }?
+}
+
+priv fn ss_try_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn ss_wait_file(path: str) -> bool needs { std.sys.Fs, std.sys.SleepSys } {
+    let tries = 0u64
+    while tries < 300u64 {
+        if ss_try_read(path) is .Some(text) && !text.trim().is_empty() { return true }
+        let _ = std.sys.SleepSys.usleep(10_000i32)
+        tries += 1u64
+    }
+    false
+}
+
+priv fn ss_pid_alive(pid: u64, cwd: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let end = try { ss_end("kill -0 $pid", cwd)? } catch { std.sys.IoError { .. } => return true }
+    end is .Exited(0)
+}
+
+priv fn ss_wait_gone(pid: u64, cwd: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.SleepSys } {
+    let tries = 0u64
+    while tries < 300u64 {
+        if !ss_pid_alive(pid, cwd) { return true }
+        let _ = std.sys.SleepSys.usleep(10_000i32)
+        tries += 1u64
+    }
+    !ss_pid_alive(pid, cwd)
+}
+
+test "shell_program picks SHELL only when it is an absolute existing file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-term-prog")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let file = "${tmp.path()}/my-shell"
+        std.sys.write_text(file, "x")?
+        assert shell_program(.None) == "/bin/sh"
+        assert shell_program(.Some("")) == "/bin/sh"
+        assert shell_program(.Some("sh")) == "/bin/sh"
+        assert shell_program(.Some("/does/not/exist/sh")) == "/bin/sh"
+        assert shell_program(.Some(tmp.path())) == "/bin/sh"
+        assert shell_program(.Some("/bin/sh")) == "/bin/sh"
+        assert shell_program(.Some(file)) == "${tmp.path()}/my-shell"
+        assert shell_args() == ["-l"]
+    }
+}
+
+test "read_shells reads at most 256 KB in one turn and asks for another" {
+    provide { ShellRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-term-read")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let folder = tmp.path().clone()
+        let s = ss_state(folder)
+        let shells = new_terminal_shells()
+        let body: Vec<u8> = std.bytes.of_str("a".repeat(300_000u64))
+        attach_fake(mut shells, "t1", folder, FakeSession { data: move body })
+        let first = read_shells(mut s, mut shells, 1_000u64, "t1")
+        assert first.read_bytes == 262_144u64
+        assert first.visible_changed && shells.wake_at > 0u64
+        assert ss_pane_text(s.terminal.entries[0].pane).contains("aaa")
+        let second = read_shells(mut s, mut shells, 2_000u64, "t1")
+        assert second.read_bytes == 37_856u64
+        assert shells.wake_at == 0u64
+        let third = read_shells(mut s, mut shells, 3_000u64, "t1")
+        assert third.read_bytes == 0u64 && !third.visible_changed
+        close_all_shells(move shells)
+    }
+}
+
+test "shells of tasks not on screen are read without drawing" {
+    provide { ShellRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-term-hidden")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let folder = tmp.path().clone()
+        let t = hades.core.Task { repo: folder.clone(), ..a_task("t1") }
+        let s = State {
+            tasks: [t], open: "t1"
+            terminal: TerminalState { entries: [terminal_entry("t1", folder), terminal_entry("t2", folder)] }
+            ..a_state()
+        }
+        let shells = new_terminal_shells()
+        attach_fake(mut shells, "t2", folder, FakeSession { data: std.bytes.of_str("hidden\r\n") })
+        let turn = read_shells(mut s, mut shells, 1u64, "t1")
+        assert !turn.visible_changed && turn.read_bytes == 8u64
+        assert ss_pane_text(s.terminal.entries[1].pane).contains("hidden")
+        attach_fake(mut shells, "t1", folder, FakeSession { data: std.bytes.of_str("seen\r\n") })
+        let turn2 = read_shells(mut s, mut shells, 2u64, "t1")
+        assert turn2.visible_changed
+        assert ss_pane_text(s.terminal.entries[0].pane).contains("seen")
+        close_all_shells(move shells)
+    }
+}
+
+test "OSC 52 and titles from the shell are dropped" {
+    let pane = ui.terminal.PaneState.new(6u64, 40u64, .Dark)
+    let a52: Vec<ui.terminal.PaneAction> = []
+    let raw52: Vec<u8> = std.bytes.of_str("\x1b]52;c;aGVsbG8=\x07")
+    pane.feed(raw52.view_of(), 1u64, mut a52)
+    for a in a52 { assert !(a is .CopyText(_)) }
+    assert shell_output_actions(move a52).len() == 0u64
+    let a1337: Vec<ui.terminal.PaneAction> = []
+    let raw1337: Vec<u8> = std.bytes.of_str("\x1b]1337;Copy=:aGVsbG8=\x07")
+    pane.feed(raw1337.view_of(), 2u64, mut a1337)
+    let saw_copy = false
+    for a in a1337 { if a is .CopyText(_) { saw_copy = true } }
+    assert saw_copy && shell_output_actions(move a1337).len() == 0u64
+    let atitle: Vec<ui.terminal.PaneAction> = []
+    let rawtitle: Vec<u8> = std.bytes.of_str("\x1b]2;evil title\x07")
+    pane.feed(rawtitle.view_of(), 3u64, mut atitle)
+    let saw_title = false
+    for a in atitle { if a is .TitleChanged(_) { saw_title = true } }
+    assert saw_title && shell_output_actions(move atitle).len() == 0u64
+    let link = ui.terminal.LinkTarget.Url("https://example.com")
+    let mixed: Vec<ui.terminal.PaneAction> = [.OpenLink(link), .RequestPaste, .Bell, .CwdChanged("/tmp")]
+    assert shell_output_actions(move mixed).len() == 0u64
+}
+
+test "a missing folder and a failed start show their own states" {
+    provide { ShellRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-term-fail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let gone = "${tmp.path()}/gone"
+        let bad = "${tmp.path()}/bad-shell"
+        std.sys.write_text(bad, "not a program\n")?
+        let s = ss_state(gone)
+        let shells = new_terminal_shells()
+        start_shell_as(mut shells, mut s, "t1", "/bin/sh", [])
+        assert s.terminal.entries[0].status is .MissingFolder && !has_shell(shells, "t1")
+        let s2 = ss_state(tmp.path())
+        start_shell_as(mut shells, mut s2, "t1", bad, [])
+        assert s2.terminal.entries[0].status is .Failed { .. }
+        match s2.terminal.entries[0].status {
+            .Failed { why } => assert why.contains("could not start") && why.len() > 0u64
+            _ => assert false
+        }
+        assert !has_shell(shells, "t1")
+        close_all_shells(move shells)
+    }
+}
+
+test "a shell starts in the folder it was given and ends when it exits" {
+    provide { ShellRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-term-pwd")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let folder = tmp.path().clone()
+        let s = ss_state(folder)
+        let shells = new_terminal_shells()
+        let args: Vec<str> = ["-c", "pwd"]
+        start_shell_as(mut shells, mut s, "t1", "/bin/sh", move args)
+        assert s.terminal.entries[0].status is .Running && has_shell(shells, "t1")
+        let tries = 0u64
+        while tries < 300u64 && !ss_pane_text(s.terminal.entries[0].pane).contains(folder) {
+            let _ = read_shells(mut s, mut shells, 1_000u64 + tries * 1_000_000u64, "t1")
+            let _ = std.sys.SleepSys.usleep(10_000i32)
+            tries += 1u64
+        }
+        assert ss_pane_text(s.terminal.entries[0].pane).contains(folder)
+        let ended_tries = 0u64
+        while ended_tries < 300u64 && !(s.terminal.entries[0].status is .Ended) {
+            let _ = read_shells(mut s, mut shells, 1_000_000_000u64 + ended_tries * 1_000_000u64, "t1")
+            let _ = std.sys.SleepSys.usleep(10_000i32)
+            ended_tries += 1u64
+        }
+        assert s.terminal.entries[0].status is .Ended && !has_shell(shells, "t1")
+        close_all_shells(move shells)
+    }
+}
+
+test "closing a shell ends its whole process group and leaves no sleep" {
+    provide { ShellRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-term-kill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let folder = tmp.path().clone()
+        let pidfile = "$folder/pid"
+        let s = ss_state(folder)
+        let shells = new_terminal_shells()
+        let args: Vec<str> = ["-c", "/bin/sleep 30 & echo $! > pid; wait"]
+        start_shell_as(mut shells, mut s, "t1", "/bin/sh", move args)
+        assert ss_wait_file(pidfile)
+        let pid = std.text.parse_u64((ss_try_read(pidfile) ?? "").trim()) ?? 0u64
+        assert pid > 0u64 && ss_pid_alive(pid, folder)
+        close_all_shells(move shells)
+        assert ss_wait_gone(pid, folder)
+    }
+}
+
+test "a foreground command is noticed and its group ends with the shell" {
+    provide { ShellRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-term-fore")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let folder = tmp.path().clone()
+        let pidfile = "$folder/pid"
+        let s = ss_state(folder)
+        let shells = new_terminal_shells()
+        start_shell_as(mut shells, mut s, "t1", "/bin/sh", ["-i"])
+        let turns = 0u64
+        while turns < 300u64 && ss_pane_text(s.terminal.entries[0].pane).trim().is_empty() {
+            let _ = read_shells(mut s, mut shells, 1_000_000u64 + turns * 1_000_000u64, "t1")
+            let _ = std.sys.SleepSys.usleep(10_000i32)
+            turns += 1u64
+        }
+        let command: Vec<u8> = std.bytes.of_str("/bin/sh -c '/bin/sleep 30 & echo $! > pid; wait'\r")
+        send_to_shell(mut shells, "t1", command.view_of())
+        let tries = 0u64
+        while tries < 300u64 && !s.terminal.entries[0].foreground {
+            let _ = read_shells(mut s, mut shells, 1_000_000_000u64 + tries * 1_000_000u64, "t1")
+            let _ = std.sys.SleepSys.usleep(10_000i32)
+            tries += 1u64
+        }
+        assert s.terminal.entries[0].foreground
+        assert ss_wait_file(pidfile)
+        let pid = std.text.parse_u64((ss_try_read(pidfile) ?? "").trim()) ?? 0u64
+        assert pid > 0u64 && ss_pid_alive(pid, folder)
+        close_all_shells(move shells)
+        assert ss_wait_gone(pid, folder)
+    }
+}
+
+test "when the task's folder goes its shell ends first" {
+    provide { ShellRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-term-gone")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let folder = "${tmp.path()}/task"
+        std.sys.Fs.make_dir_all(folder)?
+        let pidfile = "${tmp.path()}/pid"
+        let s = ss_state(folder)
+        let shells = new_terminal_shells()
+        let args: Vec<str> = ["-c", "/bin/sleep 30 & echo $! > ../pid; wait"]
+        start_shell_as(mut shells, mut s, "t1", "/bin/sh", move args)
+        assert ss_wait_file(pidfile)
+        let pid = std.text.parse_u64((ss_try_read(pidfile) ?? "").trim()) ?? 0u64
+        assert pid > 0u64 && ss_pid_alive(pid, tmp.path().clone())
+        let _ = try { std.sys.Fs.remove(folder)?; true } catch { std.sys.IoError { .. } => false }
+        let turn = read_shells(mut s, mut shells, 100u64, "t1")
+        assert s.terminal.entries[0].status is .MissingFolder && !has_shell(shells, "t1")
+        assert turn.visible_changed
+        assert ss_wait_gone(pid, tmp.path())
+        close_all_shells(move shells)
+    }
+}

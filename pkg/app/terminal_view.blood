@@ -1,25 +1,399 @@
-/// The Terminal tool: the task's shell, when Task 7 fills it in.
+/// The Terminal tool: the task's own shell in the dock.
 namespace hades.app
 
-@derive(Eq, Show)
-pub struct TerminalState { pub folder: str = "" }
+pub const TERMINAL_NOTICE: str = "This is your own shell. Commands run with your rights, also code an agent wrote."
+priv const TERMINAL_HEAD_H: f32 = 32.0
+priv const TERMINAL_NOTICE_H: f32 = 40.0
 
 @derive(Eq, Show)
-pub enum TerminalMsg { Open { folder: str } }
+pub enum TerminalStatus {
+    Starting
+    Running
+    Ended
+    MissingFolder
+    Failed { why: str }
+}
 
-pub fn TerminalState.take(st: TerminalState, m: TerminalMsg) -> TerminalState {
-    match m {
-        .Open { folder } => TerminalState { folder: folder.clone() }
+@derive(Eq, Show)
+pub enum TerminalAsk { None, Close { key: str }, Quit }
+
+@derive(Eq, Show)
+pub enum TerminalInputKind {
+    Down { button: ui.Button, clicks: u32 }
+    Move
+    Up { button: ui.Button }
+    Cancel
+    Leave
+    Wheel { dx: f32, dy: f32, precise: bool }
+    Key { key: ui.KeyIn, repeat: bool }
+    KeyUp { key: ui.KeyIn }
+    Mods
+    Text { text: str }
+    Composing { text: str, caret: u64 }
+    Focus
+    Blur
+}
+
+@derive(Eq, Show)
+pub struct TerminalInput {
+    pub kind: TerminalInputKind
+    pub x: f32
+    pub y: f32
+    pub mods: ui.Mods
+    pub time_ns: u64
+}
+
+@derive(Eq, Show)
+pub enum TerminalMsg {
+    Open { folder: str }
+    Wake
+    GotIt
+    StartAgain
+    CloseShell
+    StopConfirmed
+    StopCancelled
+    Input { input: TerminalInput }
+}
+
+pub struct TerminalEntry {
+    pub key: str
+    pub folder: str
+    pub pane: ui.terminal.PaneState
+    pub status: TerminalStatus = .Starting
+    pub foreground: bool = false
+    pub want_close: bool = false
+    pub last_w: f32 = 0.0
+    pub last_h: f32 = 0.0
+    pub precise_scroll: f32 = 0.0
+    pub discrete_scroll: f32 = 0.0
+}
+
+pub struct PendingAction {
+    pub key: str
+    pub action: ui.terminal.PaneAction
+}
+
+pub struct TerminalState {
+    pub folder: str = ""
+    /// The data folder, for the worktrees of tasks.
+    pub root: str = ""
+    pub entries: Vec<TerminalEntry> = []
+    pub pending: Vec<PendingAction> = []
+    pub ask: TerminalAsk = .None
+    pub quit_now: bool = false
+}
+
+impl std.Eq for TerminalEntry {
+    fn eq(a: TerminalEntry, b: TerminalEntry) -> bool {
+        a.key == b.key && a.folder == b.folder && a.status == b.status
+            && a.foreground == b.foreground && a.want_close == b.want_close
+            && a.last_w == b.last_w && a.last_h == b.last_h
     }
+}
+
+impl std.Show for TerminalEntry {
+    fn show(x: TerminalEntry, mut s: str) {
+        s.push("TerminalEntry { key: ")
+        std.Show.show(x.key, mut s)
+        s.push(", status: ")
+        std.Show.show(x.status, mut s)
+        s.push(" }")
+    }
+}
+
+impl std.Eq for TerminalState {
+    fn eq(a: TerminalState, b: TerminalState) -> bool {
+        if a.folder != b.folder || a.root != b.root || a.ask != b.ask || a.quit_now != b.quit_now {
+            return false
+        }
+        if a.entries.len() != b.entries.len() || a.pending.len() != b.pending.len() { return false }
+        for i in 0..a.entries.len() {
+            if a.entries[i] != b.entries[i] { return false }
+        }
+        true
+    }
+}
+
+impl std.Show for TerminalState {
+    fn show(x: TerminalState, mut s: str) {
+        s.push("TerminalState { folder: ")
+        std.Show.show(x.folder, mut s)
+        s.push(", entries: ")
+        std.Show.show(x.entries, mut s)
+        s.push(" }")
+    }
+}
+
+/// One fresh pane for a shell.
+pub fn terminal_entry(key: str, folder: str) -> TerminalEntry {
+    let pane = ui.terminal.PaneState.with_scrollback(24u64, 80u64, .Dark, 10_000u64, ui.terminal.HostPlatform.current())
+    pane.set_metrics(ui.terminal.CellMetrics.default_mono(), 13.0)
+    TerminalEntry { key: key.clone(), folder: folder.clone(), pane }
+}
+
+/// The task's ID, or the project's path when no task is open.
+pub fn terminal_key(s: State) -> str {
+    if s.task() is .Some(t) { return t.id.clone() }
+    s.places.open.clone()
+}
+
+/// The folder the shell runs in.
+pub fn terminal_folder(s: State) -> str {
+    if s.task() is .Some(t) {
+        if s.terminal.root.is_empty() { return "" }
+        return std.path.join(std.path.join(s.terminal.root, "worktrees"), t.id)
+    }
+    if s.places.now() is .Some(w) { return w.repo.clone() }
+    s.places.open.clone()
+}
+
+pub fn terminal_index_of(s: State, key: str) -> Option<u64> {
+    let i = 0u64
+    while i < s.terminal.entries.len() {
+        if s.terminal.entries[i].key == key { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn terminal_entry_index(s: State) -> Option<u64> {
+    terminal_index_of(s, terminal_key(s))
+}
+
+/// The key whose pane is on screen, if Terminal is drawn now.
+pub fn terminal_visible_key(s: State) -> str {
+    if s.screen is .Line && s.task() is .Some(_) && s.visible_layout().shows(.Terminal) { terminal_key(s) } else { "" }
+}
+
+/// The tool body's width and height, before its head and notice.
+priv fn terminal_tool_box(s: State, vw: f32, vh: f32) -> (f32, f32) {
+    if vw <= 0.0 || vh <= 0.0 { return (0.0, 0.0) }
+    let l = s.visible_layout()
+    if l.filled is .Some(.Terminal) {
+        return (vw, std.num.max(0.0, vh - TOP_BAR - 37.0))
+    }
+    if !l.dock_open { return (0.0, 0.0) }
+    let arranged = hades.panels.arrange(l, vw, vh - TOP_BAR)
+    for gi in 0..l.groups.len() {
+        if gi >= arranged.docks.len() { break }
+        let g = l.groups[gi]
+        if g.open == .Terminal && g.tools.contains(.Terminal) {
+            let d = arranged.docks[gi]
+            return (d.w, std.num.max(0.0, d.h - 37.0))
+        }
+    }
+    (0.0, 0.0)
+}
+
+/// The pane's size on screen, in points, or zero when no pane is drawn.
+pub fn terminal_body_size(s: State, vw: f32, vh: f32) -> (f32, f32) {
+    let (bw, bh) = terminal_tool_box(s, vw, vh)
+    let .Some(ix) = terminal_entry_index(s) else { return (0.0, 0.0) }
+    let st = s.terminal.entries[ix].status
+    if !(st is .Running || st is .Starting) { return (0.0, 0.0) }
+    let ph = std.num.max(0.0, bh - TERMINAL_HEAD_H)
+    if s.places.terminal_notice { ph = std.num.max(0.0, ph - TERMINAL_NOTICE_H) }
+    (bw, ph)
+}
+
+/// Whether quitting can go on now. A command still running in a shell asks first.
+pub fn State.ask_to_quit(mut s: State) -> bool {
+    let busy = false
+    for e in s.terminal.entries { if e.foreground { busy = true } }
+    if busy {
+        s.terminal.ask = .Quit
+        if !(s.screen is .Line) { s.screen = .Line }
+        return false
+    }
+    true
+}
+
+pub fn State.take_quit(mut s: State) -> bool {
+    if s.terminal.quit_now { s.terminal.quit_now = false; return true }
+    false
+}
+
+priv fn take_terminal_input(mut s: State, move input: TerminalInput) {
+    if !(s.terminal.ask is .None) {
+        if input_key_escape(input.kind) { s.terminal.ask = .None }
+        return
+    }
+    let key = terminal_key(s)
+    let .Some(ix) = terminal_index_of(s, key) else { return }
+    let now = input.time_ns
+    let .Some(pi) = s.terminal.entries[ix].pane_input(move input) else { return }
+    let acts: Vec<ui.terminal.PaneAction> = []
+    s.terminal.entries[ix].pane.handle_input(pi, now, mut acts)
+    for a in move acts {
+        s.terminal.pending.push(PendingAction { key: key.clone(), action: move a })
+    }
+}
+
+/// Updates the Terminal tool from its own messages. Returns what the desk must save.
+pub fn State.take_terminal(mut s: State, move m: TerminalMsg) -> Vec<Command> {
+    match m {
+        .Open { folder } => s.terminal.folder = folder.clone(),
+        .Wake => {}
+        .GotIt => {
+            if s.places.terminal_notice {
+                s.places.terminal_notice = false
+                return [.TerminalNotice { seen: false }]
+            }
+        }
+        .StartAgain => {
+            if terminal_entry_index(s) is .Some(i) {
+                s.terminal.entries[i].status = .Starting
+                s.terminal.entries[i].foreground = false
+                s.terminal.entries[i].want_close = false
+            }
+        }
+        .CloseShell => {
+            if terminal_entry_index(s) is .Some(i) {
+                let st = s.terminal.entries[i].status
+                if st is .Running || st is .Starting {
+                    if s.terminal.entries[i].foreground {
+                        s.terminal.ask = .Close { key: s.terminal.entries[i].key.clone() }
+                    } else {
+                        s.terminal.entries[i].want_close = true
+                    }
+                }
+            }
+        }
+        .StopConfirmed => match s.terminal.ask.clone() {
+            .None => {}
+            .Close { key } => {
+                s.terminal.ask = .None
+                if terminal_index_of(s, key) is .Some(i) { s.terminal.entries[i].want_close = true }
+            }
+            .Quit => { s.terminal.ask = .None; s.terminal.quit_now = true }
+        },
+        .StopCancelled => s.terminal.ask = .None,
+        .Input { input } => take_terminal_input(mut s, move input),
+    }
+    []
+}
+
+priv fn input_key_escape(kind: TerminalInputKind) -> bool {
+    match kind {
+        .Key { key, .. } => key is .Escape
+        _ => false
+    }
+}
+
+priv fn draw_terminal_head(s: State, ix: u64, mut v: ui.View<Msg>) {
+    let st = s.terminal.entries[ix].status
+    let running = st is .Running || st is .Starting
+    let pad = ui.Insets { left: 12.0, top: 0.0, right: 10.0, bottom: 0.0 }
+    v.row("head", ui.Box {
+        w: .Fill, h: .Fixed { pt: TERMINAL_HEAD_H }, gap: 8.0, align: .Center, justify: .End
+        style: v.style(ui.Style { pad })
+    }) { mut v =>
+        if running {
+            action(mut v, "close_shell", "Close the shell", .Quiet, .Terminal(.CloseShell))
+        } else {
+            v.spacer("space", .Fill, .Hug)
+        }
+    }
+}
+
+priv fn draw_terminal_notice(s: State, mut v: ui.View<Msg>) {
+    if !s.places.terminal_notice { return }
+    let pad = ui.Insets { left: 12.0, top: 4.0, right: 8.0, bottom: 4.0 }
+    v.row("notice", ui.Box {
+        w: .Fill, h: .Fixed { pt: TERMINAL_NOTICE_H }, gap: 8.0, align: .Center
+        style: v.style(ui.Style { pad, bg: .Some(tint(changed(), 0.10)) })
+    }) { mut v =>
+        v.text_box("text", TERMINAL_NOTICE, .Fill, .Hug, ink(mut v, text(), 11.0, ui.FACE_REGULAR))
+        action(mut v, "got_it", "Got it", .Quiet, .Terminal(.GotIt))
+    }
+}
+
+priv fn draw_terminal_message(mut v: ui.View<Msg>, key: str, words: str, button: str, move msg: Msg) {
+    let pad = ui.Insets.all(16.0)
+    v.col(key, ui.Box {
+        w: .Fill, h: .Fill, gap: 12.0, align: .Center, justify: .Center
+        style: v.style(ui.Style { pad })
+    }) { mut v =>
+        v.text_box("message", words, .Fill, .Hug, ink(mut v, muted(), 13.0, ui.FACE_REGULAR))
+        if !button.is_empty() {
+            action(mut v, "start_again", button, .Plain, move msg)
+        }
+    }
+}
+
+priv fn draw_terminal_pane(s: State, ix: u64, filled: bool, mut v: ui.View<Msg>) {
+    v.stack("pane", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        ui.terminal.view_pane(s.terminal.entries[ix].pane, mut v)
+    }
+    v.on_input { move e => terminal_reply(e, filled) }
 }
 
 /// Draws the Terminal tool in a body `w` by `h`.
 pub fn draw_terminal_tool(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
-    let _ = s.terminal.folder.is_empty()
     let _ = w
     let _ = h
-    let quiet = quiet_ink(mut v)
-    v.col("terminal_tool", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets.all(16.0) }) }) { mut v =>
-        v.text_box("empty", "The terminal is not ready yet.", .Fill, .Hug, quiet)
+    let filled = s.visible_layout().filled is .Some(.Terminal)
+    v.col("terminal_tool", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let ix = terminal_entry_index(s)
+        match ix {
+            .Some(i) => {
+                let status = s.terminal.entries[i].status.clone()
+                draw_terminal_head(s, i, mut v)
+                draw_terminal_notice(s, mut v)
+                if status is .Running || status is .Starting {
+                    draw_terminal_pane(s, i, filled, mut v)
+                } else {
+                    match status {
+                        .Ended => draw_terminal_message(mut v, "ended", "The shell has ended.", "Start again", .Terminal(.StartAgain))
+                        .MissingFolder => draw_terminal_message(mut v, "missing", "This task's folder is gone.", "", .Terminal(.StartAgain))
+                        .Failed { why } => draw_terminal_message(mut v, "failed", why, "Try again", .Terminal(.StartAgain))
+                        _ => {}
+                    }
+                }
+            }
+            .None => {
+                draw_terminal_notice(s, mut v)
+                let quiet = quiet_ink(mut v)
+                v.text_box("empty", "The terminal is not ready yet.", .Fill, .Hug, quiet)
+            }
+        }
+    }
+}
+
+/// Asks before a running command is stopped.
+pub fn draw_terminal_ask(s: State, mut v: ui.View<Msg>) {
+    if s.terminal.ask is .None { return }
+    let vw = v.width()
+    let vh = v.height()
+    let scrim = side().with_alpha(0.6)
+    let clear = side().with_alpha(0.0)
+    v.col("terminal_ask", ui.Box {
+        w: .Fixed { pt: vw }, h: .Fixed { pt: vh }
+        style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(scrim) })
+    }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(clear) }) })
+        v.on_click(.Terminal(.StopCancelled))
+        v.decorative()
+        v.row("middle", ui.Box {
+            w: .Fill, h: .Fill, align: .Center, justify: .Center
+            style: v.style(ui.Style { blocks_input: false })
+        }) { mut v =>
+            v.col("panel", ui.Box {
+                w: .Fixed { pt: 420.0 }, h: .Hug, gap: 14.0
+                style: v.style(ui.Style {
+                    overlay: true, blocks_input: true, bg: .Some(pane()), radius: 16.0
+                    pad: ui.Insets.all(24.0), shadow_blur: 40.0, shadow_dy: 12.0, shadow_alpha: 0.35
+                })
+            }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .Terminal(.StopCancelled))
+                v.text_box("title", "Stop the command?", .Fill, .Hug, title_ink(mut v, 20.0))
+                v.text_box("message", "A command is still running in the terminal. Stop it?", .Fill, .Hug, ink(mut v, muted(), 13.0, ui.FACE_REGULAR))
+                v.row("buttons", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
+                    action(mut v, "no", "Cancel", .Plain, .Terminal(.StopCancelled))
+                    action(mut v, "yes", "Stop it", .Danger, .Terminal(.StopConfirmed))
+                }
+            }
+        }
     }
 }
