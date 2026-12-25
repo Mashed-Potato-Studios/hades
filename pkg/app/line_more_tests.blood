@@ -32,7 +32,7 @@ test "Hades closes while two tasks work, and both are paused" {
     }
 }
 
-test "the daily limit pauses the tasks at work and the one that waits, and says why" {
+test "the daily limit lets tasks at work finish and pauses a new one before it asks" {
     provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -40,37 +40,33 @@ test "the daily limit pauses the tasks at work and the one that waits, and says 
         defer std.sync.Channel.release(move events)
         let go = std.sync.Channel.unbounded<str>()
         defer std.sync.Channel.release(move go)
-        let (repo, dir, base) = lt_setup(tmp.path(), "limit", 2u64, 1000u64)?
+        let (repo, dir, base) = lt_setup(tmp.path(), "worker", 2u64, 1000u64)?
         let l1 = lt_at_build(lt_add(repo, base, "l1", "One", "")?)?
         let l2 = lt_at_build(lt_add(repo, base, "l2", "Two", "")?)?
-        let l3 = lt_at_build(lt_add(repo, base, "l3", "Three", "")?)?
+        let _ = lt_add(repo, base, "l3", "Three", "")?
         let pat = hades.core.person("dev")
         let _ = hades.engine.record("dev", l1, pat, .OwnerChanged { station: .Build, owner: hades.core.agent("builder") })?
         let _ = hades.engine.record("dev", l2, pat, .OwnerChanged { station: .Build, owner: hades.core.agent("back_end") })?
-        let _ = hades.engine.record("dev", l3, pat, .OwnerChanged { station: .Build, owner: hades.core.agent("designer") })?
+        // Almost at the daily limit, so the first two replies cross it.
+        let seed = hades.engine.record("dev", lt_at_build(lt_add(repo, base, "seed", "Seed", "")?)?, hades.core.agent("builder"), .StationStarted(.Build))?
+        let used = hades.engine.record("dev", seed, hades.core.agent("builder"), .TokensUsed { input: 989, output: 1 })?
+        let _ = hades.engine.record("dev", used, pat, .Paused("seed"))?
         let w = new_wires()
         scope {
             let desk = fork { desk_part(dir, w) ?? false }
             let jobs: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
             for _ in 0..hades.core.MAX_AT_ONCE { jobs.push_linear(fork { lt_worker(dir, w, events, go) ?? false }) }
             jobs.push_linear(fork { lt_errands(dir, w, events, go) ?? false })
-            let starts = 0u64
-            let end = std.sys.Clock.now() + 8_000_000_000u64
-            while starts < 2u64 && std.sys.Clock.now() < end {
-                match events.recv_timeout(50_000_000u64) { .Ok(_) => starts += 1u64, .Err(_) => {} }
-            }
-            assert starts == 2u64
-            let _ = go.try_send("go")
-            let _ = go.try_send("go")
-            let sentence = "The team used today's limit of 1,000 tokens. Raise it in Settings or go on tomorrow, then resume."
-            for id in ["l1", "l2", "l3"] {
-                assert lt_wait(id, .Build, .Paused, 8_000u64)
-                assert lt_task(id).last_reason == sentence
-            }
-            // The third never asked its model.
-            let unasked = 0u64
-            for id in ["l1", "l2", "l3"] { if lt_task(id).tokens == 0u64 { unasked += 1u64 } }
-            assert unasked == 1u64
+            assert lt_wait("l1", .Merge, .WaitingForPerson, 8_000u64)
+            assert lt_wait("l2", .Merge, .WaitingForPerson, 8_000u64)
+            assert !lt_has_paused("l1") && !lt_has_paused("l2")
+            assert lt_wait("l3", .Spec, .Paused, 8_000u64)
+            let sentence = "The team used today's limit of 1,000 tokens, so nothing new starts. Resume to start this anyway, or wait until tomorrow."
+            assert lt_task("l3").last_reason == sentence && lt_task("l3").tokens == 0u64
+            let _ = w.commands.try_send(.Resume { task: "l3" })
+            assert lt_wait("l3", .Spec, .WaitingForPerson, 8_000u64)
+            assert lt_task("l3").tokens > 0u64
+            assert lt_log("l3").filter { e => e.body is .Paused { .. } }.len() == 1u64
             let _ = w.commands.try_send(.Quit)
             assert desk.join_ok()
             for j in move jobs { assert std.tasks.Task.join_ok<bool>(move j) }

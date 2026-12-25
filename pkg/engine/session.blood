@@ -20,7 +20,8 @@ pub struct Settings {
     pub keys: Vec<str> = []
     /// The folder for pictures of the app. Empty means that none are taken.
     pub pictures: str = ""
-    /// The most tokens the whole team may use in a day. At the limit everyone pauses.
+    /// The most tokens the whole team may use in a day. At the limit nothing new starts; work
+    /// that has begun is finished.
     pub day_tokens: u64 = 5_000_000
 }
 
@@ -343,7 +344,6 @@ priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveTex
         let before = s.t.tokens
         for _ in 0..config.limits.turns {
             if s.t.tokens >= config.limits.tokens { return s.stop(config, "This task reached its limit of ${config.limits.tokens} tokens. Resume to allow as many again.")? }
-            if used_today()? >= config.day_tokens { return s.stop(config, day_limit_words(config.day_tokens))? }
             if !s.turn(config, a, system, on_text)? { return }
         }
         if s.t.tokens == before {
@@ -353,6 +353,19 @@ priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveTex
     }
 }
 
+/// Whether a task has begun, so the daily limit lets it go on. The log is read only for a fresh
+/// task at Spec.
+priv fn has_begun(t: hades.core.Task) -> bool needs { sql.Db } fails { sql.Error, StoreError } {
+    if !(t.station is .Spec) || t.tokens > 0u64 || t.spent > 0u64 || !t.part_of.is_empty() { return true }
+    for e in load(t.id)? {
+        match e.body {
+            .Resumed { .. } | .Reopened { .. } => return true
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Runs the agent that owns the task's station until it submits, is stopped, or has to pause.
 pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Settings, on_text: LiveText -> ()) -> hades.core.Task needs { Working } fails { sql.Error, StoreError, hades.core.RuleError } {
     let t = catch_up(known)?
@@ -360,6 +373,9 @@ pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Se
     if !(t.status is .Queued) || !(me.kind is .Agent) { return t }
     let found = config.agents.find { a => a.id == me.id }
     if found is .Some(a) {
+        if used_today()? >= config.day_tokens {
+            if !has_begun(t)? { return settle(device, t, .Paused(day_limit_words(config.day_tokens)))? }
+        }
         let policy = SandboxPolicy { worktree_writable: t.station is .Build, ..policy_of(w, t, config.toolchains) }
         let running = record(device, t, me, .StationStarted(t.station))?
         let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, turns: [], pictures: 0, no_pictures: false }

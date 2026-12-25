@@ -66,6 +66,10 @@ layer Model.Scripted: Model {
             return say("${if same && !r.session.is_empty() { "same" } else { "changed" }} ${r.session}", .Refused)
         }
         if m.model == "sends" { return call("run_command", "{\"command\":\"echo $KEY\",\"network\":true}") }
+        if m.model == "parts" {
+            if r.system.contains("at Spec") { return call("submit", r#"{"parts":[{"title":"One","brief":"","builder":"builder","after":[]}]}"#) }
+            return say("nothing", .Refused)
+        }
         fail .Rejected { status: 401, detail: "bad key $KEY" }
     }
 }
@@ -187,15 +191,107 @@ test "a plan's limit pauses the task in its own words, and a session keeps one n
     }
 }
 
-test "the team's daily limit pauses a task before its next request" {
+test "a task at work crosses the daily limit and goes on to the next station by itself" {
     provide { Line } {
         let tmp = std.r#test.TempDir.with_prefix("hades-line")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let r = make_rig(tmp.path(), "true")?
-        let limited = Settings { day_tokens: 15, ..staff("endless") }
-        let a = run_station("dev", r.w, r.t, limited, { _ => () })?
-        assert a.status == .Paused && a.tokens == 22
-        assert a.last_reason == "The team used today's limit of 15 tokens. Raise it in Settings or go on tomorrow, then resume."
+        let limited = Settings { day_tokens: 5, ..staff("worker") }
+        let a = drive("dev", r.w, r.t, limited, { _ => () })?.task
+        assert a.station is .Merge && a.status is .WaitingForPerson
+        assert used_today()? > 5u64
+        assert !load("t1")?.any { e => e.body is .Paused { .. } }
+    }
+}
+
+test "an approved goal's parts still start and finish after the first part crosses the daily limit" {
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        open_store()?
+        let l = make_lab(tmp.path())?
+        let base = head_of(l, "main")?
+        let pat = hades.core.person("pat")
+        let cfg = Settings { day_tokens: 5, ..staff("worker") }
+        let one = append("dev", "g1-1", hades.core.engine(), .PartCreated {
+            title: "First", repo: l.repo.clone(), base_branch: "main", base_commit: base.clone()
+            local_network: false, goal: "g1", brief: "", builder: "builder"
+        })?
+        let p1 = hades.core.apply(.None, one)?
+        let two = append("dev", "g1-2", hades.core.engine(), .PartCreated {
+            title: "Second", repo: l.repo.clone(), base_branch: "main", base_commit: base.clone()
+            local_network: false, goal: "g1", brief: "", builder: "builder"
+        })?
+        let p2 = hades.core.apply(.None, two)?
+        let w1 = open_workspace(l.data, p1)?
+        let p1 = drive("dev", w1, p1, cfg, { _ => () })?.task
+        let p1 = drive("dev", w1, record("dev", p1, pat, .Approved { station: .Spec, commit: "" })?, cfg, { _ => () })?.task
+        assert p1.station is .Merge && p1.status is .WaitingForPerson && used_today()? > 5u64
+        assert !load("g1-1")?.any { e => e.body is .Paused { .. } }
+        let w2 = open_workspace(l.data, p2)?
+        let p2 = drive("dev", w2, p2, cfg, { _ => () })?.task
+        let p2 = drive("dev", w2, record("dev", p2, pat, .Approved { station: .Spec, commit: "" })?, cfg, { _ => () })?.task
+        assert p2.station is .Merge && p2.status is .WaitingForPerson && used_today()? > 5u64
+        assert !load("g1-2")?.any { e => e.body is .Paused { .. } }
+    }
+}
+
+test "a new task and a new goal over the daily limit pause without a request, and Resume starts them" {
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let pat = hades.core.person("pat")
+        let ctx = Settings { day_tokens: 5, ..staff("worker") }
+        let _ = run_station("dev", r.w, r.t, ctx, { _ => () })?
+        assert used_today()? > 5u64
+        let made = append("dev", "t2", pat, .TaskCreated { title: "New", repo: r.lab.repo.clone(), base_branch: "main", base_commit: r.t.base_commit.clone(), local_network: false })?
+        let t2 = hades.core.apply(.None, made)?
+        let w2 = open_workspace(r.lab.data, t2)?
+        let paused = run_station("dev", w2, t2, ctx, { _ => () })?
+        assert paused.status is .Paused && paused.last_reason == day_limit_words(5)
+        assert paused.tokens == 0u64 && paused.spent == 0u64
+        let log = load("t2")?
+        assert log.len() == 2u64 && !log.any { e => e.body is .StationStarted { .. } || e.body is .TokensUsed { .. } }
+        let again = drive("dev", w2, record("dev", paused, pat, .Resumed(""))?, ctx, { _ => () })?.task
+        assert again.station is .Spec && again.status is .WaitingForPerson && again.tokens > 0u64
+        assert load("t2")?.filter { e => e.body is .Paused { .. } }.len() == 1u64
+        let goal_made = append("dev", "g1", pat, .GoalCreated { title: "New goal", repo: r.lab.repo.clone(), base_branch: "main", base_commit: r.t.base_commit.clone(), local_network: false })?
+        let g1 = hades.core.apply(.None, goal_made)?
+        let wg = open_workspace(r.lab.data, g1)?
+        let g_paused = run_station("dev", wg, g1, ctx, { _ => () })?
+        assert g_paused.status is .Paused && g_paused.last_reason == day_limit_words(5) && g_paused.tokens == 0u64
+        let glog = load("g1")?
+        assert glog.len() == 2u64 && !glog.any { e => e.body is .StationStarted { .. } || e.body is .TokensUsed { .. } }
+        let goal_cfg = Settings { day_tokens: 5, ..staff("parts") }
+        let g_again = drive("dev", wg, record("dev", g_paused, pat, .Resumed(""))?, goal_cfg, { _ => () })?.task
+        assert g_again.is_goal && g_again.station is .Spec && g_again.status is .WaitingForPerson && g_again.parts.len() == 1u64
+        assert load("g1")?.filter { e => e.body is .Paused { .. } }.len() == 1u64
+    }
+}
+
+test "a task has begun when it left Spec, used tokens, is a goal part, or was resumed or reopened" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        open_store()?
+        let pat = hades.core.person("pat")
+        let base = hades.core.Task { id: "fresh", title: "T", repo: "/r", base_branch: "main", base_commit: "b0" }
+        assert !has_begun(base.clone())?
+        assert has_begun(hades.core.Task { station: .Build, ..base.clone() })?
+        assert has_begun(hades.core.Task { tokens: 1, ..base.clone() })?
+        assert has_begun(hades.core.Task { spent: 1, ..base.clone() })?
+        assert has_begun(hades.core.Task { part_of: "g1", ..base.clone() })?
+        let e = append("dev", "r1", pat, .TaskCreated { title: "R", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false })?
+        let queued = hades.core.apply(.None, e)?
+        let resumed = record("dev", queued, pat, .Resumed(""))?
+        assert has_begun(resumed)?
+        let e2 = append("dev", "r2", pat, .TaskCreated { title: "R2", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false })?
+        let q2 = hades.core.apply(.None, e2)?
+        let cancelled = record("dev", q2, pat, .Cancelled("no"))?
+        let reopened = record("dev", cancelled, pat, .Reopened { note: "" })?
+        assert has_begun(reopened)?
+        let e3 = append("dev", "r3", pat, .TaskCreated { title: "R3", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false })?
+        let fresh = hades.core.apply(.None, e3)?
+        assert !has_begun(fresh)?
     }
 }
 
