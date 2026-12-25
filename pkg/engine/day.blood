@@ -1,0 +1,42 @@
+/// The team's daily token limit: tokens used since local midnight.
+namespace hades.engine
+
+/// Local midnight in milliseconds since 1970, UTC. A zone that cannot answer falls back to UTC.
+priv fn midnight_ms() -> i64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let made: Option<i64> = try {
+        let dt = std.time.local(now)?
+        let days = std.time.days_from_civil(dt.date)
+        let off = std.sys.Clock.zone_offset(now)?
+        // The offset at midnight can differ from now's on a daylight saving change.
+        let guess = days * 86400i64 - off
+        let off_mid = std.sys.Clock.zone_offset(std.time.Timestamp { ns: guess * 1_000_000_000i64 })?
+        .Some((days * 86400i64 - off_mid) * 1000i64)
+    } catch { std.sys.IoError { .. } => .None }
+    match made {
+        .Some(ms) => ms,
+        .None => {
+            let dt = std.time.utc(now)
+            std.time.days_from_civil(dt.date) * 86400i64 * 1000i64
+        }
+    }
+}
+
+/// Tokens used by every task since local midnight. Asks the database for the sum, never the log.
+pub fn used_today() -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let since = midnight_ms()
+    let total = sql"SELECT coalesce(sum(CAST(json_extract(payload, '$$.TokensUsed.input') AS INTEGER) + CAST(json_extract(payload, '$$.TokensUsed.output') AS INTEGER)), 0) FROM events WHERE kind = 'tokens_used' AND at_ms >= $since".scalar<i64>()?
+    if total <= 0i64 { 0u64 } else { total.to_u64() }
+}
+
+/// The sentence shown when the daily limit stops a task, with the limit in thousands.
+pub fn day_limit_words(limit: u64) -> str {
+    let digits = "${limit}"
+    let out = ""
+    let n = digits.len
+    for i in 0..n {
+        if i > 0u64 && (n - i) % 3u64 == 0u64 { out.push(",") }
+        out.push(digits[i..i + 1u64].clone())
+    }
+    "The team used today's limit of $out tokens. Raise it in Settings or go on tomorrow, then resume."
+}

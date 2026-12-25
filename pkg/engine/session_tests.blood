@@ -187,6 +187,62 @@ test "a plan's limit pauses the task in its own words, and a session keeps one n
     }
 }
 
+test "the team's daily limit pauses a task before its next request" {
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let limited = Settings { day_tokens: 15, ..staff("endless") }
+        let a = run_station("dev", r.w, r.t, limited, { _ => () })?
+        assert a.status == .Paused && a.tokens == 22
+        assert a.last_reason == "The team used today's limit of 15 tokens. Raise it in Settings or go on tomorrow, then resume."
+    }
+}
+
+test "two sessions started at the same clock reading have different names" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.SystemEnv, sql.sqlite.Memory, Model.Scripted, NoPage } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let pat = hades.core.person("pat")
+        let first = run_station("dev", r.w, r.t, staff("named"), { _ => () })?
+        let second = run_station("dev", r.w, record("dev", first, pat, .Resumed(""))?, staff("named"), { _ => () })?
+        assert first.last_reason.contains("same ") && second.last_reason.contains("same ")
+        assert first.last_reason != second.last_reason && !first.last_reason.contains(tmp.path())
+    }
+}
+
+priv fn claim_word(c: Option<hades.core.Claim>) -> str {
+    match c {
+        .None => "none"
+        .Some(.Mate(id)) => "mate:$id"
+        .Some(.Merge(repo)) => "merge:$repo"
+    }
+}
+
+test "drive asks for each station's claim, gives up when busy, and gives the old one back" {
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let seen: Vec<str> = []
+        let blocked = drive_holding("dev", r.w, r.t, staff("worker"), { _ => () }, { want =>
+            seen.push(claim_word(want))
+            false
+        })?
+        assert blocked.needs == .Some(.Mate("builder"))
+        assert blocked.task.events == r.t.events && blocked.task.status is .Queued
+        assert seen == ["mate:builder"]
+        let ran = drive_holding("dev", r.w, r.t, staff("worker"), { _ => () }, { want =>
+            seen.push(claim_word(want))
+            true
+        })?.task
+        assert ran.station is .Merge && ran.status is .WaitingForPerson
+        assert seen.contains("none") && seen.contains("mate:reviewer") && seen.contains("merge:${r.lab.repo}")
+        assert hades.core.replay(load("t1")?)? == ran
+    }
+}
+
 test "a person can take over or restart a station while the agent works" {
     provide { Line } {
         let tmp = std.r#test.TempDir.with_prefix("hades-line")?

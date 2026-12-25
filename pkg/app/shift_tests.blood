@@ -1,0 +1,74 @@
+/// The shared floor behind its lock, and the count of line threads that are still alive.
+namespace hades.app
+
+priv fn sh_mate(id: str) -> Option<hades.core.Claim> { .Some(.Mate(id.clone())) }
+
+test "two tasks of one teammate wait for each other, and the waiting one goes first when free" {
+    let lock = new_shift_lock()
+    let shared = share_shift_lock(lock)
+    defer drop_shift_lock(move lock)
+    for id in ["a", "b", "c"] { shared.ask(id) }
+    assert shared.take_next(2u64) == .Some("a")
+    assert shared.hold("a", sh_mate("builder"))
+    assert shared.take_next(2u64) == .Some("b")
+    assert !shared.hold("b", sh_mate("builder"))
+    shared.leave("b", sh_mate("builder"))
+    assert shared.take_next(2u64) == .Some("c")
+    assert shared.hold("c", sh_mate("planner"))
+    assert shared.take_next(2u64) is .None
+    shared.leave("c", .None)
+    // b still waits for the builder whom a holds.
+    assert shared.take_next(2u64) is .None
+    shared.leave("a", .None)
+    assert shared.take_next(2u64) == .Some("b")
+    assert shared.hold("b", sh_mate("builder"))
+    shared.leave("b", .None)
+    drop_shift_lock(move shared)
+}
+
+test "a claim before another station is given back before the new one is asked for" {
+    let lock = new_shift_lock()
+    defer drop_shift_lock(move lock)
+    for id in ["a", "b", "c"] { lock.ask(id) }
+    assert lock.take_next(3u64) == .Some("a")
+    assert lock.take_next(3u64) == .Some("b")
+    assert lock.take_next(3u64) == .Some("c")
+    assert lock.hold("a", sh_mate("builder"))
+    assert lock.hold("b", .Some(.Merge("/repo")))
+    // a asks for the merge b holds, and loses its builder claim first.
+    assert !lock.hold("a", .Some(.Merge("/repo")))
+    assert lock.hold("c", sh_mate("builder"))
+    assert lock.hold("a", .None)
+    assert lock.is_busy("a") && lock.is_busy("b") && lock.is_busy("c")
+    lock.leave("a", .None)
+    lock.leave("b", .None)
+    lock.leave("c", .None)
+}
+
+test "at_once changes on the next look and a lower number stops nobody new" {
+    let lock = new_shift_lock()
+    defer drop_shift_lock(move lock)
+    for id in ["a", "b", "c"] { lock.ask(id) }
+    assert lock.has_waiting()
+    assert lock.take_next(1u64) == .Some("a")
+    assert lock.take_next(1u64) is .None
+    assert lock.take_next(2u64) == .Some("b")
+    // b still works though the saved setting is now lower than the busy count.
+    assert lock.take_next(1u64) is .None
+    assert lock.is_busy("b")
+    lock.leave("a", .None)
+    assert lock.take_next(2u64) == .Some("c")
+    assert !lock.has_waiting()
+    lock.leave("b", .None)
+    lock.leave("c", .None)
+    assert !lock.has_waiting()
+}
+
+test "the last line thread to end is the one that knows it is last" {
+    let done = new_line_done(2u64)
+    let second = share_line_done(done)
+    defer drop_line_done(move done)
+    assert !done.finish()
+    assert second.finish()
+    drop_line_done(move second)
+}

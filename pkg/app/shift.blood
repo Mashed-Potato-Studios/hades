@@ -1,0 +1,102 @@
+/// The shared floor: every line thread works through this one `Floor`, behind a lock that is held
+/// only for the pure step, never during work, git, a request or a wait.
+namespace hades.app
+
+pub struct ShiftLock { cell: std.sync.Shared<std.sync.Mutex<hades.core.Floor>> }
+
+pub fn new_shift_lock() -> ShiftLock {
+    ShiftLock { cell: std.sync.Shared.new_mutex<hades.core.Floor>(hades.core.Floor {}) }
+}
+
+/// The same floor, for another thread.
+pub fn share_shift_lock(lock: ShiftLock) -> ShiftLock {
+    ShiftLock { cell: std.sync.Shared.share(lock.cell) }
+}
+
+pub fn drop_shift_lock(move lock: ShiftLock) {
+    let ShiftLock { cell } = move lock
+    std.sync.Shared.release_mutex(move cell)
+}
+
+pub fn ShiftLock.ask(lock: ShiftLock, task: str) {
+    std.sync.Shared.with_mutex(lock.cell, |mut f: hades.core.Floor| -> () {
+        f = f.ask(task.clone())
+    })
+}
+
+pub fn ShiftLock.has_waiting(lock: ShiftLock) -> bool {
+    std.sync.Shared.with_mutex(lock.cell, |mut f: hades.core.Floor| -> bool {
+        f.wanted.len() > 0u64
+    })
+}
+
+pub fn ShiftLock.take_next(lock: ShiftLock, at_once: u64) -> Option<str> {
+    std.sync.Shared.with_mutex(lock.cell, |mut f: hades.core.Floor| -> Option<str> {
+        f.at_once = at_once
+        match f.next() {
+            .Some(pair) => { f = pair.0; .Some(pair.1) },
+            .None => .None,
+        }
+    })
+}
+
+/// Takes the claim now wanted for `task`, giving back any claim it held for another station first.
+pub fn ShiftLock.hold(lock: ShiftLock, task: str, want: Option<hades.core.Claim>) -> bool {
+    std.sync.Shared.with_mutex(lock.cell, |mut f: hades.core.Floor| -> bool {
+        let old: Vec<hades.core.Claim> = []
+        for h in f.held {
+            if h.task == task && !same_claim(want, h.claim) { old.push(h.claim.clone()) }
+        }
+        for c in old { f = f.give_back(task.clone(), c) }
+        match want {
+            .Some(c) => {
+                let have = f.held.any { h => h.task == task && h.claim == c }
+                if have { return true }
+                match f.take(task.clone(), c) {
+                    .Some(next) => { f = next; true },
+                    .None => false,
+                }
+            }
+            .None => true,
+        }
+    })
+}
+
+priv fn same_claim(want: Option<hades.core.Claim>, c: hades.core.Claim) -> bool {
+    match want { .Some(w) => w == c, .None => false }
+}
+
+pub fn ShiftLock.leave(lock: ShiftLock, task: str, needs: Option<hades.core.Claim>) {
+    std.sync.Shared.with_mutex(lock.cell, |mut f: hades.core.Floor| -> () {
+        f = f.leave(task.clone(), needs)
+    })
+}
+
+pub fn ShiftLock.is_busy(lock: ShiftLock, task: str) -> bool {
+    std.sync.Shared.with_mutex(lock.cell, |mut f: hades.core.Floor| -> bool { f.busy.contains(task) })
+}
+
+/// Counts the line-side threads still running. The last one closes `news`.
+pub struct LineDone { cell: std.sync.Shared<std.sync.Mutex<u64>> }
+
+pub fn new_line_done(count: u64) -> LineDone {
+    LineDone { cell: std.sync.Shared.new_mutex<u64>(count) }
+}
+
+pub fn share_line_done(done: LineDone) -> LineDone {
+    LineDone { cell: std.sync.Shared.share(done.cell) }
+}
+
+pub fn drop_line_done(move done: LineDone) {
+    let LineDone { cell } = move done
+    std.sync.Shared.release_mutex(move cell)
+}
+
+/// Returns whether this was the last line-side thread.
+pub fn LineDone.finish(done: LineDone) -> bool {
+    std.sync.Shared.with_mutex(done.cell, |mut left: u64| -> bool {
+        if left == 0u64 { return true }
+        left -= 1u64
+        left == 0u64
+    })
+}
