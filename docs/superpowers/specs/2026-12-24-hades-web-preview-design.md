@@ -1,6 +1,6 @@
 # Hades: web preview
 
-Date: 2026-12-24. Status: waiting for approval. Built first, before `2026-12-24-hades-ai-team-design.md`.
+Date: 2026-12-24. Status: approved on 2026-12-24, being built. Built first, before `2026-12-24-hades-ai-team-design.md`.
 
 A person sees the web app a task is building, points at what should change, and gets a picture as proof.
 Agents see the same page. iPhone apps, Android apps and packages are on hold.
@@ -14,8 +14,9 @@ Agents see the same page. iPhone apps, Android apps and packages are on hold.
 - It runs in the same sandbox as agent commands, with the network limited to this computer (`NetworkAccess.Local`).
   That also reaches databases on this computer, so the question says so.
 - If packages are missing, Hades shows the install command and asks for the network once, as it does today.
-- Hades gives each task a free port in `PORT`, and opens the first `localhost` address the app prints.
-  After 60 seconds without one it shows the output and lets the person type the address.
+- Hades opens the first `localhost` address the app prints. It cannot choose the port, because Vite and others ignore
+  `PORT`; they take the next free one by themselves. After 60 seconds without an address Hades shows the output and lets
+  the person type it.
 - The app stops when the task is merged or cancelled, on **Stop**, and when Hades quits. No process stays behind.
 
 ## 2. Point at it
@@ -33,7 +34,8 @@ Agents see the same page. iPhone apps, Android apps and packages are on hold.
 - A new agent tool, `look_at_page`, takes a path and a width (390, 820 or 1280). It answers with a picture, the
   text on screen and any errors from the page.
 - It opens only this task's own app, in a hidden view of its own, so it never moves the person's page.
-- A model that cannot read pictures gets the text and errors only. Settings says which kind each model is.
+- A model that cannot read pictures gets the text and errors only. Hades notices this when the provider refuses the
+  first picture, so there is no setting for it.
 - At most 20 pictures in a session, because every picture costs tokens.
 
 ## 4. Proof in the spec

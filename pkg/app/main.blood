@@ -6,9 +6,9 @@ bundle Mac = { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.deskt
 /// What the terminal's shells need.
 bundle Shells = { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs }
 
-bundle System = { Mac, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Random }
+bundle System = { Mac, hades.app.WebLook, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Random }
 
-priv enum Part { Desk { config: hades.app.Config }, Line, Services, Work }
+priv enum Part { Desk { config: hades.app.Config }, Line, Services, Work, Preview }
 
 priv fn run_part(part: Part, dir: str, w: hades.app.Wires) needs { System } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, ui.desktop.CredentialError } {
     match part {
@@ -18,7 +18,7 @@ priv fn run_part(part: Part, dir: str, w: hades.app.Wires) needs { System } fail
             defer hades.app.drop_pass_lock(move pass)
             provide { charon.curl.Curl } {
                 provide { hades.connect.LivePass(hades.connect.real_places()) } {
-                    provide { hades.app.OnePass(pass), hades.engine.Model.Curl("$dir/requests") } { hades.app.run_line(dir, w)? }
+                    provide { hades.app.OnePass(pass), hades.engine.Model.Curl("$dir/requests"), hades.app.AgentPage(dir, w) } { hades.app.run_line(dir, w)? }
                 }
             }
         }
@@ -32,6 +32,7 @@ priv fn run_part(part: Part, dir: str, w: hades.app.Wires) needs { System } fail
             }
         }
         .Work => hades.app.run_work(dir, w)
+        .Preview => hades.app.run_previews(dir, w)
     }
 }
 
@@ -154,6 +155,7 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, account: charon
                 if s.take_quit() { cmds.quit() }
             }
             for j in hades.app.take_file_jobs(mut s) { let _ = w.work.try_send(j.clone()) }
+            for j in hades.app.take_preview_jobs(mut s) { let _ = w.preview.try_send(j.clone()) }
         },
     ) {
         // An agent's words come one by one and each look draws the window again, so they are taken in bunches.
@@ -219,7 +221,7 @@ priv fn open_home(dir: str) -> std.os.Fd needs { std.sys.Process, std.sys.Clock,
 }
 
 /// Opens everything saved and runs until the window closes.
-priv fn run_app(dir: str) needs { Mac, hades.accounts.Machine, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, hades.app.TitleBar, hades.app.AvatarDecoder, hades.app.WebPane, Shells } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
+priv fn run_app(dir: str) needs { Mac, hades.app.WebLook, hades.accounts.Machine, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, hades.app.TitleBar, hades.app.AvatarDecoder, hades.app.WebPane, Shells } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
     let lock = open_home(dir)?
     defer std.sys.Fs.close_quiet(move lock)
     let config = hades.app.load_config(dir)?
@@ -237,6 +239,7 @@ priv fn run_app(dir: str) needs { Mac, hades.accounts.Machine, ui.WindowHost, ui
             let line = fork { part_thread(.Line, dir, w) }
             let services = fork { part_thread(.Services, dir, w) }
             let work = fork { part_thread(.Work, dir, w) }
+            let preview = fork { part_thread(.Preview, dir, w) }
             let accounts = fork { serve_accounts(dir, a, w) }
             let account = fork { keep_account(a) }
             open_window(hades.app.State { screen: .Splash, settings: hades.app.draft_of(config), still, terminal: hades.app.TerminalState { root: dir.clone() } }, w, a.wires, avatars)
@@ -246,10 +249,12 @@ priv fn run_app(dir: str) needs { Mac, hades.accounts.Machine, ui.WindowHost, ui
             let _ = a.stop.try_send(true)
             let _ = w.commands.try_send(.Quit)
             w.work.close()
+            w.preview.close()
             desk.join_ok()
             line.join_ok()
             services.join_ok()
             work.join_ok()
+            preview.join_ok()
             accounts.join_ok()
             account.join_ok()
             avatar.join_ok()
@@ -264,7 +269,7 @@ priv fn run_app(dir: str) needs { Mac, hades.accounts.Machine, ui.WindowHost, ui
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, hades.app.TitleBar, hades.app.AvatarDecoder, hades.app.WebPane.Mac, hades.app.WebPaneSys, ui.desktop.DesktopSys, ui.desktop.Host.Live, charon.client.Keychain, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Env.Snapshot, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+    provide { ui.WindowHost, hades.app.TitleBar, hades.app.AvatarDecoder, hades.app.WebPane.Mac, hades.app.WebPaneSys, hades.app.WebLook.Mac, ui.desktop.DesktopSys, ui.desktop.Host.Live, charon.client.Keychain, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Env.Snapshot, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
         let args = std.os.args()
         let dir = if args.len() > 0 { args[0].clone() } else { "${std.sys.Env.var("HOME") ?? "/var/empty"}/Library/Application Support/Hades" }
         let (why, file) = try {
