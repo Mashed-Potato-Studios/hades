@@ -135,9 +135,11 @@ pub fn read_shells(mut s: State, mut shells: TerminalShells, now_ns: u64, visibl
     let total = 0u64
     let changed = false
     let more = false
+    // Each shell has its own share, so one that never stops writing cannot silence the others.
+    let share = MAX_READ_BYTES / std.num.max(1u64, shells.runs.len())
     let old = std.mem.replace(mut shells.runs, Vec.new_linear<ShellRun>())
     for r in move old {
-        let one = read_one(mut s, move r, mut shells, now_ns, visible_key, MAX_READ_BYTES - total)
+        let one = read_one(mut s, move r, mut shells, now_ns, visible_key, share)
         total += one.used
         if one.changed { changed = true }
         if one.more { more = true }
@@ -196,7 +198,8 @@ priv fn open_link(mut s: State, w: Wires, key: str, target: ui.terminal.LinkTarg
             true
         }
         .File(path) => {
-            for c in hades.app.update(mut s, Msg.OpenFile { path: path.clone() }) { w.send(c) }
+            // The window may ask first about text that is not saved.
+            if s.gate(.OpenFile { path: path.clone() }) is .Some(go) { for c in update(mut s, go) { w.send(c) } }
             true
         }
         .Browser(url) => {
@@ -236,6 +239,17 @@ priv fn drain_pending(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut 
         }
     }
     changed
+}
+
+priv fn is_stale(e: TerminalEntry, visible_key: str) -> bool {
+    e.key != visible_key && (e.status is .Ended | .MissingFolder)
+}
+
+/// Forgets a shell that has ended and is not on screen, with its text. The next look starts a new one.
+pub fn State.forget_ended(mut s: State, visible_key: str) {
+    if !(s.terminal.entries.any { e => is_stale(e, visible_key) }) { return }
+    let old = std.mem.take(mut s.terminal.entries)
+    for e in move old { if !is_stale(e, visible_key) { s.terminal.entries.push(move e) } }
 }
 
 priv fn ensure_shell_entry(mut s: State, visible_key: str) -> bool {
@@ -278,6 +292,7 @@ pub fn keep_shells(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut she
 {
     let now = std.sys.Clock.now()
     let visible = terminal_visible_key(s)
+    s.forget_ended(visible)
     let changed = ensure_shell_entry(mut s, visible)
     if update_shell_runs(mut shells, mut s, visible) { changed = true }
     if !visible.is_empty() && r.window(ui.app.MAIN) is .Some(info) {

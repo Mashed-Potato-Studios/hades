@@ -1,25 +1,215 @@
-/// The Files tool: the task's files, when Task 6 fills it in.
+/// The Files tool: the task's tree, file view and editor.
 namespace hades.app
 
-@derive(Eq, Show)
-pub struct FilesState { pub path: str = "" }
+priv const TREE_ROW_H: f32 = 24.0
+priv const CODE_ROW_H: f32 = 19.0
 
-@derive(Eq, Show)
-pub enum FilesMsg { Open { path: str } }
+priv fn list_at(scroll: f32, row_h: f32, view_h: f32, count: u64) -> ui.ListAt {
+    if count == 0u64 { return ui.ListAt.none() }
+    let most = std.num.max(0.0, count.to_f32() * row_h - view_h)
+    let sc = if !scroll.is_finite() { 0.0 } else if scroll < 0.0 { 0.0 } else if scroll > most { most } else { scroll }
+    let first = std.num.min(count, std.f32.floor(sc / row_h).to_u64())
+    let rows_in = std.f32.floor(view_h / row_h).to_u64() + 2u64
+    let end = std.num.min(count, first + rows_in + 1u64)
+    let top = -(sc - first.to_f32() * row_h)
+    ui.ListAt { first, end, anchor: first, top, sticky: .None, count }
+}
 
-pub fn FilesState.take(st: FilesState, m: FilesMsg) -> FilesState {
-    match m {
-        .Open { path } => FilesState { path: path.clone() }
+priv fn draw_search(s: State, mut v: ui.View<Msg>) {
+    let label = ink(mut v, muted(), 12.0, ui.FACE_MEDIUM)
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(if s.files.query.is_empty() { text().with_alpha(0.0) } else { text() })
+        caret_ink: .Some(text()), bg: .Some(side()), border_w: 1.0, border: .Some(edge()), hover_border: .Some(muted())
+        radius: 7.0, pad: ui.Insets.xy(10.0, 7.0), animate: true
+    })
+    v.col("search", ui.Box { gap: 4.0 }) { mut v =>
+        v.text("label", "Find a file", label)
+        v.decorative()
+        v.stack("box", ui.Box { h: .Fixed { pt: 32.0 } }) { mut v =>
+            v.field("input", "Find a file", s.files.query.clone(), ui.FieldSpec { style: st }, |move text| Msg.Files(FilesMsg.Search { text }))
+            v.on_key(.Down, ui.Mods {}, .Files(.SearchStep { down: true }))
+            v.on_key(.Up, ui.Mods {}, .Files(.SearchStep { down: false }))
+            v.on_key(.Enter, ui.Mods {}, .Files(.SearchOpen))
+            v.on_key(.Escape, ui.Mods {}, .Files(.SearchEscape))
+        }
+    }
+}
+
+priv fn draw_tree(s: State, h: f32, mut v: ui.View<Msg>) {
+    let quiet = quiet_ink(mut v)
+    v.col("tree", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        draw_search(s, mut v)
+        if !s.files.note.is_empty() { v.text_box("note", s.files.note.clone(), .Fill, .Hug, quiet) }
+        if s.files.rows.len() == 0u64 {
+            let words = if s.files.loading { "Reading files." }
+                else if !s.files.query.trim().is_empty() { "No file matches." }
+                else { "This folder has no files." }
+            v.text_box("empty_tree", words, .Fill, .Hug, quiet)
+        } else {
+            let view_h = std.num.max(0.0, h - 76.0)
+            let at = list_at(s.files.scroll_tree, TREE_ROW_H, view_h, s.files.rows.len())
+            let most = std.num.max(0.0, s.files.rows.len().to_f32() * TREE_ROW_H - view_h)
+            let searching = !s.files.query.trim().is_empty()
+            v.list("rows", ui.Box { h: .Fill }, at, |mut v| {
+                for i in at.first..at.end {
+                    let r = s.files.rows[i].clone()
+                    draw_tree_row(s, r, i, searching, mut v)
+                }
+            })
+            v.on_input(|move e| match e.kind {
+                .Wheel { dy, .. } => .Send(.Files(.ScrollTree { dy, max: most })),
+                _ => .Pass
+            })
+        }
+    }
+}
+
+priv fn draw_tree_row(s: State, r: FilesRow, i: u64, searching: bool, mut v: ui.View<Msg>) {
+    let selected = if searching { s.files.picked == i } else { !r.folder && s.files.path == r.path }
+    let arrow = if r.folder { if r.open { "▾ " } else { "▸ " } } else { "" }
+    let words = if searching { r.path.clone() } else { "${arrow}${r.name}" }
+    let st = v.style(ui.Style {
+        color: .Some(if r.folder { text() } else { busy() }), font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        bg: .Some(if selected { raised() } else { raised().with_alpha(0.0) }), hover_bg: .Some(raised())
+        radius: 5.0, pad: ui.Insets { left: 6.0 + r.depth.to_f32() * 12.0, top: 0.0, right: 6.0, bottom: 0.0 }
+    })
+    let msg: Msg = if r.folder { .Files(.ToggleFolder { path: r.path.clone() }) } else { .Files(.Open { path: r.path.clone() }) }
+    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: TREE_ROW_H }, gap: 4.0, align: .Center }) { mut v =>
+        v.button_box("row", words, .Fill, .Fixed { pt: TREE_ROW_H }, st, msg)
+        if r.changed {
+            v.rect("changed", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(changed()), corners: .Capsule }) })
+            v.decorative()
+        }
+    }
+}
+
+priv fn draw_code(s: State, h: f32, mut v: ui.View<Msg>) {
+    if s.files.code.len() == 0u64 {
+        let quiet = quiet_ink(mut v)
+        v.text_box("blank", "This file is empty.", .Fill, .Hug, quiet)
+        return
+    }
+    let view_h = std.num.max(0.0, h - 62.0)
+    let at = list_at(s.files.scroll_code, CODE_ROW_H, view_h, s.files.code.len())
+    let most = std.num.max(0.0, s.files.code.len().to_f32() * CODE_ROW_H - view_h)
+    let num_st = v.style(ui.Style { color: .Some(muted().with_alpha(0.7)), font: ui.Font.aligned(11.0, ui.FACE_MONO, ui.TextAlign.Right) })
+    v.list("code", ui.Box { w: .Fill, h: .Fill }, at, |mut v| {
+        for i in at.first..at.end {
+            let line = s.files.code[i].clone()
+            draw_code_line(line, num_st, mut v)
+        }
+    })
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(.Files(.ScrollCode { dy, max: most })),
+        _ => .Pass
+    } }
+}
+
+priv fn draw_code_line(line: FilesCodeLine, num_st: ui.StyleId, mut v: ui.View<Msg>) {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row_ix(line.no - 1u64, ui.Box { w: .Fill, h: .Fixed { pt: CODE_ROW_H }, gap: 0.0, align: .Start, style: clip }) { mut v =>
+        v.text_box("no", "${line.no}", .Fixed { pt: 40.0 }, .Hug, num_st)
+        v.text("pad", " ", num_st)
+        for j in 0..line.runs.len() {
+            let run = line.runs[j]
+            v.text("s$j", line.text[run.start..run.end], ink(mut v, tone_color(run.tone), 12.0, ui.FACE_MONO))
+        }
+    }
+}
+
+priv fn files_draw_head(s: State, narrow: bool, mut v: ui.View<Msg>) {
+    let mono = ink(mut v, text(), 12.0, ui.FACE_MONO)
+    let quiet = quiet_ink(mut v)
+    v.row("file_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        if narrow { action(mut v, "all_files", "All files", .Plain, .Files(.AllFiles)) }
+        v.text_box("path", s.files.path.clone(), .Fill, .Hug, mono)
+        if s.files.editing is .Some(_) {
+            action(mut v, "save", "Save", .Main, .Files(.Save))
+            action(mut v, "stop_edit", "Stop editing", .Plain, .Files(.StopEdit))
+        } else if s.files_can_edit() && (s.files.shown is .Text { .. }) {
+            action(mut v, "edit", "Edit", .Plain, .Files(.StartEdit))
+        }
+    }
+    let locked = s.files_locked_words()
+    if !locked.is_empty() && s.files.editing is .None && !s.files.path.is_empty() {
+        v.text_box("locked", locked, .Fill, .Hug, quiet)
+    }
+    if !s.files.error.is_empty() { v.text_box("error", s.files.error.clone(), .Fill, .Hug, ink(mut v, bright(), 12.0, ui.FACE_REGULAR)) }
+}
+
+priv fn draw_conflict(s: State, mut v: ui.View<Msg>) {
+    if s.files.conflict is .Some(_) {
+        let box_st = v.style(ui.Style { bg: .Some(tint(changed(), 0.12)), radius: 8.0, pad: ui.Insets.all(10.0) })
+        let words = body_ink(mut v)
+        v.col("conflict", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: box_st }) { mut v =>
+            v.text_box("message", "The agent changed this file.", .Fill, .Hug, words)
+            v.row("buttons", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                action(mut v, "load_new", "Load the new version", .Plain, .Files(.LoadNew))
+                action(mut v, "keep_mine", "Keep mine", .Plain, .Files(.KeepMine))
+            }
+        }
+    }
+}
+
+priv fn draw_view_file(s: State, h: f32, mut v: ui.View<Msg>) {
+    match s.files.shown {
+        .Text { .. } => draw_code(s, h, mut v),
+        .Loading => v.text_box("loading", "Reading the file.", .Fill, .Hug, quiet_ink(mut v)),
+        .TooLarge { bytes } => v.text_box("too_large", "This file is too large to show ($bytes bytes).", .Fill, .Hug, quiet_ink(mut v)),
+        .Binary { bytes } => v.text_box("binary", "This file is binary ($bytes bytes).", .Fill, .Hug, quiet_ink(mut v)),
+        .Failed { why } => v.text_box("failed", why.clone(), .Fill, .Hug, quiet_ink(mut v)),
+        .None => v.text_box("choose", "Choose a file.", .Fill, .Hug, quiet_ink(mut v))
+    }
+}
+
+priv fn draw_file_pane(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let narrow = w < 560.0
+    v.col("file", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        if s.files.path.is_empty() {
+            v.text_box("choose", "Choose a file to read.", .Fill, .Hug, quiet_ink(mut v))
+            let locked = s.files_locked_words()
+            if !locked.is_empty() { v.text_box("locked", locked, .Fill, .Hug, quiet_ink(mut v)) }
+            return
+        }
+        files_draw_head(s, narrow, mut v)
+        if s.files.editing is .Some(d) {
+            draw_conflict(s, mut v)
+            v.col("editor_box", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(side()), radius: 7.0, pad: ui.Insets.all(8.0) }) }) { mut v =>
+                v.editor_in("editor", "File text", .Fill, .Fill, ui.Font.sized(12.0, ui.FACE_MONO), d.doc, d.owner)
+            }
+        } else {
+            draw_view_file(s, h, mut v)
+        }
     }
 }
 
 /// Draws the Files tool in a body `w` by `h`.
 pub fn draw_files_tool(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
-    let _ = s.files.path.is_empty()
-    let _ = w
-    let _ = h
-    let quiet = quiet_ink(mut v)
-    v.col("files_tool", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets.all(16.0) }) }) { mut v =>
-        v.text_box("empty", "Open a task to see its files.", .Fill, .Hug, quiet)
+    if s.files.context.is_empty() && s.files.rows.is_empty() && s.files.path.is_empty() {
+        let quiet = quiet_ink(mut v)
+        v.col("files_tool", ui.Box { w: .Fill, h: .Fill, style: tool_pad(mut v) }) { mut v =>
+            v.text_box("empty", "Open a task to see its files.", .Fill, .Hug, quiet)
+        }
+        return
+    }
+    let pad = tool_pad(mut v)
+    if s.files.editing is .Some(_) { v.key(.Char { ch: 115u32 }, ui.Mods { cmd: true }, .Files(.Save)) }
+    v.col("files_tool", ui.Box { w: .Fill, h: .Fill, style: pad, gap: 8.0 }) { mut v =>
+        let narrow = w < 560.0
+        if narrow && !s.files.narrow_tree && !s.files.path.is_empty() {
+            draw_file_pane(s, w, h, mut v)
+        } else if narrow {
+            draw_tree(s, h, mut v)
+        } else {
+            let tree_w = if w < 720.0 { 200.0 } else { 240.0 }
+            v.row("split", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                v.col("tree_col", ui.Box { w: .Fixed { pt: tree_w }, h: .Fill }) { mut v =>
+                    draw_tree(s, h, mut v)
+                }
+                v.col("file_col", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    draw_file_pane(s, w - tree_w - 10.0, h, mut v)
+                }
+            }
+        }
     }
 }

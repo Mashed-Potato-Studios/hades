@@ -1,0 +1,204 @@
+/// Addresses, plain-word errors, hide rules, and the WebPane calls Browser asks for.
+namespace hades.app
+
+priv fn bs_state() -> State {
+    let t = hades.core.Task { station: .Build, status: .Running, repo: "/r", ..a_task("t1") }
+    let places = (Workspaces {}).visit("/r", "main", "t1").keep_layout("/r", hades.panels.open(hades.panels.standard(), .Browser))
+    State {
+        tasks: [t], open: "t1", places
+        tool_picked: true
+        browser: BrowserState { project: "/r", address: "http://localhost:3000/", typed: "http://localhost:3000/", works: true }
+        ..a_state()
+    }
+}
+
+priv layer FakeWebPane(log: std.sync.Channel<str>, st: WebState): WebPane {
+    fn works() -> bool { true }
+    fn place(host: u64, slot: u32, x: f32, y: f32, w: f32, h: f32, visible: bool) {
+        let _ = log.try_send("place $slot $visible")
+    }
+    fn load(host: u64, url: str) { let _ = log.try_send("load $url") }
+    fn back(host: u64) { let _ = log.try_send("back") }
+    fn forward(host: u64) { let _ = log.try_send("forward") }
+    fn reload(host: u64) { let _ = log.try_send("reload") }
+    fn stop(host: u64) { let _ = log.try_send("stop") }
+    fn state(host: u64) -> WebState { let _ = log.try_send("state"); st.clone() }
+    fn close(host: u64) { let _ = log.try_send("close") }
+}
+
+priv fn bs_lines(log: std.sync.Channel<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    while log.try_recv() is .Ok(line) { out.push(line.clone()) }
+    out
+}
+
+test "clean_address adds http on local hosts and https elsewhere, and keeps full addresses" {
+    assert clean_address("localhost:3000") == .Some("http://localhost:3000")
+    assert clean_address("127.0.0.1:8080/x") == .Some("http://127.0.0.1:8080/x")
+    assert clean_address("[::1]:5173") == .Some("http://[::1]:5173")
+    assert clean_address("example.com") == .Some("https://example.com")
+    assert clean_address("example.com:8443/a?b=1#c") == .Some("https://example.com:8443/a?b=1#c")
+    assert clean_address("http://Example.com/x") == .Some("http://Example.com/x")
+    assert clean_address("https://example.com") == .Some("https://example.com")
+}
+
+test "clean_address refuses other schemes, credentials, spaces, controls and long strings" {
+    let refused: Vec<str> = [
+        "", "file:///etc/passwd", "file:/x", "javascript:alert(1)", "data:text/html,hi",
+        "about:blank", "ftp://example.com", "mailto:a@b.c", "http://user:pass@example.com",
+        "http://user@example.com", "localhost:3000/a b", "http://example.com/\t", "http://example.com/\n",
+        "http://example.com/a\u{0}b", "/etc/passwd", "//example.com", "localhost:abc",
+        "http://example.com:99999", "http://:3000", "httpx://example.com", "httpsx://example.com"
+    ]
+    for s in refused { assert clean_address(s.clone()) is .None }
+    let long = ""
+    for _ in 0..=2048 { long.push("a") }
+    assert clean_address(long) is .None
+    let ok = ""
+    for _ in 0..2040 { ok.push("a") }
+    assert clean_address(ok) is .Some(_)
+}
+
+test "errors are plain words and titles are cut to 200 characters as text" {
+    assert error_words(-1004i64, "http://localhost:3000/") == "Nothing answers at localhost:3000. Is the server running?"
+    assert error_words(-1001i64, "http://127.0.0.1:8080/x").contains("Nothing answers at 127.0.0.1:8080")
+    assert error_words(-1003i64, "http://nohost.invalid/").contains("There is no host called nohost.invalid.")
+    assert error_words(-1201i64, "https://example.com/").contains("not secure")
+    assert error_words(0i64, "") == "" && error_words(-999i64, "") == ""
+    assert error_words(-55i64, "http://example.com/") == "That page could not be opened."
+    let long = ""
+    for _ in 0..260 { long.push("x") }
+    long.push("\n<script>alert(1)</script>")
+    let cut = page_text(long, 200u64)
+    assert cut.char_count() == 200 && !cut.contains("\n")
+    assert page_text("  a\n b  ", 10u64) == "a b"
+}
+
+test "the address bar opens and stops loading, and Commit reports a bad address" {
+    let s = BrowserState {}
+    let opened = BrowserState.take(s, .Open { address: "localhost:3000" })
+    assert opened.address == "http://localhost:3000" && opened.loading && opened.acts == [BrowserAct.Load { url: "http://localhost:3000" }]
+    let bad = BrowserState.take(opened.clone(), .CommitAddress)
+    assert bad.error == "" && bad.acts[bad.acts.len() - 1] == BrowserAct.Load { url: "http://localhost:3000" }
+    let draft = BrowserState.take(opened.clone(), .DraftAddress { text: "file:///x" })
+    assert draft.typing && draft.typed == "file:///x"
+    let refused = BrowserState.take(draft, .CommitAddress)
+    assert refused.error == ADDRESS_REFUSED && refused.typing && refused.acts.len() == 1
+    let stopped = BrowserState.take(opened, .Stop)
+    assert !stopped.loading && stopped.acts[stopped.acts.len() - 1] == BrowserAct.Stop
+    let reload = BrowserState.take(stopped, .Reload)
+    assert reload.loading && reload.acts[reload.acts.len() - 1] == BrowserAct.Reload
+}
+
+test "page news fills address, title, buttons and error, and never overwrites a typed address" {
+    let s = bs_state()
+    s.browser = BrowserState { typing: true, typed: "typing", ..s.browser.clone() }
+    let ws = WebState { url: "http://localhost:3000/page", title: "A page", loading: false, back: true, forward: true, error: 0i64, error_url: "" }
+    let got = s.browser.news(ws)
+    assert got.address == "http://localhost:3000/" && got.title == "A page" && got.can_back && got.can_forward && !got.loading
+    let fail = WebState { url: "http://localhost:3000/", title: "", loading: false, back: false, forward: false, error: -1004i64, error_url: "http://localhost:3000/" }
+    let errored = got.news(fail)
+    assert errored.error == "Nothing answers at localhost:3000. Is the server running?" && errored.error_code == -1004i64
+    let local = BrowserState { error: ADDRESS_REFUSED, error_code: 0i64, ..errored.clone() }
+    let still = local.news(WebState { url: "http://localhost:3000/", error: 0i64, ..WebState {} })
+    assert still.error == ADDRESS_REFUSED
+    let typed = BrowserState.take(local, .StopTyping)
+    assert !typed.typing && typed.typed == typed.address
+}
+
+test "Browser is shown only when its tool is in view and nothing covers the dock" {
+    let s = bs_state()
+    assert s.browser_shown()
+    let other = State { places: s.places.keep_layout("/r", hades.panels.open(hades.panels.standard(), .Change)), browser: s.browser.clone(), ..s.clone() }
+    assert !other.browser_shown()
+    let closed = State { places: s.places.keep_layout("/r", hades.panels.toggle_dock(hades.panels.standard())), browser: s.browser.clone(), ..s.clone() }
+    assert !closed.browser_shown()
+    let no_task = State { tasks: [], open: "", places: (Workspaces {}), ..s.clone() }
+    assert !no_task.browser_shown()
+    let filled_other = State { places: s.places.keep_layout("/r", hades.panels.fill(hades.panels.standard(), .Change)), browser: s.browser.clone(), ..s.clone() }
+    assert !filled_other.browser_shown()
+}
+
+test "Browser hides under a menu" {
+    let s = bs_state()
+    let tab_menu = State { window: Panes { menu: .Tool { tool: .Browser }, ..s.window.clone() }, browser: s.browser.clone(), ..s.clone() }
+    assert !tab_menu.browser_shown()
+    let account_menu = State { auth: charon.client.Auth { menu_open: true, ..s.auth.clone() }, browser: s.browser.clone(), ..s.clone() }
+    assert !account_menu.browser_shown()
+}
+
+test "Browser hides under a dialog" {
+    let s = bs_state()
+    let cancel = State { ask_cancel: "t1", browser: s.browser.clone(), ..s.clone() }
+    let remove = State { ask_remove: "t1", browser: s.browser.clone(), ..s.clone() }
+    let disconnect = State { ask_disconnect: "openrouter", browser: s.browser.clone(), ..s.clone() }
+    let close = State { window: Panes { ask_close: "/r", ..s.window.clone() }, browser: s.browser.clone(), ..s.clone() }
+    let page = State { auth: charon.client.Auth { page: .Team, ..s.auth.clone() }, browser: s.browser.clone(), ..s.clone() }
+    for x in [cancel, remove, disconnect, close, page] { assert !x.browser_shown() }
+}
+
+test "Browser hides under a dragged tab" {
+    let s = bs_state()
+    let drag = State { window: Panes { drag: .Some(Dragged { tool: .Browser, x: 10.0, y: 10.0 }), ..s.window.clone() }, browser: s.browser.clone(), ..s.clone() }
+    assert !drag.browser_shown()
+}
+
+test "Browser hides on another screen of Hades and for another project" {
+    let s = bs_state()
+    for screen in [Screen.Settings, Screen.NewTask, Screen.Splash, Screen.Stopped] {
+        let x = State { screen, browser: s.browser.clone(), ..s.clone() }
+        assert !x.browser_shown()
+    }
+    let off = State { browser: BrowserState { project: "/other", ..s.browser.clone() }, ..s.clone() }
+    assert !off.browser_shown()
+}
+
+test "the browser remembers each project's last address and saves it once" {
+    let s = bs_state()
+    s.places = s.places.visit("/other", "main", "t2").visit("/r", "", "")
+    assert s.places.list.len() == 2
+    s.browser = BrowserState { project: "/r", address: "http://localhost:3000/a", ..s.browser.clone() }
+    s.remember_browser()
+    assert s.places.list[0].browser == "http://localhost:3000/a"
+    assert s.places.list[1].browser == ""
+    assert flush_layout(mut s).contains(Command.KeepBrowser { repo: "/r", url: "http://localhost:3000/a" })
+    s.remember_browser()
+    assert s.window.keep_in == 0 && flush_layout(mut s).is_empty()
+    // The desk's list may be older than what the window knows.
+    s.take_places((Workspaces {}).visit("/other", "main", "t2").visit("/r", "main", "t1"))
+    assert s.places.list.any { w => w.repo == "/r" && w.browser == "http://localhost:3000/a" }
+}
+
+test "Reload after a page that never came asks for its address again" {
+    let failed = BrowserState { address: "http://localhost:3000/", error: "Nothing answers", error_code: -1004 }
+    let again = BrowserState.take(failed, .Reload)
+    assert again.acts == [BrowserAct.Load { url: "http://localhost:3000/" }] && again.error.is_empty() && again.loading
+    assert BrowserState.take(BrowserState { address: "http://localhost:3000/" }, .Reload).acts == [BrowserAct.Reload]
+}
+
+test "flush_browser hands every action to the pane and clears its queue" {
+    let log = std.sync.Channel.unbounded<str>()
+    let s = bs_state()
+    s.browser.acts = [
+        BrowserAct.Load { url: "http://localhost:3000/" }, BrowserAct.Back, BrowserAct.Forward,
+        BrowserAct.Reload, BrowserAct.Stop
+    ]
+    provide { FakeWebPane(log, WebState {}) } {
+        s.flush_browser(7u64)
+    }
+    assert s.browser.acts.len() == 0
+    assert bs_lines(log) == ["load http://localhost:3000/", "back", "forward", "reload", "stop"]
+    std.sync.Channel.release(move log)
+}
+
+test "place_browser places the page only while Browser is shown with a page and works" {
+    let log = std.sync.Channel.unbounded<str>()
+    let s = bs_state()
+    provide { FakeWebPane(log, WebState {}) } {
+        s.place_browser(3u64, 100.0, 40.0, 400.0, 500.0, true)
+        let hidden = State { window: Panes { menu: .Tool { tool: .Browser }, ..s.window.clone() }, browser: s.browser.clone(), ..s.clone() }
+        hidden.place_browser(3u64, 1.0, 2.0, 3.0, 4.0, true)
+    }
+    assert bs_lines(log) == ["place 1 true", "place 1 false"]
+    std.sync.Channel.release(move log)
+}

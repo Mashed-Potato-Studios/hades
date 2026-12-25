@@ -3,6 +3,9 @@ namespace hades.app.main
 
 bundle Mac = { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost }
 
+/// What the terminal's shells need.
+bundle Shells = { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs }
+
 bundle System = { Mac, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Random }
 
 priv enum Part { Desk { config: hades.app.Config }, Line, Services, Work }
@@ -97,7 +100,13 @@ priv fn manage_usage(mut s: hades.app.State) needs { ui.desktop.Host } {
     try { ui.desktop.open_url("https://chatgpt.com/settings/usage")? } catch { e => s.problem = "The browser did not open: $e" }
 }
 
-priv fn open_window(move s: hades.app.State, w: hades.app.Wires, account: charon.client.Wires, avatars: hades.app.Avatars) needs { ui.WindowHost, ui.desktop.Host, hades.app.TitleBar, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+/// Opens the page of the Browser tool in the person's own browser.
+priv fn open_outside(mut s: hades.app.State) needs { ui.desktop.Host } {
+    if s.browser.address.is_empty() { return }
+    try { ui.desktop.open_url(s.browser.address)? } catch { e => s.problem = "The browser did not open: $e" }
+}
+
+priv fn open_window(move s: hades.app.State, w: hades.app.Wires, account: charon.client.Wires, avatars: hades.app.Avatars) needs { ui.WindowHost, ui.desktop.Host, hades.app.TitleBar, hades.app.WebPane, Shells } {
     let still = s.still
     let r = ui.app.Runner.open<ui.app.Main, hades.app.Msg>()
     r.set_fonts(hades.app.fonts())
@@ -107,30 +116,37 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, account: charon
         mut s,
         { _, mut sh =>
             sh.window_with(ui.app.MAIN, "Hades", hades.app.window_spec(still))
-            sh.on_close(.Quit)
+            sh.on_close(hades.app.Msg.Quit)
+            sh.on_change { w => hades.app.Msg.Files(hades.app.FilesMsg.WindowFocus { on: w.focused }) }
             sh.every("news", std.time.millis(100), .Tick)
             hades.app.declare_shells(shells, mut sh)
         },
         { _, s, mut v => hades.app.draw(s, mut v) },
         { mut s, move m, mut cmds =>
-            if m is .Quit {
-                if s.ask_to_quit() { cmds.quit() }
-            }
-            if m is .TitleBarDoubleClick { hades.app.TitleBar.double_click() }
             while w.news.try_recv() is .Ok(n) { hades.app.take_news(mut s, n) }
             s.take_auth(account)
-            if m is .Auth(a) { s.auth.update(a, account) }
-            if m is .ChooseFolder { choose_folder(mut s, w) }
-            if m is .ManageUsage { manage_usage(mut s) }
-            for c in hades.app.update(mut s, m) { w.send(c) }
-            if s.take_quit() { cmds.quit() }
+            // Nothing is done yet if it would lose text that is not saved: the window asks first.
+            if s.gate(m) is .Some(go) {
+                if go is .Quit && s.ask_to_quit() { cmds.quit() }
+                if go is .TitleBarDoubleClick { hades.app.TitleBar.double_click() }
+                if go is .Auth(a) { s.auth.update(a, account) }
+                if go is .ChooseFolder { choose_folder(mut s, w) }
+                if go is .ManageUsage { manage_usage(mut s) }
+                if go is .Browser(.FocusAddress) { cmds.focus(hades.app.browser_address_id(s)) }
+                if go is .Browser(.OpenInBrowser) { open_outside(mut s) }
+                for c in hades.app.update(mut s, go) { w.send(c) }
+                if s.take_quit() { cmds.quit() }
+            }
+            for j in hades.app.take_file_jobs(mut s) { let _ = w.work.try_send(j.clone()) }
         },
     ) {
         avatars.refresh(mut r, mut s)
         hades.app.keep_window(mut follow, mut r, mut s)
         hades.app.keep_shells(mut r, mut s, mut shells, w)
+        hades.app.keep_browser(mut s, mut r)
     }
     hades.app.close_all_shells(move shells)
+    hades.app.WebPane.close(0u64)
     // A layout moved just before the window closed has not been saved yet.
     for c in hades.app.flush_layout(mut s) { let _ = w.commands.try_send(c.clone()) }
     r.close()
@@ -181,7 +197,7 @@ priv fn open_home(dir: str) -> std.os.Fd needs { std.sys.Process, std.sys.Clock,
 }
 
 /// Opens everything saved and runs until the window closes.
-priv fn run_app(dir: str) needs { Mac, hades.accounts.Machine, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, hades.app.TitleBar, hades.app.AvatarDecoder, pty.PtySys, std.os.Libc } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
+priv fn run_app(dir: str) needs { Mac, hades.accounts.Machine, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, hades.app.TitleBar, hades.app.AvatarDecoder, hades.app.WebPane, Shells } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
     let lock = open_home(dir)?
     defer std.sys.Fs.close_quiet(move lock)
     let config = hades.app.load_config(dir)?
@@ -226,7 +242,7 @@ priv fn run_app(dir: str) needs { Mac, hades.accounts.Machine, ui.WindowHost, ui
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, hades.app.TitleBar, hades.app.AvatarDecoder, ui.desktop.DesktopSys, ui.desktop.Host.Live, charon.client.Keychain, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Env.Snapshot, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+    provide { ui.WindowHost, hades.app.TitleBar, hades.app.AvatarDecoder, hades.app.WebPane.Mac, hades.app.WebPaneSys, ui.desktop.DesktopSys, ui.desktop.Host.Live, charon.client.Keychain, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Env.Snapshot, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
         let args = std.os.args()
         let dir = if args.len() > 0 { args[0].clone() } else { "${std.sys.Env.var("HOME") ?? "/var/empty"}/Library/Application Support/Hades" }
         let (why, file) = try {

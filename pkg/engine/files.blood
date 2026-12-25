@@ -1,0 +1,175 @@
+/// Safe listing, reading and saving of the files inside one folder.
+namespace hades.engine
+
+/// More than this is too large to show as text.
+priv const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024
+/// A tree never lists more files than this.
+priv const MAX_FILES: u64 = 50_000
+
+@derive(Eq, Show)
+pub enum FileText {
+    Text { text: str }
+    TooLarge { bytes: u64 }
+    Binary { bytes: u64 }
+}
+
+@derive(Eq, Show)
+pub enum FileError {
+    /// The path is not a plain relative path inside the folder, or leads out of it.
+    Outside
+    /// There is nothing at the path.
+    Gone
+    /// The file on disk is not the text the person started from.
+    Changed { now: str }
+    Io { why: str }
+}
+
+/// Every file in `root` that git knows or does not ignore, that still exists.
+pub fn list_files(root: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { FileError } {
+    let real_root = resolve_root(root)?
+    let st = stat_of(real_root)?
+    if !(st.kind is .Dir) { fail .Io { why: "Not a folder: $root" } }
+    let out = try {
+        git_read(GitPlace { git_dir: "", work_tree: real_root.clone() }, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?
+    } catch {
+        GitError.Failed { command, detail } => fail .Io { why: "git $command: $detail" }
+        std.sys.IoError { kind, path } => fail .Io { why: io_parts(kind, path) }
+    }
+    let files: Vec<str> = []
+    for name in out.split("\0") {
+        if name.is_empty() { continue }
+        if files.len() >= MAX_FILES { break }
+        if unsafe_path(name) { continue }
+        let full = "$real_root/$name"
+        let exists = try { std.sys.Fs.exists(full)? } catch {
+            std.sys.IoError { kind, path } => fail .Io { why: io_parts(kind, path) }
+        }
+        if exists { files.push(name.clone()) }
+    }
+    files
+}
+
+/// The text of one regular file inside `root`, or why it is not shown as text.
+pub fn read_file(root: str, path: str) -> FileText needs { std.sys.Fs } fails { FileError } {
+    let real_root = resolve_root(root)?
+    let real = resolve_read(real_root, path)?
+    let st = stat_of(real)?
+    if !(st.kind is .File) { fail .Io { why: "Not a regular file: $path" } }
+    if st.len > MAX_TEXT_BYTES { return .TooLarge { bytes: st.len } }
+    let bytes = try { std.sys.Fs.read(real)? } catch {
+        std.sys.IoError { kind, .. } => fail .Io { why: io_parts(kind, path) }
+    }
+    let n = bytes.len()
+    if n > MAX_TEXT_BYTES { return .TooLarge { bytes: n } }
+    if std.bytes.find_byte(bytes.view_of(), 0u64, n, 0u8) < n { return .Binary { bytes: n } }
+    let text: Option<str> = try {
+        .Some(std.text.from_utf8_slice(bytes.view_of())?)
+    } catch {
+        std.Malformed { at: _ } => .None
+    }
+    match text {
+        .Some(value) => .Text { text: value }
+        .None => .Binary { bytes: n }
+    }
+}
+
+/// Replaces `path` with `after`, only if it still holds `before`. The old file stays whole on failure.
+pub fn save_file(root: str, path: str, before: str, after: str) needs { std.sys.Fs } fails { FileError } {
+    if unsafe_path(path) { fail .Outside }
+    let real_root = resolve_root(root)?
+    let (folder, leaf) = split_parent(path)?
+    let folder_path: str = if folder.is_empty() { real_root.clone() } else { "$real_root/$folder" }
+    let real_folder = try { std.sys.Fs.resolve(folder_path)? } catch {
+        std.sys.IoError { kind, .. } => fail .Io { why: io_parts(kind, path) }
+    }
+    let within = real_folder == real_root || under(real_root, real_folder)
+    if !within { fail .Outside }
+    let target = "$real_folder/$leaf"
+    // Read the entry itself, never through a link: a link could point out of the folder.
+    let st = stat_of(target)?
+    if st.kind is .Symlink { fail .Outside }
+    if !(st.kind is .File) { fail .Io { why: "Not a regular file: $path" } }
+    let bytes = try { std.sys.Fs.read(target)? } catch {
+        std.sys.IoError { kind, .. } => fail .Io { why: io_parts(kind, path) }
+    }
+    let wanted = std.bytes.of_str(before)
+    if !std.bytes.eq(bytes.view_of(), wanted.view_of()) {
+        let now = readable_text(bytes.view_of())
+        fail .Changed { now }
+    }
+    let out = std.bytes.of_str(after)
+    try { std.sys.Fs.write(target, out)? } catch {
+        std.sys.IoError { kind, .. } => fail .Io { why: io_parts(kind, path) }
+    }
+}
+
+priv fn io_parts(kind: std.sys.IoKind, path: str) -> str {
+    if path.is_empty() { return "${kind}" }
+    "$path: $kind"
+}
+
+priv fn resolve_root(root: str) -> str needs { std.sys.Fs } fails { FileError } {
+    if root.is_empty() || root.contains("\0") { fail .Outside }
+    try { std.sys.Fs.resolve(root)? } catch {
+        std.sys.IoError { kind, path } => fail map_io(kind, path)
+    }
+}
+
+priv fn map_io(kind: std.sys.IoKind, path: str) -> FileError {
+    if kind is .NotFound { return .Gone }
+    .Io { why: io_parts(kind, path) }
+}
+
+priv fn stat_of(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { FileError } {
+    try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind, .. } => fail map_io(kind, path)
+    }
+}
+
+priv fn under(root: str, path: str) -> bool {
+    if path == root { return true }
+    if root == "/" { return path.starts_with("/") && path.len > 1u64 }
+    path.starts_with("$root/")
+}
+
+/// A path is refused before any file system call if it could name something else.
+priv fn unsafe_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\0") { return true }
+    if std.path.is_abs(path) { return true }
+    for part in path.split("/") {
+        if part == ".." || std.text.lower(part) == ".git" { return true }
+    }
+    false
+}
+
+/// The resolved path of a file to read, proved to be inside `real_root`.
+priv fn resolve_read(real_root: str, path: str) -> str needs { std.sys.Fs } fails { FileError } {
+    if unsafe_path(path) { fail .Outside }
+    let joined = "$real_root/$path"
+    let real = try { std.sys.Fs.resolve(joined)? } catch {
+        std.sys.IoError { kind, .. } => fail map_io(kind, path)
+    }
+    if !under(real_root, real) || real == real_root { fail .Outside }
+    real
+}
+
+priv fn split_parent(path: str) -> (str, str) fails { FileError } {
+    let cut = std.text.rfind(path, "/") ?? path.len
+    if cut >= path.len { return ("", path.clone()) }
+    let folder = path[0u64..cut].clone()
+    let leaf = path[cut + 1u64..path.len].clone()
+    if leaf.is_empty() { fail .Outside }
+    (folder, leaf)
+}
+
+/// Text of the newer file for a Changed error, or empty when it is not readable text.
+priv fn readable_text(bytes: [u8]) -> str {
+    if bytes.len() > MAX_TEXT_BYTES { return "" }
+    if std.bytes.find_byte(bytes, 0u64, bytes.len(), 0u8) < bytes.len() { return "" }
+    let got: Option<str> = try {
+        .Some(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        std.Malformed { at: _ } => .None
+    }
+    got ?? ""
+}
