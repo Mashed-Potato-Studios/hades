@@ -108,13 +108,75 @@ test "typing a name, face or instructions for a follower makes it its own" {
     }
 }
 
+test "a goal asks what the person wants to reach and is created as a goal" {
+    let draft = TaskDraft { repo: "/r", title: " add accounts ", branch: "main", is_goal: true }
+    let s = State { new_task: draft, screen: .NewTask, ..a_state() }
+    assert update(mut s, .CreateTask) == [.CreateGoal { repo: "/r", title: "add accounts", branch: "main", local_network: false }]
+    assert s.creating && update(mut s, .CreateTask).is_empty()
+    let empty = State { new_task: TaskDraft { repo: "/r", title: " ", is_goal: true }, screen: .NewTask, ..a_state() }
+    assert update(mut empty, .CreateTask).is_empty() && empty.problem.contains("want to reach")
+}
+
 test "a task that cannot be made yet says which field is empty" {
     let full = TaskDraft { repo: "/r", title: "Add x", branch: "main" }
     for (draft, word) in [(TaskDraft { title: " ", ..full.clone() }, "what should be done"), (TaskDraft { repo: "", ..full.clone() }, "project folder"), (TaskDraft { branch: "", ..full.clone() }, "base branch")] {
         let s = State { new_task: draft.clone(), screen: .NewTask, ..a_state() }
         assert update(mut s, .CreateTask).len() == 0 && s.problem.contains(word)
-        for other in ["what should be done", "project folder", "base branch"] { assert other == word || !s.problem.contains(other) }
+        for other in ["what should be done", "want to reach", "project folder", "base branch"] { assert other == word || !s.problem.contains(other) }
     }
+}
+
+test "a person changes the parts' builders or drops one by sending the whole list" {
+    let parts: Vec<hades.core.Part> = [
+        hades.core.Part { title: "One", brief: "", builder: "builder", after: [] },
+        hades.core.Part { title: "Two", brief: "", builder: "builder", after: [0] },
+        hades.core.Part { title: "Three", brief: "", builder: "builder", after: [1] },
+    ]
+    let goal = hades.core.Task { id: "g1", is_goal: true, status: .WaitingForPerson, parts, ..a_task("g1") }
+    let s = State { tasks: [goal], open: "g1", ..a_state() }
+    let changed = update(mut s, .SetPartBuilder { at: 1, builder: "designer" })
+    assert changed == [.SubmitParts { task: "g1", parts: [
+        hades.core.Part { title: "One", brief: "", builder: "builder", after: [] },
+        hades.core.Part { title: "Two", brief: "", builder: "designer", after: [0] },
+        hades.core.Part { title: "Three", brief: "", builder: "builder", after: [1] },
+    ] }]
+    assert update(mut s, .DropPart { at: 2 }).is_empty()
+    let dropped = update(mut s, .DropPart { at: 1 })
+    assert dropped.len() == 1
+    match dropped[0] {
+        .SubmitParts { task, parts } => {
+            assert task == "g1" && parts.len() == 2
+            assert parts[0].title == "One" && parts[1].title == "Three" && parts[1].after == [0]
+        }
+        _ => assert false
+    }
+    let running = hades.core.Task { status: .Running, ..s.tasks[0].clone() }
+    let busy = State { tasks: [running], open: "g1", ..a_state() }
+    assert update(mut busy, .SetPartBuilder { at: 0, builder: "back_end" }).is_empty() && update(mut busy, .DropPart { at: 0 }).is_empty()
+}
+
+test "approving the parts' specs sends exactly the tasks and events seen" {
+    let goal = hades.core.Task {
+        id: "g1", is_goal: true, station: .Spec, status: .Merged,
+        parts: [
+            hades.core.Part { title: "One", brief: "", builder: "builder", after: [] },
+            hades.core.Part { title: "Two", brief: "", builder: "back_end", after: [] },
+            hades.core.Part { title: "Three", brief: "", builder: "designer", after: [0] },
+        ],
+        ..a_task("g1")
+    }
+    let first = hades.core.Task { id: "g1-1", part_of: "g1", station: .Spec, status: .WaitingForPerson, events: 5, ..a_task("g1-1") }
+    let middle = hades.core.Task { id: "g1-2", part_of: "g1", station: .Build, status: .Running, events: 9, ..a_task("g1-2") }
+    let last = hades.core.Task { id: "g1-3", part_of: "g1", station: .Spec, status: .WaitingForPerson, events: 11, ..a_task("g1-3") }
+    let s = State { tasks: [goal, first, middle, last], open: "g1", ..a_state() }
+    assert update(mut s, .ApproveSpecs) == [.ApproveSpecs { specs: [
+        SeenSpec { task: "g1-1", events: 5 },
+        SeenSpec { task: "g1-3", events: 11 },
+    ] }]
+    let alone = State { tasks: [s.tasks[0].clone(), s.tasks[1].clone()], open: "g1", ..a_state() }
+    assert update(mut alone, .ApproveSpecs).is_empty()
+    let task = State { tasks: [a_task("t1")], open: "t1", ..a_state() }
+    assert update(mut task, .ApproveSpecs).is_empty()
 }
 
 test "a step opens and closes, and uncommitted work goes with its task" {

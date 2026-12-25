@@ -1,0 +1,138 @@
+/// What the window knows about a goal and its parts, without drawing anything.
+namespace hades.app
+
+/// Whether a task is finished. An approved goal is finished only when all its parts are merged.
+pub fn task_finished(t: hades.core.Task, tasks: Vec<hades.core.Task>) -> bool {
+    if !t.is_goal { return t.is_finished() }
+    if t.status is .Cancelled { return true }
+    if !(t.status is .Merged) { return false }
+    if t.parts.is_empty() { return false }
+    for i in 0..t.parts.len() {
+        let id = hades.core.part_id(t.id, i)
+        let done = false
+        for o in tasks {
+            if o.id == id && o.status is .Merged { done = true }
+        }
+        if !done { return false }
+    }
+    true
+}
+
+/// An approved goal has status Merged, but it is still going on through its parts.
+pub fn goal_approved(t: hades.core.Task) -> bool { t.is_goal && t.status is .Merged }
+
+/// The teammate who builds a part: the one named, or the usual builder when none is.
+pub fn part_actor(part: hades.core.Part) -> hades.core.Actor {
+    let id = if part.builder.is_empty() { "builder" } else { part.builder.clone() }
+    hades.core.agent(id)
+}
+
+/// The three who build, with the part's builder marked.
+pub fn part_builder_items(team: Team, part: hades.core.Part) -> Vec<GiveItem> {
+    let cur = part_actor(part).id
+    let out: Vec<GiveItem> = []
+    for r in BUILD_ROLES {
+        let id = role_id(r)
+        out.push(GiveItem { owner: id.clone(), name: team.name(hades.core.agent(id)), current: id == cur })
+    }
+    out
+}
+
+/// The sentence above Approve: how many parts start now and how many wait for them.
+pub fn goal_start_sentence(parts: Vec<hades.core.Part>) -> str {
+    let now: u64 = 0
+    for p in parts { if p.after.is_empty() { now += 1 } }
+    let later = parts.len() - now
+    let now_words = if now == 1u64 { "1 task" } else { "${now} tasks" }
+    if later == 0u64 { return "Hades starts $now_words now." }
+    let later_words = if later == 1u64 { "1" } else { "${later}" }
+    let they = if now == 1u64 { "it is" } else { "they are" }
+    "Hades starts $now_words now, and $later_words when $they merged."
+}
+
+/// Where a part stands, in words for the part's card.
+pub fn stand_words(stand: hades.core.PartStand, tasks: Vec<hades.core.Task>) -> str {
+    match stand {
+        .Waits { on } => "Waits for ${on + 1u64}"
+        .Blocked { on } => "${on + 1u64} was cancelled. Reopen it to go on"
+        .Due => "Ready to start"
+        .Started { task } => {
+            for t in tasks {
+                if t.id == task { return "${station_name(t.station)}, ${status_words(t)}" }
+            }
+            "Started"
+        }
+    }
+}
+
+/// How many of a goal's parts are merged, as words.
+pub fn goal_progress(goal: hades.core.Task, tasks: Vec<hades.core.Task>) -> str {
+    let merged: u64 = 0
+    for i in 0..goal.parts.len() {
+        let id = hades.core.part_id(goal.id, i)
+        for t in tasks { if t.id == id && t.status is .Merged { merged += 1 } }
+    }
+    let total = goal.parts.len()
+    if total == 1u64 { "${merged} of 1 part merged" } else { "${merged} of ${total} parts merged" }
+}
+
+/// The part tasks of a goal at Spec that wait for the person, in the order of the parts.
+pub fn waiting_part_specs(goal: hades.core.Task, tasks: Vec<hades.core.Task>) -> Vec<hades.core.Task> {
+    let out: Vec<hades.core.Task> = []
+    for i in 0..goal.parts.len() {
+        let id = hades.core.part_id(goal.id, i)
+        for t in tasks {
+            if t.id == id && t.station is .Spec && t.status is .WaitingForPerson { out.push(t.clone()) }
+        }
+    }
+    out
+}
+
+/// Agent text on one safe line, cut after `max_chars` with an ellipsis. Control characters and line
+/// breaks become spaces, so a title can never break the row it is drawn in.
+pub fn safe_text(text: str, max_chars: u64) -> str {
+    if max_chars == 0u64 { return "" }
+    let room = max_chars * 4u64 + 8u64
+    let clean = charon.core.one_line(text, room)
+    let total = std.text.grapheme_count(clean)
+    if total <= max_chars { return clean }
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < clean.len && n < max_chars - 1u64 {
+        at = std.text.next_grapheme(clean, at)
+        n += 1
+    }
+    let out: str = clean[0..at].clone()
+    out.push("…")
+    out
+}
+
+/// Applies the messages about the open goal's parts and their specs.
+pub fn State.goal_msg(mut s: State, msg: Msg) -> Vec<Command> {
+    let .Some(t) = s.task() else { return [] }
+    match msg {
+        .SetPartBuilder { at, builder } => {
+            if !(t.is_goal && t.station is .Spec && t.status is .WaitingForPerson) || at >= t.parts.len() { return [] }
+            let parts: Vec<hades.core.Part> = []
+            for i in 0..t.parts.len() {
+                if i == at { parts.push(hades.core.Part { builder: builder.clone(), ..t.parts[i].clone() }) }
+                else { parts.push(t.parts[i].clone()) }
+            }
+            [.SubmitParts { task: t.id.clone(), parts }]
+        }
+        .DropPart { at } => {
+            if !(t.is_goal && t.station is .Spec && t.status is .WaitingForPerson) { return [] }
+            if at >= t.parts.len() || at + 1u64 >= t.parts.len() { return [] }
+            [.SubmitParts { task: t.id.clone(), parts: hades.core.without_part(t.parts, at) }]
+        }
+        .ApproveSpecs => {
+            if !t.is_goal { return [] }
+            let waiting = waiting_part_specs(t, s.tasks)
+            if waiting.len() < 2u64 { return [] }
+            let specs: Vec<SeenSpec> = []
+            for o in waiting { specs.push(SeenSpec { task: o.id.clone(), events: o.events }) }
+            [.ApproveSpecs { specs }]
+        }
+        _ => []
+    }
+}
