@@ -320,18 +320,80 @@ test "a new task says when no model is connected, and offers to connect one" {
     assert says(ready, connect) == ""
 }
 
-test "a task row shows the portrait of whoever holds its station, and finished tasks have none" {
-    let build = hades.core.Task { station: .Build, status: .Queued, ..a_task("t1") }
-    let s = State { tasks: [build.clone()], ..a_state() }
-    let w = tv_scene(s, 1360.0, 860.0)
-    let item = task_item(0, 0)
-    let meta = item.child("face").child("meta")
-    let r = tv_rect(w, meta.child("portrait"))
-    assert r.w > 0.0 && (r.w - 20.0).abs() < 1.0
-    let mr = tv_rect(w, meta)
-    assert r.x + r.w <= mr.x + mr.w + 0.6
-    assert says(s, meta).contains("Theo")
-    let done = State { tasks: [hades.core.Task { status: .Merged, ..build }], ..a_state() }
-    let wd = tv_scene(done, 1360.0, 860.0)
-    assert wd.rect_of(meta.child("portrait")) is .None
+priv fn tv_meta(group: u64, index: u64) -> ui.Id { task_item(group, index).child("face").child("meta") }
+priv fn tv_x(scene: ui.Scene<Msg>, id: ui.Id) -> f32 { tv_rect(scene, id).x }
+priv fn tv_w(scene: ui.Scene<Msg>, id: ui.Id) -> f32 { tv_rect(scene, id).w }
+priv fn tv_tap(mut x: Shown, mut w: ui.Scene<Msg>, id: ui.Id) {
+    let r = w.rect_of(id) ?? ui.Rect.zero()
+    let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    w.input_with(mut x, .Move { x: cx, y: cy }, tv_show, catch_msg)
+    w.input_with(mut x, .Down { x: cx, y: cy }, tv_show, catch_msg)
+    w.input_with(mut x, .Up { x: cx, y: cy }, tv_show, catch_msg)
+}
+test "a task row shows the worker at its right end, the open task shows the person first, and waiting shows the holder faded" {
+    let s = State { tasks: [hades.core.Task { station: .Build, status: .Running, ..a_task("t1") }, hades.core.Task { station: .Build, status: .Queued, ..a_task("t2") }], open: "t1", ..a_state() }
+    let w = tv_scene(s.clone(), 1360.0, 860.0)
+    let meta = tv_meta(0, 0)
+    let person = meta.child("person").child("at")
+    let worker = meta.child("worker").child("at")
+    assert (tv_w(w, person) - 20.0).abs() < 0.05 && (tv_w(w, worker) - 20.0).abs() < 0.05
+    assert tv_x(w, person) + 20.0 <= tv_x(w, worker) + 0.1 && tv_x(w, worker) + 20.0 <= tv_x(w, meta) + tv_w(w, meta) + 0.6
+    assert (tv_rect(w, meta).h - 20.0).abs() < 0.1 && says(s, worker.child("peek")).contains("Theo")
+    let qmeta = tv_meta(0, 1)
+    let waiting = qmeta.child("waiting")
+    assert (tv_w(w, waiting.child("portrait")) - 20.0).abs() < 0.05
+    let wi = w.slab.shown.find(waiting) ?? 0u64
+    assert (w.slab.shown.style[wi].opacity - 0.45).abs() < 0.001
+    assert w.rect_of(qmeta.child("worker")) is .None && w.rect_of(qmeta.child("person")) is .None && says(s, qmeta).contains("Theo")
+    let x = Shown { s: s.clone() }
+    let sw = ui.Scene.open<Msg>(4096, 1360.0, 860.0)
+    sw.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = sw.step_with(x, mut sh, ui.OutlineText {}, tv_show)
+    tv_tap(mut x, mut sw, worker.child("peek"))
+    assert x.sent == [Msg.Peek { task: "t1", who: "builder" }]
+    tv_tap(mut x, mut sw, waiting.child("portrait").child("peek"))
+    assert x.sent == [Msg.Peek { task: "t1", who: "builder" }, Msg.Peek { task: "t2", who: "builder" }]
+    tv_tap(mut x, mut sw, task_item(0, 1).child("face").child("title"))
+    assert x.sent == [Msg.Peek { task: "t1", who: "builder" }, Msg.Peek { task: "t2", who: "builder" }, Msg.OpenTask { id: "t2" }]
+}
+test "a task waiting for the person has no portrait, and a row keeps its height as portraits come and go" {
+    let tasks: Vec<hades.core.Task> = [
+        hades.core.Task { station: .Build, status: .Running, ..a_task("t1") },
+        hades.core.Task { station: .Build, status: .WaitingForPerson, ..a_task("t2") },
+        hades.core.Task { station: .Build, status: .Queued, ..a_task("t3") },
+        hades.core.Task { station: .Build, status: .Paused, ..a_task("t4") },
+        hades.core.Task { station: .Merge, status: .Merged, ..a_task("t5") },
+    ]
+    let w = tv_scene(State { tasks, ..a_state() }, 1360.0, 860.0)
+    let h = tv_rect(w, task_item(0, 0)).h
+    for id in [task_item(0, 1), task_item(1, 0), task_item(1, 1), task_item(2, 0)] { assert tv_near(h, tv_rect(w, id).h) }
+    assert w.rect_of(tv_meta(0, 0).child("worker")) is .None && w.rect_of(tv_meta(0, 0).child("waiting")) is .None && w.rect_of(tv_meta(0, 0).child("person")) is .None
+    assert w.rect_of(tv_meta(0, 1).child("worker")) is .None && w.rect_of(tv_meta(0, 1).child("waiting")) is .None
+    assert w.rect_of(tv_meta(1, 0).child("waiting")) is .None && w.rect_of(tv_meta(1, 0).child("worker")) is .Some(_)
+    assert w.rect_of(tv_meta(1, 1).child("waiting")) is .Some(_) && w.rect_of(tv_meta(1, 1).child("worker")) is .None
+    assert w.rect_of(tv_meta(2, 0).child("worker")) is .None && w.rect_of(tv_meta(2, 0).child("waiting")) is .None
+}
+test "the person's portrait glides to the task chosen, and Reduce Motion puts it there at once" {
+    let a = hades.core.Task { station: .Build, status: .Queued, ..a_task("t1") }
+    let b = hades.core.Task { station: .Build, status: .Queued, ..a_task("t2") }
+    let s = State { tasks: [a, b], open: "t1", ..a_state() }
+    let new_id = tv_meta(0, 1).child("person").child("at")
+    for (pref, glides) in [(ui.MotionPref.Full, true), (ui.MotionPref.Reduced, false)] {
+        let x = Shown { s: s.clone() }
+        let w = ui.Scene.open<Msg>(4096, 1360.0, 860.0)
+        w.prefer(pref)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(x, mut sh, ui.OutlineText {}, tv_show)
+        w.input_with(mut x, .Tick { now_ns: 100_000_000 }, tv_show, catch_msg)
+        let _ = w.step_with(x, mut sh, ui.OutlineText {}, tv_show)
+        x.s.open = "t2"
+        w.invalidate()
+        w.input_with(mut x, .Tick { now_ns: 116_000_000 }, tv_show, catch_msg)
+        let _ = w.step_with(x, mut sh, ui.OutlineText {}, tv_show)
+        assert (w.motion.at(new_id, .Shared, 116_000_000).x < 0.5) == glides
+        w.input_with(mut x, .Tick { now_ns: 1_116_000_000 }, tv_show, catch_msg)
+        let _ = w.step_with(x, mut sh, ui.OutlineText {}, tv_show)
+        assert w.motion.at(new_id, .Shared, 1_116_000_000).x > 0.99 && !w.wants_frame()
+    }
 }
