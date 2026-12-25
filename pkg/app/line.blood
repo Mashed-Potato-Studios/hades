@@ -3,7 +3,10 @@ namespace hades.app
 
 /// How long a check may take. A model that must load into memory first can need most of a minute.
 priv const CHECK_NS: u64 = 60_000_000_000
+/// How long an idle line thread sleeps before looking at the floor again.
+priv const IDLE_NS: u64 = 100_000_000
 
+bundle House = { Desking, hades.engine.Model }
 bundle Lining = { Desking, hades.engine.Model, hades.engine.Page }
 
 priv fn show_live(w: Wires, id: str, x: hades.engine.LiveText) {
@@ -14,22 +17,29 @@ priv fn show_live(w: Wires, id: str, x: hades.engine.LiveText) {
 }
 
 /// Goes as far as possible. A base branch that just moved is worth one more try.
-priv fn drive_in(dir: str, w: Wires, t: hades.core.Task) needs { Lining } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, hades.engine.GitError, std.sys.IoError, BadConfig, ui.desktop.CredentialError } {
+priv fn drive_in(dir: str, w: Wires, t: hades.core.Task, shift: ShiftLock) -> hades.engine.Advanced needs { Lining } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, hades.engine.GitError, std.sys.IoError, BadConfig, ui.desktop.CredentialError } {
     let config = load_config(dir)?
     let base = engine_settings(config)?
     let settings = hades.engine.Settings { pictures: "$dir/pictures", ..base }
     let place = hades.engine.open_workspace(dir, t)?
-    let a = hades.engine.drive(config.device, place, t, settings, { x => show_live(w, t.id, x) })?
-    if !a.waiting.is_empty() { a = hades.engine.drive(config.device, place, a.task, settings, { x => show_live(w, t.id, x) })? }
-    tell(w, .Waiting { task: t.id.clone(), text: a.waiting.clone() })
+    let a = hades.engine.drive_holding(config.device, place, t, settings, { x => show_live(w, t.id, x) }, { want => shift.hold(t.id.clone(), want) })?
+    if a.needs is .None && !a.waiting.is_empty() {
+        a = hades.engine.drive_holding(config.device, place, a.task, settings, { x => show_live(w, t.id, x) }, { want => shift.hold(t.id.clone(), want) })?
+    }
+    if a.needs is .None { tell(w, .Waiting { task: t.id.clone(), text: a.waiting.clone() }) }
+    a
 }
 
 /// A task that cannot be worked on is paused with the reason, so it never just stands still.
-priv fn drive_task(dir: str, w: Wires, id: str) needs { Lining } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+/// Returns the claim the task waits for, when one is not free.
+priv fn drive_task(dir: str, w: Wires, id: str, shift: ShiftLock) -> Option<hades.core.Claim> needs { Lining } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
     let t = hades.core.replay(hades.engine.load(id)?)?
-    if t.is_finished() || t.status is .Paused { return }
-    let why = try {
-        drive_in(dir, w, t)?
+    if t.is_finished() || t.status is .Paused { return .None }
+    let why = ""
+    let needs: Option<hades.core.Claim> = .None
+    try {
+        let a = drive_in(dir, w, t, shift)?
+        needs = a.needs
         ""
     } catch {
         hades.engine.GitError.Failed { command, detail } => "The worktree could not be opened: git $command: $detail"
@@ -42,20 +52,22 @@ priv fn drive_task(dir: str, w: Wires, id: str) needs { Lining } fails { sql.Err
         | hades.core.RuleError.EmptyValue | hades.core.RuleError.NotApproved | hades.core.RuleError.UnknownVersion | hades.core.RuleError.NotReady => {
             // The person may stop, cancel or take over between any two steps, and then the next step no longer fits.
             let now = hades.core.replay(hades.engine.load(id)?)?
-            if !(now.status is .Running) || is_mine(now) { return }
+            if !(now.status is .Running) || is_mine(now) { return .None }
             "The task changed while it was being worked on. Resume it to go on."
         }
         _ => ?
     }
-    if why.is_empty() { return }
+    if why.is_empty() { return needs }
     try { let _ = hades.engine.record("engine", t, hades.core.engine(), .Paused(why))? } catch {
-        hades.core.RuleError.TaskPaused | hades.core.RuleError.Finished => return
+        hades.core.RuleError.TaskPaused | hades.core.RuleError.Finished => return .None
         _ => ?
     }
+    .None
 }
 
-/// Removes a cancelled task's worktree. Its branch stays, so commits are never lost.
-priv fn clean_task(dir: str, w: Wires, id: str, force: bool) needs { Lining } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+/// Removes a cancelled task's worktree once no thread is still busy with the task.
+priv fn clean_task(dir: str, w: Wires, id: str, force: bool, shift: ShiftLock) needs { House } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    while shift.is_busy(id) { std.sys.Clock.sleep(std.time.millis(20)) }
     let t = hades.core.replay(hades.engine.load(id)?)?
     if !(t.status is .Cancelled) { return }
     try {
@@ -75,7 +87,7 @@ priv fn clean_task(dir: str, w: Wires, id: str, force: bool) needs { Lining } fa
 }
 
 /// The engine's settings with keys, or a sentence that says why there are none.
-priv fn usable_settings(dir: str) -> std.Result<hades.engine.Settings, str> needs { Lining } {
+priv fn usable_settings(dir: str) -> std.Result<hades.engine.Settings, str> needs { House } {
     try { .Ok(engine_settings(load_config(dir)?)?) } catch {
         std.sys.IoError { kind, path } => .Err("$path: $kind")
         BadConfig.Field(reason) => .Err(reason.clone())
@@ -84,7 +96,7 @@ priv fn usable_settings(dir: str) -> std.Result<hades.engine.Settings, str> need
 }
 
 /// What a provider says can repeat the key it was sent, so every key is taken out before it is shown.
-priv fn ask_model(settings: hades.engine.Settings, whose: str, m: hades.engine.ModelRef, w: Wires, limit_ns: u64) -> std.Result<str, str> needs { Lining } {
+priv fn ask_model(settings: hades.engine.Settings, whose: str, m: hades.engine.ModelRef, w: Wires, limit_ns: u64) -> std.Result<str, str> needs { House } {
     let end = std.sys.Clock.now() + limit_ns
     try {
         if hades.engine.can_use_tools(m, { => !w.jobs.is_closed() && std.sys.Clock.now() < end })? { .Ok("$whose model works.") } else { .Err("$whose model did not use a tool when told to, so Hades cannot use it.") }
@@ -99,7 +111,7 @@ priv fn ask_model(settings: hades.engine.Settings, whose: str, m: hades.engine.M
 }
 
 /// Asks the role's model to use a tool once, so a model that cannot is found now, not mid-task.
-priv fn check_role(dir: str, w: Wires, r: Role) needs { Lining } {
+priv fn check_role(dir: str, w: Wires, r: Role) needs { House } {
     let who = try { mate_words(load_config(dir)?, r) } catch { _ => role_name(r) }
     let made = usable_settings(dir)
     let said: std.Result<str, str> = match made {
@@ -113,16 +125,88 @@ priv fn check_role(dir: str, w: Wires, r: Role) needs { Lining } {
     tell(w, .Checked { role: r, why })
 }
 
-/// Runs until the job channel closes.
-pub fn run_line(dir: str, w: Wires) needs { Lining } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+/// The next task the floor lets this thread have, unless the daily limit has been reached.
+priv fn next_task(dir: str, shift: ShiftLock) -> Option<str> needs { Lining } fails { sql.Error } {
+    if !shift.has_waiting() { return .None }
+    let made: Option<Config> = try { .Some(load_config(dir)?) } catch {
+        std.sys.IoError { kind: _, path: _ } => .None
+        BadConfig.Field(_) => .None
+    }
+    if made is .Some(c) {
+        if hades.engine.used_today()? >= c.day_tokens { return .None }
+        return shift.take_next(c.at_once)
+    }
+    shift.take_next(2u64)
+}
+
+/// One line thread for tasks: waits for a job, asks the floor, and works until nothing is free.
+pub fn run_line_worker(dir: str, w: Wires, shift: ShiftLock) needs { Lining } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
     loop {
-        let job = try { w.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        // Jobs left over when the window closes wait for the next start.
         if w.jobs.is_closed() { return }
-        match job {
-            .Drive { task } => drive_task(dir, w, task)?
-            .Clean { task, force } => clean_task(dir, w, task, force)?
-            .Check { role } => check_role(dir, w, role)
+        let got = next_task(dir, shift)?
+        if got is .Some(id) {
+            let needs = drive_task(dir, w, id, shift)?
+            shift.leave(id, needs)
+            continue
+        }
+        match w.jobs.recv_timeout(IDLE_NS) {
+            .Ok(job) => match job {
+                .Drive { task } => shift.ask(task),
+                .Clean { .. } | .Check { .. } => { let _ = w.chores.try_send(job.clone()) }
+            },
+            .Err(.Closed) => return,
+            .Err(.Timeout) => {}
+        }
+    }
+}
+
+/// The errands thread: Clean and Check never wait for a place.
+pub fn run_errands(dir: str, w: Wires, shift: ShiftLock) needs { House } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    loop {
+        if w.chores.is_closed() { return }
+        match w.chores.recv_timeout(IDLE_NS) {
+            .Ok(job) => match job {
+                .Clean { task, force } => clean_task(dir, w, task, force, shift)?,
+                .Check { role } => check_role(dir, w, role),
+                .Drive { .. } => { let _ = w.jobs.try_send(job.clone()) }
+            },
+            .Err(.Closed) => return,
+            .Err(.Timeout) => {}
+        }
+    }
+}
+
+/// Runs until the job channel closes. One thread that does both kinds of work, for tests.
+pub fn run_line(dir: str, w: Wires) needs { Lining } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    let shift = share_shift_lock(w.shift)
+    defer drop_shift_lock(move shift)
+    loop {
+        if w.jobs.is_closed() { return }
+        let got = next_task(dir, shift)?
+        if got is .Some(id) {
+            let needs = drive_task(dir, w, id, shift)?
+            shift.leave(id, needs)
+            continue
+        }
+        match w.chores.try_recv() {
+            .Ok(job) => {
+                match job {
+                    .Clean { task, force } => clean_task(dir, w, task, force, shift)?,
+                    .Check { role } => check_role(dir, w, role),
+                    .Drive { task } => shift.ask(task),
+                }
+                continue
+            }
+            .Err(.Empty) | .Err(.Closed) => {}
+        }
+        match w.jobs.recv_timeout(IDLE_NS) {
+            .Ok(job) => match job {
+                .Drive { task } => shift.ask(task),
+                .Clean { task, force } => clean_task(dir, w, task, force, shift)?,
+                .Check { role } => check_role(dir, w, role),
+            },
+            .Err(.Closed) => return,
+            .Err(.Timeout) => {}
         }
     }
 }

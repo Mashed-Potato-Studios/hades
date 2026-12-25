@@ -17,11 +17,17 @@ struct Desk {
     open: str
     /// The commit and status the shown diff belongs to.
     shown: str
+    /// The last number of tokens sent to the window, and when it was sent.
+    day_used: u64
+    day_sent: u64
+    day_any: bool
 }
 
 pub struct Wires {
     pub commands: std.sync.Channel<Command>
     pub jobs: std.sync.Channel<Job>
+    /// Clean and Check, for the errands thread.
+    pub chores: std.sync.Channel<Job>
     pub news: std.sync.Channel<News>
     /// To the services thread.
     pub asks: std.sync.Channel<Ask>
@@ -32,6 +38,10 @@ pub struct Wires {
     pub preview: std.sync.Channel<PreviewJob>
     /// Shared by the threads that ask for the plan's token.
     pub pass: PassLock
+    /// The one floor every line thread works through.
+    pub shift: ShiftLock
+    /// Counts the line-side threads still running.
+    pub done: LineDone
 }
 
 /// Passes on what the window asks for: to the services thread, or else to the desk.
@@ -44,14 +54,17 @@ pub fn Wires.send(w: Wires, c: Command) {
 }
 
 pub fn new_wires() -> Wires {
-    Wires { commands: std.sync.Channel.unbounded<Command>(), jobs: std.sync.Channel.unbounded<Job>(), news: std.sync.Channel.unbounded<News>(), asks: std.sync.Channel.unbounded<Ask>(), wishes: std.sync.Channel.unbounded<hades.connect.Wish>(), work: std.sync.Channel.unbounded<WorkJob>(), preview: std.sync.Channel.unbounded<PreviewJob>(), pass: new_pass_lock() }
+    Wires { commands: std.sync.Channel.unbounded<Command>(), jobs: std.sync.Channel.unbounded<Job>(), chores: std.sync.Channel.unbounded<Job>(), news: std.sync.Channel.unbounded<News>(), asks: std.sync.Channel.unbounded<Ask>(), wishes: std.sync.Channel.unbounded<hades.connect.Wish>(), work: std.sync.Channel.unbounded<WorkJob>(), preview: std.sync.Channel.unbounded<PreviewJob>(), pass: new_pass_lock(), shift: new_shift_lock(), done: new_line_done(hades.core.MAX_AT_ONCE + 1u64) }
 }
 
 pub fn drop_wires(move w: Wires) {
-    let Wires { commands, jobs, news, asks, wishes, work, preview, pass } = move w
+    let Wires { commands, jobs, chores, news, asks, wishes, work, preview, pass, shift, done } = move w
     drop_pass_lock(move pass)
+    drop_shift_lock(move shift)
+    drop_line_done(move done)
     std.sync.Channel.release(move commands)
     std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move chores)
     std.sync.Channel.release(move news)
     std.sync.Channel.release(move asks)
     std.sync.Channel.release(move wishes)
@@ -60,7 +73,12 @@ pub fn drop_wires(move w: Wires) {
 }
 
 priv fn tell(w: Wires, n: News) { let _ = w.news.try_send(n.clone()) }
-priv fn give(w: Wires, j: Job) { let _ = w.jobs.try_send(j.clone()) }
+priv fn give(w: Wires, j: Job) {
+    match j {
+        .Clean { .. } | .Check { .. } => { let _ = w.chores.try_send(j.clone()) },
+        .Drive { .. } => { let _ = w.jobs.try_send(j.clone()) },
+    }
+}
 priv fn tell_work(w: Wires, j: WorkJob) { let _ = w.work.try_send(j.clone()) }
 
 priv fn Desk.find(d: Desk, id: str) -> hades.core.Task fails { hades.core.RuleError } {
@@ -409,6 +427,18 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
     }
 }
 
+/// Tells the window the team's token count today when it changed, never more than once a second.
+priv fn say_day(mut d: Desk, w: Wires) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let used = hades.engine.used_today()?
+    let now = std.sys.Clock.now()
+    if d.day_any && used == d.day_used { return }
+    if d.day_any && now < d.day_sent + 1_000_000_000u64 { return }
+    d.day_used = used
+    d.day_sent = now
+    d.day_any = true
+    tell(w, .Day { used })
+}
+
 /// Passes on everything recorded since the last look, by either thread.
 priv fn Desk.look(mut d: Desk, w: Wires) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
     for id in hades.engine.task_ids()? {
@@ -428,6 +458,7 @@ priv fn Desk.look(mut d: Desk, w: Wires) needs { Desking } fails { sql.Error, ha
             }
         }
     }
+    say_day(mut d, w)?
 }
 
 priv fn Desk.keep(mut d: Desk, t: hades.core.Task) {
@@ -498,7 +529,7 @@ priv fn Desk.pause_all(d: Desk) needs { sql.Db, std.sys.Clock } fails { sql.Erro
 }
 
 priv fn new_desk(dir: str, config: Config) -> Desk {
-    Desk { dir: dir.clone(), config: config.clone(), places: Workspaces {}, places_locked: false, tasks: [], open: "", shown: "" }
+    Desk { dir: dir.clone(), config: config.clone(), places: Workspaces {}, places_locked: false, tasks: [], open: "", shown: "", day_used: 0, day_sent: 0, day_any: false }
 }
 
 /// Runs until `Quit`, or until the log cannot be used.
@@ -518,8 +549,9 @@ pub fn run_desk(dir: str, config: Config, w: Wires) needs { Desking } fails { sq
         d.look(w)?
         d.show_change(w)
     }
-    // The line thread closes `news` when it has ended. Until then a task may still be starting.
+    // The last line-side thread closes `news` when it has ended. Until then a task may still be starting.
     w.jobs.close()
+    w.chores.close()
     while !w.news.is_closed() {
         d.look(w)?
         d.pause_all()?

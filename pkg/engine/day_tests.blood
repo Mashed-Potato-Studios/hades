@@ -1,0 +1,53 @@
+/// The daily token limit: tokens since local midnight, and its sentence.
+namespace hades.engine
+
+priv layer DayClock(wall_ns: i64, off: i64): std.sys.Clock {
+    fn now() -> u64 { 0u64 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: wall_ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { off }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn day_start_ms() -> i64 {
+    let d = std.time.date(2026, std.time.Month(12u8), std.time.Day(25u8)) ?? std.time.civil_from_days(0)
+    // 2026-12-25 12:00:00 UTC is 07:00 at UTC-5; its local midnight is 05:00 UTC.
+    (std.time.days_from_civil(d) * 86400i64 + 5i64 * 3600i64) * 1000i64
+}
+
+priv fn day_noon_ns() -> i64 {
+    (day_start_ms() + 7i64 * 3600i64 * 1000i64) * 1_000_000i64
+}
+
+priv fn add_tokens(at_ms: i64, n: u64, seq: i64) needs { sql.Db } fails { sql.Error } {
+    let payload = "{\"TokensUsed\":{\"input\":${n - 1},\"output\":1}}"
+    let _ = sql"INSERT INTO events(device, seq, task_id, actor_kind, actor_id, at_ms, kind, version, payload)
+        VALUES('dev', $seq, 't1', 'agent', 'builder', $at_ms, 'tokens_used', 1, $payload)".exec()?
+}
+
+test "the count sums tokens since local midnight and leaves earlier days out" {
+    provide { DayClock(day_noon_ns(), -18000i64), sql.sqlite.Memory } {
+        open_store()?
+        let start = day_start_ms()
+        add_tokens(start - 1i64, 1000u64, 1i64)?
+        add_tokens(start, 20u64, 2i64)?
+        add_tokens(start + 1000i64, 5u64, 3i64)?
+        assert used_today()? == 25u64
+    }
+}
+
+test "a limit is written with commas in the sentence a person reads" {
+    assert day_limit_words(5_000_000u64) == "The team used today's limit of 5,000,000 tokens. Raise it in Settings or go on tomorrow, then resume."
+    assert day_limit_words(1000u64).contains("1,000 tokens")
+    assert day_limit_words(999u64).contains("999 tokens")
+    assert day_limit_words(0u64).contains("0 tokens")
+}
+
+test "a clock on UTC counts from UTC midnight" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        open_store()?
+        let day = std.time.days_from_civil(std.time.civil_from_days(0)) * 86400i64 * 1000i64
+        add_tokens(day - 1i64, 7u64, 1i64)?
+        add_tokens(day, 9u64, 2i64)?
+        assert used_today()? == 9u64
+    }
+}

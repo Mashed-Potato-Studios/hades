@@ -20,6 +20,8 @@ pub struct Settings {
     pub keys: Vec<str> = []
     /// The folder for pictures of the app. Empty means that none are taken.
     pub pictures: str = ""
+    /// The most tokens the whole team may use in a day. At the limit everyone pauses.
+    pub day_tokens: u64 = 5_000_000
 }
 
 /// How much of each end of a diff a reviewer sees.
@@ -336,6 +338,7 @@ priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveTex
         let before = s.t.tokens
         for _ in 0..config.limits.turns {
             if s.t.tokens >= config.limits.tokens { return s.stop(config, "This task reached its limit of ${config.limits.tokens} tokens. Resume to allow as many again.")? }
+            if used_today()? >= config.day_tokens { return s.stop(config, day_limit_words(config.day_tokens))? }
             if !s.turn(config, a, system, on_text)? { return }
         }
         if s.t.tokens == before {
@@ -354,7 +357,7 @@ pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Se
     if found is .Some(a) {
         let policy = SandboxPolicy { worktree_writable: t.station is .Build, ..policy_of(w, t, config.toolchains) }
         let running = record(device, t, me, .StationStarted(t.station))?
-        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, turns: [], pictures: 0, no_pictures: false }
+        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, turns: [], pictures: 0, no_pictures: false }
         let problem = try {
             s.run(config, a, on_text)?
             ""
@@ -378,10 +381,24 @@ pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Se
 /// Moves a task as far as it can go without a person. Call it after every event from a person,
 /// when nothing else is working on the task.
 pub fn drive(device: str, w: Workspace, known: hades.core.Task, config: Settings, on_text: LiveText -> ()) -> Advanced needs { Working } fails { sql.Error, StoreError, hades.core.RuleError } {
+    drive_holding(device, w, known, config, on_text, { _ => true })?
+}
+
+/// Drives a task while asking `hold` for the claim of each station. When the claim is not free,
+/// `hold` gives back what the task held and answers false, and drive returns with `needs` set.
+pub fn drive_holding(
+    device: str, w: Workspace, known: hades.core.Task, config: Settings, on_text: LiveText -> (),
+    hold: Option<hades.core.Claim> -> bool,
+) -> Advanced needs { Working } fails { sql.Error, StoreError, hades.core.RuleError } {
     let t = recover(device, w, catch_up(known)?)?
     let tried: Vec<str> = []
     loop {
         let before = t.events
+        let active = (t.status is .Queued) || ((t.status is .WaitingForPerson) && (t.station is .Merge))
+        if active {
+            let want = hades.core.claim_of(t)
+            if !hold(want) { return Advanced { task: t.clone(), needs: want } }
+        } else { let _ = hold(.None) }
         t = ensure_designer(device, t, config)
         let round = proof_round(t)
         if !round.is_empty() && !tried.contains(round.clone()) {
