@@ -316,14 +316,84 @@ test "engine_settings leaves out roles without a key and keeps a local model wit
         assert s.limits.turns == 12 && s.limits.tokens == 50000
         assert s.limits.command_ns == 180_000_000_000
         assert s.toolchains == ["/opt/tools"]
-        assert s.agents.len() == 2
+        assert s.agents.len() == 4
         assert s.agents[0].id == "planner" && s.agents[0].instructions == "Plan it."
         assert s.agents[0].model.api is .Claude && s.agents[0].model.base_url == "https://api.anthropic.com"
         assert s.agents[0].model.model == "claude-x" && s.agents[0].model.key == TEST_KEY
         assert s.agents[1].id == "builder" && s.agents[1].instructions == "Build it."
         assert s.agents[1].model.api is .OpenAi && s.agents[1].model.base_url == "http://localhost:11434/v1"
         assert s.agents[1].model.model == "qwen" && s.agents[1].model.key == ""
+        assert s.agents[2].id == "back_end" && s.agents[2].model.model == "qwen" && s.agents[2].instructions == ""
+        assert s.agents[3].id == "designer" && s.agents[3].model.model == "qwen"
     }
+}
+
+test "engine_settings makes an agent of every teammate that has a service, a model and a key" {
+    provide { ui.desktop.CredentialHost.Memory } {
+        store_key("p1", TEST_KEY)?
+        let role = RoleModel { provider: "p1", model: "m", instructions: "Do it." }
+        let c = Config {
+            providers: [cfg_api_provider("p1", .Claude, "https://api.anthropic.com")],
+            planner: role.clone(), builder: role.clone(), reviewer: role.clone(), back_end: .Some(role.clone()), designer: .Some(role.clone()),
+            ..default_config("mac-1")
+        }
+        let s = engine_settings(c)?
+        assert s.agents.len() == 5
+        let ids = [a.id.clone() for a in s.agents]
+        assert ids == ["planner", "builder", "back_end", "designer", "reviewer"]
+        for a in s.agents { assert a.model.model == "m" && a.instructions == "Do it." && a.model.key == TEST_KEY }
+        let missing = Config { designer: .Some(RoleModel { provider: "p1", model: "m", instructions: "Do it." }), back_end: .Some(RoleModel { provider: "p1", model: "", instructions: "" }), planner: RoleModel { provider: "", model: "", instructions: "" }, builder: RoleModel { provider: "", model: "", instructions: "" }, reviewer: RoleModel { provider: "", model: "", instructions: "" }, ..c.clone() }
+        let only = engine_settings(missing)?
+        assert only.agents.len() == 1 && only.agents[0].id == "designer"
+    }
+}
+
+test "check_config checks every teammate's name and face" {
+    let empty = default_config("mac-1")
+    for face in [0u64, 1, FACES] {
+        let c = Config { designer: .Some(RoleModel { provider: "", model: "", instructions: "", name: "", face }), ..empty.clone() }
+        assert cfg_refused(c) == ""
+    }
+    let bad_face = Config { back_end: .Some(RoleModel { provider: "", model: "", instructions: "", name: "Ines", face: FACES + 1 }), ..empty.clone() }
+    assert cfg_refused(bad_face).contains("face") && cfg_refused(Config { back_end: .Some(RoleModel { provider: "", model: "", instructions: "", name: "Ines", face: FACES + 1 }), ..empty.clone() }).contains("12")
+    let long = "abcdefghijabcdefghijabcdefghijabcdefghij"
+    for c in [
+        Config { planner: RoleModel { provider: "", model: "", instructions: "", name: "${long}k" }, ..empty.clone() },
+        Config { reviewer: RoleModel { provider: "", model: "", instructions: "", name: "a\nb" }, ..empty.clone() },
+    ] { assert cfg_refused(c) != "" }
+    let good = Config { planner: RoleModel { provider: "", model: "", instructions: "", name: "Nia", face: 3 }, reviewer: RoleModel { provider: "", model: "", instructions: "", name: long.clone(), face: 12 }, ..empty.clone() }
+    assert cfg_refused(good) == ""
+}
+
+test "no two teammates may have the same name, usual names included, and the sentence says which" {
+    let empty = default_config("mac-1")
+    let clash = Config { designer: .Some(RoleModel { provider: "", model: "", instructions: "", name: "Nadia" }), ..empty.clone() }
+    let why = cfg_refused(clash)
+    assert why.contains("Nadia") && why.contains("Planner") && why.contains("Designer")
+    let usual = Config { builder: RoleModel { provider: "", model: "", instructions: "", name: "Ines" }, ..empty.clone() }
+    let said = cfg_refused(usual)
+    assert said.contains("Ines") && said.contains("Front end developer") && said.contains("Back end developer")
+    let spaced = Config { designer: .Some(RoleModel { provider: "", model: "", instructions: "", name: " Nadia " }), ..empty.clone() }
+    assert cfg_refused(spaced).contains("Nadia")
+    let own = Config {
+        planner: RoleModel { provider: "", model: "", instructions: "", name: "Ada" },
+        builder: RoleModel { provider: "", model: "", instructions: "", name: "Bea" },
+        back_end: .Some(RoleModel { provider: "", model: "", instructions: "", name: "Cy" }),
+        designer: .Some(RoleModel { provider: "", model: "", instructions: "", name: "Dee" }),
+        reviewer: RoleModel { provider: "", model: "", instructions: "", name: "Eve" },
+        ..empty.clone()
+    }
+    assert cfg_refused(own) == ""
+}
+
+test "a teammate's check sentence uses their name and job" {
+    let base = Config { providers: [cfg_provider("p1", "https://api.example.com")], ..default_config("mac-1") }
+    let missing = cfg_refused(Config { planner: cfg_role("nope", "m"), ..base.clone() })
+    assert missing.contains("Nadia") && missing.contains("Planner") && !missing.contains("The Planner")
+    let no_model = cfg_refused(Config { builder: RoleModel { provider: "p1", model: "", instructions: "" }, ..base.clone() })
+    assert no_model.contains("Theo") && no_model.contains("Front end developer") && no_model.contains("needs a model")
+    let no_provider = cfg_refused(Config { reviewer: RoleModel { provider: "", model: "m", instructions: "" }, ..base.clone() })
+    assert no_provider.contains("Mira") && no_provider.contains("Tester and reviewer") && no_provider.contains("needs a provider")
 }
 
 test "the settings file never holds a stored key" {
