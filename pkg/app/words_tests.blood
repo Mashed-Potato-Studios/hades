@@ -15,10 +15,71 @@ priv fn wt_team() -> Team {
     Team { mates: [c.mate(r) for r in TEAM], me: "Pat", color: 2 }
 }
 
+priv fn ww_task(id: str, title: str, station: hades.core.Station, status: hades.core.Status, owner: Option<hades.core.Actor>) -> hades.core.Task {
+    let owners: Vec<hades.core.StationOwner> = match owner {
+        .Some(a) => [hades.core.StationOwner { station, owner: a.clone() }]
+        .None => []
+    }
+    hades.core.Task { title: title.clone(), station, status, owners, ..a_task(id) }
+}
+
+priv fn ww_head_waiting(s: State) -> str {
+    says(s, at(["main", "head", "top", "line", "names", "waiting"]))
+}
+
 test "an engine sentence with a teammate ID in it uses the teammate's name" {
     let t = wt_team()
     assert t.words("No model is set up for the back_end.") == "No model is set up for Ines."
     assert t.words("The back_end stopped making progress after 60 turns without using any tokens.") == "Ines stopped making progress after 60 turns without using any tokens."
     for free in ["Write a query builder, not strings.", "Ask the designer about the builder.", "The builder forgot a test."] { assert t.words(free) == free }
     assert (Team {}).words("No model is set up for the back_end.") == "No model is set up for the back_end."
+}
+
+test "a queued task says which teammate is at work on another task first" {
+    let ines = hades.core.agent("back_end")
+    let busy = ww_task("t2", "Export tide tables", .Build, .Running, .Some(ines.clone()))
+    let wait = ww_task("t1", "Add accounts", .Build, .Queued, .Some(ines.clone()))
+    let other = ww_task("t3", "Shorter onboarding text", .Build, .Running, .Some(hades.core.agent("builder")))
+    let s = State { tasks: [wait.clone(), busy.clone(), other], open: "t1", ..a_state() }
+    // A busy teammate is named before a free place, even when every place is taken.
+    assert waiting_words(s, wait) == "Ines is at work on Export tide tables first."
+    let long = ww_task("t4", "Export tide tables to every station in the north\nwith a second line that goes on and on and on and on and on and on and on and on", .Build, .Running, .Some(ines))
+    let long_state = State { tasks: [wait.clone(), long], open: "t1", ..a_state() }
+    let cut = waiting_words(long_state, wait)
+    assert cut.starts_with("Ines is at work on Export tide tables to every station") && cut.contains("…") && !cut.contains("\n") && !cut.contains("and on")
+    assert ww_head_waiting(s).contains("Ines is at work on Export tide tables first.")
+}
+
+test "a queued task with a free teammate waits for a free place" {
+    let ines = hades.core.agent("back_end")
+    let wait = ww_task("t1", "Add accounts", .Build, .Queued, .Some(ines))
+    let first = ww_task("t2", "First", .Build, .Running, .Some(hades.core.agent("builder")))
+    let second = ww_task("t3", "Second", .Test, .Running, .None)
+    let s = State { tasks: [wait.clone(), first.clone(), second.clone()], open: "t1", ..a_state() }
+    assert waiting_words(s, wait) == "Waiting for a free place. 2 tasks run at once."
+    assert ww_head_waiting(s).contains("Waiting for a free place. 2 tasks run at once.")
+    let asking = hades.core.Task { network_asked: "npm install", ..second.clone() }
+    let asking_state = State { tasks: [wait.clone(), first.clone(), asking], open: "t1", ..s.clone() }
+    assert waiting_words(asking_state, wait) == "Waiting for a free place. 2 tasks run at once."
+    let one = Config { at_once: 1, ..s.settings.config.clone() }
+    let one_place = State { saved: .Some(one), tasks: [wait.clone(), first], open: "t1", ..s.clone() }
+    assert waiting_words(one_place, wait) == "Waiting for a free place. 1 task runs at once."
+    let free = State { tasks: [wait.clone()], open: "t1", ..s }
+    assert waiting_words(free, wait) == ""
+}
+
+test "a task that waits for the person says neither waiting in the head" {
+    let ines = hades.core.agent("back_end")
+    let mine = ww_task("t1", "Add accounts", .Build, .Queued, .Some(hades.core.person("pat")))
+    let busy_in_es = ww_task("t2", "Export tide tables", .Build, .Running, .Some(ines))
+    let busy_other = ww_task("t3", "Shorter onboarding text", .Build, .Running, .Some(hades.core.agent("builder")))
+    let waiting = hades.core.Task { status: .WaitingForPerson, ..mine.clone() }
+    let paused = hades.core.Task { status: .Paused, ..mine.clone() }
+    let asking = hades.core.Task { network_asked: "npm install", ..mine.clone() }
+    let running = hades.core.Task { status: .Running, ..mine.clone() }
+    for t in [mine.clone(), waiting, paused, asking, running] {
+        let s = State { tasks: [t.clone(), busy_in_es.clone(), busy_other.clone()], open: "t1", ..a_state() }
+        assert waiting_words(s, t) == ""
+        assert ww_head_waiting(s) == ""
+    }
 }
