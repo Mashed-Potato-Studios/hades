@@ -1,0 +1,111 @@
+/// A server that everyone can reach: it asks before a sign-in, and holds back each address.
+namespace charon.testing
+
+priv const OPEN: str = "https://accounts.example.com"
+
+priv fn open_settings() -> charon.server.Settings { charon.server.Settings { address: OPEN, app: "Fernway", ..settings() } }
+
+/// Begins a sign-in and returns the link the browser would open.
+priv fn open_link(device: str) -> str needs { http.Call, std.sys.Random } fails { http.ClientError, std.os.Errno } {
+    let b = charon.api.Begin { way: "github", challenge: charon.core.new_secret()?, port: PORT, state: charon.core.new_secret()?, device: device.clone() }
+    charon.api.Accounts.Client { base: OPEN }.begin(.None, b)?.url.clone()
+}
+
+/// The status of a call that comes from the address `from`, as the web server in front would pass it on.
+priv fn status_from(from: str, r: http.ClientRequest) -> u16 needs { http.Call } fails { http.ClientError, http.InvalidHeader } {
+    http.Call.execute(r.clone().with_header("X-Forwarded-For", from)?)?.status
+}
+
+priv fn begin_from(from: str) -> u16 needs { http.Call, std.sys.Random } fails { http.ClientError, http.InvalidHeader, std.os.Errno } {
+    let b = charon.api.Begin { way: "github", challenge: charon.core.new_secret()?, port: PORT, state: charon.core.new_secret()?, device: "Mac" }
+    status_from(from, http.ClientRequest.post("$OPEN/v1/attempts").with_json(b))?
+}
+
+test "a page says which device is asking, and only its button goes on" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(open_settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let url = open_link("Sam's <Mac>")?
+            let tab = Tab {}
+            let page = tab.visit(url)?
+            assert page.status == 200 && page.to == "" && tab.cookie == ""
+            assert page.body.contains("Sign in to Fernway?") && page.body.contains("Fernway on Sam's &lt;Mac&gt; is asking") && page.body.contains("Go on with GitHub")
+            let on = tab.press(url)?
+            assert on.status == 302 && on.to.starts_with("http://127.0.0.1:4401/github/authorize") && !tab.cookie.is_empty()
+            assert query_of(on.to, "redirect_uri").contains("accounts.example.com")
+        }
+    }
+}
+
+test "attack: another website cannot press the button, and a made-up link says nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(open_settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let url = open_link("Mac")?
+            let tab = Tab {}
+            for site in ["cross-site", "same-site", "none", ""] { assert tab.press(url, site)?.status == 410 && tab.cookie == "" }
+            assert tab.press(url)?.status == 302
+            assert tab.visit("$OPEN/v1/go/${charon.core.new_secret()?}")?.status == 410
+            wait(charon.core.ATTEMPT_MS)
+            assert tab.visit(url)?.status == 410
+        }
+    }
+}
+
+test "attack: one address is held back, and another goes on" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(open_settings()) } {
+        charon.server.open_store()?
+        let book = charon.server.new_book()?
+        defer charon.server.drop_book(move book)
+        provide { charon.api.Accounts.App } {
+            provide { charon.server.PerAddress(charon.server.Limits { calls: 6, sign_ins: 2 }, book) } {
+                provide { http.Call.Loopback } {
+                    let near = "2001:db8:1:2::1"
+                    assert begin_from(near)? == 200 && begin_from("2001:db8:1:2::2")? == 200 && begin_from(near)? == 429
+                    assert begin_from("203.0.113.9")? == 200
+                    // What the caller wrote itself comes first in the list and changes nothing.
+                    assert begin_from("198.51.100.7, $near")? == 429
+                    let ways = http.ClientRequest.get("$OPEN/v1/ways")
+                    // Four calls of the six are used up. Other calls count too, and after a minute all is well.
+                    assert status_from(near, ways)? == 200 && status_from(near, ways)? == 200 && status_from(near, ways)? == 429
+                    wait(60_000)
+                    assert status_from(near, ways)? == 200 && begin_from(near)? == 429
+                    wait(540_000)
+                    assert begin_from(near)? == 200
+                }
+            }
+        }
+    }
+}
+
+test "attack: an old session cannot add a way in, and a fresh one can" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        let token = provide { charon.api.Accounts.App, http.Call.Loopback } { token_in(sign_in("google", "maya", "")?) }
+        provide { charon.server.Live(open_settings()) } {
+            provide { charon.api.Accounts.App, http.Call.Loopback } {
+                assert begin_status(token)? == 200
+                wait(charon.core.ATTEMPT_MS)
+                assert begin_status(token)? == 403 && me_status(token) == 200
+            }
+        }
+    }
+}
+
+test "a person has at most 20 sessions, and the list of events forgets" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.SystemStdio, sql.sqlite.Memory, Pretend(people(), app_keys()), PretendCalls.App, http.Call.Loopback, charon.server.KeysFixed(app_keys()), charon.server.OpenGate, charon.server.Live(settings()) } {
+        charon.server.open_store()?
+        provide { charon.api.Accounts.App, http.Call.Loopback } {
+            let first = token_in(sign_in("google", "maya", "")?)
+            wait(1_000)
+            let others = token_in(sign_in("google", "tomas", "")?)
+            let last = ""
+            for _ in 0..charon.server.MOST_SESSIONS { wait(1_000); last = token_in(sign_in("google", "maya", "")?) }
+            assert me_status(first) == 401 && me_status(last) == 200 && me_status(others) == 200
+            assert count("sessions")? == charon.server.MOST_SESSIONS + 1 && count("events")? > 20
+            wait(7_776_000_000)
+            let _ = begin("google", "")?
+            assert count("events")? == 0
+        }
+    }
+}

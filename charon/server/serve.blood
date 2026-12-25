@@ -50,24 +50,35 @@ pub fn serve_until(s: Settings, on_tick: |u64| -> http.TickAction, port: u16 = 4
     let names = names_ready(s)?
     try { open_store()? } catch { e => fail StartError.Refused("The database cannot be used: $e") }
     let at = charon.core.local_port(s.address) ?? port
-    let first = true
     provide { Live(s), charon.api.Accounts.App } {
-        listen(at, { ms =>
-            if first {
-                first = false
-                std.sys.Stdio.eprintln("charon: ready at ${s.address}, sign in with ${std.text.join(names, " or ")}")
-            }
-            on_tick(ms)
-        })?
+        if !s.is_open() { listen_and_say(s, names, on_tick, at, MOST_CONNECTIONS)?; return }
+        let book = try { new_book()? } catch { std.os.Errno { .. } => fail StartError.Refused("The operating system gave no random bytes.") }
+        defer drop_book(move book)
+        provide { PerAddress(Limits {}, book) } { listen_and_say(s, names, on_tick, at, MOST_CONNECTIONS_OPEN)? }
     }
+}
+
+/// Says once, as soon as the port is open, that people can sign in.
+priv fn listen_and_say(s: Settings, names: Vec<str>, on_tick: |u64| -> http.TickAction, at: u16, most: u64) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { StartError } {
+    let first = true
+    listen(at, { ms =>
+        if first {
+            first = false
+            std.sys.Stdio.eprintln("charon: ready at ${s.address}, sign in with ${std.text.join(names, " or ")}")
+        }
+        on_tick(ms)
+    }, most)?
 }
 
 /// A Mac program may often hold only 256 files and connections, and the app around the server needs some too.
 priv const MOST_CONNECTIONS: u64 = 64
 
+/// A server of its own holds a browser or a call only for a moment, so this is far more than 200 people need.
+priv const MOST_CONNECTIONS_OPEN: u64 = 1_000
+
 /// Serves the `http.App` at hand on this machine, and says in words why it cannot. `stop` ends it.
-pub fn listen(port: u16, stop: |u64| -> http.TickAction) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { StartError } {
-    try { http.serve_with(port, http.ServeOptions { tick_ms: .Some(200), drain_ms: 1_000, max_conns: MOST_CONNECTIONS }, stop)? } catch {
+pub fn listen(port: u16, stop: |u64| -> http.TickAction, most: u64 = MOST_CONNECTIONS) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { StartError } {
+    try { http.serve_with(port, http.ServeOptions { tick_ms: .Some(200), drain_ms: 1_000, max_conns: most }, stop)? } catch {
         std.sys.IoError { kind, path: _ } => fail StartError.Refused("Port $port cannot be used ($kind). Another program may be using it.")
         _ => fail StartError.Refused("Two addresses of the server are the same.")
     }

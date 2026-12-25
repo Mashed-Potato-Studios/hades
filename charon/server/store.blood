@@ -82,10 +82,16 @@ pub fn open_store() needs { sql.Db } fails { sql.Error } {
 
 priv const ATTEMPT_COLUMNS: str = "print, way, challenge, port, app_state, device, person_id, begun_ms, verifier, nonce, code_ms, profile"
 
+/// How long the list of who did what goes back: 90 days.
+priv const EVENTS_MS: i64 = 7_776_000_000
+/// More devices than this for one person are not devices any more. The one used longest ago is signed out.
+pub const MOST_SESSIONS: i64 = 20
+
 /// Removes what is over. Called when a sign-in starts, so nothing runs in the background.
 priv fn forget_old(now: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM attempts WHERE begun_ms <= ${now - charon.core.ATTEMPT_MS} OR begun_ms > ${now + charon.core.ATTEMPT_MS}".exec()?
     let _ = sql"DELETE FROM sessions WHERE used_ms <= ${now - charon.core.SESSION_MS}".exec()?
+    let _ = sql"DELETE FROM events WHERE at_ms <= ${now - EVENTS_MS}".exec()?
 }
 
 priv fn attempt_count() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM attempts".scalar<i64>()? }
@@ -102,6 +108,14 @@ priv struct Trip { state: str, browser: str, nonce: str, verifier: str }
 priv fn send_off(print: str, t: Trip, now: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
     sql"UPDATE attempts SET browser_print = ${charon.core.fingerprint(t.browser)}, state_print = ${charon.core.fingerprint(t.state)}, verifier = ${t.verifier}, nonce = ${t.nonce}
         WHERE print = $print AND code_print = '' AND profile = '' AND begun_ms > ${now - charon.core.ATTEMPT_MS} RETURNING way".scalar_opt<str>()?
+}
+
+/// What the page before a sign-in has to say. Nothing if the link is made up, too old or used.
+@derive(sql.Row)
+priv struct Waiting { way: str, device: str }
+
+priv fn waiting(print: str, now: i64) -> Option<Waiting> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT way, device FROM attempts WHERE print = $print AND code_print = '' AND profile = '' AND begun_ms > ${now - charon.core.ATTEMPT_MS}".query_opt<Waiting>()?
 }
 
 /// The attempt this answer belongs to, once. The state, the browser and the provider must all be the ones it left with.
@@ -163,6 +177,13 @@ priv fn add_identity(p: charon.core.Profile, person_id: str, now: i64) needs { s
 
 priv fn add_session(token: str, person_id: str, device: str, now: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO sessions(print, person_id, device, begun_ms, used_ms) VALUES(${charon.core.fingerprint(token)}, $person_id, $device, $now, $now)".exec()?
+    let _ = sql"DELETE FROM sessions WHERE person_id = $person_id AND print NOT IN (SELECT print FROM sessions WHERE person_id = $person_id ORDER BY used_ms DESC, begun_ms DESC LIMIT $MOST_SESSIONS)".exec()?
+}
+
+/// Whether the person signed in with this session within the last ten minutes.
+priv fn is_fresh(token: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let begun = sql"SELECT begun_ms FROM sessions WHERE print = ${charon.core.fingerprint(token)}".scalar_opt<i64>()? ?? 0
+    !charon.core.is_over(begun, charon.core.ATTEMPT_MS, now)
 }
 
 /// Times of use are kept to the hour, so that looking a session up rarely writes.

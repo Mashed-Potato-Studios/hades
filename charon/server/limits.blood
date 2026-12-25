@@ -1,0 +1,74 @@
+/// How much one address may ask of a server that everyone can reach.
+namespace charon.server
+
+@derive(Copy, Eq)
+pub struct Limits {
+    /// All calls from one address in a minute. A whole office can share one.
+    pub calls: i64 = 600
+    /// Sign-ins begun from one address in ten minutes.
+    pub sign_ins: i64 = 20
+}
+
+priv const CALLS_MS: i64 = 60_000
+priv const SIGN_INS_MS: i64 = 600_000
+/// More addresses than this at once are counted together, so that they cannot fill the memory.
+priv const MOST_ADDRESSES: u64 = 20_000
+
+/// Counts for one stretch of time, and begins anew with the next.
+// ponytail: fixed stretches. Someone can use two stretches' worth around the border, which is still a limit.
+priv struct Window { begun_ms: i64, seen: std.SecureMap<str, i64> }
+
+/// Counts one more for `who` and says whether it is still within `most`.
+priv fn count(mut w: Window, who: str, most: i64, length_ms: i64, now: i64) -> bool {
+    if charon.core.is_over(w.begun_ms, length_ms, now) { w.begun_ms = now; w.seen.clear() }
+    let known = w.seen.contains(who) || w.seen.len() < MOST_ADDRESSES
+    let name = if known { who.clone() } else { "" }
+    let n = (w.seen.get_cloned(name) ?? 0) + 1
+    w.seen.insert(name, n)
+    n <= most
+}
+
+/// Who an address counts as. One customer gets a whole /64 of version 6, so its last half says nothing. The
+/// web server in front puts the address it sees last, and what a caller wrote before that is not believed.
+pub fn counted_as(forwarded: Option<str>) -> str {
+    let .Some(list) = forwarded else { return "" }
+    let parts = list.split(",")
+    match try std.sys.IpAddr.parse(parts[parts.len() - 1].trim()) {
+        .Ok(.V4(ip)) => ip.text()
+        .Ok(.V6(ip)) => std.sys.Ipv6Addr { hi: ip.hi, lo: 0 }.text()
+        .Err(_) => ""
+    }
+}
+
+priv struct Counts { calls: Window, sign_ins: Window }
+
+priv fn new_window(key: std.crypto.SipKey) -> Window { Window { begun_ms: 0, seen: std.SecureMap.with_key<str, i64>(key) } }
+
+/// What every address has asked so far. `drop_book` gives it back.
+pub struct Book { cell: std.sync.Shared<std.sync.Mutex<Counts>> }
+
+/// The key is random, so nobody can choose addresses that are slow to look up.
+pub fn new_book() -> Book needs { std.sys.Random } fails { std.os.Errno } {
+    let key = std.crypto.SipKey.random()?
+    Book { cell: std.sync.Shared.new_mutex<Counts>(Counts { calls: new_window(key), sign_ins: new_window(key) }) }
+}
+
+pub fn drop_book(move b: Book) {
+    let Book { cell } = move b
+    std.sync.Shared.release_mutex(move cell)
+}
+
+/// Answers 429 to an address that asks too much.
+pub layer PerAddress(limits: Limits, book: Book): http.App needs { http.App, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let who = counted_as(req.header("X-Forwarded-For"))
+        let begins = req.method() == http.Method.Post && std.bytes.eq(req.path(), "/v1/attempts")
+        let now = now_ms()
+        let fine = std.sync.Shared.with_mutex(book.cell, |mut c: Counts| -> bool {
+            count(mut c.calls, who, limits.calls, CALLS_MS, now) && (!begins || count(mut c.sign_ins, who, limits.sign_ins, SIGN_INS_MS, now))
+        })
+        if fine { http.App.handle(mut req) } else { http.Response.empty(429).with_header("Retry-After", "60") }
+    }
+}

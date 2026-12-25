@@ -7,9 +7,9 @@ see and end their own devices. An invite link keeps its secret after the `#`, wh
 it stays out of requests, logs and any program that holds the port.
 
 > **Before you use it for real accounts, have someone outside the project review its security.** Charon has
-> its own tests and reviews, and nobody else has looked at it yet. It runs on one Mac. Apple and a server on
-> the internet are not built yet. **So teammates on other machines need part 3**, which puts the server online.
-> Until then teams work only between people who sign in on the same machine, or the made-up ones.
+> its own tests and reviews, and nobody else has looked at it yet. It runs on one Mac. For a server on the
+> internet, see `docs/server.md` of Hades. Teams otherwise work only between people who sign in on the same
+> machine, or the made-up ones.
 
 ## Try it
 
@@ -66,7 +66,7 @@ because another program can answer to it.
 | Sentences | `charon.ui.Words { app: "Fernway", title: "Welcome back" }` |
 | Screens | Draw your own from `Auth` and send `charon.client.Msg` |
 | Database | Provide another `sql.Db` |
-| Who may sign in | Provide your own `charon.server.Gate` |
+| Who may sign in | `OpenGate`, `PeopleFromFile`, or your own `charon.server.Gate` |
 | Where provider keys are | `KeysFromEnv`, `KeysFromFile`, or your own `charon.server.Keys` |
 | Where the session is kept | Another `ui.desktop.CredentialHost` |
 | How an invite link is copied | Call `charon.client.work` with your own `charon.client.Clipboard` |
@@ -89,6 +89,13 @@ Put what you get into a file that only you can read (`chmod 600 keys.env`):
     CHARON_GITHUB_SECRET=...
 
 Then provide `charon.server.KeysFromFile("keys.env")` instead of `KeysFixed`. A provider without keys is left out.
+
+## A server that others can reach
+
+Give `Settings.address` an `https://` address, such as `https://team.example.com`, and put a web server in
+front that does HTTPS and sets `X-Forwarded-For` itself. `docs/server.md` of Hades shows one. The accounts
+server then limits each address, and asks before a sign-in on a page that shows `Settings.app` and the name of
+the device asking.
 
 ## Check it
 

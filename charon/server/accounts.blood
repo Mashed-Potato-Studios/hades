@@ -2,8 +2,9 @@
 namespace charon.server
 
 /// More sign-ins than this under way at once means that something is wrong.
-// ponytail: one limit for everybody. A limit for each address comes with the public server, which knows real addresses.
 pub const MOST_ATTEMPTS: i64 = 200
+/// The same for a server that everyone can reach. There, `Limits` holds back each address long before.
+pub const MOST_ATTEMPTS_OPEN: i64 = 2_000
 priv const DEVICE_LONGEST: u64 = 80
 priv const COOKIE: str = "charon"
 
@@ -16,7 +17,12 @@ pub struct Settings {
     /// else can then start a sign-in here, be it another program, another user or a web page. Empty lets
     /// everyone, as a server for many people must.
     pub key: str = ""
+    /// The app's name, for the page that asks before a sign-in. Only a server that others can reach shows it.
+    pub app: str = "This app"
 }
+
+/// Whether people on other machines can reach the server. Then it limits each address and asks before a sign-in.
+fn Settings.is_open(s: Settings) -> bool { charon.core.local_port(s.address) is .None }
 
 /// Who may have an account. `Some(why)` turns a new person away with that reason.
 pub service Gate default OpenGate {
@@ -77,14 +83,24 @@ priv fn begin_attempt(s: Settings, session: Option<str>, b: charon.api.Begin) ->
     if session is .Some(_) {
         let .Some(token) = charon.api.token_of(session) else { return .Err(.NotSignedIn) }
         let .Some(owner) = session_owner(token, now)? else { return .Err(.NotSignedIn) }
+        // Whoever got hold of an old session could otherwise add a way in of their own, and keep it for good.
+        if s.is_open() && !is_fresh(token, now)? { return .Err(.NotAllowed) }
         person_id = owner
     }
     forget_old(now)?
-    if attempt_count()? >= MOST_ATTEMPTS { return .Err(.TooMany) }
+    if attempt_count()? >= (if s.is_open() { MOST_ATTEMPTS_OPEN } else { MOST_ATTEMPTS }) { return .Err(.TooMany) }
     let id = secret()?
     let device = charon.core.one_line(b.device, DEVICE_LONGEST)
     add_attempt(charon.core.fingerprint(id), charon.api.Begin { device, key: "", ..b.clone() }, person_id, now)?
     .Ok(charon.api.Begun { url: "${s.address}/v1/go/$id" })
+}
+
+/// Says which device is asking. Someone could have sent this link to a person who never pressed a button.
+priv fn ask_first(s: Settings, id: str) -> http.Response needs { Serving } fails { sql.Error } {
+    let .Some(w) = waiting(charon.core.fingerprint(id), now_ms())? else { return charon.api.over_page() }
+    let .Some(p) = s.find(w.way) else { return charon.api.over_page() }
+    let device = if w.device.is_empty() { "a computer without a name" } else { w.device.clone() }
+    charon.api.ask_page("Sign in to ${s.app}?", "${s.app} on $device is asking. Go on only if you just pressed the button there yourself. Otherwise close this page.", "Go on with ${p.way.name}")
 }
 
 priv fn send_browser_on(s: Settings, id: str) -> http.Response needs { Serving } fails { sql.Error } {
@@ -206,7 +222,14 @@ pub layer Live(s: Settings): charon.api.Accounts needs { Serving } {
     }
 
     fn go(id: str) -> http.Response {
-        try { send_browser_on(s, id)? } catch { e => { let _ = broken("go", "$e"); charon.api.over_page() } }
+        try { if s.is_open() { ask_first(s, id)? } else { send_browser_on(s, id)? } } catch { e => { let _ = broken("go", "$e"); charon.api.over_page() } }
+    }
+
+    fn agree(id: str, site: Option<str>) -> http.Response {
+        // Another website could press the button for the person. Every browser of today says where it was pressed.
+        let here = if site is .Some(from) { from == "same-origin" } else { false }
+        if !here { return charon.api.over_page() }
+        try { send_browser_on(s, id)? } catch { e => { let _ = broken("agree", "$e"); charon.api.over_page() } }
     }
 
     fn answer(way: str, code: Option<str>, state: Option<str>, error: Option<str>, browser: Option<str>) -> http.Response {
