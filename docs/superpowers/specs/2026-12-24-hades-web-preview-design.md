@@ -42,6 +42,8 @@ Agents see the same page. iPhone apps, Android apps and packages are on hold.
 
 - The planner marks a criterion as visual and names its page. A person can change this before approving.
 - The first picture is taken before the first edit, the second at the commit that goes to Test.
+- The app must run for a picture. Hades starts it by itself with the command the person agreed to for the project. If there
+  is none yet, the spec asks to run the app once before it is approved. Without a picture the work goes on all the same.
 - **Before** and **Now** appear on the criterion in Spec, and again at Review and Merge.
 - A picture belongs to one commit. A newer commit makes it old, and it is shown as old.
 - Pictures are files in Hades' data folder, named by their contents. The log holds the name, never the picture.

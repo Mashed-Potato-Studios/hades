@@ -1,0 +1,74 @@
+/// Which criteria can be seen, and the pictures that prove them.
+namespace hades.core
+
+priv const SHA: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn seen(at: u64, path: str) -> Body { .VisualSet { pages: [VisualPage { criterion: at, path: path.clone() }] } }
+
+priv fn shot(path: str, commit: str, before: bool) -> Body {
+    .PictureTaken { path: path.clone(), commit: commit.clone(), file: "$SHA.jpg", before }
+}
+
+priv fn visual_build() -> Vec<Event> {
+    [created(), spec_done(), ev(agent("planner"), seen(0, "/shop")), ev(me(), .Approved { station: .Spec, commit: "" }), plan_done([0, 1])]
+}
+
+test "the planner names a page and a person can change it until the spec is approved" {
+    let es: Vec<Event> = [created(), spec_done(), ev(agent("planner"), seen(0, "/shop"))]
+    let t = replay(es)?
+    assert t.visual == [VisualPage { criterion: 0, path: "/shop" }] && t.status is .WaitingForPerson && t.criteria.len() == 2
+    es.push(ev(me(), seen(1, "/")))
+    assert replay(es)?.visual == [VisualPage { criterion: 1, path: "/" }]
+    es.push(ev(me(), .VisualSet { pages: [] }))
+    assert replay(es)?.visual.is_empty()
+    assert broken(es, ev(agent("reviewer"), seen(0, "/"))) == .Some(.WrongActor)
+    es.push(ev(me(), .Approved { station: .Spec, commit: "" }))
+    assert broken(es, ev(me(), seen(0, "/"))) == .Some(.WrongStation)
+    assert broken([created()], ev(agent("planner"), seen(0, "/"))) == .Some(.NoCriteria)
+}
+
+test "a page must belong to a criterion that exists and be a path on the app" {
+    let es: Vec<Event> = [created(), spec_done()]
+    assert broken(es, ev(me(), seen(2, "/"))) == .Some(.UncoveredCriterion)
+    let twice: Body = .VisualSet { pages: [VisualPage { criterion: 0, path: "/" }, VisualPage { criterion: 0, path: "/a" }] }
+    assert broken(es, ev(me(), twice)) == .Some(.UncoveredCriterion)
+    for bad in ["", "shop", "//evil.com", "/a b", "/a\\b", "/a\nb", "https://evil.com"] {
+        assert broken(es, ev(me(), seen(0, bad))) == .Some(.EmptyValue)
+    }
+}
+
+test "a spec that is sent back or written again forgets its pages" {
+    let es: Vec<Event> = [created(), spec_done(), ev(me(), seen(0, "/")), ev(me(), .Rejected { station: .Spec, reason: "no" })]
+    assert replay(es)?.visual.is_empty()
+    es.push(spec_done())
+    assert replay(es)?.visual.is_empty()
+}
+
+test "a before picture is of the base, and a later one of the newest commit" {
+    let es = visual_build()
+    es.push(ev(engine(), shot("/shop", "b0", true)))
+    let t = replay(es)?
+    assert t.pictures == [Picture { path: "/shop", commit: "b0", file: "$SHA.jpg", before: true }] && t.status is .Queued && t.station is .Build
+    assert broken(es, ev(engine(), shot("/shop", "c1", true))) == .Some(.StaleCommit)
+    assert broken(es, ev(engine(), shot("/shop", "b0", false))) == .Some(.WrongStation)
+    es.push(ev(agent("builder"), .Committed("c1")))
+    assert broken(es, ev(engine(), shot("/shop", "b0", true))) == .Some(.WrongStation)
+    assert broken(es, ev(engine(), shot("/shop", "c0", false))) == .Some(.StaleCommit)
+    es.push(ev(engine(), shot("/shop", "c1", false)))
+    es.push(ev(engine(), .TestFinished { commit: "c1", exit_code: 1, output: "" }))
+    es.push(ev(agent("builder"), .Committed("c2")))
+    assert replay(es)?.pictures.len() == 2
+    es.push(ev(engine(), shot("/shop", "c2", false)))
+    let now = replay(es)?
+    assert now.pictures.len() == 2 && now.picture_of("/shop", false) == .Some(Picture { path: "/shop", commit: "c2", file: "$SHA.jpg", before: false })
+    assert now.picture_of("/shop", true) == .Some(Picture { path: "/shop", commit: "b0", file: "$SHA.jpg", before: true }) && now.picture_of("/", true) is .None
+}
+
+test "only the engine records a picture, of a page the spec names, in a file it can have made" {
+    let es = visual_build()
+    assert broken(es, ev(agent("builder"), shot("/shop", "b0", true))) == .Some(.WrongActor)
+    assert broken(es, ev(engine(), shot("/other", "b0", true))) == .Some(.EmptyValue)
+    for bad in ["", "../../x.jpg", "$SHA.png", "$SHA", "${SHA}0.jpg"] {
+        assert broken(es, ev(engine(), .PictureTaken { path: "/shop", commit: "b0", file: bad.clone(), before: true })) == .Some(.EmptyValue)
+    }
+}

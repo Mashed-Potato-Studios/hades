@@ -119,6 +119,39 @@ button#go.primary "Start", 120 x 44 at 24, 310
 - [ ] The session shows "Looked at /path" and, when it failed, the quiet line that failed steps have.
 - [ ] Commit `feat: let agents look at the page they build`.
 
-### Task 5: Proof in the spec
+### The contract for tasks 5 and 6
 
-Starts after tasks 1 to 4 are merged. Its details are written then.
+In the code already, with its tests in `pkg/core/visual_tests.blood`. Do not change it.
+
+- `VisualPage { criterion, path }`: a criterion a person can see, and the page that shows it. `Task.visual` holds the list. `Body.VisualSet { pages }` replaces it, from the planner or a person, at Spec, after the criteria are there and before the approval. A rejected or new spec empties it.
+- `Picture { path, commit, file, before }`. `Task.pictures` holds the newest of each page, before and after. `Body.PictureTaken` adds one, from the engine only: `before` at Build while the task has no commit, of the base commit; the others at Test, of the task's head.
+- `Task.picture_of(path, before)`, `page_path_fits(path)`, `picture_file_fits(file)`.
+- `file` is the SHA-256 of the bytes in lower case hex and `.jpg`. The file lies at `$dir/pictures/FILE`, where `$dir` is Hades' data folder. `Settings.pictures` is that folder for the engine; empty means that no pictures are taken.
+- A picture is **old** when it is not `before` and its commit is not the task's head.
+
+### Task 5: Taking the proof
+
+**Files:** new `pkg/engine/proof.blood`; `pkg/engine/session.blood`; `pkg/engine/prompts.blood`; `pkg/app/line.blood` (only `drive_in`, to fill `Settings.pictures`); their `_tests`.
+
+- [ ] The `submit` tool at Spec takes an optional `visual`: a list of `{criterion, page}`, `criterion` counted from 0 like in `meets`. The prompt says in one or two short sentences: name a page here for each criterion that a person can see on a page of a web app, and leave it out for everything else.
+- [ ] After `SpecSubmitted` the session records `VisualSet`, by the planner, if the list is not empty. Check the list before the spec is recorded: a bad path, a number that does not exist or one that is named twice gives the model a sentence and nothing is recorded, so it can submit again. The session ends at `SpecSubmitted` as today. If the person is quicker than the second event, or it cannot be recorded because the task moved on, the spec stands without pages and nothing is reported as a fault.
+- [ ] `take_proof` in `proof.blood`: takes the pictures that are missing. **Before**: at Build, status `Queued`, no commit yet, the worktree clean (`is_clean`), one for each different path in `visual` that has none. It happens before the builder's session starts. **After**: at Test, status `Queued`, before the tests run, one for each different path that has none of this head. Pictures are 1280 wide, through `Page.look`.
+- [ ] The base64 answer is decoded, its size checked (at most 8 MB, and it begins like a JPEG), written to `Settings.pictures` under its hash with `write_atomic`, and only then recorded. A file that is there already is not written again. Two tasks may share a file, so no file is ever deleted.
+- [ ] A picture that cannot be taken never stops or pauses the task, and is not tried twice in one call of `drive`. If the first look of a round fails because there is no app, the others of that round are not tried, so that nobody waits 60 seconds for each. Nothing goes into the log for it: the window says that there is no picture.
+- [ ] `drive` calls it. It must still end when nothing moves (`t.events == before`), a person's Stop, Pause or Cancel during a look must stand, and a change to the tasks' files between the commit and the picture must not give a picture: at Test, the worktree must be clean and at the head, as the test run demands.
+- [ ] Tests with a fake `Page` that counts its calls: both pictures in the right order around a commit; no `visual`, no look; failing page; dirty worktree; resumed after a pause; a rework gives a new after picture and keeps the before picture; two criteria on one page give one picture; an answer that is not a JPEG; a pause during the look. Also the old bodies: a spec submitted without `visual` works as today.
+- [ ] Commit `feat: take a picture before the work and of every commit that is tested`.
+
+### Task 6: Showing the proof
+
+**Files:** `pkg/app/spec_view.blood` (402 lines: put new drawing into a new `pkg/app/proof_view.blood`), new `pkg/app/proof_state.blood`, `pkg/app/change_view.blood`, `pkg/app/work.blood` or a small thread job where files are read today, `pkg/app/types.blood`, `pkg/app/update.blood`, `pkg/app/desk.blood`, `pkg/app/main.blood` (only the hook that uploads pictures), `pkg/app/gallery.blood`, `pkg/app/click_tests.blood`; their `_tests`.
+
+- [ ] A criterion with a page shows a quiet "Seen at /path" on its card. Its open card shows **Before** and **Now**, one under the other, each as wide as the card, with the commit's first 12 characters under them. An old one says "From an older commit" instead of "Now" and is dimmed. A missing one is one quiet sentence: before Test "No picture yet.", after it "No picture was taken of this commit.", and for the first "No picture from before the work."
+- [ ] While the task waits at Spec for the person, an open card lets them set the page: a field "Page that shows this", **Save**, and **Not visible** when one is set. It sends `Command.SetVisual { task, pages }`, which the desk records as `VisualSet`. A path that does not fit (`page_path_fits`) shows one sentence and is not sent. What is typed belongs to one criterion of one task.
+- [ ] While the task waits at Spec, some criterion has a page and the project has no agreed command (`Workspace.run`): one line above the criteria says "Run this app once, so Hades can take a picture before the work starts." with **Run this app**, which opens Browser and does what the button there does.
+- [ ] At Review and at Merge, while the person decides, a row over the decision shows small pictures, before and now, of up to three pages. Pressing one opens Spec with that criterion's card open. Without any picture the row is not there. The decision stays on screen at 1080 x 700.
+- [ ] Pictures are read and decoded away from the window's thread, with Blood's own `image` package (`~/.cache/blood-src/blood/pkg/image`), scaled to at most 760 pixels wide, and handed to the window as news. A name that is not `picture_file_fits`, a missing file, one over 8 MB and one that cannot be decoded all give the sentence for a missing picture. The window uploads with `Window.upload_image` once, keeps the `ImageId` for the open task, and gives it back with `release_image` when another task opens. Nothing is read again while nothing changes, and a still window does not draw.
+- [ ] Only pictures that are about to be shown are read: those of an open card, or of the row over the decision.
+- [ ] Every picture has words for screen readers: "Before, /path" and "Now, /path".
+- [ ] Gallery scenes `proof-spec` (setting the page), `proof-ask` (no agreed command), `proof-card` (both pictures, made in code), `proof-old`, `proof-missing`, `proof-merge`, at both sizes, in the lists of `click_tests.blood`. Draw them with `scripts/shots.sh`.
+- [ ] Commit `feat: show before and now on the criteria that can be seen`.
