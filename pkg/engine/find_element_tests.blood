@@ -1,0 +1,166 @@
+/// Where a picked element can be written in a task's copy of the project.
+namespace hades.engine
+
+bundle FeHost = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live }
+
+priv fn fe_sh(root: str, cwd: str, script: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let spec = RunSpec { program: "/bin/sh", args: ["-ec", script.clone()], cwd: cwd.clone(), env: ["HOME=$root/home", "PATH=/usr/bin:/bin"] }
+    let end = run_streaming(spec) { b =>
+        out.push_bytes(b)
+        true
+    }?
+    if end != .Exited(0) { std.r#test.fail_msg("$script: ${std.text.from_utf8_lossy(out.view_of())}") }
+}
+
+priv fn fe_repo(tmp: std.r#test.TempDir) -> GitPlace needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let root = tmp.path().clone()
+    std.sys.Fs.make_dir_all("$root/home")?
+    let repo = "$root/repo"
+    std.sys.Fs.make_dir_all(repo)?
+    fe_sh(root, repo, "git init -q -b main; git config user.name Pat; git config user.email pat@example.com")?
+    GitPlace { git_dir: "$repo/.git", work_tree: repo.clone() }
+}
+
+priv fn fe_write(p: GitPlace, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let full = "${p.work_tree}/$rel"
+    let parent = std.path.parent(full)?
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.write_text(full, text)?
+}
+
+priv fn fe_commit(p: GitPlace, root: str, words: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    fe_sh(root, p.work_tree, "git add -A && git commit -qm '$words'")?
+}
+
+test "find_element finds one place by id with its line" {
+    provide { FeHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-find-one")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p = fe_repo(tmp)?
+        fe_write(p, "src/Shop.tsx", "export function Shop() {\n  return (\n    <button id=\"go\" class=\"primary\">Start</button>\n  )\n}\n")?
+        fe_commit(p, tmp.path().clone(), "one")?
+        assert find_element(p, "go", "primary", "Start") == ["src/Shop.tsx:3"]
+    }
+}
+
+test "find_element returns three places as they come from git" {
+    provide { FeHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-find-three")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p = fe_repo(tmp)?
+        fe_write(p, "src/a.tsx", "// first\n<button id=\"go\">A</button>\n")?
+        fe_write(p, "src/b.tsx", "<button id=\"go\">B</button>\n")?
+        fe_write(p, "src/c.tsx", "// one\n// two\n<button id=\"go\">C</button>\n")?
+        fe_commit(p, tmp.path().clone(), "three")?
+        assert find_element(p, "go", "", "") == ["src/a.tsx:2", "src/b.tsx:1", "src/c.tsx:3"]
+    }
+}
+
+test "four id lines narrow to one by the visible text beside it" {
+    provide { FeHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-find-narrow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p = fe_repo(tmp)?
+        let text = "// first\n<button id=\"go\">One</button>\n// gap\n// gap\n<p>Start</p>\n// gap\n// gap\n// gap\n// gap\n// gap\n<button id=\"go\">Two</button>\n// 20\n// 21\n// 22\n// 23\n// 24\n// 25\n// 26\n// 27\n<button id=\"go\">Three</button>\n// 30\n// 31\n// 32\n// 33\n// 34\n// 35\n// 36\n// 37\n<button id=\"go\">Four</button>\n"
+        fe_write(p, "src/a.tsx", text)?
+        fe_commit(p, tmp.path().clone(), "four")?
+        assert find_element(p, "go", "", "Start") == ["src/a.tsx:2"]
+    }
+}
+
+test "find_element gives nothing when none of the three fits" {
+    provide { FeHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-find-none")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p = fe_repo(tmp)?
+        fe_write(p, "src/a.tsx", "<button id=\"other\">Go</button>\n")?
+        fe_commit(p, tmp.path().clone(), "none")?
+        assert find_element(p, "go", "primary", "Missing") == []
+    }
+}
+
+test "find_element skips tests, lock files and minified files when something else fits" {
+    provide { FeHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-find-skip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p = fe_repo(tmp)?
+        fe_write(p, "src/Shop.tsx", "<button id=\"go\">Start</button>\n")?
+        fe_write(p, "src/Shop.test.tsx", "<button id=\"go\">Start</button>\n")?
+        fe_write(p, "src/Shop.stories.tsx", "<button id=\"go\">Start</button>\n")?
+        fe_write(p, "src/app.min.js", "var x = '<button id=\"go\">Start</button>';\n")?
+        fe_write(p, "package-lock.json", "{\"id\":\"go\"}\n")?
+        fe_commit(p, tmp.path().clone(), "skip")?
+        assert find_element(p, "go", "", "") == ["src/Shop.tsx:1"]
+        // A test file is still a place when it is the only one.
+        fe_write(p, "src/Only.test.tsx", "<button id=\"onlytest\">One</button>\n")?
+        fe_commit(p, tmp.path().clone(), "only test")?
+        assert find_element(p, "onlytest", "", "") == ["src/Only.test.tsx:1"]
+    }
+}
+
+test "find_element leaves out ignored files" {
+    provide { FeHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-find-ignore")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p = fe_repo(tmp)?
+        fe_write(p, ".gitignore", "dist\n")?
+        fe_write(p, "src/ok.tsx", "// fine\n")?
+        fe_commit(p, tmp.path().clone(), "ignore")?
+        fe_write(p, "dist/app.js", "<button id=\"go\">Start</button>\n")?
+        assert find_element(p, "go", "", "Start") == []
+    }
+}
+
+test "find_element treats a dash, quotes, a line break and a dollar as plain text" {
+    provide { FeHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-find-text")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p = fe_repo(tmp)?
+        fe_write(p, "src/a.tsx", "<li>- Start</li>\n<button>He said \"Go\"</button>\n<button>Start now</button>\n<p>$(x)</p>\n<p>.*</p>\n")?
+        fe_commit(p, tmp.path().clone(), "text")?
+        assert find_element(p, "", "", "- Start") == ["src/a.tsx:1"]
+        assert find_element(p, "", "", "He said \"Go\"") == ["src/a.tsx:2"]
+        assert find_element(p, "", "", "Start\nnow") == ["src/a.tsx:3"]
+        assert find_element(p, "", "", "$(x)") == ["src/a.tsx:4"]
+        assert find_element(p, "", "", ".*") == ["src/a.tsx:5"]
+    }
+}
+
+test "find_element searches new files in a repository with no commits yet" {
+    provide { FeHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-find-new")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p = fe_repo(tmp)?
+        fe_write(p, "src/New.tsx", "<button id=\"go\">Start</button>\n")?
+        assert find_element(p, "go", "", "") == ["src/New.tsx:1"]
+    }
+}
+
+test "find_element finds id in all three quotes and the whole class attribute" {
+    provide { FeHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-find-attrs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p = fe_repo(tmp)?
+        fe_write(p, "src/a.tsx", "<button id='one'>A</button>\n<button id={\"two\"}>B</button>\n<div class=\"btn primary\">C</div>\n<div className=\"wide\">D</div>\n")?
+        fe_commit(p, tmp.path().clone(), "attrs")?
+        assert find_element(p, "one", "", "") == ["src/a.tsx:1"]
+        assert find_element(p, "two", "", "") == ["src/a.tsx:2"]
+        assert find_element(p, "", "btn primary", "") == ["src/a.tsx:3"]
+        assert find_element(p, "", "wide", "") == ["src/a.tsx:4"]
+        assert find_element(p, "", "btn", "") == []
+    }
+}
+
+test "find_element stops at its time limit and gives no place" {
+    provide { FeHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-find-timeout")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p = fe_repo(tmp)?
+        fe_write(p, "src/a.tsx", "<button id=\"go\">Start</button>\n")?
+        fe_commit(p, tmp.path().clone(), "timeout")?
+        let started = std.sys.Clock.now()
+        assert find_element_within(p, "go", "", "", 1u64) == []
+        assert std.sys.Clock.now() - started < 1_000_000_000u64
+    }
+}
