@@ -1,0 +1,263 @@
+/// The card about a teammate: what it says, where it sits, and the messages that open and close it.
+namespace hades.app
+
+priv fn pv1_build(id: str, status: hades.core.Status) -> hades.core.Task {
+    hades.core.Task { station: .Build, status, ..a_task(id) }
+}
+
+priv fn pk_panel() -> ui.Id { at(["layer", "window", "peek", "place", "panel"]) }
+
+priv fn pk_card(keys: Vec<str>) -> ui.Id {
+    let id = pk_panel().child("card")
+    for k in keys { id = id.child(k) }
+    id
+}
+
+priv fn pk_spot(by: str, tool: str, path: str) -> Spot {
+    Spot { actor: hades.core.agent(by), tool: tool.clone(), path: path.clone(), meets: [] }
+}
+
+priv fn pk_show(x: Shown, mut v: ui.View<Msg>) { draw(x.s, mut v) }
+
+priv struct PkV { s: State, sent: Vec<Msg> = [] }
+
+priv fn pk_vshow(x: PkV, mut v: ui.View<Msg>) { draw(x.s, mut v) }
+
+priv fn pk_take(mut x: PkV, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    x.sent.push(m.clone())
+    let _ = update(mut x.s, m)
+    cmds
+}
+
+priv fn pk_click(mut x: PkV, mut w: ui.Scene<Msg>, px: f32, py: f32) {
+    w.input_with(mut x, .Move { x: px, y: py }, pk_vshow, pk_take)
+    w.input_with(mut x, .Down { x: px, y: py }, pk_vshow, pk_take)
+    w.input_with(mut x, .Up { x: px, y: py }, pk_vshow, pk_take)
+}
+
+test "a press on a portrait opens the card, a second press closes it, Close and another screen close it" {
+    let s = State { tasks: [pv1_build("t1", .Running), a_task("t2")], open: "t1", ..a_state() }
+    let _ = update(mut s, .Peek { task: "t1", who: "builder" })
+    assert s.peek == .Some(Peek { task: "t1", who: "builder" })
+    let _ = update(mut s, .Peek { task: "t1", who: "builder" })
+    assert s.peek is .None
+    let _ = update(mut s, .Peek { task: "t1", who: "builder" })
+    let _ = update(mut s, .ClosePeek)
+    assert s.peek is .None
+    let _ = update(mut s, .Peek { task: "t1", who: "builder" })
+    let _ = update(mut s, .ShowSettings)
+    assert s.peek is .None
+    s.screen = .Line
+    let _ = update(mut s, .Peek { task: "t1", who: "builder" })
+    let _ = update(mut s, .ShowNewTask)
+    assert s.peek is .None
+    s.screen = .Line
+    let _ = update(mut s, .Peek { task: "t1", who: "builder" })
+    let _ = update(mut s, .OpenTask { id: "t2" })
+    assert s.peek is .None && s.open == "t2"
+}
+
+test "a press on one not on the team, or a task that is gone, leaves no card behind" {
+    for (task, who) in [("t1", "ghost"), ("gone", "builder")] {
+        let s = State { tasks: [pv1_build("t1", .Running)], open: "t1", peek: .Some(Peek { task: "t1", who: "builder" }), ..a_state() }
+        let _ = update(mut s, .Peek { task: task.clone(), who: who.clone() })
+        assert s.peek is .None
+    }
+    let gone = State { tasks: [pv1_build("t1", .Running)], open: "t1", peek: .Some(Peek { task: "gone", who: "builder" }), ..a_state() }
+    assert says(gone, pk_card(["doing"])) == ""
+}
+
+test "Message opens the task if it is not open and keeps the half typed message there" {
+    let s = State { tasks: [pv1_build("t1", .Running), pv1_build("t2", .Running)], open: "t1", drafts: Drafts { message: "half" }, ..a_state() }
+    let _ = update(mut s, .Peek { task: "t1", who: "builder" })
+    assert update(mut s, .MessageMate).is_empty()
+    assert s.peek is .None && s.open == "t1" && s.drafts.message == "half"
+    let _ = update(mut s, .Peek { task: "t2", who: "builder" })
+    assert update(mut s, .MessageMate) == [.Open { task: "t2" }]
+    assert s.open == "t2" && s.peek is .None
+}
+
+test "the card names the teammate, the job, what it does on the open task, and the task" {
+    let s = State {
+        tasks: [pv1_build("t1", .Running)], open: "t1"
+        peek: .Some(Peek { task: "t1", who: "builder" })
+        spot: .Some(pk_spot("builder", "edit_file", "Sources/Export.swift"))
+        ..a_state()
+    }
+    assert says(s, pk_card(["top", "who", "name"])).contains("Theo")
+    assert says(s, pk_card(["top", "who", "job"])).contains("Front end developer")
+    assert says(s, pk_card(["doing"])).contains("Editing Sources/Export.swift")
+    assert says(s, pk_card(["task"])).contains("Task t1")
+    assert says(s, pk_card(["buttons", "message"])).contains("Message Theo")
+    assert says(s, pk_card(["buttons", "close"])).contains("Close")
+}
+
+test "the card says Working at a station for another task, and waiting words otherwise" {
+    let t1 = pv1_build("t1", .Running)
+    let t2 = hades.core.Task {
+        owners: [hades.core.StationOwner { station: .Build, owner: hades.core.agent("back_end") }],
+        ..pv1_build("t2", .Running)
+    }
+    let other = State { tasks: [t1.clone(), t2], open: "t1", peek: .Some(Peek { task: "t2", who: "back_end" }), ..a_state() }
+    assert says(other, pk_card(["doing"])).contains("Working at Build")
+    assert says(other, pk_card(["task"])).contains("Task t2")
+    assert says(other, pk_card(["buttons", "message"])).contains("Message Ines")
+    let queued = State { tasks: [t1.clone(), pv1_build("t3", .Queued)], open: "t1", peek: .Some(Peek { task: "t3", who: "designer" }), ..a_state() }
+    assert says(queued, pk_card(["doing"])).contains("Waiting in the queue")
+    let waiting = State { tasks: [t1.clone(), pv1_build("t4", .WaitingForPerson)], open: "t1", peek: .Some(Peek { task: "t4", who: "reviewer" }), ..a_state() }
+    assert says(waiting, pk_card(["doing"])).contains("Waiting for you")
+    let done = State { tasks: [t1, pv1_build("t5", .Merged)], open: "t1", peek: .Some(Peek { task: "t5", who: "reviewer" }), ..a_state() }
+    assert says(done, pk_card(["doing"])).contains("Not at work")
+    assert says(done, pk_card(["buttons", "message"])) == ""
+    assert press(done, pk_card(["buttons", "close"])) == [Msg.ClosePeek]
+}
+
+test "the card follows the news while it is open" {
+    let t1 = pv1_build("t1", .Running)
+    let s = State { tasks: [t1.clone()], open: "t1", peek: .Some(Peek { task: "t1", who: "builder" }), ..a_state() }
+    let used = hades.core.Event { event_id: "e1", task_id: "t1", actor: hades.core.agent("builder"), at_ms: 0, version: hades.core.EVENT_VERSION, body: .ToolCalled { call_id: "c", name: "read_file", input: r#"{"path":"src/a.txt"}"# } }
+    let started = hades.core.Event { event_id: "e0", task_id: "t1", actor: hades.core.agent("builder"), at_ms: 0, version: hades.core.EVENT_VERSION, body: .StationStarted { station: .Build } }
+    take_news(mut s, .Log { task: "t1", events: [started, used] })
+    assert says(s, pk_card(["doing"])).contains("Reading src/a.txt")
+    let renamed = hades.core.Task { title: "A new name", ..t1.clone() }
+    take_news(mut s, .TaskChanged { task: renamed, added: [] })
+    assert says(s, pk_card(["task"])).contains("A new name")
+    let finished = hades.core.Task { status: .Merged, ..t1 }
+    take_news(mut s, .TaskChanged { task: finished, added: [] })
+    assert says(s, pk_card(["doing"])).contains("Not at work")
+    assert says(s, pk_card(["buttons", "message"])) == ""
+}
+
+priv fn pk_dirty() -> State {
+    let s = State {
+        tasks: [pv1_build("t1", .Running), pv1_build("t2", .Running)], open: "t1"
+        peek: .Some(Peek { task: "t2", who: "builder" }), ..a_state()
+    }
+    let _ = update(mut s, .Tick)
+    let _ = take_file_jobs(mut s)
+    take_news(mut s, .FileList { task: "t1", project: "", files: ["a.txt"], why: "" })
+    let _ = update(mut s, .Files(.Open { path: "a.txt" }))
+    let _ = take_file_jobs(mut s)
+    take_news(mut s, .FileRead { task: "t1", project: "", path: "a.txt", result: FilesReadResult.Text { text: "one\n" } })
+    let _ = update(mut s, .Files(.StartEdit))
+    let .Some(d) = s.files.editing else { return s }
+    let text = "mine\n"
+    let .Some(doc) = ui.SharedDocument.new(ui.key("files-doc"), move text, ui.doc.HistoryLimit {}, 1) else { return s }
+    let .Some(owner) = doc.mount(ui.key("files-editor-pane"), 1u64) else { return s }
+    s.files.editing = .Some(FilesDoc { doc, owner, path: d.path.clone(), gen: d.gen + 1u64 })
+    s
+}
+
+test "Message asks the same question when unsaved work holds back another task" {
+    let s = pk_dirty()
+    assert s.peek == .Some(Peek { task: "t2", who: "builder" }) && s.files_dirty()
+    assert update(mut s, .MessageMate).is_empty()
+    assert s.files.ask == .Some(Msg.MessageMate) && s.peek is .Some(_) && s.open == "t1"
+    assert s.gate(.Files(.AskDiscard)) == .Some(Msg.MessageMate)
+    assert update(mut s, .MessageMate) == [.Open { task: "t2" }]
+    assert s.open == "t2" && s.peek is .None && !s.files_dirty()
+}
+
+test "Message asks for the caret in the message field of the open task" {
+    let s = State { tasks: [pv1_build("t1", .Running)], open: "t1", drafts: Drafts { message: "half" }, ..a_state() }
+    assert message_field_id() == at(["main", "body", "session", "message", "text"])
+    assert type_in(s, message_field_id(), "!") == [Msg.DraftMessage { text: "half!" }]
+}
+
+priv fn pk_check_layout(s: State, vw: f32, vh: f32) {
+    let x = Shown { s: s.clone() }
+    let w = ui.Scene.open<Msg>(16384, vw, vh)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pk_show)
+    let panel = w.rect_of(pk_panel()) ?? ui.Rect.zero()
+    let main = w.rect_of(at(["main"])) ?? ui.Rect.zero()
+    let rail = w.rect_of(at(["main", "head", "rail"])) ?? ui.Rect.zero()
+    assert (panel.w - 300.0).abs() < 0.6
+    assert panel.x >= main.x - 0.1 && panel.x + panel.w <= main.x + main.w + 0.1
+    assert panel.y >= rail.y + rail.h - 0.1
+    assert panel.x >= 0.0 && panel.y >= 0.0 && panel.x + panel.w <= vw + 0.1 && panel.y + panel.h <= vh + 0.1
+    for key in ["message", "close"] {
+        let r = w.rect_of(pk_card(["buttons", key.clone()])) ?? ui.Rect.zero()
+        assert r.w > 0.0 && r.h > 0.0
+        assert r.x >= panel.x && r.x + r.w <= panel.x + panel.w && r.y >= panel.y && r.y + r.h <= panel.y + panel.h
+    }
+}
+
+test "the card is 300 wide in the middle column under the line and whole on screen" {
+    let base = State {
+        tasks: [pv1_build("t1", .Running)], open: "t1"
+        peek: .Some(Peek { task: "t1", who: "builder" })
+        spot: .Some(pk_spot("builder", "edit_file", "Sources/Export.swift"))
+        ..a_state()
+    }
+    pk_check_layout(base.clone(), 1360.0, 860.0)
+    pk_check_layout(base.clone(), 1080.0, 700.0)
+    let l = hades.panels.Layout { dock: 360.0 / (1080.0 - 268.0), ..hades.panels.standard() }
+    pk_check_layout(State { window: Panes { loose: .Some(l) }, tool_picked: true, ..base }, 1080.0, 700.0)
+}
+
+test "a long title or path on the card stays safe on one line inside it" {
+    let title = "first line\nsecond line ${std.text.repeat("word ", 80u64)}"
+    let t = hades.core.Task { title, ..pv1_build("t1", .Running) }
+    let path = "${std.text.repeat("folder/", 80u64)}file.txt"
+    let s = State {
+        tasks: [t], open: "t1", peek: .Some(Peek { task: "t1", who: "builder" })
+        spot: .Some(pk_spot("builder", "edit_file", path)), ..a_state()
+    }
+    assert says(s, pk_card(["task"])).contains("first line second line")
+    assert !says(s, pk_card(["task"])).contains("\n")
+    assert !says(s, pk_card(["doing"])).contains("\n")
+    let x = Shown { s: s.clone() }
+    let w = ui.Scene.open<Msg>(16384, 1080.0, 700.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pk_show)
+    let panel = w.rect_of(pk_panel()) ?? ui.Rect.zero()
+    for key in ["task", "doing"] {
+        let r = w.rect_of(pk_card([key.clone()])) ?? ui.Rect.zero()
+        assert r.h > 0.0 && r.h <= 20.0
+        assert r.x >= panel.x && r.x + r.w <= panel.x + panel.w + 0.1
+    }
+}
+
+test "a real pointer opens the card from a message portrait, closes it beside it and with Escape, and Message opens the box" {
+    let ev = hades.core.Event { event_id: "e1", task_id: "t1", actor: hades.core.agent("builder"), at_ms: 0, version: hades.core.EVENT_VERSION, body: .MessageSent { text: "hello" } }
+    let s = State { tasks: [pv1_build("t1", .Running)], open: "t1", log: [ev], drafts: Drafts { message: "half" }, ..a_state() }
+    let x = PkV { s: s.clone() }
+    let w = ui.Scene.open<Msg>(16384, 1360.0, 860.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pk_vshow)
+    let portrait = at(["main", "body", "session", "session"]).index(0).child("who").child("portrait").child("peek")
+    assert w.a11y.speak(portrait).contains("Theo")
+    let r = w.rect_of(portrait) ?? ui.Rect.zero()
+    assert r.w > 0.0 && r.h > 0.0
+    pk_click(mut x, mut w, r.x + r.w * 0.5, r.y + r.h * 0.5)
+    assert x.sent.contains(Msg.Peek { task: "t1", who: "builder" })
+    assert x.s.peek == .Some(Peek { task: "t1", who: "builder" })
+    w.invalidate()
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pk_vshow)
+    let panel = w.rect_of(pk_panel()) ?? ui.Rect.zero()
+    assert panel.w > 0.0
+    let bx = if panel.x > 40.0 { panel.x - 20.0 } else { panel.x + panel.w + 20.0 }
+    pk_click(mut x, mut w, bx, panel.y + 20.0)
+    assert x.s.peek is .None
+    w.invalidate()
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pk_vshow)
+    pk_click(mut x, mut w, r.x + r.w * 0.5, r.y + r.h * 0.5)
+    assert x.s.peek is .Some(_)
+    w.invalidate()
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pk_vshow)
+    w.input_with(mut x, .Key { key: .Escape, mods: ui.Mods {} }, pk_vshow, pk_take)
+    assert x.s.peek is .None
+    w.invalidate()
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pk_vshow)
+    pk_click(mut x, mut w, r.x + r.w * 0.5, r.y + r.h * 0.5)
+    assert x.s.peek is .Some(_)
+    w.invalidate()
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pk_vshow)
+    let msg = w.rect_of(pk_card(["buttons", "message"])) ?? ui.Rect.zero()
+    assert msg.w > 0.0 && msg.h > 0.0
+    pk_click(mut x, mut w, msg.x + msg.w * 0.5, msg.y + msg.h * 0.5)
+    assert x.sent.contains(Msg.MessageMate)
+    assert x.s.peek is .None && x.s.drafts.message == "half"
+}
