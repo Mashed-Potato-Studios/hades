@@ -139,10 +139,13 @@ priv fn Session.command(mut s: Session, config: Settings, call: ToolCall) -> Did
 }
 
 /// The event a submission stands for, or why it cannot be accepted.
-priv fn Session.submission(s: Session, input: str) -> Submitted needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { ToolError, std.sys.IoError } {
+priv fn Session.submission(s: Session, config: Settings, input: str) -> Submitted needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { ToolError, std.sys.IoError } {
     try {
         match s.t.station {
-            .Spec => spec_submitted(input)?
+            .Spec => if s.t.is_goal {
+                let parts = parts_submitted(input, config)?
+                Submitted { body: .PartsSubmitted(parts), visual: [] }
+            } else { spec_submitted(input)? }
             .Plan => plan_submitted(input)?
             .Review => {
                 let a = std.json.decode<ReviewArgs>(input)?
@@ -164,7 +167,7 @@ priv fn Session.submission(s: Session, input: str) -> Submitted needs { std.sys.
 }
 
 priv fn Session.submit(mut s: Session, config: Settings, call: ToolCall) -> Did needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError } {
-    let sub = try { s.submission(without_keys(config, call.input))? } catch {
+    let sub = try { s.submission(config, without_keys(config, call.input))? } catch {
         ToolError.Failed(d) => return .Result { output: d, failed: true }
         _ => ?
     }
@@ -188,6 +191,8 @@ priv fn Session.submit(mut s: Session, config: Settings, call: ToolCall) -> Did 
     } catch {
         hades.core.RuleError.UncoveredCriterion => .Result { output: "Every criterion needs a step that meets it, and `meets` may only hold existing criterion numbers, starting at 0.", failed: true }
         hades.core.RuleError.EmptyValue | hades.core.RuleError.NoCriteria => .Result { output: "A required part is empty.", failed: true }
+        hades.core.RuleError.SelfApproval => .Result { output: "The reviewer cannot build and approve the same change. Name another builder.", failed: true }
+        hades.core.RuleError.NotReady => .Result { output: "A goal can have at most ${hades.core.MAX_PARTS} parts.", failed: true }
         _ => ?
     }
 }
@@ -237,7 +242,7 @@ priv fn Session.use_tools(mut s: Session, config: Settings, calls: Vec<ToolCall>
 priv fn Session.tools(s: Session, config: Settings) -> Vec<ToolSpec> {
     let tools = worktree_tools(s.policy.worktree_writable)
     if look_tool(s.t.station) is .Some(spec) { tools.push(spec) }
-    tools.push(submit_tool(s.t.station, config))
+    tools.push(submit_tool(s.t.station, config, s.t.is_goal))
     tools
 }
 
@@ -331,7 +336,7 @@ priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveTex
     } else { "" }
     s.turns.push(.User(without_keys(config, opening(s.t, extra))))
     let designer_built = s.t.authors.any { x => x.kind is .Agent && x.id == DESIGNER_ID }
-    let system = "$COMMON\n${role_text(s.t.station, a, designer_built)}\n${a.instructions}".trim()
+    let system = "$COMMON\n${role_text(s.t.station, a, designer_built, s.t.is_goal)}\n${a.instructions}".trim()
     // A turn budget is a batch, not the end of the work. Keep starting fresh batches while the
     // agent is still using tokens; only the token limit or a person stops it.
     loop {
