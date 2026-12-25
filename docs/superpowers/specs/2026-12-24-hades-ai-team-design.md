@@ -1,6 +1,6 @@
 # Hades: an AI team
 
-Date: 2026-12-24. Status: approved on 2026-12-24, not built. Built after `2026-12-24-hades-web-preview-design.md`.
+Date: 2026-12-24. Status: approved on 2026-12-24. Step 1 is being built since 2026-12-25. Built after `2026-12-24-hades-web-preview-design.md`.
 
 Whoever sets up Hades is the senior lead of a small team. Five AI teammates do the work, and the lead decides.
 It should feel like a team at work, and everything it shows must be true.
