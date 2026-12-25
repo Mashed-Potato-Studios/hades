@@ -155,3 +155,17 @@ In the code already, with its tests in `pkg/core/visual_tests.blood`. Do not cha
 - [ ] Every picture has words for screen readers: "Before, /path" and "Now, /path".
 - [ ] Gallery scenes `proof-spec` (setting the page), `proof-ask` (no agreed command), `proof-card` (both pictures, made in code), `proof-old`, `proof-missing`, `proof-merge`, at both sizes, in the lists of `click_tests.blood`. Draw them with `scripts/shots.sh`.
 - [ ] Commit `feat: show before and now on the criteria that can be seen`.
+
+### Task 7: Where the element is in the code
+
+Tasks 1 to 4 are merged. A message about a picked element reaches the agent today, but without the place in the code, and the person's own bubble shows the words that are meant for the agent.
+
+**Files:** new `pkg/engine/find_element.blood`; `pkg/app/preview_state.blood` (`picked_message`, `take_pointed`), the `.SendMessage` arm in `pkg/app/update.blood`, `Command.Say` in `pkg/app/types.blood` and its arm in `pkg/app/desk.blood`, the line for a person's message in `pkg/app/session_lines.blood`, `pkg/app/gallery.blood`; their `_tests`. Task 6 changes some of these files at the same time, so keep each change to the lines you need.
+
+- [ ] `find_element(place, id, classes, text) -> Vec<str>` in the engine: up to three places `path:line` in the task's own copy where the element can be written. It uses `git grep` as `git.blood` runs git, with fixed strings and never a pattern, on tracked and new files but not ignored ones, and leaves out lock files, minified files, and test and story files unless nothing else fits. What comes from the page is never part of a shell script and can never be read as an option of git.
+- [ ] First the id, written as an attribute (`id="go"`, `id='go'`, `id={"go"}`). Then the visible text, if it is 2 to 80 characters. Then the whole class attribute as written. The first of these that is found in one to three lines wins. When one gives more than three, those lines that also hold, within five lines, one of the others are kept; if one to three are left they win. Otherwise there is no place. Never a guess.
+- [ ] The search happens on the desk's thread when the message is sent, ends after two seconds, and its failure only means that there is no place. The window never waits for it.
+- [ ] One place adds the line `In the code: src/Shop.tsx:14`. Two or three add `It can be one of these places in the code: a:1, b:2`. None adds nothing.
+- [ ] In the session, a person's message about an element shows the person's own words and under them, quieter, "Pointed at Button, Start" and, if there is exactly one place, "src/Shop.tsx:14". The words for the agent do not show there. The History tool shows one line. A message in which a person typed the same sentence by hand is shown as it is written, unless it has exactly the form Hades writes. The log and what the agent reads stay complete.
+- [ ] Tests in a real repository in a temporary folder: one place, three, four that narrow to one by text, none, an ignored `dist`, a page text that begins with `-`, one with quotes, a line break and `$(x)`, a repository without commits in the worktree, a timeout.
+- [ ] Gallery scene `preview-said`. Commit `feat: name the place in the code of the element a person points at`.

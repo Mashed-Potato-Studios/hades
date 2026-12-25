@@ -23,7 +23,7 @@ Agents see the same page. iPhone apps, Android apps and packages are on hold.
 
 - **Point** in Browser's bar turns the pointer into a picker. The element under it gets an outline. Escape ends it.
 - A click puts the element in the message box as a chip. The message carries its text, kind, place in the page,
-  size, the page's path and a small picture.
+  size and the page's path. It has no picture, because the agent can look at the page itself.
 - Hades looks for the element in the code and names the file and line when exactly one place fits. Otherwise it
   names up to three places, or none. It never presents a guess as a fact.
 - The picker runs in its own script world, so the page can neither see it nor imitate it. What it reads from
