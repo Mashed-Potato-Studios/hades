@@ -1,0 +1,251 @@
+/// Reading proof pictures, the page editor, picture requests and what the desk records.
+namespace hades.app
+
+priv fn pf_file(ch: str) -> str { "${std.text.repeat(ch, 64u64)}.jpg" }
+
+priv fn pf_photo(w: u32, h: u32) -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0..h {
+        for x in 0..w {
+            pixels.push((x * 3u32).to_u8())
+            pixels.push((y * 5u32).to_u8())
+            pixels.push(200u8)
+            pixels.push(255u8)
+        }
+    }
+    image.Image { w, h, pixels }
+}
+
+priv fn pf_task(station: hades.core.Station, status: hades.core.Status) -> hades.core.Task {
+    let visual: Vec<hades.core.VisualPage> = [
+        hades.core.VisualPage { criterion: 0, path: "/cart" },
+        hades.core.VisualPage { criterion: 1, path: "/checkout" },
+    ]
+    let pictures: Vec<hades.core.Picture> = [
+        hades.core.Picture { path: "/cart", commit: "b0", file: pf_file("a"), before: true },
+        hades.core.Picture { path: "/cart", commit: "c1", file: pf_file("b"), before: false },
+    ]
+    hades.core.Task {
+        id: "t1", title: "Cart", repo: "/r", base_branch: "main", base_commit: "b0", station, status
+        criteria: ["The cart lists items", "Checkout works"], visual, pictures, head: "c1"
+    }
+}
+
+priv fn pf_state(t: hades.core.Task, tool: hades.panels.Tool, run: str) -> State {
+    let ws = (Workspaces {}).visit("/r", "main", "t1").keep_run("/r", run).keep_layout("/r", hades.panels.open(hades.panels.standard(), tool))
+    State {
+        tasks: [t.clone()], open: "t1", tool_picked: true
+        window: Panes { loose: .Some(hades.panels.open(hades.panels.standard(), tool)) }
+        places: Workspaces { open: "/r", list: ws.list, side_tabs: ws.side_tabs, terminal_notice: ws.terminal_notice }
+        ..a_state()
+    }
+}
+
+test "a picture over 760 wide is decoded smaller and a small one as it is" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof-read")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/pictures")?
+        let big = pf_file("a")
+        let small = pf_file("b")
+        std.sys.Fs.write_atomic("$dir/pictures/$big", image.jpeg_encode(pf_photo(1000u32, 500u32), 80u32)?)?
+        std.sys.Fs.write_atomic("$dir/pictures/$small", image.jpeg_encode(pf_photo(40u32, 20u32), 80u32)?)?
+        match read_proof_file(dir, big) {
+            .Ready { w, h, rgba } => assert w == 760u64 && h == 380u64 && rgba.len() == 760u64 * 380u64 * 4u64
+            .Missing { .. } => assert false
+        }
+        match read_proof_file(dir, small) {
+            .Ready { w, h, rgba } => assert w == 40u64 && h == 20u64 && rgba.len() == 40u64 * 20u64 * 4u64
+            .Missing { .. } => assert false
+        }
+    }
+}
+
+test "bad names, missing files, files over 8 MB and broken pictures are missing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof-missing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/pictures")?
+        let good = pf_file("a")
+        std.sys.Fs.write_atomic("$dir/pictures/$good", image.jpeg_encode(pf_photo(20u32, 10u32), 80u32)?)?
+        assert read_proof_file(dir, pf_file("b")) is .Missing { .. }
+        for bad in ["", "../$good", "x.jpg", "${std.text.repeat("a", 64u64)}.png", "${std.text.repeat("g", 64u64)}.jpg"] {
+            assert read_proof_file(dir, bad) is .Missing { .. }
+        }
+        let broken = pf_file("c")
+        std.sys.Fs.write_atomic("$dir/pictures/$broken", "this is not a picture")?
+        assert read_proof_file(dir, broken) is .Missing { .. }
+        let huge = pf_file("d")
+        std.sys.Fs.write_atomic("$dir/pictures/$huge", std.Vec.zeroed_u8(PROOF_MAX_BYTES + 1u64))?
+        assert read_proof_file(dir, huge) is .Missing { .. }
+    }
+}
+
+test "only pictures about to be shown are read, each file once" {
+    let t = pf_task(.Spec, .WaitingForPerson)
+    let s = pf_state(t.clone(), .Spec, "")
+    assert proof_wanted(s.clone()) == [] && take_file_jobs(mut s.clone()).is_empty()
+    let _ = update(mut s, .ToggleSpecItem { at: 0 })
+    assert take_file_jobs(mut s) == [WorkJob.ReadPictures { files: [pf_file("a"), pf_file("b")] }]
+    let _ = update(mut s, .Tick)
+    assert take_file_jobs(mut s).is_empty()
+    take_news(mut s, .Proof(.Picture { file: pf_file("a"), read: .Missing { why: "gone" } }))
+    assert s.proof_look(pf_file("a")) is .Missing && s.proof_look(pf_file("b")) is .Waiting
+    let _ = update(mut s, .ToggleSpecItem { at: 0 })
+    let _ = update(mut s, .ToggleSpecItem { at: 0 })
+    assert take_file_jobs(mut s).is_empty()
+    let _ = update(mut s, .OpenTask { id: "t1" })
+    assert take_file_jobs(mut s).is_empty()
+}
+
+test "the decision row reads up to three pages, and only while Change is on show" {
+    let base = pf_task(.Merge, .WaitingForPerson)
+    let extra_visual: Vec<hades.core.VisualPage> = base.visual.clone()
+    for i in 2..5u64 {
+        extra_visual.push(hades.core.VisualPage { criterion: i, path: "/page-$i" })
+    }
+    let pics: Vec<hades.core.Picture> = base.pictures.clone()
+    for i in 2..5u64 {
+        pics.push(hades.core.Picture { path: "/page-$i", commit: "b0", file: pf_file("c"), before: true })
+    }
+    let t = hades.core.Task { visual: extra_visual, pictures: pics, criteria: ["a", "b", "c", "d", "e"], ..base.clone() }
+    let hidden = pf_state(t.clone(), .Spec, "")
+    assert proof_wanted(hidden.clone()) == []
+    let s = pf_state(t, .Change, "")
+    let want = proof_wanted(s.clone())
+    assert want == [pf_file("a"), pf_file("b"), pf_file("c")]
+    s.proof_watch()
+    assert take_file_jobs(mut s) == [WorkJob.ReadPictures { files: want }]
+}
+
+test "saving a page sends SetVisual, and a path that does not fit is refused" {
+    let t = hades.core.Task {
+        visual: [hades.core.VisualPage { criterion: 1, path: "/checkout" }], pictures: [], ..pf_task(.Spec, .WaitingForPerson)
+    }
+    let s = pf_state(t.clone(), .Spec, "")
+    assert proof_ask_shown(s.clone(), t.clone())
+    assert s.proof_page_text(t.clone(), 0) == "" && s.proof_page_text(t.clone(), 1) == "/checkout"
+    let _ = update(mut s, .Proof(.DraftPage { task: "t1", at: 0, text: "/shop" }))
+    assert s.proof_page_text(t.clone(), 0) == "/shop"
+    assert update(mut s, .Proof(.SavePage { task: "t1", at: 0 })) == [.SetVisual {
+        task: "t1", pages: [hades.core.VisualPage { criterion: 0, path: "/shop" }, hades.core.VisualPage { criterion: 1, path: "/checkout" }]
+    }]
+    let _ = update(mut s, .Proof(.DraftPage { task: "t1", at: 0, text: "shop" }))
+    assert update(mut s, .Proof(.SavePage { task: "t1", at: 0 })).is_empty()
+    assert !s.proof_page_error(t.clone(), 0).is_empty() && s.proof_page_text(t.clone(), 0) == "shop"
+    let _ = update(mut s, .Proof(.DraftPage { task: "t1", at: 0, text: "/a b" }))
+    assert update(mut s, .Proof(.SavePage { task: "t1", at: 0 })).is_empty()
+    s.proof_leave_edit()
+    assert update(mut s, .Proof(.ClearPage { task: "t1", at: 1 })) == [.SetVisual { task: "t1", pages: [] }]
+}
+
+test "what is typed belongs to one criterion of one task" {
+    let t = hades.core.Task { visual: [], pictures: [], ..pf_task(.Spec, .WaitingForPerson) }
+    let t2 = hades.core.Task { id: "t2", title: "Other", visual: [], pictures: [], ..t.clone() }
+    let s = State { tasks: [t.clone(), t2.clone()], open: "t1", ..pf_state(t.clone(), .Spec, "") }
+    let _ = update(mut s, .Proof(.DraftPage { task: "t1", at: 0, text: "/cart" }))
+    assert s.proof_page_text(t.clone(), 0) == "/cart" && s.proof_page_text(t.clone(), 1) == ""
+    let _ = update(mut s, .Proof(.DraftPage { task: "t1", at: 1, text: "/checkout" }))
+    assert s.proof_page_text(t.clone(), 0) == "/cart" && s.proof_page_text(t.clone(), 1) == "/checkout"
+    let _ = update(mut s, .Proof(.DraftPage { task: "t2", at: 0, text: "/other" }))
+    assert s.proof_page_text(t.clone(), 0) == "/cart"
+    let _ = update(mut s, .OpenTask { id: "t2" })
+    assert s.proof_page_text(t2.clone(), 0) == ""
+}
+
+test "the Spec asks to run the app once only when a page is set and no command is agreed" {
+    let t = pf_task(.Spec, .WaitingForPerson)
+    assert proof_ask_shown(pf_state(t.clone(), .Spec, ""), t.clone())
+    assert !proof_ask_shown(pf_state(t.clone(), .Spec, "npm run dev"), t.clone())
+    let none_set = hades.core.Task { visual: [], ..t.clone() }
+    assert !proof_ask_shown(pf_state(none_set.clone(), .Spec, ""), none_set.clone())
+    let build = hades.core.Task { station: .Build, status: .Running, ..t.clone() }
+    assert !proof_ask_shown(pf_state(build.clone(), .Spec, ""), build.clone())
+    let s = pf_state(t.clone(), .Spec, "")
+    assert update(mut s, .Proof(.RunApp)).is_empty()
+    assert s.visible_layout().shows(.Browser)
+    assert take_preview_jobs(mut s) == [PreviewJob.Plan { task: t }]
+}
+
+test "the decision row picture button opens Spec on that criterion" {
+    let t = pf_task(.Merge, .WaitingForPerson)
+    let s = pf_state(t.clone(), .Change, "")
+    assert update(mut s, .Proof(.OpenCard { task: "t1", at: 1 })) == []
+    assert s.spec_open == .Some(1) && s.visible_layout().shows(.Spec)
+    assert update(mut s, .Proof(.OpenCard { task: "other", at: 0 })) == [] && s.spec_open == .Some(1)
+}
+
+bundle ProofWork = { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Snapshot, std.sys.SystemFs, sql.sqlite.Memory }
+
+test "the work thread reads proof pictures and answers the window as news" {
+    provide { ProofWork, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof-work")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/pictures")?
+        let good = pf_file("e")
+        let bad = pf_file("d")
+        std.sys.Fs.write_atomic("$dir/pictures/$good", image.jpeg_encode(pf_photo(30u32, 20u32), 80u32)?)?
+        std.sys.Fs.write_atomic("$dir/pictures/$bad", "not a picture")?
+        let w = new_wires()
+        scope {
+            let work = fork { hades.app.run_work(dir, w); true }
+            let _ = w.work.try_send(WorkJob.ReadPictures { files: [good.clone(), bad.clone(), pf_file("f")] })
+            let ready = false
+            let broken = false
+            let gone = false
+            let end = std.sys.Clock.now() + 3_000_000_000
+            while !(ready && broken && gone) && std.sys.Clock.now() < end {
+                match w.news.recv_timeout(500_000_000) {
+                    .Ok(.Proof(.Picture { file, read })) => {
+                        match read {
+                            .Ready { w, h, .. } => {
+                                assert file == good && w == 30u64 && h == 20u64
+                                ready = true
+                            }
+                            .Missing { .. } => {
+                                if file == bad { broken = true } else if file == pf_file("f") { gone = true }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert ready && broken && gone
+            w.work.close()
+            assert work.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+bundle ProofDesk = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, ui.desktop.CredentialHost.Memory, sql.sqlite.Memory }
+
+test "the desk records the pages the window sends as VisualSet" {
+    provide { ProofDesk } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-proof-desk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        hades.engine.open_store()?
+        let me = hades.core.person("mac-1")
+        let _ = hades.engine.append("mac-1", "t1", me.clone(), .TaskCreated {
+            title: "Cart", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false
+        })?
+        let _ = hades.engine.append("mac-1", "t1", hades.core.agent("planner"), .SpecSubmitted {
+            goal: "g", criteria: ["a", "b"], test_command: "true"
+        })?
+        let log = hades.engine.load("t1")?
+        assert log.len() == 2u64
+        let st = hades.core.replay(log)?
+        assert st.status is .WaitingForPerson && st.station is .Spec && st.criteria.len() == 2u64
+        let d = new_desk(tmp.path(), default_config("mac-1"))
+        d.tasks = [st.clone()]
+        let w = new_wires()
+        defer drop_wires(move w)
+        let pages: Vec<hades.core.VisualPage> = [hades.core.VisualPage { criterion: 0, path: "/cart" }]
+        d.try_act(w, .SetVisual { task: "t1", pages: pages.clone() })?
+        let after = hades.engine.load("t1")?
+        assert after[after.len() - 1u64].body == .VisualSet { pages }
+    }
+}

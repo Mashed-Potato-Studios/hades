@@ -1,0 +1,267 @@
+/// Drawing proof: seen pages on spec cards, before and now pictures, the page editor and the decision row.
+namespace hades.app
+
+/// The missing sentence of a before or now picture on a criterion card.
+pub fn proof_missing_words(t: hades.core.Task, before: bool) -> str {
+    if before { return "No picture from before the work." }
+    if t.station is .Spec | .Plan | .Build { "No picture yet." } else { "No picture was taken of this commit." }
+}
+
+/// The width of a picture inside a spec card, as wide as the card.
+priv fn proof_card_width(s: State, mut v: ui.View<Msg>) -> f32 {
+    let su = surface_of(s, v.width(), v.height())
+    let tool_w = match su.layout.filled {
+        .Some(.Spec) => su.w,
+        _ => for gi in 0..su.arranged.docks.len() {
+            if gi < su.layout.groups.len() && su.layout.groups[gi].open is .Spec { break su.arranged.docks[gi].w }
+        } else { if su.arranged.docks.len() > 0u64 { su.arranged.docks[0].w } else { su.w } }
+    }
+    let inner = tool_w - 64.0
+    if inner < 80.0 { 80.0 } else if inner > 900.0 { 900.0 } else { inner }
+}
+
+/// "Seen at /path" for a criterion that has a page.
+pub fn draw_proof_seen(t: hades.core.Task, at: u64, mut v: ui.View<Msg>) {
+    let path = visual_path(t, at)
+    if path.is_empty() { return }
+    v.text_box("seen_at", "Seen at $path", .Fill, .Hug, quiet_ink(mut v))
+}
+
+priv fn proof_alt(before: bool, path: str) -> str {
+    if before { "Before, $path" } else { "Now, $path" }
+}
+
+priv fn draw_proof_slot(
+    s: State, t: hades.core.Task, path: str, before: bool, pic: Option<hades.core.Picture>, mut v: ui.View<Msg>
+) {
+    let key = if before { "before" } else { "now" }
+    let quiet = quiet_ink(mut v)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        match pic {
+            .None => {
+                v.text_box("missing", proof_missing_words(t.clone(), before), .Fill, .Hug, quiet)
+            }
+            .Some(p) => {
+                let old = !before && p.commit != t.head
+                let heading = if old { "From an older commit" } else if before { "Before" } else { "Now" }
+                match s.proof_look(p.file.clone()) {
+                    .Missing => {
+                        v.text_box("missing", proof_missing_words(t.clone(), before), .Fill, .Hug, quiet)
+                    }
+                    .Waiting => {
+                        v.text_box("label", heading, .Fill, .Hug, quiet)
+                        v.text_box("loading", "Loading picture.", .Fill, .Hug, quiet)
+                    }
+                    .Ready { w, h } => {
+                        let dim = if old { v.style(ui.Style { opacity: 0.55 }) } else { ui.StyleId.none() }
+                        v.col("slot", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: dim }) { mut v =>
+                            v.text_box("label", heading, .Fill, .Hug, quiet_ink(mut v))
+                            let card_w = proof_card_width(s.clone(), mut v)
+                            let want_h = if w == 0u64 { card_w * 0.5 } else { card_w * h.to_f32() / w.to_f32() }
+                            let shown_h = if want_h < 1.0 { 1.0 } else { want_h }
+                            let id = s.proof_upload_id(p.file)
+                            v.col("picture", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                v.image_styled("shot", ui.Size { w: card_w, h: shown_h }, id, ui.StyleId.none())
+                                v.decorative()
+                            }
+                            v.describe(0u8, proof_alt(before, path))
+                            v.text_box("commit", first_n(p.commit.clone(), 12u64), .Fill, .Hug, quiet_ink(mut v))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_proof_editor(s: State, t: hades.core.Task, at: u64, path: str, mut v: ui.View<Msg>) {
+    let task_id = t.id.clone()
+    let value = s.proof_page_text(t, at)
+    let error = s.proof_page_error(t, at)
+    v.col("page_edit", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        entry(mut v, "page", "Page that shows this", "/", value, |move text| {
+            Msg.Proof(ProofMsg.DraftPage { task: task_id.clone(), at, text })
+        }, .Some(Msg.Proof(ProofMsg.SavePage { task: t.id.clone(), at })))
+        if !error.is_empty() {
+            v.text_box("page_error", error, .Fill, .Hug, ink(mut v, bright(), 12.0, ui.FACE_REGULAR))
+        }
+        v.row("page_buttons", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+            action(mut v, "save", "Save", .Plain, Msg.Proof(ProofMsg.SavePage { task: t.id.clone(), at }))
+            if !path.is_empty() {
+                action(mut v, "clear", "Not visible", .Quiet, Msg.Proof(ProofMsg.ClearPage { task: t.id.clone(), at }))
+            }
+        }
+    }
+}
+
+/// The open criterion card's proof: before and now pictures, and the page editor at Spec.
+pub fn draw_proof_card(s: State, t: hades.core.Task, at: u64, mut v: ui.View<Msg>) {
+    let path = visual_path(t, at)
+    let waiting = waits_at_spec(t)
+    if path.is_empty() && !waiting { return }
+    let box_st = v.style(ui.Style {
+        bg: .Some(side()), border_w: 1.0, border: .Some(edge()), radius: 8.0, pad: ui.Insets.all(10.0)
+    })
+    v.col("proof", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: box_st }) { mut v =>
+        if !path.is_empty() {
+            let before = t.picture_of(path.clone(), true)
+            let now = t.picture_of(path.clone(), false)
+            draw_proof_slot(s.clone(), t, path.clone(), true, before, mut v)
+            draw_proof_slot(s.clone(), t, path.clone(), false, now, mut v)
+        }
+        if waiting { draw_proof_editor(s.clone(), t, at, path.clone(), mut v) }
+    }
+}
+
+/// The line above the criteria asking to run the app once so a before picture can be taken.
+pub fn draw_proof_ask(s: State, t: hades.core.Task, mut v: ui.View<Msg>) {
+    if !proof_ask_shown(s, t) { return }
+    let box_st = v.style(ui.Style {
+        bg: .Some(tint(required(), 0.08)), border_w: 1.0, border: .Some(edge()), radius: 9.0, pad: ui.Insets.xy(12.0, 8.0)
+    })
+    let words = body_ink(mut v)
+    v.row("proof_ask", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: box_st }) { mut v =>
+        v.text_box("words", "Run this app once, so Hades can take a picture before the work starts.", .Fill, .Hug, words)
+        action(mut v, "run_once", "Run this app", .Plain, Msg.Proof(.RunApp))
+    }
+}
+
+priv fn proof_thumb_height(w: u64, h: u64) -> f32 {
+    if w == 0u64 || h == 0u64 { return 28.0 }
+    let scaled = 44.0 * h.to_f32() / w.to_f32()
+    if scaled < 20.0 { 20.0 } else if scaled > 64.0 { 64.0 } else { scaled }
+}
+
+priv fn draw_proof_thumb(
+    s: State, t: hades.core.Task, at: u64, path: str, before: bool, pic: Option<hades.core.Picture>, mut v: ui.View<Msg>
+) {
+    let .Some(p) = pic else { return }
+    let .Ready { w, h } = s.proof_look(p.file) else { return }
+    let th = proof_thumb_height(w, h)
+    let key = if before { "before" } else { "now" }
+    let label = proof_alt(before, path)
+    let id = s.proof_upload_id(p.file)
+    let hit = v.style(ui.Style {
+        bg: .Some(side()), hover_bg: .Some(raised()), pressed_bg: .Some(edge()), border_w: 1.0, border: .Some(edge())
+        radius: 6.0, pad: ui.Insets.zero(), font: ui.Font.sized(0.0, 0u8), animate: true
+    })
+    let over = v.style(ui.Style { blocks_input: false, corners: .Rounded, radius: 6.0 })
+    v.stack(key, ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: th } }) { mut v =>
+        v.button_box("action", label.clone(), .Fill, .Fill, hit, Msg.Proof(ProofMsg.OpenCard { task: t.id.clone(), at }))
+        v.row("face", ui.Box { w: .Fill, h: .Fill, style: over }) { mut v =>
+            v.image("shot", ui.Size { w: 44.0, h: th }, id)
+            v.decorative()
+        }
+    }
+}
+
+/// The row over the decision with small before and now pictures of up to three pages.
+pub fn draw_proof_row(s: State, t: hades.core.Task, mut v: ui.View<Msg>) {
+    let pages = proof_row_pages(t)
+    if pages.is_empty() { return }
+    let any = false
+    for r in pages.clone() {
+        if r.before is .Some(p) && s.proof_look(p.file) is .Ready { any = true }
+        if r.now is .Some(p) && s.proof_look(p.file) is .Ready { any = true }
+    }
+    if !any { return }
+    let row_st = v.style(ui.Style {
+        bg: .Some(side()), border_w: 1.0, border: .Some(edge()), radius: 9.0, pad: ui.Insets.xy(10.0, 7.0)
+    })
+    v.row("proof_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Start, style: row_st }) { mut v =>
+        for i in 0..pages.len() {
+            let page = pages[i].clone()
+            v.row_ix(i, ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Start }) { mut v =>
+                draw_proof_thumb(s.clone(), t.clone(), page.criterion, page.path.clone(), true, page.before.clone(), mut v)
+                draw_proof_thumb(s.clone(), t.clone(), page.criterion, page.path.clone(), false, page.now.clone(), mut v)
+            }
+        }
+    }
+}
+
+pub fn proof_pic(i: u64) -> str {
+    let ch = match i { 0u64 => "a", 1u64 => "b", 2u64 => "c", 3u64 => "d", 4u64 => "e", _ => "f" }
+    "${std.text.repeat(ch, 64u64)}.jpg"
+}
+
+pub fn proof_bitmap(tint: u8) -> Vec<u8> {
+    let w = 240u64
+    let h = 150u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
+    for y in 0..h {
+        for x in 0..w {
+            let top = y < 18u64
+            let side = x < w / 5u64
+            let band = y > 34u64 && y < 72u64 && x > w / 4u64 && x < w * 3u64 / 4u64
+            let grid = y > 92u64 && y < 130u64 && (x / 12u64 + y / 12u64) % 2u64 == 0u64
+            out.push(if top { 36u8 } else if side { 230u8 } else if band { tint } else if grid { 186u8 } else { 248u8 })
+            out.push(if top { 38u8 } else if side { 232u8 } else if band { 128u8 } else if grid { 208u8 } else { 250u8 })
+            out.push(if top { 42u8 } else if side { 236u8 } else if band { 104u8 } else if grid { 232u8 } else { 252u8 })
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+pub fn proof_picture(path: str, commit: str, file: str, before: bool) -> hades.core.Picture {
+    hades.core.Picture { path: path.clone(), commit: commit.clone(), file: file.clone(), before }
+}
+
+pub fn proof_visual(at: u64, path: str) -> hades.core.VisualPage {
+    hades.core.VisualPage { criterion: at, path: path.clone() }
+}
+
+pub fn proof_place(s: hades.app.State, tool: hades.panels.Tool, run: str) -> hades.app.State {
+    let t = s.tasks[0].clone()
+    let l = hades.panels.open(hades.panels.standard(), tool)
+    let ws = (hades.app.Workspaces {}).visit(t.repo, "main", t.id).keep_run(t.repo, run).keep_layout(t.repo, l)
+    let places = hades.app.Workspaces { open: t.repo.clone(), list: ws.list, side_tabs: ws.side_tabs, terminal_notice: ws.terminal_notice }
+    hades.app.State { places, tool_picked: true, window: hades.app.Panes { loose: .Some(l) }, ..s.clone() }
+}
+
+pub fn proof_seeded(s: hades.app.State) -> hades.app.State {
+    let files: Vec<hades.app.ProofStored> = []
+    for i in 0..6u64 {
+        let tint = match i { 0u64 => 82u8, 1u64 => 122u8, 2u64 => 164u8, 3u64 => 64u8, 4u64 => 190u8, _ => 144u8 }
+        files.push(hades.app.ProofStored { file: proof_pic(i), read: .Ready { w: 240u64, h: 150u64, rgba: proof_bitmap(tint) } })
+    }
+    hades.app.State { proof: hades.app.ProofState { files, ..s.proof.clone() }, ..s.clone() }
+}
+
+pub fn proof_scene(name: str, base: hades.app.State) -> hades.app.State {
+    let t0 = base.tasks[0].clone()
+    let head = t0.head.clone()
+    let b0 = t0.base_commit.clone()
+    let spec = hades.core.Task {
+        id: "t1", title: "Export tide tables as JSON", repo: "/Users/pat/code/tidepool", base_branch: "main", base_commit: b0.clone()
+        station: .Spec, status: .WaitingForPerson, goal: t0.goal.clone(), criteria: ["The cart lists items", "The total is right"]
+        test_command: "swift test --filter Cart", visual: [proof_visual(0, "/cart")], pictures: [], owners: []
+    }
+    if name == "proof-ask" { return proof_place(hades.app.State { tasks: [spec.clone()], open: "t1", spec_open: .None, ..base.clone() }, .Spec, "") }
+    if name == "proof-spec" { return proof_place(hades.app.State { tasks: [spec], open: "t1", spec_open: .Some(0), ..base.clone() }, .Spec, "npm run dev") }
+    if name == "proof-missing" {
+        let t = hades.core.Task { station: .Test, status: .Running, head, ..spec.clone() }
+        return proof_place(hades.app.State { tasks: [t], open: "t1", spec_open: .Some(0), ..base.clone() }, .Spec, "npm run dev")
+    }
+    let pic_a = proof_picture("/cart", b0, proof_pic(0), true)
+    let pic_b = proof_picture("/cart", head, proof_pic(1), false)
+    if name == "proof-card" || name == "proof-old" {
+        let now = if name == "proof-old" { proof_picture("/cart", "77aa11bb22cc", proof_pic(1), false) } else { pic_b }
+        let t = hades.core.Task { station: .Build, status: .Running, head, pictures: [pic_a, now], ..spec.clone() }
+        let s = hades.app.State { tasks: [t.clone()], open: "t1", spec_open: .Some(0), diff: "", ..base.clone() }
+        return proof_seeded(proof_place(s, .Spec, "npm run dev"))
+    }
+    let pages: Vec<hades.core.VisualPage> = [proof_visual(0, "/cart"), proof_visual(1, "/checkout"), proof_visual(2, "/receipt")]
+    let pictures: Vec<hades.core.Picture> = [
+        proof_picture("/cart", b0, proof_pic(0), true), proof_picture("/cart", head, proof_pic(1), false),
+        proof_picture("/checkout", b0, proof_pic(2), true), proof_picture("/checkout", head, proof_pic(3), false),
+        proof_picture("/receipt", b0, proof_pic(4), true), proof_picture("/receipt", head, proof_pic(5), false),
+    ]
+    let t = hades.core.Task {
+        station: .Merge, status: .WaitingForPerson, head, criteria: ["The cart lists items", "Checkout works", "The receipt shows the total"],
+        visual: pages, pictures, ..spec.clone()
+    }
+    let s = hades.app.State { tasks: [t], open: "t1", spec_open: .None, ..base.clone() }
+    proof_seeded(hades.app.State { ..proof_place(s, .Change, "npm run dev") })
+}
+

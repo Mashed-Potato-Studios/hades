@@ -1,0 +1,359 @@
+/// Pictures that prove visual criteria: reading them off the window's thread, page edits and the cache.
+namespace hades.app
+
+/// A JPEG, never more than 8 MB. Pictures bigger than this are treated as missing.
+pub const PROOF_MAX_BYTES: u64 = 8_388_608u64
+/// The widest a picture is decoded for the window.
+pub const PROOF_MAX_WIDTH: u64 = 760u64
+/// How many pages the decision row shows.
+pub const PROOF_ROW_PAGES: u64 = 3u64
+
+/// A picture read away from the window, or the fact that it is missing in one of the ways it can be.
+@derive(Eq, Show)
+pub enum ProofRead {
+    Ready { w: u64, h: u64, rgba: Vec<u8> }
+    Missing { why: str }
+}
+
+/// One picture the work thread read, kept by file name because the name is the hash of its bytes.
+@derive(Eq, Show)
+pub struct ProofStored { pub file: str, pub read: ProofRead }
+
+/// An uploaded picture, kept for the task that is open.
+@derive(Eq, Show)
+pub struct ProofImage { pub file: str, pub id: ui.ImageId }
+
+/// What the window knows about one file right now.
+@derive(Copy, Eq, Show)
+pub enum ProofLook { Waiting, Missing, Ready { w: u64, h: u64 } }
+
+/// What the person typed for one criterion of one task, and the sentence when it does not fit.
+@derive(Eq, Show)
+pub struct PageEdit { pub task: str, pub at: u64, pub text: str, pub error: str = "" }
+
+/// The proof part of the window state.
+@derive(Eq, Show)
+pub struct ProofState {
+    /// Read results, by file name.
+    pub files: Vec<ProofStored> = []
+    /// Files already asked of the work thread.
+    pub asked: Vec<str> = []
+    /// Uploaded images of the open task.
+    pub uploads: Vec<ProofImage> = []
+    /// The task `uploads` belong to.
+    pub uploaded_task: str = ""
+    /// What is being typed for each criterion, by task and criterion.
+    pub edits: Vec<PageEdit> = []
+}
+
+/// What the work thread says about a picture it read.
+@derive(Eq, Show)
+pub enum ProofNews {
+    Picture { file: str, read: ProofRead }
+}
+
+/// What the window asks about proof.
+@derive(Eq, Show)
+pub enum ProofMsg {
+    DraftPage { task: str, at: u64, text: str }
+    SavePage { task: str, at: u64 }
+    ClearPage { task: str, at: u64 }
+    /// Opens Browser and asks what running the app needs.
+    RunApp
+    /// Opens Spec with this criterion's card open.
+    OpenCard { task: str, at: u64 }
+}
+
+/// One page the decision row shows, with its newest before and now pictures.
+@derive(Eq, Show)
+pub struct ProofRow {
+    pub criterion: u64,
+    pub path: str,
+    pub before: Option<hades.core.Picture>,
+    pub now: Option<hades.core.Picture>,
+}
+
+/// The page named by `t.visual` for criterion `at`, or empty.
+pub fn visual_path(t: hades.core.Task, at: u64) -> str {
+    for v in t.visual { if v.criterion == at { return v.path.clone() } }
+    ""
+}
+
+/// Whether the task waits at Spec for the person to approve.
+pub fn waits_at_spec(t: hades.core.Task) -> bool {
+    !t.is_finished() && t.station is .Spec && t.status is .WaitingForPerson && t.network_asked.is_empty()
+}
+
+/// The command the person agreed to for the task's project, or empty.
+pub fn agreed_run(s: State, t: hades.core.Task) -> str {
+    for w in s.places.list { if w.repo == t.repo { return w.run.clone() } }
+    ""
+}
+
+/// Whether the spec should ask the person to run the app once before the work starts.
+pub fn proof_ask_shown(s: State, t: hades.core.Task) -> bool {
+    waits_at_spec(t) && !t.visual.is_empty() && agreed_run(s, t).is_empty()
+}
+
+/// The task's pages with criterion `at` set to `path`, or removed when `path` is empty.
+pub fn pages_with(t: hades.core.Task, at: u64, path: str) -> Vec<hades.core.VisualPage> {
+    let out: Vec<hades.core.VisualPage> = []
+    for i in 0..t.criteria.len() {
+        let p = if i == at { path.clone() } else { visual_path(t, i) }
+        if !p.is_empty() { out.push(hades.core.VisualPage { criterion: i, path: p }) }
+    }
+    out
+}
+
+/// Up to three different pages of the task that have a picture, in criteria order.
+pub fn proof_row_pages(t: hades.core.Task) -> Vec<ProofRow> {
+    let out: Vec<ProofRow> = []
+    for v in t.visual {
+        if out.len() >= PROOF_ROW_PAGES { break }
+        if (out.any { r => r.path == v.path }) { continue }
+        let before = t.picture_of(v.path, true)
+        let now = t.picture_of(v.path, false)
+        if before is .None && now is .None { continue }
+        out.push(ProofRow { criterion: v.criterion, path: v.path.clone(), before, now })
+    }
+    out
+}
+
+priv fn proof_add(mut out: Vec<str>, file: str) {
+    if !out.contains(file.clone()) { out.push(file.clone()) }
+}
+
+/// Only the pictures about to be shown: those of the open card or of the decision row.
+pub fn proof_wanted(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(t) = s.task() else { return out }
+    if s.screen is .Line && s.visible_layout().shows(.Spec) && s.spec_open is .Some(at) {
+        let path = visual_path(t, at)
+        if !path.is_empty() {
+            if t.picture_of(path, true) is .Some(p) { proof_add(mut out, p.file) }
+            if t.picture_of(path, false) is .Some(p) { proof_add(mut out, p.file) }
+        }
+    }
+    if s.screen is .Line && (t.station is .Review | .Merge) && can_decide(t) && s.visible_layout().shows(.Change) {
+        for r in proof_row_pages(t) {
+            if r.before is .Some(p) { proof_add(mut out, p.file) }
+            if r.now is .Some(p) { proof_add(mut out, p.file) }
+        }
+    }
+    out
+}
+
+/// Asks the work thread for newly wanted pictures, once each, and never again while nothing changes.
+pub fn State.proof_watch(mut s: State) {
+    let fresh: Vec<str> = []
+    for file in proof_wanted(s) {
+        if s.proof.asked.contains(file.clone()) || (s.proof.files.any { x => x.file == file }) { continue }
+        s.proof.asked.push(file.clone())
+        fresh.push(file.clone())
+    }
+    if fresh.len() > 0 { s.files.outbox.push(WorkJob.ReadPictures { files: fresh }) }
+}
+
+/// What the window knows about `file` now.
+pub fn State.proof_look(s: State, file: str) -> ProofLook {
+    for x in s.proof.files {
+        if x.file == file {
+            return match x.read {
+                .Ready { w, h, .. } => .Ready { w, h }
+                .Missing { .. } => .Missing
+            }
+        }
+    }
+    ProofLook.Waiting
+}
+
+/// The uploaded image of `file` for the open task, or none.
+pub fn State.proof_upload_id(s: State, file: str) -> ui.ImageId {
+    for u in s.proof.uploads { if u.file == file { return u.id } }
+    ui.ImageId.none()
+}
+
+/// Takes in a picture the work thread read.
+pub fn State.take_proof_news(mut s: State, n: ProofNews) {
+    match n {
+        .Picture { file, read } => {
+            let found = for i in 0..s.proof.files.len() {
+                if s.proof.files[i].file == file {
+                    s.proof.files[i].read = read.clone()
+                    break true
+                }
+            } else { false }
+            if !found { s.proof.files.push(ProofStored { file: file.clone(), read: read.clone() }) }
+        }
+    }
+}
+
+/// Forgets what was being typed for a page.
+pub fn State.proof_leave_edit(mut s: State) {
+    s.proof.edits = []
+}
+
+/// What the page field shows: what was typed for this criterion, or its saved page.
+pub fn State.proof_page_text(s: State, t: hades.core.Task, at: u64) -> str {
+    for e in s.proof.edits {
+        if e.task == t.id && e.at == at { return e.text.clone() }
+    }
+    visual_path(t, at)
+}
+
+/// The sentence shown under the page field when what was typed does not fit.
+pub fn State.proof_page_error(s: State, t: hades.core.Task, at: u64) -> str {
+    for e in s.proof.edits {
+        if e.task == t.id && e.at == at { return e.error.clone() }
+    }
+    ""
+}
+
+priv fn State.proof_put_edit(mut s: State, edit: PageEdit) {
+    for i in 0..s.proof.edits.len() {
+        if s.proof.edits[i].task == edit.task && s.proof.edits[i].at == edit.at {
+            s.proof.edits[i] = edit.clone()
+            return
+        }
+    }
+    s.proof.edits.push(edit.clone())
+}
+
+priv fn State.proof_drop_edit(mut s: State, task: str, at: u64) {
+    let kept: Vec<PageEdit> = []
+    for e in s.proof.edits.clone() {
+        if !(e.task == task && e.at == at) { kept.push(e.clone()) }
+    }
+    s.proof.edits = kept
+}
+
+/// Applies a proof message and returns the commands for the desk.
+pub fn State.take_proof(mut s: State, m: ProofMsg) -> Vec<Command> {
+    let out: Vec<Command> = []
+    match m {
+        .DraftPage { task, at, text } => {
+            let .Some(t) = s.task() else { return out }
+            if t.id == task && waits_at_spec(t) {
+                s.proof_put_edit(PageEdit { task: task.clone(), at, text: text.clone(), error: "" })
+            }
+        }
+        .SavePage { task, at } => {
+            let .Some(t) = s.task() else { return out }
+            if t.id != task || !waits_at_spec(t) { return out }
+            let typed = s.proof_page_text(t, at)
+            let path = typed.clone()
+            if !hades.core.page_path_fits(path) {
+                s.proof_put_edit(PageEdit {
+                    task: task.clone(), at, text: typed.clone(), error: "A page is a path on this app that starts with / and has no spaces."
+                })
+                return out
+            }
+            s.proof_drop_edit(task.clone(), at)
+            out.push(.SetVisual { task: task.clone(), pages: pages_with(t, at, path) })
+        }
+        .ClearPage { task, at } => {
+            let .Some(t) = s.task() else { return out }
+            if t.id != task || !waits_at_spec(t) || visual_path(t, at).is_empty() { return out }
+            s.proof_drop_edit(task.clone(), at)
+            out.push(.SetVisual { task: task.clone(), pages: pages_with(t, at, "") })
+        }
+        .RunApp => {
+            if s.task() is .Some(_) {
+                s.show_tool(.Browser)
+                for c in s.take_preview_cmds(.AskRun) { out.push(c.clone()) }
+            }
+        }
+        .OpenCard { task, at } => {
+            let .Some(t) = s.task() else { return out }
+            if t.id != task { return out }
+            s.spec_open = .Some(at)
+            s.show_tool(.Spec)
+        }
+    }
+    out
+}
+
+/// Reads one picture file of Hades' pictures folder. Every failure is a missing picture.
+pub fn read_proof_file(dir: str, file: str) -> ProofRead needs { std.sys.Fs } {
+    if !hades.core.picture_file_fits(file) { return .Missing { why: "That is not a picture name Hades makes." } }
+    let path = std.path.join(std.path.join(dir, "pictures"), file)
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, PROOF_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return .Missing { why: "The picture is missing or too large." }
+    }
+    decode_proof_bytes(bytes.view_of())
+}
+
+/// Decodes a JPEG and scales it down to at most 760 pixels wide.
+pub fn decode_proof_bytes(bytes: [u8]) -> ProofRead {
+    let img = try {
+        image.decode(bytes, image.Caps.default())?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            return .Missing { why: "The picture could not be decoded." }
+        }
+    }
+    if img.w == 0u32 || img.h == 0u32 { return .Missing { why: "The picture has no pixels." } }
+    if img.w.to_u64() <= PROOF_MAX_WIDTH {
+        return .Ready { w: img.w.to_u64(), h: img.h.to_u64(), rgba: img.pixels }
+    }
+    let tall = (img.h.to_u64() * PROOF_MAX_WIDTH + img.w.to_u64() / 2u64) / img.w.to_u64()
+    let nh = if tall < 1u64 { 1u64 } else { tall }
+    let small = try {
+        image.resize(img, PROOF_MAX_WIDTH.to_u32(), nh.to_u32())?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            return .Missing { why: "The picture could not be scaled." }
+        }
+    }
+    .Ready { w: PROOF_MAX_WIDTH, h: nh, rgba: small.pixels }
+}
+
+priv fn proof_ready(s: State, file: str) -> Option<(u64, u64, Vec<u8>)> {
+    for x in s.proof.files {
+        if x.file == file {
+            match x.read {
+                .Ready { w, h, rgba } => return .Some((w, h, rgba.clone())),
+                .Missing { .. } => return .None,
+            }
+        }
+    }
+    .None
+}
+
+/// Uploads newly read pictures for the open task and releases them when another task opens.
+pub fn keep_proof(mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    let slot = r.take_slot(ix)
+    if move slot is .Some(lw) {
+        let changed = false
+        if s.proof.uploaded_task != s.open {
+            let released = false
+            for u in s.proof.uploads {
+                if !u.id.is_none() {
+                    lw.sh.release_image(u.id)
+                    released = true
+                }
+            }
+            s.proof.uploads = []
+            s.proof.uploaded_task = s.open.clone()
+            if released { changed = true }
+        }
+        for file in proof_wanted(s) {
+            if (s.proof.uploads.any { u => u.file == file }) { continue }
+            match proof_ready(s, file) {
+                .Some((w, h, rgba)) => {
+                    let id = lw.sh.upload_image(rgba, w, h)
+                    if !id.is_none() {
+                        s.proof.uploads.push(ProofImage { file: file.clone(), id })
+                        changed = true
+                    }
+                }
+                .None => {}
+            }
+        }
+        if changed { lw.session.invalidate() }
+        r.restore_slot(ix, move lw)
+    }
+}
