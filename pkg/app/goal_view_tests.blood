@@ -1,0 +1,212 @@
+/// The goal screen: the parts a person approves, where each part stands, and approving several specs.
+namespace hades.app
+
+priv struct GvwWin { s: State, sent: Vec<Msg> = [] }
+
+priv fn gvw_show(x: GvwWin, mut v: ui.View<Msg>) {
+    let .Some(t) = x.s.task() else { return }
+    v.row("root", ui.Box { h: .Fill }) { mut v =>
+        v.col("main", ui.Box { h: .Fill }) { mut v =>
+            draw_spec_summary(x.s, t, mut v)
+        }
+    }
+}
+
+priv fn gvw_take(mut x: GvwWin, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    x.sent.push(move m)
+    cmds
+}
+
+priv fn gvw_open(s: State, w: f32, h: f32) -> (GvwWin, ui.Scene<Msg>) {
+    let x = GvwWin { s: s.clone() }
+    let scene = ui.Scene.open<Msg>(16384u64, w, h)
+    scene.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(x, mut sh, ui.OutlineText {}, gvw_show)
+    (x, move scene)
+}
+
+priv fn gvw_says(s: State, id: ui.Id) -> str {
+    let (_, w) = gvw_open(s, 1360.0, 860.0)
+    if w.a11y.node(id) is .None { return "" }
+    w.a11y.speak(id).clone()
+}
+
+priv fn gvw_tap(mut x: GvwWin, mut w: ui.Scene<Msg>, id: ui.Id) {
+    let r = w.rect_of(id) ?? ui.Rect.zero()
+    let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    w.input_with(mut x, .Move { x: cx, y: cy }, gvw_show, gvw_take)
+    w.input_with(mut x, .Down { x: cx, y: cy }, gvw_show, gvw_take)
+    w.input_with(mut x, .Up { x: cx, y: cy }, gvw_show, gvw_take)
+}
+
+priv fn gvw_part(title: str, brief: str, builder: str, after: Vec<u64>) -> hades.core.Part {
+    hades.core.Part { title: title.clone(), brief: brief.clone(), builder: builder.clone(), after: after.clone() }
+}
+
+priv fn gvw_goal(status: hades.core.Status, parts: Vec<hades.core.Part>) -> hades.core.Task {
+    hades.core.Task {
+        id: "g1", title: "Add accounts", repo: "/r", base_branch: "main", base_commit: "b0",
+        station: .Spec, is_goal: true, status, parts: parts.clone(),
+    }
+}
+
+priv fn gvw_part_task(at: u64, station: hades.core.Station, status: hades.core.Status) -> hades.core.Task {
+    hades.core.Task {
+        id: hades.core.part_id("g1", at), title: "Part $at", repo: "/r", base_branch: "main", base_commit: "b0",
+        part_of: "g1", station, status,
+    }
+}
+
+priv fn gvw_state(goal: hades.core.Task, parts: Vec<hades.core.Task>) -> State {
+    let tasks: Vec<hades.core.Task> = [goal.clone()]
+    for p in parts { tasks.push(p.clone()) }
+    State { tasks, open: "g1", ..a_state() }
+}
+
+test "an open goal lists its parts, who builds each, what waits after what, and edits send the whole list" {
+    let parts: Vec<hades.core.Part> = [
+        gvw_part("Table", "Use one table for accounts.", "back_end", []),
+        gvw_part("Sign in", "People sign in with email.", "designer", []),
+        gvw_part("Sign out", "Clear the session.", "back_end", [0, 1]),
+    ]
+    let s = gvw_state(gvw_goal(.WaitingForPerson, parts), [])
+    let spec = at(["main", "spec"])
+    let listed = spec.child("parts")
+    let first = listed.index(0)
+    assert gvw_says(s, first.child("head").child("num")).starts_with("1.")
+    assert gvw_says(s, first.child("head").child("title")).contains("Table")
+    assert gvw_says(s, first.child("brief")).contains("Use one table")
+    assert gvw_says(s, first.child("meta").child("builder")).contains("Ines")
+    assert gvw_says(s, first.child("meta").child("builder").child("name")).starts_with("Ines")
+    assert gvw_says(s, listed.index(2).child("meta").child("after")).starts_with("after 1 and 2")
+    assert gvw_says(s, spec.child("starts")).starts_with("Hades starts 2 tasks now, and 1 when they are merged.")
+    assert gvw_says(s, first.child("builders").child("choices").child("back_end")).contains("selected")
+    let (x, w) = gvw_open(s, 1360.0, 860.0)
+    assert w.rect_of(first.child("meta").child("builder").child("portrait")) is .Some(_)
+    assert w.rect_of(listed.index(2).child("drop")) is .None
+    gvw_tap(mut x, mut w, first.child("builders").child("choices").child("back_end"))
+    assert x.sent == [Msg.SetPartBuilder { at: 0, builder: "back_end" }]
+    x.sent = []
+    gvw_tap(mut x, mut w, listed.index(1).child("builders").child("choices").child("designer"))
+    assert x.sent == [Msg.SetPartBuilder { at: 1, builder: "designer" }]
+    x.sent = []
+    gvw_tap(mut x, mut w, first.child("drop"))
+    assert x.sent == [Msg.DropPart { at: 0 }]
+}
+
+test "an approved goal says Approved and its progress, shows where every part stands, and a part opens its task" {
+    let parts: Vec<hades.core.Part> = [
+        gvw_part("Table", "Use one table.", "back_end", []),
+        gvw_part("Sign in", "People sign in.", "designer", [0]),
+        gvw_part("Sign out", "Clear the session.", "back_end", [0]),
+        gvw_part("Profile", "Show the account.", "builder", [0, 1]),
+    ]
+    let merged = hades.core.Task { station: .Merge, status: .Merged, ..gvw_part_task(0, .Merge, .Merged) }
+    let building = gvw_part_task(1, .Build, .Running)
+    let s = gvw_state(gvw_goal(.Merged, parts), [merged.clone(), building.clone()])
+    let spec = at(["main", "spec"])
+    assert gvw_says(s, spec.child("goal_status").child("status")).starts_with("Approved")
+    assert gvw_says(s, spec.child("goal_status").child("progress")).starts_with("1 of 4 parts merged")
+    assert !gvw_says(s, spec.child("goal_status")).contains("Merged")
+    let listed = spec.child("parts")
+    assert gvw_says(s, listed.index(0).child("face").child("stand")).starts_with("Merge, Merged")
+    assert gvw_says(s, listed.index(1).child("face").child("stand")).starts_with("Build, Working")
+    assert gvw_says(s, listed.index(2).child("face").child("stand")).starts_with("Ready to start")
+    assert gvw_says(s, listed.index(3).child("face").child("stand")).starts_with("Waits for 2")
+    let (x, w) = gvw_open(s, 1360.0, 860.0)
+    let title = listed.index(0).child("face").child("head").child("title")
+    gvw_tap(mut x, mut w, title)
+    assert x.sent == [Msg.OpenTask { id: "g1-1" }]
+}
+
+test "a cancelled part blocks the part after it and says so" {
+    let parts: Vec<hades.core.Part> = [gvw_part("Table", "Use one table.", "back_end", []), gvw_part("Sign in", "People sign in.", "designer", [0])]
+    let cancelled = hades.core.Task { station: .Build, status: .Cancelled, ..gvw_part_task(0, .Build, .Cancelled) }
+    let s = gvw_state(gvw_goal(.Merged, parts), [cancelled])
+    let listed = at(["main", "spec", "parts"])
+    assert gvw_says(s, listed.index(0).child("face").child("stand")).starts_with("Build, Cancelled")
+    assert gvw_says(s, listed.index(1).child("face").child("stand")).starts_with("1 was cancelled. Reopen it to go on")
+}
+
+test "two or more part specs waiting for the person show their titles above one button that approves them" {
+    let parts: Vec<hades.core.Part> = [
+        gvw_part("Table", "", "back_end", []),
+        gvw_part("Sign in", "", "designer", []),
+        gvw_part("Sign out", "", "back_end", []),
+    ]
+    let first = hades.core.Task { title: "Table", station: .Spec, status: .WaitingForPerson, events: 2, ..gvw_part_task(0, .Spec, .WaitingForPerson) }
+    let second = hades.core.Task { title: "Sign in", station: .Spec, status: .WaitingForPerson, events: 5, ..gvw_part_task(1, .Spec, .WaitingForPerson) }
+    let third = hades.core.Task { title: "Sign out", station: .Spec, status: .WaitingForPerson, events: 9, ..gvw_part_task(2, .Spec, .WaitingForPerson) }
+    let s = gvw_state(gvw_goal(.Merged, parts), [third.clone(), second.clone(), first.clone()])
+    let box = at(["main", "spec", "approve_all"])
+    let titles = box.child("titles")
+    assert gvw_says(s, titles.index(0).child("title")).contains("Table")
+    assert gvw_says(s, titles.index(1).child("title")).contains("Sign in")
+    assert gvw_says(s, titles.index(2).child("title")).contains("Sign out")
+    assert gvw_says(s, box.child("approve_specs")) == "Approve 3 specs, button"
+    let (x, w) = gvw_open(s, 1360.0, 860.0)
+    let title_r = w.rect_of(titles.index(2)) ?? ui.Rect.zero()
+    let button_r = w.rect_of(box.child("approve_specs")) ?? ui.Rect.zero()
+    assert title_r.y + title_r.h <= button_r.y + 0.1
+    gvw_tap(mut x, mut w, box.child("approve_specs"))
+    assert x.sent == [Msg.ApproveSpecs]
+    let one = gvw_state(gvw_goal(.Merged, [
+        gvw_part("Table", "", "back_end", []),
+        gvw_part("Sign in", "", "designer", []),
+        gvw_part("Sign out", "", "back_end", []),
+    ]), [
+        first,
+        hades.core.Task { station: .Build, status: .Running, ..gvw_part_task(1, .Build, .Running) },
+        hades.core.Task { station: .Build, status: .Running, ..gvw_part_task(2, .Build, .Running) },
+    ])
+    assert gvw_says(one, box.child("approve_specs")) == ""
+    let wait2 = gvw_state(gvw_goal(.Merged, [
+        gvw_part("Table", "", "back_end", []),
+        gvw_part("Sign in", "", "designer", []),
+    ]), [
+        hades.core.Task { station: .Spec, status: .WaitingForPerson, events: 2, ..gvw_part_task(0, .Spec, .WaitingForPerson) },
+        hades.core.Task { station: .Spec, status: .WaitingForPerson, events: 5, ..gvw_part_task(1, .Spec, .WaitingForPerson) },
+    ])
+    assert gvw_says(wait2, box.child("approve_specs")) == "Approve 2 specs, button"
+}
+
+test "agent titles and briefs are cut to one safe line" {
+    let long_title = "Do\nthings ${"and more ".repeat(40)}"
+    let parts: Vec<hades.core.Part> = [gvw_part(long_title, "Line one\nLine two\u{1b}end", "back_end", [])]
+    let s = gvw_state(gvw_goal(.WaitingForPerson, parts), [])
+    let first = at(["main", "spec", "parts"]).index(0)
+    let title = gvw_says(s, first.child("head").child("title"))
+    let brief = gvw_says(s, first.child("brief"))
+    assert !title.contains("\n") && title.contains("???")
+    assert !brief.contains("\n") && brief.contains("Line one Line two") && !brief.contains("\u{1b}")
+}
+
+priv fn gvw_link_show(x: GvwWin, mut v: ui.View<Msg>) {
+    let .Some(t) = x.s.task() else { return }
+    v.col("root", ui.Box { h: .Fill }) { mut v => draw_part_goal_link(x.s, t, mut v) }
+}
+
+test "a part's head link names its goal and opens it" {
+    let goal = gvw_goal(.Merged, [gvw_part("Table", "", "back_end", []), gvw_part("Sign in", "", "back_end", [0])])
+    let part = gvw_part_task(0, .Build, .Running)
+    let s = State { tasks: [goal.clone(), part.clone()], open: part.id.clone(), ..a_state() }
+    let x = GvwWin { s: s.clone() }
+    let w = ui.Scene.open<Msg>(4096u64, 520.0, 400.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, gvw_link_show)
+    assert w.a11y.speak(at(["goal_link"])).clone().contains("Part of Add accounts")
+    let r = w.rect_of(at(["goal_link"])) ?? ui.Rect.zero()
+    let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    w.input_with(mut x, .Move { x: cx, y: cy }, gvw_link_show, gvw_take)
+    w.input_with(mut x, .Down { x: cx, y: cy }, gvw_link_show, gvw_take)
+    w.input_with(mut x, .Up { x: cx, y: cy }, gvw_link_show, gvw_take)
+    assert x.sent == [Msg.OpenTask { id: "g1" }]
+    let bare = hades.core.Task { id: "t1", title: "Plain task", ..a_task("t1") }
+    let none = State { tasks: [goal, bare], open: "t1", ..a_state() }
+    let y = GvwWin { s: none }
+    let w0 = ui.Scene.open<Msg>(4096u64, 520.0, 400.0)
+    let sh0 = ui.Window.headless(.Dark)
+    let _ = w0.step_with(y, mut sh0, ui.OutlineText {}, gvw_link_show)
+    assert w0.rect_of(at(["goal_link"])) is .None
+}

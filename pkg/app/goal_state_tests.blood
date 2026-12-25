@@ -1,0 +1,87 @@
+/// The pure rules the window uses to show a goal and its parts.
+namespace hades.app
+
+priv fn gs_part(title: str, builder: str, after: Vec<u64>) -> hades.core.Part {
+    hades.core.Part { title: title.clone(), brief: "", builder: builder.clone(), after: after.clone() }
+}
+
+priv fn gs_goal(status: hades.core.Status, parts: Vec<hades.core.Part>) -> hades.core.Task {
+    hades.core.Task {
+        id: "g1", title: "Add accounts", repo: "/r", base_branch: "main", base_commit: "b0",
+        is_goal: true, status, parts: parts.clone(),
+    }
+}
+
+priv fn gs_part_task(at: u64, station: hades.core.Station, status: hades.core.Status) -> hades.core.Task {
+    hades.core.Task {
+        id: hades.core.part_id("g1", at), title: "Part $at", repo: "/r", base_branch: "main", base_commit: "b0",
+        part_of: "g1", station, status,
+    }
+}
+
+test "a goal is finished only when it is cancelled or all its parts are merged" {
+    let parts: Vec<hades.core.Part> = [gs_part("One", "builder", []), gs_part("Two", "back_end", [0])]
+    let goal = gs_goal(.Merged, parts)
+    assert !task_finished(goal, [])
+    assert !task_finished(goal, [gs_part_task(0, .Merge, .Merged)])
+    let all: Vec<hades.core.Task> = [gs_part_task(0, .Merge, .Merged), gs_part_task(1, .Merge, .Merged)]
+    assert task_finished(goal, all)
+    assert !task_finished(gs_goal(.WaitingForPerson, goal.parts), [])
+    assert task_finished(gs_goal(.Cancelled, goal.parts), [])
+    assert !task_finished(goal, [gs_part_task(0, .Merge, .Merged), gs_part_task(1, .Merge, .Cancelled)])
+    let task = hades.core.Task { status: .Merged, ..a_task("t1") }
+    assert task_finished(task, [])
+}
+
+test "the approval sentence says how many parts start now and how many wait" {
+    assert goal_start_sentence([gs_part("a", "builder", []), gs_part("b", "back_end", []), gs_part("c", "designer", [0, 1])]) == "Hades starts 2 tasks now, and 1 when they are merged."
+    assert goal_start_sentence([gs_part("a", "builder", []), gs_part("b", "back_end", [0])]) == "Hades starts 1 task now, and 1 when it is merged."
+    assert goal_start_sentence([gs_part("a", "builder", []), gs_part("b", "back_end", [])]) == "Hades starts 2 tasks now."
+    assert goal_start_sentence([gs_part("a", "builder", [])]) == "Hades starts 1 task now."
+}
+
+test "part stands are said as waiting, blocked, ready or the task's station and state" {
+    let goal = gs_goal(.Merged, [gs_part("a", "builder", []), gs_part("b", "back_end", [0]), gs_part("c", "designer", [1])])
+    let blocked: Vec<hades.core.Task> = [gs_part_task(0, .Build, .Cancelled)]
+    let stands = hades.core.part_stands(goal, blocked)
+    assert stands[0] == hades.core.PartStand.Started { task: "g1-1" }
+    assert stand_words(stands[0], blocked) == "Build, Cancelled"
+    assert stands[1] == hades.core.PartStand.Blocked { on: 0 }
+    assert stand_words(stands[1], blocked) == "1 was cancelled. Reopen it to go on"
+    assert stands[2] == hades.core.PartStand.Waits { on: 1 }
+    assert stand_words(stands[2], blocked) == "Waits for 2"
+    let ready = gs_goal(.Merged, [gs_part("a", "builder", [])])
+    let due = hades.core.part_stands(ready, [])
+    assert due[0] == hades.core.PartStand.Due && stand_words(due[0], []) == "Ready to start"
+    assert stand_words(hades.core.PartStand.Waits { on: 0 }, []) == "Waits for 1"
+    let running: Vec<hades.core.Task> = [gs_part_task(0, .Build, .Running)]
+    let going = hades.core.part_stands(ready, running)
+    assert stand_words(going[0], running) == "Build, Working"
+}
+
+test "the progress of an approved goal counts its merged parts" {
+    let goal = gs_goal(.Merged, [gs_part("a", "builder", []), gs_part("b", "back_end", []), gs_part("c", "designer", [0])])
+    let tasks: Vec<hades.core.Task> = [gs_part_task(0, .Merge, .Merged), gs_part_task(1, .Build, .Running)]
+    assert goal_progress(goal, tasks) == "1 of 3 parts merged"
+    assert goal_progress(gs_goal(.Merged, [gs_part("a", "builder", [])]), [gs_part_task(0, .Merge, .Merged)]) == "1 of 1 part merged"
+}
+
+test "the part specs waiting for the person come in the order of the parts" {
+    let goal = gs_goal(.Merged, [gs_part("a", "builder", []), gs_part("b", "back_end", []), gs_part("c", "designer", [0])])
+    let first = hades.core.Task { events: 4, ..gs_part_task(0, .Spec, .WaitingForPerson) }
+    let middle = gs_part_task(1, .Spec, .Running)
+    let last = hades.core.Task { events: 7, ..gs_part_task(2, .Spec, .WaitingForPerson) }
+    let waiting = waiting_part_specs(goal, [last.clone(), middle, first.clone()])
+    assert waiting.len() == 2 && waiting[0].id == "g1-1" && waiting[1].id == "g1-3"
+    assert waiting[0].events == 4 && waiting[1].events == 7
+}
+
+test "agent text is made safe, on one line and cut, and a part has the usual builder when empty" {
+    let cut = safe_text("one\ntwo\u{2028}three", 8)
+    assert !cut.contains("\n") && cut.contains("one") && cut.ends_with("…")
+    assert safe_text("short", 80) == "short"
+    let part = hades.core.Part { title: "x", brief: "", builder: "", after: [] }
+    assert part_actor(part) == hades.core.agent("builder")
+    let named = hades.core.Part { title: "x", brief: "", builder: "back_end", after: [] }
+    assert part_actor(named) == hades.core.agent("back_end")
+}
