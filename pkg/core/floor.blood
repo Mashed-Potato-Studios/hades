@@ -1,0 +1,108 @@
+/// Who may work now. Tasks run side by side, but a teammate does one task at a time and merges into a
+/// project happen one after another. These are only the rules; the threads share one `Floor`.
+namespace hades.core
+
+/// The most tasks a person can let run at once.
+pub const MAX_AT_ONCE: u64 = 5
+
+/// Something only one task can have at a time.
+@derive(Eq, Show)
+pub enum Claim { Mate { id: str }, Merge { repo: str } }
+
+/// A task that wants to go on. `needs` is what it last had to wait for.
+@derive(Eq, Show)
+pub struct Want { pub task: str, pub needs: Option<Claim> = .None }
+
+@derive(Eq, Show)
+pub struct Held { pub task: str, pub claim: Claim }
+
+@derive(Eq, Show)
+pub struct Floor {
+    /// How many tasks may run at once.
+    pub at_once: u64 = 2
+    /// Those that want to go on, longest waiting first.
+    pub wanted: Vec<Want> = []
+    /// Those a thread is working on.
+    pub busy: Vec<str> = []
+    /// Busy ones that were asked for again meanwhile, so they are looked at once more afterwards.
+    pub again: Vec<str> = []
+    pub held: Vec<Held> = []
+}
+
+/// What the task's next piece of work needs for itself alone. Tests need nothing.
+pub fn claim_of(t: Task) -> Option<Claim> {
+    if t.station is .Merge { return .Some(.Merge(t.repo.clone())) }
+    let who = t.owner_of(t.station)
+    if who.kind is .Agent { .Some(.Mate(who.id.clone())) } else { .None }
+}
+
+pub fn Floor.is_free(f: Floor, c: Claim) -> bool { !(f.held.any { h => h.claim == c }) }
+
+/// The task wants to go on. Asking twice is the same as asking once.
+pub fn Floor.ask(f: Floor, task: str) -> Floor {
+    if f.busy.contains(task) {
+        if f.again.contains(task) { return f.clone() }
+        let again = f.again.clone()
+        again.push(task.clone())
+        return Floor { again: move again, ..f.clone() }
+    }
+    if (f.wanted.any { w => w.task == task }) { return f.clone() }
+    let wanted = f.wanted.clone()
+    wanted.push(Want { task: task.clone() })
+    Floor { wanted: move wanted, ..f.clone() }
+}
+
+/// The next task to work on, now busy, or none while every place is taken or everything waits.
+pub fn Floor.next(f: Floor) -> Option<(Floor, str)> {
+    if f.busy.len() >= f.at_once { return .None }
+    for w in f.wanted {
+        let free = if w.needs is .Some(c) { f.is_free(c) } else { true }
+        if !free { continue }
+        let busy = f.busy.clone()
+        busy.push(w.task.clone())
+        let wanted: Vec<Want> = [x.clone() for x in f.wanted if x.task != w.task]
+        return .Some((Floor { busy: move busy, wanted: move wanted, ..f.clone() }, w.task.clone()))
+    }
+    .None
+}
+
+/// Takes `c` for a busy task, or none while another task has it.
+pub fn Floor.take(f: Floor, task: str, c: Claim) -> Option<Floor> {
+    if (f.held.any { h => h.claim == c && h.task == task }) { return .Some(f.clone()) }
+    if !f.is_free(c) { return .None }
+    let held = f.held.clone()
+    held.push(Held { task: task.clone(), claim: c.clone() })
+    .Some(Floor { held: move held, ..f.clone() })
+}
+
+pub fn Floor.give_back(f: Floor, task: str, c: Claim) -> Floor {
+    let held: Vec<Held> = [h.clone() for h in f.held if h.task != task || h.claim != c]
+    Floor { held: move held, ..f.clone() }
+}
+
+/// The thread is done with the task for now. `needs` is what it could not get, if that is why it stopped;
+/// then the task keeps its turn and goes first once that is free. Everything it held is free again.
+pub fn Floor.leave(f: Floor, task: str, needs: Option<Claim> = .None) -> Floor {
+    let wanted: Vec<Want> = []
+    if needs is .Some(c) { wanted.push(Want { task: task.clone(), needs: .Some(c.clone()) }) }
+    for w in f.wanted { wanted.push(w.clone()) }
+    if needs is .None && f.again.contains(task) { wanted.push(Want { task: task.clone() }) }
+    Floor {
+        busy: [b.clone() for b in f.busy if b != task]
+        again: [a.clone() for a in f.again if a != task]
+        held: [h.clone() for h in f.held if h.task != task]
+        wanted: move wanted
+        ..f.clone()
+    }
+}
+
+/// The other task a queued task's teammate is at work on, so the window can say what it waits for.
+pub fn waits_behind(t: Task, tasks: Vec<Task>) -> Option<Task> {
+    if !(t.status is .Queued) { return .None }
+    let who = t.owner_of(t.station)
+    if !(who.kind is .Agent) { return .None }
+    for o in tasks {
+        if o.id != t.id && !o.is_finished() && (o.status is .Running || !o.network_asked.is_empty()) && o.owner_of(o.station) == who { return .Some(o.clone()) }
+    }
+    .None
+}

@@ -1,0 +1,101 @@
+/// Goal rules: who may do what, parts that wait, and a list changed by the person.
+namespace hades.core
+
+priv fn goal_ev(by: Actor, body: Body) -> Event {
+    Event { event_id: "d:1", task_id: "g1", actor: by.clone(), at_ms: 0, version: EVENT_VERSION, body: body.clone() }
+}
+
+priv fn goal_new() -> Event {
+    goal_ev(person("me"), .GoalCreated { title: "Add accounts", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false })
+}
+
+priv fn a_part(title: str, after: Vec<u64>) -> Part { Part { title: title.clone(), brief: "", builder: "back_end", after: after.clone() } }
+
+priv fn three() -> Vec<Part> { [a_part("Table", []), a_part("Sign in", [0]), a_part("Sign out", [1])] }
+
+priv fn planned() -> Vec<Event> { [goal_new(), goal_ev(agent("planner"), .PartsSubmitted(three()))] }
+
+priv fn goal_broken(e: Event) -> Option<RuleError> {
+    let all = planned()
+    all.push(e.clone())
+    outcome(all)
+}
+
+priv fn part_task(at: u64, status: Status) -> Task {
+    Task { id: part_id("g1", at), title: "p", repo: "/r", base_branch: "main", base_commit: "b0", part_of: "g1", status }
+}
+
+test "only a person approves a goal, and then it is finished" {
+    let t = replay(planned())?
+    assert t.is_goal && t.station == .Spec && t.status == .WaitingForPerson && t.parts.len() == 3
+    assert goal_broken(goal_ev(agent("planner"), .Approved { station: .Spec, commit: "" })) == .Some(.WrongActor)
+    assert outcome([goal_new(), goal_ev(person("me"), .Approved { station: .Spec, commit: "" })]) == .Some(.NotReady)
+    let es = planned()
+    es.push(goal_ev(person("me"), .Approved { station: .Spec, commit: "" }))
+    let done = replay(es)?
+    assert done.status == .Merged && done.is_finished() && done.parts.len() == 3
+}
+
+test "a goal takes no spec, and a task takes no parts" {
+    assert goal_broken(goal_ev(agent("planner"), .SpecSubmitted { goal: "g", criteria: ["c"], test_command: "t" })) == .Some(.WrongStation)
+    assert broken([created()], ev(agent("planner"), .PartsSubmitted(three()))) == .Some(.WrongStation)
+}
+
+test "a list must have titles, a builder who is not the reviewer, and parts that wait only for earlier ones" {
+    assert goal_broken(goal_ev(person("me"), .PartsSubmitted([]))) == .Some(.NoCriteria)
+    assert goal_broken(goal_ev(person("me"), .PartsSubmitted([a_part(" ", [])]))) == .Some(.EmptyValue)
+    assert goal_broken(goal_ev(person("me"), .PartsSubmitted([a_part("x", [0])]))) == .Some(.UncoveredCriterion)
+    let judge = Part { builder: "reviewer", ..a_part("x", []) }
+    assert goal_broken(goal_ev(person("me"), .PartsSubmitted([judge]))) == .Some(.SelfApproval)
+    let many: Vec<Part> = [a_part("x", []) for _ in 0..MAX_PARTS + 1]
+    assert goal_broken(goal_ev(person("me"), .PartsSubmitted(many))) == .Some(.NotReady)
+}
+
+test "a person changes the list only while it waits for them, and rejecting empties it" {
+    assert outcome([goal_new(), goal_ev(person("me"), .PartsSubmitted(three()))]) == .Some(.WrongActor)
+    let es = planned()
+    es.push(goal_ev(person("me"), .PartsSubmitted([a_part("Only one", [])])))
+    assert replay(es)?.parts.len() == 1
+    es.push(goal_ev(person("me"), .Paused("later")))
+    es.push(goal_ev(person("me"), .Resumed("")))
+    assert replay(es)?.status == .WaitingForPerson
+    es.push(goal_ev(person("me"), .Rejected { station: .Spec, reason: "Too much" }))
+    let t = replay(es)?
+    assert t.parts.is_empty() && t.status == .Queued && t.last_reason == "Too much"
+}
+
+test "the engine starts a part with its builder, and nobody else may" {
+    let body: Body = .PartCreated { title: "Table", repo: "/r", base_branch: "main", base_commit: "b1", local_network: false, goal: "g1", brief: "Use one table", builder: "back_end" }
+    let t = replay([goal_ev(engine(), body)])?
+    assert t.part_of == "g1" && t.brief == "Use one table" && t.owner_of(.Build) == agent("back_end") && !t.is_goal
+    assert outcome([goal_ev(agent("planner"), body)]) == .Some(.WrongActor)
+    assert outcome([goal_ev(person("me"), body)]) == .Some(.WrongActor)
+}
+
+test "parts start once what they wait for is merged" {
+    let open = replay(planned())?
+    assert due_parts(open, []).is_empty()
+    let goal = Task { status: .Merged, ..open.clone() }
+    assert due_parts(goal, []) == [0]
+    assert part_stands(goal, []) == [.Due, .Waits(0), .Waits(1)]
+    assert due_parts(goal, [part_task(0, .Running)]).is_empty()
+    assert part_stands(goal, [part_task(0, .Merged)]) == [.Started("g1-1"), .Due, .Waits(1)]
+    assert part_stands(goal, [part_task(0, .Cancelled)]) == [.Started("g1-1"), .Blocked(0), .Waits(1)]
+}
+
+test "without a part, what waited for it waits for what it waited for" {
+    let left = without_part(three(), 1)
+    assert left.len() == 2 && left[1].title == "Sign out" && left[1].after == [0]
+    let first = without_part(three(), 0)
+    assert first[0].after.is_empty() && first[1].after == [0]
+    let twice = without_part([a_part("a", []), a_part("b", [0]), a_part("c", [0, 1])], 1)
+    assert twice[1].after == [0]
+}
+
+test "resuming keeps the count of every token spent" {
+    let es: Vec<Event> = [goal_new(), goal_ev(agent("planner"), .StationStarted(.Spec)), goal_ev(agent("planner"), .TokensUsed { input: 10, output: 5 })]
+    es.push(goal_ev(person("me"), .Paused("x")))
+    es.push(goal_ev(person("me"), .Resumed("")))
+    let t = replay(es)?
+    assert t.tokens == 0 && t.spent == 15
+}

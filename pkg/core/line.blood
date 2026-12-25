@@ -92,6 +92,7 @@ priv fn create(e: Event) -> Task fails { RuleError } {
                 base_branch: base_branch.clone(), base_commit: base_commit.clone()
             }
         }
+        .GoalCreated { .. } | .PartCreated { .. } => create_for_goal(e)?
         _ => fail .NotCreated
     }
 }
@@ -142,6 +143,7 @@ priv fn approve(t: Task, by: Actor, s: Station, c: str) -> Task fails { RuleErro
     match s {
         .Spec => {
             require(by.kind is .Person, .WrongActor)?
+            if t.is_goal { return approve_goal(t)? }
             require(t.criteria.len() > 0, .NoCriteria)?
             Task { station: .Plan, status: .Queued, ..t.clone() }
         }
@@ -173,7 +175,7 @@ priv fn reject(t: Task, by: Actor, s: Station, reason: str) -> Task fails { Rule
     match s {
         .Spec => {
             require(by.kind is .Person, .WrongActor)?
-            Task { status: .Queued, criteria: [], visual: [], last_reason: reason.clone(), ..t.clone() }
+            Task { status: .Queued, criteria: [], visual: [], parts: [], last_reason: reason.clone(), ..t.clone() }
         }
         .Review => {
             require(by.kind is .Person || by == t.owner_of(.Review), .WrongActor)?
@@ -204,7 +206,8 @@ priv fn name_designer(t: Task, by: Actor, designer: Actor) -> Task fails { RuleE
 
 priv fn step(t: Task, by: Actor, body: Body) -> Task fails { RuleError } {
     match body {
-        .TaskCreated { .. } | .FollowUpCreated { .. } => fail .AlreadyCreated
+        .TaskCreated { .. } | .FollowUpCreated { .. } | .GoalCreated { .. } | .PartCreated { .. } => fail .AlreadyCreated
+        .PartsSubmitted { parts } => submit_parts(t, by, parts)?
         .OwnerChanged { station, owner } => change_owner(t, by, station, owner)?
         .StationStarted { station } => {
             require(station == t.station, .WrongStation)?
@@ -213,7 +216,7 @@ priv fn step(t: Task, by: Actor, body: Body) -> Task fails { RuleError } {
             Task { status: .Running, ..t.clone() }
         }
         .SpecSubmitted { goal, criteria, test_command } => {
-            require(t.station is .Spec, .WrongStation)?
+            require(t.station is .Spec && !t.is_goal, .WrongStation)?
             require(by == t.owner_of(.Spec), .WrongActor)?
             require(criteria.len() > 0, .NoCriteria)?
             require(!goal.trim().is_empty() && !test_command.trim().is_empty(), .EmptyValue)?
@@ -260,11 +263,20 @@ priv fn step(t: Task, by: Actor, body: Body) -> Task fails { RuleError } {
     }
 }
 
+/// Whether a finished spec, list of parts or change lies with the person.
+priv fn waits_for_answer(t: Task) -> bool {
+    match t.station {
+        .Spec => t.criteria.len() > 0 || t.parts.len() > 0
+        .Merge => t.merge_commit.is_empty()
+        _ => false
+    }
+}
+
 /// Resuming starts a fresh set of rounds and tokens and returns to the queue, or to the person if the
 /// task was waiting for one.
 priv fn resume(t: Task, by: Actor) -> Task fails { RuleError } {
     require(by.kind is .Person, .WrongActor)?
-    let waiting = (t.station is .Spec && t.criteria.len() > 0) || (t.station is .Merge && t.merge_commit.is_empty())
+    let waiting = waits_for_answer(t)
     let status: Status = if waiting { .WaitingForPerson } else { .Queued }
     Task { status, rounds: 0, tokens: 0, ..t.clone() }
 }
@@ -283,7 +295,7 @@ pub fn apply(prev: Option<Task>, e: Event) -> Task fails { RuleError } {
 priv fn reopen(t: Task, by: Actor, note: str) -> Task fails { RuleError } {
     require(by.kind is .Person, .WrongActor)?
     require(t.status is .Cancelled, .WrongStation)?
-    let waiting = (t.station is .Spec && t.criteria.len() > 0) || (t.station is .Merge && t.merge_commit.is_empty())
+    let waiting = waits_for_answer(t)
     let status: Status = if waiting { .WaitingForPerson } else { .Queued }
     let notes = t.notes.clone()
     if !note.trim().is_empty() { notes.push(note.clone()) }

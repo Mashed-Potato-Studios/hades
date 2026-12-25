@@ -1,0 +1,121 @@
+/// Rules for goals: a wish too big for one task, split by the planner into parts a person approves.
+namespace hades.core
+
+/// More parts than this is more than one goal.
+pub const MAX_PARTS: u64 = 12
+
+/// What has become of one part of an approved goal.
+@derive(Eq, Show)
+pub enum PartStand {
+    /// It waits for this earlier part, which is not merged yet.
+    Waits { on: u64 }
+    /// The part it waits for was cancelled. It goes on once the person reopens and finishes that one.
+    Blocked { on: u64 }
+    /// Nothing holds it back, and it has no task yet.
+    Due
+    /// It has its own task.
+    Started { task: str }
+}
+
+/// The ID of the task a part becomes. It is always the same, so a part can never start twice.
+pub fn part_id(goal: str, at: u64) -> str { "$goal-${at + 1}" }
+
+/// A new goal, or a new task that is a part of one.
+priv fn create_for_goal(e: Event) -> Task fails { RuleError } {
+    match e.body {
+        .GoalCreated { title, repo, base_branch, base_commit, local_network } => {
+            require(e.actor.kind is .Person, .WrongActor)?
+            require(!title.trim().is_empty() && !repo.is_empty() && !base_branch.is_empty() && !base_commit.is_empty(), .EmptyValue)?
+            Task {
+                id: e.task_id.clone(), title: title.clone(), repo: repo.clone(), local_network, is_goal: true
+                base_branch: base_branch.clone(), base_commit: base_commit.clone()
+            }
+        }
+        .PartCreated { title, repo, base_branch, base_commit, local_network, goal, brief, builder } => {
+            // The person approved the part with its goal. Only the engine carries that out.
+            require(e.actor.kind is .Engine, .WrongActor)?
+            require(!title.trim().is_empty() && !repo.is_empty() && !base_branch.is_empty() && !base_commit.is_empty() && !goal.is_empty(), .EmptyValue)?
+            let owners: Vec<StationOwner> = if builder.is_empty() { [] } else { [StationOwner { station: .Build, owner: agent(builder) }] }
+            require(owners.is_empty() || agent(builder) != default_owner(.Review), .SelfApproval)?
+            Task {
+                id: e.task_id.clone(), title: title.clone(), repo: repo.clone(), local_network, part_of: goal.clone()
+                brief: brief.clone(), owners: move owners, base_branch: base_branch.clone(), base_commit: base_commit.clone()
+            }
+        }
+        _ => fail .NotCreated
+    }
+}
+
+/// Each part has a title and waits only for parts before it, so parts can never wait for each other.
+priv fn check_parts(parts: Vec<Part>) fails { RuleError } {
+    require(parts.len() > 0, .NoCriteria)?
+    require(parts.len() <= MAX_PARTS, .NotReady)?
+    for i in 0..parts.len() {
+        require(!parts[i].title.trim().is_empty(), .EmptyValue)?
+        require(agent(parts[i].builder) != default_owner(.Review), .SelfApproval)?
+        for a in parts[i].after { require(a < i, .UncoveredCriterion)? }
+    }
+}
+
+/// The planner hands in the list. A person may change it while it waits for their approval.
+priv fn submit_parts(t: Task, by: Actor, parts: Vec<Part>) -> Task fails { RuleError } {
+    require(t.is_goal && t.station is .Spec, .WrongStation)?
+    let edits = by.kind is .Person && t.status is .WaitingForPerson
+    require(edits || by == t.owner_of(.Spec), .WrongActor)?
+    check_parts(parts)?
+    Task { status: .WaitingForPerson, parts: parts.clone(), ..t.clone() }
+}
+
+/// An approved goal is finished. Its parts go on as tasks of their own.
+priv fn approve_goal(t: Task) -> Task fails { RuleError } {
+    require(t.status is .WaitingForPerson, .NotReady)?
+    require(t.parts.len() > 0, .NoCriteria)?
+    Task { status: .Merged, ..t.clone() }
+}
+
+/// Where each part of an approved goal stands, in the order of its list. Before the approval nothing
+/// is due, so ask only about a goal with status `Merged`.
+pub fn part_stands(goal: Task, tasks: Vec<Task>) -> Vec<PartStand> {
+    [stand_of(goal, i, tasks) for i in 0..goal.parts.len()]
+}
+
+priv fn stand_of(goal: Task, at: u64, tasks: Vec<Task>) -> PartStand {
+    let id = part_id(goal.id, at)
+    if (tasks.any { t => t.id == id }) { return .Started(id) }
+    let waits: Option<u64> = .None
+    for a in goal.parts[at].after {
+        let before = part_id(goal.id, a)
+        let found = tasks.find { t => t.id == before }
+        let status: Status = if found is .Some(t) { t.status } else { .Queued }
+        if status is .Cancelled { return .Blocked(a) }
+        if !(status is .Merged) && waits is .None { waits = .Some(a) }
+    }
+    if waits is .Some(a) { .Waits(a) } else { .Due }
+}
+
+/// The parts to start now: none before a person approved the goal.
+pub fn due_parts(goal: Task, tasks: Vec<Task>) -> Vec<u64> {
+    if !goal.is_goal || !(goal.status is .Merged) { return [] }
+    let stands = part_stands(goal, tasks)
+    [i for i in 0..stands.len() if stands[i] is .Due]
+}
+
+/// Adds `n`, counted as if part `gone` were not there, unless it is in the list already.
+priv fn wait_for_part(mut after: Vec<u64>, n: u64, gone: u64) {
+    let moved = if n > gone { n - 1 } else { n }
+    if !after.contains(moved) { after.push(moved) }
+}
+
+/// The list without one part. What waited for it waits for what it waited for.
+pub fn without_part(parts: Vec<Part>, at: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for i in 0..parts.len() {
+        if i == at { continue }
+        let after: Vec<u64> = []
+        for a in parts[i].after {
+            if a == at { for n in parts[at].after { wait_for_part(mut after, n, at) } } else { wait_for_part(mut after, a, at) }
+        }
+        out.push(Part { after: move after, ..parts[i].clone() })
+    }
+    out
+}

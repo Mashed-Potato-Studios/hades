@@ -1,0 +1,77 @@
+/// Floor rules: places, teammates, merges, and that no task is lost or worked on twice.
+namespace hades.core
+
+priv fn floor_with(ids: Vec<str>) -> Floor {
+    let f = Floor {}
+    for id in ids { f = f.ask(id) }
+    f
+}
+
+/// The floor after `next`, and the task it gave, or no name when there was none.
+priv fn go(f: Floor) -> (Floor, str) { f.next() ?? (f.clone(), "") }
+
+priv fn got(f: Floor, task: str, c: Claim) -> Floor { f.take(task, c) ?? Floor {} }
+
+test "as many tasks run as there are places, longest waiting first" {
+    let f = floor_with(["a", "b", "c", "a"])
+    assert f.wanted.len() == 3
+    let (f, first) = go(f)
+    let (f, second) = go(f)
+    assert first == "a" && second == "b" && f.next() is .None
+    let more = Floor { at_once: 3, ..f.clone() }
+    assert more.next() is .Some(_)
+    let (_, third) = go(f.leave("a"))
+    assert third == "c"
+}
+
+test "a teammate has one task at a time, and the one that waits goes first" {
+    let ines: Claim = .Mate("back_end")
+    let (f, _) = go(floor_with(["a", "b", "c", "d"]))
+    let (f, _) = go(f)
+    let f = got(f, "a", ines)
+    assert f.take("b", ines) is .None && f.take("a", ines) is .Some(_)
+    let f = f.leave("b", .Some(ines))
+    let (f, next) = go(f)
+    assert next == "c"
+    let f = f.leave("a")
+    let (_, next) = go(f)
+    assert next == "b"
+}
+
+test "a task asked for while it is busy is looked at once more, never by two threads" {
+    let (f, _) = go(floor_with(["a"]))
+    let f = f.ask("a").ask("a")
+    assert f.wanted.is_empty() && f.next() is .None
+    let f = f.leave("a")
+    let (f, next) = go(f)
+    assert next == "a" && f.again.is_empty()
+    assert f.leave("a").next() is .None
+    let f = f.ask("a").leave("a", .Some(.Merge("/r")))
+    assert f.wanted.len() == 1 && f.again.is_empty()
+}
+
+test "leaving gives back all a task held, and giving back only that one thing" {
+    let (f, _) = go(floor_with(["a"]))
+    let f = got(got(f, "a", .Mate("builder")), "a", .Merge("/r"))
+    let g = f.give_back("a", .Mate("builder"))
+    assert g.is_free(.Mate("builder")) && !g.is_free(.Merge("/r"))
+    assert f.leave("a").held.is_empty()
+}
+
+test "merges into one project wait for each other, those into two do not" {
+    let (f, _) = go(floor_with(["a", "b"]))
+    let (f, _) = go(f)
+    let f = got(f, "a", .Merge("/r"))
+    assert f.take("b", .Merge("/r")) is .None && f.take("b", .Merge("/other")) is .Some(_)
+}
+
+test "what a task needs, and which task its teammate is busy with" {
+    let t = Task { id: "a", title: "A", repo: "/r", base_branch: "main", base_commit: "b0" }
+    assert claim_of(t) == .Some(.Mate("planner"))
+    assert claim_of(Task { station: .Test, ..t.clone() }) is .None
+    assert claim_of(Task { station: .Merge, ..t.clone() }) == .Some(.Merge("/r"))
+    let other = Task { id: "b", station: .Plan, status: .Running, ..t.clone() }
+    let behind = waits_behind(t, [t.clone(), other.clone()]) ?? t.clone()
+    assert behind.id == "b"
+    assert waits_behind(t, [t.clone(), Task { station: .Build, ..other.clone() }]) is .None
+}
