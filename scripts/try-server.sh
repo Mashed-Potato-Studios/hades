@@ -24,12 +24,18 @@ call() { curl -q -s -m 10 --cacert /var/lib/caddy/.local/share/caddy/pki/authori
 code() { call -o /dev/null -w '%{http_code}' "$@"; }
 begin() { "$@" -H 'content-type: application/json' -d "{\"way\":\"github\",\"challenge\":\"$S\",\"port\":45001,\"state\":\"$S\",\"device\":\"Sam <b>Mac\"}" $A/v1/attempts; }
 cp -r /kit /root/kit; cd /root/kit
+apt-get install -y -q caddy python3-minimal >/dev/null 2>&1; systemctl stop caddy
+python3 -c 'import socket, time; s = socket.socket(); s.bind(("", 443)); s.listen(); time.sleep(600)' & taken=$!
+sleep 1; ./install.sh team.localhost >/tmp/log 2>&1
+is "it says so when another program has the port" "$(grep -c 'Another program may be using port' /tmp/log)" 1
+kill $taken
 ./install.sh team.localhost >/tmp/log 2>&1 || { tail -5 /tmp/log; exit 1; }
 is "the first run asks for the keys" "$(grep -c 'Now put the keys' /tmp/log)" 1
 sed -i 's/_ID=$/_ID=made-up/; s/_SECRET=$/_SECRET=made-up/' $data/keys.env
 ./install.sh team.localhost >/tmp/log 2>&1 || { tail -5 /tmp/log; exit 1; }
 sleep 2
 is "it answers over https" "$(code $A/v1/ways)" 200
+is "nobody gets past the web server to the program" "$(cat /proc/net/tcp /proc/net/tcp6 | awk '$4 == "0A" && $2 ~ /:1130$/ { print $2 }')" 0100007F:1130
 is "plain http leads to https" "$(curl -q -s -o /dev/null -w '%{http_code}' --resolve team.localhost:80:127.0.0.1 http://team.localhost/v1/ways)" 308
 is "only the server's own user reads its data" "$(stat -c '%a %U' $data $data/accounts.db $data/keys.env | tr '\n' ' ')" "700 hades 600 hades 600 hades "
 go="$(begin call | sed 's/.*"url":"\([^"]*\)".*/\1/')"

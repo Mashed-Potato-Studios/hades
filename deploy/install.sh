@@ -27,8 +27,12 @@ install -m 644 "$here/hades-server.service" "$here/hades-backup.service" "$here/
 [ ! -e "$bin" ] || cp -p "$bin" "$bin.before"
 install -m 755 "$here/hades-server" "$bin.new" && mv "$bin.new" "$bin"
 systemctl daemon-reload
-systemctl enable -q --now hades-backup.timer caddy
-systemctl reload caddy || systemctl restart caddy
+systemctl enable -q --now hades-backup.timer
+systemctl enable -q caddy
+if ! { systemctl reload caddy || systemctl restart caddy; } 2>/dev/null; then
+    say "The web server Caddy did not start. Another program may be using port 80 or 443:"
+    journalctl -u caddy -n 5 --no-pager -o cat || true; exit 1
+fi
 systemctl enable -q hades-server
 up() { systemctl restart hades-server; for _ in 1 2 3 4 5 6 7 8 9 10; do sleep 1; curl -q -s -f -m 2 -o /dev/null http://127.0.0.1:4400/v1/ways && return 0; done; return 1; }
 if ! grep -q '^CHARON_[A-Z]*_ID=.' /var/lib/hades/keys.env; then

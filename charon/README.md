@@ -7,9 +7,9 @@ see and end their own devices. An invite link keeps its secret after the `#`, wh
 it stays out of requests, logs and any program that holds the port.
 
 > **Before you use it for real accounts, have someone outside the project review its security.** Charon has
-> its own tests and reviews, and nobody else has looked at it yet. It runs on one Mac. For a server on the
-> internet, see `docs/server.md` of Hades. Teams otherwise work only between people who sign in on the same
-> machine, or the made-up ones.
+> its own tests and reviews, and nobody else has looked at it yet. For a server on the internet, see
+> `docs/server.md` of Hades. Without one, a team only holds people who sign in on the same machine, or
+> made-up ones.
 
 ## Try it
 
