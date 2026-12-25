@@ -1,0 +1,209 @@
+/// The Browser tool's preview question, waiting, failure and running controls, and the picked chip.
+namespace hades.app
+
+priv fn pvv_task() -> hades.core.Task {
+    hades.core.Task { station: .Build, status: .Running, repo: "/r", ..a_task("t1") }
+}
+
+priv fn pvv_id(keys: Vec<str>) -> ui.Id {
+    let id = at(["dock", "group_0", "body", "browser_tool"])
+    for k in keys { id = id.child(k) }
+    id
+}
+
+priv fn id_with_key(key: str) -> ui.Id {
+    let id = pvv_id([])
+    for part in key.split("/") { id = id.child(part) }
+    id
+}
+
+priv fn pvv_state(p: PreviewState, address: str) -> State {
+    let t = pvv_task()
+    let places = (Workspaces {}).visit("/r", "main", "t1").keep_layout("/r", hades.panels.open(hades.panels.standard(), .Browser))
+    State {
+        tasks: [t], open: "t1", places, tool_picked: true
+        browser: BrowserState { project: "/r", address: address.clone(), typed: address.clone(), works: true, title: "Tidepool" }
+        preview: PreviewState { task: "t1", ..p.clone() }
+        ..a_state()
+    }
+}
+
+priv struct PVVWin { s: State, sent: Vec<Msg> = [] }
+
+priv fn pvv_show(x: PVVWin, mut v: ui.View<Msg>) { draw(x.s, mut v) }
+
+priv fn pvv_take(mut x: PVVWin, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    x.sent.push(move m)
+    cmds
+}
+
+priv fn pvv_scene(s: State, width: f32, height: f32) -> ui.Scene<Msg> {
+    let x = PVVWin { s: s.clone() }
+    let w = ui.Scene.open<Msg>(16384, width, height)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pvv_show)
+    w
+}
+
+test "the question shows the command and the warning, with Run and Cancel" {
+    let s = pvv_state(PreviewState { asking: true, command: "npm run dev" }, "http://localhost:3000/")
+    let ask = pvv_id(["preview_ask"])
+    assert says(s, ask.child("command").child("box").child("input")).contains("npm run dev")
+    assert says(s, ask.child("warning")).contains("It runs from this task's copy and can reach other programs on this computer, such as databases.")
+    assert says(s, ask.child("install")) == ""
+    assert press(s, ask.child("buttons").child("run")) == [Msg.Preview(.Run)]
+    assert press(s, ask.child("buttons").child("cancel")) == [Msg.Preview(.CancelRun)]
+    assert type_in(s, ask.child("command").child("box").child("input"), " start") == [Msg.Preview(.DraftCommand { text: "npm run dev start" })]
+}
+
+test "a question with no command says so and keeps Run off until something is typed" {
+    let s = pvv_state(PreviewState { asking: true, command: "" }, "http://localhost:3000/")
+    let ask = pvv_id(["preview_ask"])
+    assert says(s, ask.child("command").child("box").child("input")).contains("Command")
+    assert says(s, ask.child("no_command")).contains("No start command")
+    let run = ask.child("buttons").child("run");
+    assert says(s, run).contains("Run") && says(s, run).contains("dimmed")
+    assert press(s, run).is_empty()
+}
+
+test "the question shows the install command and says it uses the internet once" {
+    let s = pvv_state(PreviewState { asking: true, command: "npm run dev", install: "npm ci" }, "http://localhost:3000/")
+    let ask = pvv_id(["preview_ask"])
+    assert says(s, ask.child("install")).contains("npm ci")
+    assert says(s, ask.child("install_note")).contains("This needs the internet once.")
+    assert says(s, ask.child("no_command")) == ""
+}
+
+test "while starting there is a sentence, the end of the output in a scroll, and Stop" {
+    let s = pvv_state(PreviewState { run: .Starting, command: "npm run dev", output: "VITE v8 ready\nLocal: http://localhost:5173/" }, "http://localhost:3000/")
+    let bar = pvv_id(["preview_bar"])
+    let wait = pvv_id(["preview_wait"])
+    assert says(s, wait.child("sentence")).contains("Starting")
+    assert says(s, wait.child("output_scroll").child("output")).contains("Local: http://localhost:5173/")
+    assert says(s, bar.child("run_app")) == ""
+    assert says(s, bar.child("point")) == ""
+    assert press(s, bar.child("stop_app")) == [Msg.Preview(.Stop)]
+    let w = pvv_scene(s, 1360.0, 860.0)
+    let scroll = w.rect_of(wait.child("output_scroll")) ?? ui.Rect.zero()
+    assert scroll.h > 0.0
+    assert w.surface(BROWSER_SLOT) is .None
+}
+
+test "a failed app shows the sentence, the output and Try again" {
+    let s = pvv_state(PreviewState { run: .Failed { why: "The app ended with exit code 1." }, command: "npm run dev", output: "Error: port in use" }, "http://localhost:3000/")
+    let failed = pvv_id(["preview_failed"])
+    assert says(s, failed.child("sentence")).contains("The app ended with exit code 1.")
+    assert says(s, failed.child("output_scroll").child("output")).contains("Error: port in use")
+    assert press(s, failed.child("buttons").child("try_again")) == [Msg.Preview(.Run)]
+    assert press(s, pvv_id(["preview_bar", "run_app"])) == [Msg.Preview(.AskRun)]
+}
+
+test "a running app shows its page and Stop, and Point on a page of this computer" {
+    let s = pvv_state(PreviewState { run: .Running { address: "http://localhost:5173/" }, command: "npm run dev" }, "http://localhost:5173/")
+    let bar = pvv_id(["preview_bar"])
+    assert press(s, bar.child("stop_app")) == [Msg.Preview(.Stop)]
+    assert press(s, bar.child("point")) == [Msg.Preview(.Point { on: true })]
+    assert says(s, bar.child("point")).contains("Point")
+    let pointing = pvv_state(PreviewState { run: .Running { address: "http://localhost:5173/" }, pointing: true }, "http://localhost:5173/")
+    assert says(pointing, bar.child("point")).contains("selected")
+    let w = pvv_scene(s, 1360.0, 860.0)
+    assert w.surface(BROWSER_SLOT) is .Some(_)
+    let elsewhere = State { browser: BrowserState { address: "https://example.com/", typed: "https://example.com/", ..s.browser.clone() }, ..s.clone() }
+    assert says(elsewhere, bar.child("point")) == ""
+}
+
+test "Run this app shows on a page with no app, and Point only for this computer's page" {
+    let s = pvv_state(PreviewState {}, "http://localhost:3000/")
+    assert press(s, pvv_id(["preview_bar", "run_app"])) == [Msg.Preview(.AskRun)]
+    assert says(s, pvv_id(["preview_bar", "point"])) != ""
+    let empty = pvv_state(PreviewState {}, "")
+    assert says(empty, pvv_id(["preview_bar", "point"])) == ""
+    let finished = State { tasks: [hades.core.Task { status: .Merged, ..pvv_task() }], ..s.clone() }
+    assert says(finished, pvv_id(["preview_bar", "run_app"])) == ""
+    assert says(finished, pvv_id(["preview_bar", "point"])) == ""
+}
+
+test "the picked element is a chip over the message box with a button to take it away" {
+    let p = Picked { tag: "button", text: "Start", id: "go", classes: "primary", path: "/", x: 24.0, y: 310.0, w: 120.0, h: 44.0 }
+    let s = pvv_state(PreviewState { picked: .Some(p) }, "http://localhost:3000/")
+    let chip = at(["main", "body", "session", "picked"])
+    let msg = at(["main", "body", "session", "message"])
+    assert says(s, chip.child("what")).contains("Button, Start")
+    assert press(s, chip.child("drop")) == [Msg.Preview(.DropPicked)]
+    let without = pvv_state(PreviewState {}, "http://localhost:3000/")
+    assert says(without, chip.child("what")) == ""
+    let w = pvv_scene(s, 1360.0, 860.0)
+    let c = w.rect_of(chip) ?? ui.Rect.zero()
+    let m = w.rect_of(msg) ?? ui.Rect.zero()
+    assert c.h > 0.0 && c.y + c.h <= m.y + 0.6
+}
+
+test "the preview controls stay on screen at both sizes, also in a narrow dock" {
+    let states: Vec<(State, Vec<str>)> = [
+        (pvv_state(PreviewState {}, "http://localhost:3000/"), ["run_app", "point"]),
+        (pvv_state(PreviewState { run: .Starting, output: std.text.repeat("line\n", 100u64) }, "http://localhost:3000/"), ["stop_app"]),
+        (pvv_state(PreviewState { run: .Failed { why: "It ended." }, output: "boom" }, "http://localhost:3000/"), ["run_app"]),
+        (pvv_state(PreviewState { run: .Running { address: "http://localhost:5173/" } }, "http://localhost:5173/"), ["stop_app", "point"]),
+    ]
+    let sizes: Vec<(f32, f32)> = [(1080.0, 700.0), (1360.0, 860.0)]
+    for sz in move sizes {
+        for s in states {
+            let w = pvv_scene(s.0, sz.0, sz.1)
+            let ids: Vec<ui.Id> = [
+                pvv_id(["preview_bar"]), pvv_id(["bar", "back", "action"]), pvv_id(["line", "open_browser"]),
+            ]
+            for id in ids {
+                let .Some(r) = w.rect_of(id) else { assert false; continue }
+                assert r.w > 0.0 && r.h > 0.0 && r.x >= -0.05 && r.y >= -0.05 && r.x + r.w <= sz.0 + 0.05 && r.y + r.h <= sz.1 + 0.05
+            }
+            for key in s.1 {
+                let id = pvv_id(["preview_bar", key.clone()]);
+                let .Some(r) = w.rect_of(id) else { assert false; continue }
+                assert r.w > 0.0 && r.h > 0.0 && r.x >= -0.05 && r.y >= -0.05 && r.x + r.w <= sz.0 + 0.05 && r.y + r.h <= sz.1 + 0.05
+            }
+        }
+    }
+}
+
+test "the chip and message box stay on screen at both sizes" {
+    let p = Picked { tag: "button", text: std.text.repeat("word ", 50u64), id: "go", classes: "primary", path: "/", x: 24.0, y: 310.0, w: 120.0, h: 44.0 }
+    let s = pvv_state(PreviewState { picked: .Some(p) }, "http://localhost:3000/")
+    let sizes: Vec<(f32, f32)> = [(1080.0, 700.0), (1360.0, 860.0)]
+    for sz in move sizes {
+        let w = pvv_scene(s, sz.0, sz.1)
+        let ids: Vec<ui.Id> = [
+            at(["main", "body", "session", "picked"]), at(["main", "body", "session", "picked", "what"]),
+            at(["main", "body", "session", "picked", "drop"]), at(["main", "body", "session", "message", "text"]),
+            at(["main", "body", "session", "message", "send", "action"]),
+        ]
+        for id in ids {
+            let .Some(r) = w.rect_of(id) else { assert false; continue }
+            assert r.w > 0.0 && r.h > 0.0 && r.x >= -0.05 && r.y >= -0.05 && r.x + r.w <= sz.0 + 0.05 && r.y + r.h <= sz.1 + 0.05
+        }
+    }
+}
+
+test "the question and failure controls stay on screen at both sizes" {
+    let states: Vec<(State, Vec<str>)> = [
+        (pvv_state(PreviewState { asking: true, command: "", install: "npm ci" }, "http://localhost:3000/"), [
+            "preview_ask", "preview_ask/command/box/input", "preview_ask/buttons/run", "preview_ask/buttons/cancel",
+        ]),
+        (pvv_state(PreviewState { asking: true, command: "npm run dev", install: "" }, "http://localhost:3000/"), [
+            "preview_ask", "preview_ask/command/box/input", "preview_ask/buttons/run", "preview_ask/buttons/cancel",
+        ]),
+        (pvv_state(PreviewState { run: .Failed { why: "It ended." }, output: std.text.repeat("err\n", 200u64) }, "http://localhost:3000/"), [
+            "preview_failed", "preview_failed/output_scroll", "preview_failed/buttons/try_again",
+        ]),
+    ]
+    let sizes: Vec<(f32, f32)> = [(1080.0, 700.0), (1360.0, 860.0)]
+    for sz in move sizes {
+        for s in states {
+            let w = pvv_scene(s.0, sz.0, sz.1)
+            for key in s.1 {
+                let id = id_with_key(key)
+                let .Some(r) = w.rect_of(id) else { assert false; continue }
+                assert r.w > 0.0 && r.h > 0.0 && r.x >= -0.05 && r.y >= -0.05 && r.x + r.w <= sz.0 + 0.05 && r.y + r.h <= sz.1 + 0.05
+            }
+        }
+    }
+}
