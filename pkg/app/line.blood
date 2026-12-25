@@ -3,8 +3,10 @@ namespace hades.app
 
 /// How long a check may take. A model that must load into memory first can need most of a minute.
 priv const CHECK_NS: u64 = 60_000_000_000
-/// How long an idle line thread sleeps before looking at the floor again.
-priv const IDLE_NS: u64 = 100_000_000
+/// How soon a free thread looks again while tasks wait for a place or a teammate.
+priv const LOOK_AGAIN_NS: u64 = 100_000_000
+/// With nobody waiting only a job wakes a thread, so a still window costs nothing.
+priv const SLEEP_NS: u64 = 60_000_000_000
 
 bundle House = { Desking, hades.engine.Model }
 bundle Lining = { Desking, hades.engine.Model, hades.engine.Page }
@@ -135,39 +137,31 @@ priv fn next_task(dir: str, shift: ShiftLock) -> Option<str> needs { Lining } {
     shift.take_next(at_once)
 }
 
-/// One line thread for tasks: waits for a job, asks the floor, and works until nothing is free.
+/// One line thread for tasks: works on what the floor gives it, and sleeps until the desk wakes it.
 pub fn run_line(dir: str, w: Wires, shift: ShiftLock) needs { Lining } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
     loop {
         if w.jobs.is_closed() { return }
-        let got = next_task(dir, shift)
-        if got is .Some(id) {
+        if next_task(dir, shift) is .Some(id) {
+            // Others still wait, so another thread keeps looking for a free place or teammate.
+            if shift.has_waiting() { let _ = w.jobs.try_send(true) }
             let needs = drive_task(dir, w, id, shift)?
             shift.leave(id, needs)
             continue
         }
-        match w.jobs.recv_timeout(IDLE_NS) {
-            .Ok(job) => match job {
-                .Drive { task } => shift.ask(task),
-                .Clean { .. } | .Check { .. } => { let _ = w.chores.try_send(job.clone()) }
-            },
-            .Err(.Closed) => return,
-            .Err(.Timeout) => {}
-        }
+        let wait_ns = if shift.has_waiting() { LOOK_AGAIN_NS } else { SLEEP_NS }
+        if w.jobs.recv_timeout(wait_ns) is .Err(.Closed) { return }
     }
 }
 
 /// The errands thread: Clean and Check never wait for a place.
 pub fn run_errands(dir: str, w: Wires, shift: ShiftLock) needs { House } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
     loop {
+        let job = try { w.chores.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        // Jobs left over when the window closes wait for the next start.
         if w.chores.is_closed() { return }
-        match w.chores.recv_timeout(IDLE_NS) {
-            .Ok(job) => match job {
-                .Clean { task, force } => clean_task(dir, w, task, force, shift)?,
-                .Check { role } => check_role(dir, w, role),
-                .Drive { .. } => { let _ = w.jobs.try_send(job.clone()) }
-            },
-            .Err(.Closed) => return,
-            .Err(.Timeout) => {}
+        match job {
+            .Clean { task, force } => clean_task(dir, w, task, force, shift)?
+            .Check { role } => check_role(dir, w, role)
         }
     }
 }

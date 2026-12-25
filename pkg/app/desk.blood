@@ -25,7 +25,8 @@ struct Desk {
 
 pub struct Wires {
     pub commands: std.sync.Channel<Command>
-    pub jobs: std.sync.Channel<Job>
+    /// Wakes a line thread. The tasks themselves are on the floor. Closed when all work ends.
+    pub jobs: std.sync.Channel<bool>
     /// Clean and Check, for the errands thread.
     pub chores: std.sync.Channel<Job>
     pub news: std.sync.Channel<News>
@@ -54,7 +55,7 @@ pub fn Wires.send(w: Wires, c: Command) {
 }
 
 pub fn new_wires() -> Wires {
-    Wires { commands: std.sync.Channel.unbounded<Command>(), jobs: std.sync.Channel.unbounded<Job>(), chores: std.sync.Channel.unbounded<Job>(), news: std.sync.Channel.unbounded<News>(), asks: std.sync.Channel.unbounded<Ask>(), wishes: std.sync.Channel.unbounded<hades.connect.Wish>(), work: std.sync.Channel.unbounded<WorkJob>(), preview: std.sync.Channel.unbounded<PreviewJob>(), pass: new_pass_lock(), shift: new_shift_lock(), done: new_line_done(hades.core.MAX_AT_ONCE + 1u64) }
+    Wires { commands: std.sync.Channel.unbounded<Command>(), jobs: std.sync.Channel.unbounded<bool>(), chores: std.sync.Channel.unbounded<Job>(), news: std.sync.Channel.unbounded<News>(), asks: std.sync.Channel.unbounded<Ask>(), wishes: std.sync.Channel.unbounded<hades.connect.Wish>(), work: std.sync.Channel.unbounded<WorkJob>(), preview: std.sync.Channel.unbounded<PreviewJob>(), pass: new_pass_lock(), shift: new_shift_lock(), done: new_line_done(hades.core.MAX_AT_ONCE + 1u64) }
 }
 
 pub fn drop_wires(move w: Wires) {
@@ -73,11 +74,11 @@ pub fn drop_wires(move w: Wires) {
 }
 
 priv fn tell(w: Wires, n: News) { let _ = w.news.try_send(n.clone()) }
-priv fn give(w: Wires, j: Job) {
-    match j {
-        .Clean { .. } | .Check { .. } => { let _ = w.chores.try_send(j.clone()) },
-        .Drive { .. } => { let _ = w.jobs.try_send(j.clone()) },
-    }
+priv fn give(w: Wires, j: Job) { let _ = w.chores.try_send(j.clone()) }
+/// Puts the task on the floor, so whoever asked first starts first, and wakes a line thread.
+priv fn go_on(w: Wires, t: hades.core.Task) {
+    w.shift.ask(t.id, hades.core.claim_of(t))
+    let _ = w.jobs.try_send(true)
 }
 priv fn tell_work(w: Wires, j: WorkJob) { let _ = w.work.try_send(j.clone()) }
 
@@ -94,8 +95,7 @@ priv fn Desk.note(d: Desk, id: str, body: hades.core.Body) needs { sql.Db, std.s
 
 /// Records what the person decided, then lets the line go on with the task.
 priv fn Desk.decide(d: Desk, w: Wires, id: str, body: hades.core.Body) needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
-    d.note(id, body)?
-    give(w, .Drive { task: id.clone() })
+    go_on(w, hades.engine.record(d.config.device, d.find(id)?, d.me(), body)?)
 }
 
 priv fn Desk.snapshot(d: Desk, id: str) -> Option<hades.core.Task> {
@@ -108,16 +108,16 @@ priv fn Desk.tell_open(d: Desk, w: Wires) {
     tell_work(w, .Open { task: d.open.clone(), state: d.snapshot(d.open) })
 }
 
-priv fn Desk.create(mut d: Desk, w: Wires, repo: str, title: str, branch: str, local_network: bool) needs { Desking } fails { sql.Error, std.sys.IoError, hades.engine.GitError } {
+priv fn Desk.create(mut d: Desk, w: Wires, repo: str, title: str, branch: str, local_network: bool) needs { Desking } fails { sql.Error, std.sys.IoError, hades.engine.GitError, hades.core.RuleError } {
     let real = hades.engine.find_repo(repo)?
     let base = hades.engine.commit_id(hades.engine.repo_place(real), "refs/heads/$branch")?
     let id = "t${std.sys.Clock.wall().ns / 1_000_000}"
-    let _ = hades.engine.append(d.config.device, id, d.me(), .TaskCreated { title: title.clone(), repo: real.clone(), base_branch: branch.clone(), base_commit: base, local_network })?
+    let made = hades.engine.append(d.config.device, id, d.me(), .TaskCreated { title: title.clone(), repo: real.clone(), base_branch: branch.clone(), base_commit: base, local_network })?
     d.open = id.clone()
     d.shown = ""
     d.tell_open(w)
     tell(w, .Created { task: id.clone() })
-    give(w, .Drive { task: id.clone() })
+    go_on(w, hades.core.apply(.None, made)?)
     d.visit(w, real, branch, id)?
 }
 
@@ -140,12 +140,12 @@ priv fn follow_title(text: str) -> str {
 }
 
 /// Starts a new task from a merged task's branch, keeping the link to it.
-priv fn Desk.follow_up(mut d: Desk, w: Wires, t: hades.core.Task, text: str) needs { Desking } fails { sql.Error, std.sys.IoError } {
+priv fn Desk.follow_up(mut d: Desk, w: Wires, t: hades.core.Task, text: str) needs { Desking } fails { sql.Error, std.sys.IoError, hades.core.RuleError } {
     let title = follow_title(text)
     if title.is_empty() { return }
     let id = "t${std.sys.Clock.wall().ns / 1_000_000}"
     let base = if !t.merge_commit.is_empty() { t.merge_commit.clone() } else if !t.head.is_empty() { t.head.clone() } else { t.base_commit.clone() }
-    let _ = hades.engine.append(d.config.device, id, d.me(), .FollowUpCreated {
+    let made = hades.engine.append(d.config.device, id, d.me(), .FollowUpCreated {
         title: title.clone(), repo: t.repo.clone(), base_branch: t.base_branch.clone()
         base_commit: base, local_network: t.local_network, parent: t.id.clone()
     })?
@@ -153,7 +153,7 @@ priv fn Desk.follow_up(mut d: Desk, w: Wires, t: hades.core.Task, text: str) nee
     d.shown = ""
     d.tell_open(w)
     tell(w, .Created { task: id.clone() })
-    give(w, .Drive { task: id.clone() })
+    go_on(w, hades.core.apply(.None, made)?)
     d.visit(w, t.repo, t.base_branch, id)?
 }
 
@@ -391,7 +391,7 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
         .RefuseNetwork { task, command } => d.note(task, .NetworkRefused { command: command.clone(), reason: "The person said no." })?
         .SetLocalNetwork { task, allowed } => d.note(task, .LocalNetworkChanged(allowed))?
         .SetVisual { task, pages } => d.note(task, .VisualSet { pages: pages.clone() })?
-        .TryAgain { task } => give(w, .Drive { task: task.clone() })
+        .TryAgain { task } => go_on(w, d.find(task)?)
         .SaveConfig { config } => {
             let next = keep_saved_models(d.config, config)
             check_config(next)?
@@ -539,7 +539,7 @@ pub fn run_desk(dir: str, config: Config, w: Wires) needs { Desking } fails { sq
     d.look(w)?
     d.find_places(w)
     tell(w, .Ready)
-    for t in d.tasks { if !t.is_finished() { give(w, .Drive { task: t.id.clone() }) } }
+    for t in d.tasks { if !t.is_finished() { go_on(w, t) } }
     loop {
         match w.commands.recv_timeout(LOOK_EVERY_NS) {
             .Ok(.Quit) | .Err(.Closed) => break
