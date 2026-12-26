@@ -338,7 +338,7 @@ test "the columns stand one above the other in a narrow middle, and the page sit
     assert (name.x - title.x).abs() < 0.6 && (name.y - title.y).abs() < 0.6
 }
 test "long names wrap inside the page and every scene stays inside the window at both sizes" {
-    let names = ["page", "page-dirty", "page-new", "page-large", "page-gone", "page-narrow", "page-long"]
+    let names = ["page", "page-dirty", "page-new", "page-large", "page-slow", "page-gone", "page-narrow", "page-long"]
     let sizes: Vec<(f32, f32)> = [(1080.0, 700.0), (1360.0, 860.0)]
     for name in names {
         let s = hades.app.gallery.scene(name)
@@ -392,4 +392,195 @@ test "two hundred commits draw in under two milliseconds" {
         let took = std.perf.now_ns() - start; if took < g_ns { g_ns = took }
     }
     assert g_ns < 2_000_000u64
+}
+
+test "leaving a task for the project page clears all about it and keeps the task running" {
+    let repo = pg_repo()
+    let t1 = hades.core.Task { repo: repo.clone(), station: .Build, status: .Running, ..a_task("t1") }
+    let ws = Workspaces { open: repo.clone(), list: [Workspace { repo: repo.clone(), branch: "main", task: "t1" }] }
+    let ev = hades.core.Event { event_id: "e1", task_id: "t1", actor: hades.core.person("pat"), at_ms: 0, version: hades.core.EVENT_VERSION, body: .MessageSent("hello") }
+    let s = State {
+        tasks: [t1.clone()], open: "t1", places: ws, log: [ev], lines: [], diff: "+d", diff_files: 1u64, diff_head: "c1",
+        changed_tests: ["a_test"], work: "+w", work_files: 1u64, steps_open: [1u64, 2u64], live: "hi",
+        give: .Some(1u64), spec_open: .Some(0u64), drafts: Drafts { message: "typed" },
+        change: ChangeState { watching: "t1", dirty: true },
+        preview: PreviewState { task: "t1", output: "running" },
+        proof: ProofState { files: [ProofStored { file: "f", read: .Missing { why: "no" } }], asked: ["f"], edits: [PageEdit { task: "t1", at: 0u64, text: "/" }] },
+        pulls: PullState { open: .Some(OpenPull { repo: repo.clone(), number: 9u64 }) },
+        tool_picked: true, ask_cancel: "t1", ask_remove: "t1",
+        ..a_state()
+    }
+    let out = update(mut s, .Panel(.ShowProject { repo: repo.clone() }))
+    assert s.open.is_empty() && s.tasks.len() == 1u64 && s.tasks[0].status is .Running
+    assert s.log.is_empty() && s.lines.is_empty() && s.diff.is_empty() && s.diff_files == 0u64
+    assert s.diff_head.is_empty() && s.changed_tests.is_empty() && s.work.is_empty() && s.work_files == 0u64
+    assert s.change.rows.is_empty() && s.change.entries.is_empty()
+    assert s.steps_open.is_empty() && s.live.is_empty() && s.give is .None && s.spec_open is .None
+    assert s.proof.files.is_empty() && s.proof.asked.is_empty() && s.proof.edits.is_empty()
+    assert s.preview.task.is_empty() && s.preview.output.is_empty() && s.pulls.open is .None
+    assert !s.tool_picked && s.ask_cancel.is_empty() && s.ask_remove.is_empty()
+    assert s.drafts.message == "typed"
+    assert out.contains(.WatchWork { task: "" })
+    assert pg_has_label(s, "tidepool") || s.open.is_empty()
+}
+
+test "a message typed for a task comes back with it, and never goes to another task" {
+    let repo = pg_repo()
+    let places = Workspaces { open: repo.clone(), list: [Workspace { repo: repo.clone(), branch: "main", task: "t1" }] }
+    let s = State {
+        tasks: [hades.core.Task { repo: repo.clone(), ..a_task("t1") }, hades.core.Task { repo: repo.clone(), ..a_task("t2") }],
+        open: "t1", places, ..a_state()
+    }
+    let _ = update(mut s, .DraftMessage { text: "for one" })
+    let _ = update(mut s, .Panel(.ShowProject { repo: repo.clone() }))
+    assert s.open.is_empty() && s.drafts.message == "for one"
+    let _ = update(mut s, .OpenTask { id: "t1" })
+    assert s.open == "t1" && s.drafts.message == "for one"
+    let _ = update(mut s, .OpenTask { id: "t2" })
+    assert s.open == "t2" && s.drafts.message == ""
+    let _ = update(mut s, .DraftMessage { text: "for two" })
+    let _ = update(mut s, .OpenTask { id: "t1" })
+    assert s.open == "t1" && s.drafts.message == "for one"
+    let _ = update(mut s, .OpenTask { id: "t2" })
+    assert s.open == "t2" && s.drafts.message == "for two"
+}
+
+test "the GitHub answer belongs only to the project on show, except Connect GitHub with nobody connected" {
+    let clean = pg_state(pg_clean_entry())
+    let other = pg_hub_state(clean.clone(), 1u64, .None)
+    other.hub.repo = "/Users/pat/code/other"
+    assert !pg_has_label(other.clone(), "GitHub") && !pg_has_label(other.clone(), "1 pull request")
+    let stale_trouble = pg_hub_state(clean.clone(), 0u64, .NotOnGitHub)
+    stale_trouble.hub.repo = "/Users/pat/code/other"
+    assert !pg_has_label(stale_trouble.clone(), "GitHub") && !pg_has_label(stale_trouble, "Not on GitHub")
+    let nobody = pg_hub_state(clean.clone(), 1u64, .NotOnGitHub)
+    nobody.hub.repo = "/Users/pat/code/other"
+    nobody.hub.login = ""
+    assert pg_has_button(nobody.clone(), "Connect GitHub") && !pg_has_label(nobody, "Not on GitHub")
+    let stale_lines = pg_hub_state(clean.clone(), 2u64, .None)
+    stale_lines.hub.repo = "/Users/pat/code/other"
+    stale_lines.hub.login = "maya"
+    assert !pg_has_label(stale_lines.clone(), "GitHub") && !pg_has_label(stale_lines, "2 pull requests")
+}
+
+test "TooSlow draws its sentence above Look now, not on top of it" {
+    let s = hades.app.gallery.scene("page-slow")
+    let line = pg_rect(s.clone(), "This project is large. Changes are looked at when you ask.", false, 1360.0, 1600.0)
+    let btn = pg_rect(s.clone(), "Look now", true, 1360.0, 1600.0)
+    assert line.w > 0.0 && btn.w > 0.0
+    assert line.y + line.h <= btn.y + 0.1
+}
+
+test "What Hades found keeps its own small steps beside the commits" {
+    let s = pg_state(pg_clean_entry())
+    let written = pg_rect(s.clone(), "Written in", false, 1360.0, 1600.0)
+    let files = pg_rect(s.clone(), "Files", false, 1360.0, 1600.0)
+    let tests = pg_rect(s.clone(), "Tests", false, 1360.0, 1600.0)
+    let runs = pg_rect(s.clone(), "Runs with", false, 1360.0, 1600.0)
+    assert written.w > 0.0 && files.w > 0.0 && tests.w > 0.0 && runs.w > 0.0
+    assert (files.y - written.y) >= 24.0 && (files.y - written.y) <= 28.0
+    assert (tests.y - files.y) >= 24.0 && (tests.y - files.y) <= 28.0
+    assert (runs.y - tests.y) >= 24.0 && (runs.y - tests.y) <= 28.0
+    let long = hades.app.gallery.scene("page-long")
+    let t_long = pg_rect(long.clone(), "Tests", false, 1360.0, 1600.0)
+    let r_long = pg_rect(long.clone(), "Runs with", false, 1360.0, 1600.0)
+    assert (r_long.y - t_long.y) > 30.0
+}
+
+test "a commit is two lines, starts at the heading's edge, fits its title and speaks both lines" {
+    let s = hades.app.gallery.scene("page")
+    let head = pg_rect(s.clone(), "Latest work", false, 1360.0, 1600.0)
+    assert pg_has_label(s.clone(), "Finish the tide charts for every station")
+    let title = pg_rect(s.clone(), "Finish the tide charts for every station", false, 1360.0, 1600.0)
+    let meta = pg_rect(s.clone(), "Pat, 5 minutes ago", false, 1360.0, 1600.0)
+    assert title.w > 0.0 && meta.w > 0.0
+    assert (title.x - head.x).abs() < 0.6 && (meta.x - head.x).abs() < 0.6
+    assert meta.y >= title.y + title.h - 0.1
+    assert pg_color(s.clone(), "Pat, 5 minutes ago", 1360.0, 1600.0) == .Some(muted())
+    assert pg_has_button(s.clone(), "Finish the tide charts for every station, Pat, 5 minutes ago")
+    let long = hades.app.gallery.scene("page-long")
+    let lw = pg_scene(long.clone(), 1360.0, 1600.0)
+    let .Some(tid) = pg_find_w(lw, "A very long first line about the tide", false) else { assert false; return }
+    let tr = lw.rect_of(tid) ?? ui.Rect.zero()
+    assert tr.w > 0.0 && tr.w <= 346.5 && !lw.a11y.speak(tid).contains("every single station")
+}
+
+test "long wrapped answers are never clipped or touching, and errors measure at the real width" {
+    let long = hades.app.gallery.scene("page-long")
+    let w = pg_scene(long.clone(), 1360.0, 1600.0)
+    let .Some(tid) = pg_find_w(w, "swift test --filter ExportTideCharts", false) else { assert false; return }
+    let .Some(rid) = pg_find_w(w, "Runs with", false) else { assert false; return }
+    let tr = w.rect_of(tid) ?? ui.Rect.zero()
+    let rr = w.rect_of(rid) ?? ui.Rect.zero()
+    assert tr.h > 30.0 && tr.y + tr.h <= rr.y - 2.0
+    let path = "/Users/pat/Projects/a-very-long-folder-name-that-goes-on-and-on-and-on-and-on-and-on"
+    let why = "The folder is missing or cannot be read right now because the disk is not there any more and the path is very long and has to wrap over several lines inside the narrow page."
+    let gone = pg_state(ProjectEntry { repo: path.clone(), trouble: .Some(hades.engine.LookError.Gone { why: why.clone() }) })
+    let nw = pg_scene(gone.clone(), 600.0, 1600.0)
+    let .Some(wid) = pg_find_w(nw, "The folder is missing", false) else { assert false; return }
+    let .Some(pid) = pg_find_w(nw, "/Users/pat/Projects/a-very-long", false) else { assert false; return }
+    let .Some(oid) = pg_find_w(nw, "Open another project", true) else { assert false; return }
+    let wr = nw.rect_of(wid) ?? ui.Rect.zero()
+    let pr = nw.rect_of(pid) ?? ui.Rect.zero()
+    let or = nw.rect_of(oid) ?? ui.Rect.zero()
+    assert wr.y + wr.h <= pr.y - 2.0 && pr.y + pr.h <= or.y - 2.0
+}
+
+test "the page keeps 16 between its top blocks and 28 before the columns" {
+    let s = hades.app.gallery.scene("page-dirty")
+    let w = pg_scene(s.clone(), 1360.0, 1600.0)
+    let .Some(nid) = pg_find_w(w, "tidepool", false) else { assert false; return }
+    let .Some(aid) = pg_find_w(w, "See the tide at every station", false) else { assert false; return }
+    let box_id = at(["main", "page", "content"]).index(2u64).child("in_the_way")
+    let .Some(box_r) = w.rect_of(box_id) else { assert false; return }
+    let .Some(bid) = pg_find_w(w, "New task", true) else { assert false; return }
+    let .Some(lid) = pg_find_w(w, "Latest work", false) else { assert false; return }
+    let nr = w.rect_of(nid) ?? ui.Rect.zero()
+    let ar = w.rect_of(aid) ?? ui.Rect.zero()
+    let br = w.rect_of(bid) ?? ui.Rect.zero()
+    let lr = w.rect_of(lid) ?? ui.Rect.zero()
+    assert (ar.y - (nr.y + nr.h) - 16.0).abs() < 0.6
+    assert (box_r.y - (ar.y + ar.h) - 16.0).abs() < 0.6
+    assert (br.y - (box_r.y + box_r.h) - 16.0).abs() < 0.6
+    assert (lr.y - (br.y + br.h) - 28.0).abs() < 0.6
+    let clean = pg_state(pg_clean_entry())
+    let nw = pg_scene(clean.clone(), 600.0, 1600.0)
+    let .Some(sid) = pg_find_w(nw, "Show all", true) else { assert false; return }
+    let .Some(fid) = pg_find_w(nw, "What Hades found", false) else { assert false; return }
+    let sr = nw.rect_of(sid) ?? ui.Rect.zero()
+    let fr = nw.rect_of(fid) ?? ui.Rect.zero()
+    assert (fr.y - (sr.y + sr.h) - 28.0).abs() < 0.6
+}
+
+test "answers that can be pressed are quiet text on the label's line and at the answers' edge" {
+    let base = pg_state(pg_clean_entry())
+    let two = pg_hub_state(base.clone(), 2u64, .None)
+    let answer = pg_rect(two.clone(), "Swift, TypeScript", false, 1360.0, 1600.0)
+    let two_r = pg_rect(two.clone(), "2 pull requests", false, 1360.0, 1600.0)
+    assert two_r.w > 0.0 && (two_r.x - answer.x).abs() < 0.6 && !pg_has_button(two, "2 pull requests")
+    let one = pg_hub_state(base.clone(), 1u64, .None)
+    let label = pg_rect(one.clone(), "GitHub", false, 1360.0, 1600.0)
+    let one_r = pg_rect(one.clone(), "1 pull request", true, 1360.0, 1600.0)
+    let one_st = pg_scene_style(one.clone(), "1 pull request", true, 1360.0, 1600.0) ?? ui.Style {}
+    assert one_r.w > 0.0 && (one_r.x - answer.x).abs() < 0.6 && (one_r.y - label.y).abs() < 0.6
+    assert one_st.border_w == 0.0 && one_st.color == .Some(muted())
+    let off = State { hub: Hub { repo: pg_repo(), trouble: .None, ..Hub {} }, ..base }
+    let off_label = pg_rect(off.clone(), "GitHub", false, 1360.0, 1600.0)
+    let off_answer = pg_rect(off.clone(), "Swift, TypeScript", false, 1360.0, 1600.0)
+    let connect = pg_rect(off.clone(), "Connect GitHub", true, 1360.0, 1600.0)
+    let off_st = pg_scene_style(off, "Connect GitHub", true, 1360.0, 1600.0) ?? ui.Style {}
+    assert connect.w > 0.0 && (connect.x - off_answer.x).abs() < 0.6 && (connect.y - off_label.y).abs() < 0.6
+    assert off_st.border_w == 0.0 && off_st.bg != .Some(side()) && off_st.hover_bg is .Some(_)
+}
+
+test "a gone page shows the path once when its sentence already holds it" {
+    let s = hades.app.gallery.scene("page-gone")
+    let w = pg_scene(s.clone(), 1360.0, 860.0)
+    let count = 0u64
+    for n in w.a11y.curr.nodes {
+        if n.role is .Label && pg_in_page(w, n.id) && w.a11y.speak(n.id).contains("/Users/pat/code/tidepool") { count += 1u64 }
+    }
+    assert count == 1u64
+    let bare = pg_state(ProjectEntry { repo: pg_repo(), trouble: .Some(hades.engine.LookError.Gone { why: "The folder is gone." }) })
+    assert pg_has_label(bare, pg_repo())
 }
