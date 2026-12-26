@@ -9,6 +9,32 @@ priv fn dk_drain(w: Wires) -> Vec<Command> {
     out
 }
 
+priv layer dk_proc(ok: bool): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let code: u8 = if ok { 0u8 } else { 1u8 }
+        std.sys.Output { status: std.sys.Exit.Code { code }, stdout: "", stderr: "" }
+    }
+    ..
+}
+
+priv fn dk_folder_state() -> State {
+    let look = hades.engine.FolderLook {
+        folder: "/home/ada/shop",
+        files: [
+            hades.engine.SeenFile { path: "a.txt", size: 1, secret: false },
+            hades.engine.SeenFile { path: ".env", size: 2, secret: true },
+        ],
+        total: 3, inner: [], has_ignore: true, has_git: false, left_out: [],
+    }
+    State {
+        starting: Starting {
+            form: .Folder, home: "/home/ada", place: "/home/ada/shop",
+            found: .Some(look), ticked: [".env"],
+        },
+        ..a_state()
+    }
+}
+
 priv fn dk_log(log: std.sync.Channel<str>) -> Vec<str> {
     let out: Vec<str> = []
     while log.try_recv() is .Ok(line) { out.push(line.clone()) }
@@ -175,6 +201,103 @@ test "on the Mac choosing a folder uses the system picker and a choice opens the
         let opened = false
         for c in sent { if c is .OpenProject { path } && path == "/picked/repo" { opened = true } }
         assert opened
+    }
+    std.sync.Channel.release(move log)
+}
+
+test "Choose another folder in the Folder form keeps the form and its ticks until a folder is chosen" {
+    let s = dk_folder_state()
+    let _ = update(mut s, .ChooseFolder)
+    assert s.starting.form is .Folder && s.starting.ticked == [".env"]
+    match s.starting.found { .Some(look) => assert look.folder == "/home/ada/shop", .None => assert false }
+    let menu = State { screen: .Line, starting: Starting { form: .Menu, home: "/home/ada" }, ..a_state() }
+    let _ = update(mut menu, .ChooseFolder)
+    assert menu.starting.form is .Closed
+
+    let log = std.sync.Channel.unbounded<str>()
+    let s2 = dk_folder_state()
+    let picker = new_folder_picker()
+    provide { FakeFolderDialog(log, 1, -1, "") } {
+        choose_folder_portal(mut picker, mut s2)
+        let _ = update(mut s2, .ChooseFolder)
+        assert s2.starting.form is .Folder && s2.starting.ticked == [".env"]
+        let turn = keep_folder_picker(mut picker, mut s2)
+        assert turn.finished && s2.starting.form is .Folder && s2.starting.ticked == [".env"] && !s2.starting.picking_place
+        close_folder_picker(move picker)
+    }
+    std.sync.Channel.release(move log)
+
+    let log2 = std.sync.Channel.unbounded<str>()
+    let s3 = dk_folder_state()
+    let picker2 = new_folder_picker()
+    provide { FakeFolderDialog(log2, 0, 0, "") } {
+        choose_folder_portal(mut picker2, mut s3)
+        let _ = update(mut s3, .ChooseFolder)
+        assert s3.starting.form is .Folder && s3.starting.ticked == [".env"]
+        close_folder_picker(move picker2)
+    }
+    std.sync.Channel.release(move log2)
+
+    let log3 = std.sync.Channel.unbounded<str>()
+    let s4 = dk_folder_state()
+    let picker3 = new_folder_picker()
+    provide { FakeFolderDialog(log3, 1, 0, "") } {
+        choose_folder_portal(mut picker3, mut s4)
+        let _ = update(mut s4, .ChooseFolder)
+        choose_folder_portal(mut picker3, mut s4)
+        let _ = update(mut s4, .ChooseFolder)
+        assert picker3.open && s4.starting.form is .Folder && s4.starting.ticked == [".env"]
+        close_folder_picker(move picker3)
+    }
+    assert dk_log(log3) == ["start", "stop"]
+    std.sync.Channel.release(move log3)
+
+    let s5 = dk_folder_state()
+    let w = new_wires()
+    defer drop_wires(move w)
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, dk_proc(true) } {
+        accept_folder(mut s5, w, "/picked/other")
+    }
+    assert !(s5.starting.form is .Folder) && s5.starting.ticked.is_empty() && s5.starting.found is .None
+    assert dk_drain(w).any { c => c is .OpenProject { path } && path == "/picked/other" }
+}
+
+test "on the Mac cancelling the folder window or a window that cannot open leaves the Folder form and its ticks" {
+    if !(std.os.target() is .MacOs) { return }
+    let log = std.sync.Channel.unbounded<str>()
+    provide { ui.desktop.Host.Memory, hades.app.Desktop, std.sys.SystemProcess, std.sys.Clock.Live, FakeFolderDialog(log, 1, 0, "") } {
+        let w = new_wires()
+        defer drop_wires(move w)
+        let s = dk_folder_state()
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.None)
+        let picker = new_folder_picker()
+        choose_folder(mut picker, mut s, w)
+        let _ = update(mut s, .ChooseFolder)
+        assert s.starting.form is .Folder && s.starting.ticked == [".env"]
+        close_folder_picker(move picker)
+        let c = State {
+            starting: Starting {
+                form: .Copy, home: "/home/ada", place: "/home/ada/old",
+                address: "https://github.com/you/tide-shop",
+            },
+            ..a_state()
+        }
+        let _ = update(mut c, .Start(StartMsg.PickPlace))
+        assert c.starting.picking_place
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.None)
+        let picker2 = new_folder_picker()
+        choose_folder(mut picker2, mut c, w)
+        assert c.starting.form is .Copy && c.starting.place == "/home/ada/old"
+        assert c.starting.address == "https://github.com/you/tide-shop" && !c.starting.picking_place
+        close_folder_picker(move picker2)
+        let s2 = dk_folder_state()
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Failed { message: "no window" }))
+        let picker3 = new_folder_picker()
+        choose_folder(mut picker3, mut s2, w)
+        let _ = update(mut s2, .ChooseFolder)
+        assert s2.starting.form is .Folder && s2.starting.ticked == [".env"]
+        close_folder_picker(move picker3)
+        ui.desktop.MemoryDesktopCtrl.reset()
     }
     std.sync.Channel.release(move log)
 }

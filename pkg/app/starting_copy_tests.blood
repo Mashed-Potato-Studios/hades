@@ -16,6 +16,14 @@ priv fn sc_open_copy() -> State {
 
 priv fn sc_panel() -> ui.Id { at(["starting", "center", "middle", "panel"]) }
 
+priv layer sc_proc(ok: bool): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let code: u8 = if ok { 0u8 } else { 1u8 }
+        std.sys.Output { status: std.sys.Exit.Code { code }, stdout: "", stderr: "" }
+    }
+    ..
+}
+
 priv fn sc_scene(s: State, vw: f32, vh: f32) -> ui.Scene<Msg> {
     let x = Shown { s: s.clone() }
     let w = ui.Scene.open<Msg>(8192, vw, vh)
@@ -85,6 +93,7 @@ test "Address and Where are there, Where follows the address's name, and typing 
     assert says(typed, sc_panel().child("form").child("address").child("box").child("input")).contains("github.com/you/tide-shop")
     assert says(typed, sc_panel().child("form").child("where").child("box").child("input")).contains("~/work/custom")
     assert press(typed, sc_panel().child("buttons").child("copy")) == [Msg.Start(StartMsg.Copy)]
+    assert press(typed, sc_panel().child("form").child("place_row").child("choose_another")) == [Msg.Start(StartMsg.PickPlace)]
 
     let c = Config { projects_folder: "/home/ada/work", ..sc_cfg() }
     let w = State { screen: .Setup, saved: .Some(c.clone()), settings: draft_of(c), keys: ["p"], starting: Starting { home: "/home/ada" }, ..a_state() }
@@ -144,11 +153,10 @@ test "Copied closes the form, says submodules in a notice without hiding an erro
     let _ = update(mut open, .Start(.Open { form: .Copy }))
     let _ = update(mut open, .Start(.Address { text: "https://github.com/you/tide-shop" }))
     let _ = update(mut open, .Start(.Copy))
-    let before = open.settings.config.clone()
     take_news(mut open, .Start(StartNews.Copied { repo: "/home/ada/Projects/tide-shop", submodules: false }))
     assert open.starting.form is .Closed && open.starting.busy.is_empty()
     assert open.screen is .NewTask && open.problem.is_empty() && open.notice.is_empty()
-    assert open.settings.config == before
+    assert open.settings.config.projects_folder == "/home/ada/Projects"
 
     let with_sub = sc_setup()
     let _ = update(mut with_sub, .Start(.Open { form: .Copy }))
@@ -209,7 +217,8 @@ test "Git is asked before Copy, and the Copy form stands in the main window with
     let w = sc_scene(s, 1360.0, 860.0)
     assert w.node_count() > 10u64
     let busy = State { starting: Starting { form: .Copy, home: "/home/ada", address: "https://github.com/you/tide-shop", place: "/home/ada/Projects/tide-shop", busy: "Copying, 45 %" }, ..sc_setup() }
-    assert says(busy, sc_panel().child("buttons").child("back")).contains("Back")
+    assert says(busy, sc_panel().child("buttons").child("back")).contains("Stop") && !says(busy, sc_panel().child("buttons").child("back")).contains("Back")
+    assert press(busy.clone(), sc_panel().child("buttons").child("back")) == [Msg.Start(StartMsg.Close)]
     assert says(busy, sc_panel().child("buttons").child("copy")) == ""
     assert sc_key_at(sc_open_copy(), sc_panel(), .Escape) == [Msg.Start(StartMsg.Close)]
     assert sc_key_at(busy, sc_panel(), .Escape) == []
@@ -308,5 +317,80 @@ test "the starts thread makes a Copy job refuse a place inside a project and rep
             assert worker.join_ok()
         }
         drop_wires(move w)
+    }
+}
+
+test "Choose another place in Copy picks the parent, follows the address, and cancelling changes nothing" {
+    let s = sc_open_copy()
+    let _ = update(mut s, .Start(.Address { text: "https://github.com/you/tide-shop" }))
+    let _ = update(mut s, .Start(.Place { text: "/home/ada/old/place" }))
+    assert update(mut s, .Start(.PickPlace)).is_empty() && s.starting.picking_place
+    let w = new_wires()
+    defer drop_wires(move w)
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, sc_proc(true) } {
+        accept_folder(mut s, w, "/picked/parent")
+    }
+    assert !s.starting.picking_place && !s.starting.place_typed
+    assert s.starting.place == "/picked/parent/tide-shop"
+    let _ = update(mut s, .Start(.Address { text: "https://github.com/you/harbour" }))
+    assert s.starting.place == "/picked/parent/harbour"
+    let _ = update(mut s, .Start(.Place { text: "~/custom" }))
+    let _ = update(mut s, .Start(.PickPlace))
+    assert s.starting.picking_place
+    let log = std.sync.Channel.unbounded<str>()
+    let picker = new_folder_picker()
+    provide { FakeFolderDialog(log, 1, -1, "") } {
+        choose_folder_portal(mut picker, mut s)
+        let turn = keep_folder_picker(mut picker, mut s)
+        assert turn.finished && turn.picked is .None
+        close_folder_picker(move picker)
+    }
+    std.sync.Channel.release(move log)
+    assert s.starting.form is .Copy && s.starting.place == "~/custom" && s.starting.place_typed
+    assert s.starting.address == "https://github.com/you/harbour" && !s.starting.picking_place
+}
+test "Enter in a Copy field does Copy once, nothing while busy, and the New task form behind does not get it" {
+    let s = sc_open_copy()
+    let _ = update(mut s, .Start(.Address { text: "https://github.com/you/tide-shop" }))
+    let address = sc_panel().child("form").child("address").child("box").child("input")
+    let where = sc_panel().child("form").child("where").child("box").child("input")
+    assert sc_key_at(s.clone(), address, .Enter) == [Msg.Start(StartMsg.Copy)]
+    assert sc_key_at(s.clone(), where, .Enter) == [Msg.Start(StartMsg.Copy)]
+    let busy = s.clone()
+    let _ = update(mut busy, .Start(.Copy))
+    assert busy.starting.busy == START_COPY_BUSY
+    assert sc_key_at(busy.clone(), address, .Enter) == []
+    assert sc_key_at(busy.clone(), where, .Enter) == []
+    let behind = State { screen: .NewTask, new_task: TaskDraft { title: "Add", repo: "/r", branch: "main" }, ..s.clone() }
+    let behind_address = at(["layer", "window", "starting", "middle", "panel", "form", "address", "box", "input"])
+    assert sc_key_at(behind, behind_address, .Enter) == [Msg.Start(StartMsg.Copy)]
+}
+test "after a copy the parent folder is kept by the desk, also when the copy was empty" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Test, ui.desktop.CredentialHost.Memory, sc_proc(true) } {
+        let w = new_wires()
+        defer drop_wires(move w)
+        let account = charon.client.new_wires()
+        defer charon.client.drop_wires(move account)
+        let s = sc_setup()
+        let _ = update(mut s, .Start(.Open { form: .Copy }))
+        let _ = update(mut s, .Start(.Address { text: "https://github.com/you/tide-shop" }))
+        let _ = update(mut s, .Start(.Copy))
+        let _ = w.news.try_send(.Start(StartNews.Copied { repo: "/home/ada/Projects/tide-shop", submodules: false }))
+        assert hades.app.main.take_outside(mut s, w, account)
+        assert s.settings.config.projects_folder == "/home/ada/Projects"
+        let sent: Vec<Command> = []
+        while w.commands.try_recv() is .Ok(c) { sent.push(c) }
+        assert sent.any { c => c is .KeepProjectsFolder { folder } && folder == "/home/ada/Projects" }
+        let e = sc_setup()
+        let _ = update(mut e, .Start(.Open { form: .Copy }))
+        let _ = update(mut e, .Start(.Address { text: "https://github.com/you/tide-shop" }))
+        let _ = update(mut e, .Start(.Copy))
+        let _ = w.news.try_send(.NeedsGit { folder: "/home/ada/Projects/tide-shop" })
+        assert hades.app.main.take_outside(mut e, w, account)
+        assert e.settings.config.projects_folder == "/home/ada/Projects"
+        assert e.starting.form is .Folder
+        let sent2: Vec<Command> = []
+        while w.commands.try_recv() is .Ok(c) { sent2.push(c) }
+        assert sent2.any { c => c is .KeepProjectsFolder { folder } && folder == "/home/ada/Projects" }
     }
 }

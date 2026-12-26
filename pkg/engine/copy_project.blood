@@ -30,50 +30,6 @@ priv fn copy_place_free(target: str) -> bool needs { std.sys.Fs } {
     }
 }
 priv fn copy_place_why(target: str) -> str { "The place ${target} is taken. Choose another place." }
-priv fn copy_remove_dirs(dirs: Vec<str>) needs { std.sys.Fs } {
-    let i = dirs.len()
-    while i > 0u64 {
-        i -= 1u64
-        // Only an empty folder goes: anything that appeared in it stays.
-        let _ = try { std.sys.Fs.remove(dirs[i].clone())?; true } catch { std.sys.IoError { .. } => false }
-    }
-}
-
-/// Makes the missing parents of `target` from the top down, like `make_project` does.
-priv fn copy_make_parents(target: str) -> std.Result<Vec<str>, str> needs { std.sys.Fs } {
-    let made: Vec<str> = []
-    let parent = std.path.parent(target.clone()) ?? ""
-    if parent.is_empty() || parent == target { return .Err("The place ${target} cannot be used.") }
-    let missing: Vec<str> = []
-    let cur = parent.clone()
-    while true {
-        match stat_at(cur.clone()) {
-            .Ok(.None) => {
-                missing.push(cur.clone())
-                let up = std.path.parent(cur.clone()) ?? ""
-                if up.is_empty() || up == cur { break }
-                cur = up
-            }
-            .Ok(.Some(st)) => {
-                if !(st.kind is .Dir) { return .Err("The folder ${target} could not be made: ${cur} is not a folder.") }
-                break
-            }
-            .Err(e) => return .Err("The folder ${target} could not be made: ${io_text(e)}"),
-        }
-    }
-    let total = missing.len()
-    for j in 0..total {
-        let dir = missing[total - 1u64 - j].clone()
-        let bad: Option<std.sys.IoKind> = try { std.sys.Fs.create_dir_mode(dir.clone(), 0o755)?; .None } catch { std.sys.IoError { kind, .. } => .Some(kind) }
-        if bad is .Some(kind) {
-            copy_remove_dirs(made.clone())
-            return .Err("The folder ${target} could not be made: ${dir}: ${kind}.")
-        }
-        made.push(dir)
-    }
-    .Ok(made)
-}
-
 /// Makes a folder of its own beside `target`, trying numbers until one is free. Returns its path
 /// and the first earlier copy seen there, which is left as it is.
 priv fn copy_claim(target: str) -> std.Result<(str, str), str> needs { std.sys.Fs } {
@@ -199,6 +155,9 @@ pub fn copy_failure(output: str, host: str, code: u8) -> str {
         || low.contains("network is unreachable") || low.contains("no route to host") {
         return "${shown} could not be reached. Check the address and your connection."
     }
+    if all.contains("remote host identification has changed") {
+        return "${host} has a different key than last time. Somebody may be in between. Ask whoever runs ${host} before you go on."
+    }
     if low.contains("host key verification failed") {
         return "This computer has never connected to ${host}. Run ssh ${host} once in a terminal, then try again."
     }
@@ -291,19 +250,35 @@ priv fn copy_prepare(place: str) -> std.Result<CopyPrep, str> needs { std.sys.Pr
     if holding_project(target.clone()) is .Some(repo) {
         return .Err(copy_with_stale("${target} is inside the project ${repo}. Choose that folder if you mean the whole project.", earlier))
     }
-    let dirs = match copy_make_parents(target.clone()) {
+    let parent = std.path.parent(target.clone()) ?? ""
+    if parent.is_empty() || parent == target {
+        return .Err(copy_with_stale("The place ${target} cannot be used.", earlier))
+    }
+    let dirs = match make_missing_dirs(target.clone(), parent) {
         .Ok(d) => d,
         .Err(why) => return .Err(copy_with_stale(why, earlier)),
     }
     let claimed = match copy_claim(target.clone()) {
         .Ok(pair) => pair,
         .Err(why) => {
-            copy_remove_dirs(dirs)
+            remove_dirs(dirs.clone())
             return .Err(copy_with_stale(why, earlier))
         },
     }
     let stale = if earlier.is_empty() { claimed.1 } else { earlier }
     .Ok(CopyPrep { target: target.clone(), copy: claimed.0, stale, dirs })
+}
+
+priv fn copy_limit_ns(timeout_ns: u64) -> u64 {
+    if timeout_ns > 0u64 && timeout_ns < COPY_TIMEOUT_NS { timeout_ns } else { COPY_TIMEOUT_NS }
+}
+
+/// What a copy that ran into `limit_ns` says. The minutes come from the limit itself.
+priv fn copy_timeout_words(limit_ns: u64) -> str {
+    let minute = 60_000_000_000u64
+    let minutes = if limit_ns < minute { 1u64 } else { (limit_ns + minute - 1u64) / minute }
+    if minutes == 1u64 { "Copying took longer than 1 minute and was stopped." }
+    else { "Copying took longer than ${minutes} minutes and was stopped." }
 }
 
 priv fn copy_run(
@@ -316,7 +291,7 @@ priv fn copy_run(
     let sock = std.sys.Env.var("SSH_AUTH_SOCK") ?? ""
     if !sock.is_empty() { env.push("SSH_AUTH_SOCK=${sock}") }
     for e in extra.env { env.push(e.clone()) }
-    let timeout_ns = if extra.timeout_ns > 0u64 && extra.timeout_ns < COPY_TIMEOUT_NS { extra.timeout_ns } else { COPY_TIMEOUT_NS }
+    let timeout_ns = copy_limit_ns(extra.timeout_ns)
     let used = GitExtra { config, env, timeout_ns, program: extra.program.clone() }
     let progress = CopyProgress {}
     let ran: std.Result<GitOut, str> = try {
@@ -339,7 +314,7 @@ priv fn copy_finish(prep: CopyPrep, extra: GitExtra, host: str) -> CopyEnd needs
     let stale = prep.stale.clone()
     if !copy_place_free(target.clone()) {
         copy_remove_owned(copy_path.clone(), true)
-        copy_remove_dirs(dirs)
+        remove_dirs(dirs.clone())
         fail .Refused { why: copy_with_stale(copy_place_why(target.clone()), stale) }
     }
     let moved: std.Result<(), std.sys.IoError> = try { std.sys.Fs.rename(copy_path.clone(), target.clone())?; .Ok(()) } catch { e => .Err(e) }
@@ -347,7 +322,7 @@ priv fn copy_finish(prep: CopyPrep, extra: GitExtra, host: str) -> CopyEnd needs
         .Ok(_) => {}
         .Err(e) => {
             copy_remove_owned(copy_path.clone(), true)
-            copy_remove_dirs(dirs)
+            remove_dirs(dirs.clone())
             let why = if !copy_place_free(target.clone()) { copy_place_why(target.clone()) } else { "Hades could not move the project to ${target}: ${e.kind}." }
             fail .Refused { why: copy_with_stale(why, stale) }
         },
@@ -379,18 +354,23 @@ pub fn copy_project(
     match ran {
         .Err(detail) => {
             copy_remove_owned(prep.copy.clone(), true)
-            copy_remove_dirs(prep.dirs.clone())
+            remove_dirs(prep.dirs.clone())
             fail .Refused { why: copy_with_stale(copy_failure(detail, from.host.clone(), 1u8), prep.stale.clone()) }
         },
         .Ok(out) => {
             if out.stopped {
                 copy_remove_owned(prep.copy.clone(), true)
-                copy_remove_dirs(prep.dirs.clone())
+                remove_dirs(prep.dirs.clone())
                 return .Stopped
+            }
+            if out.timed_out {
+                copy_remove_owned(prep.copy.clone(), true)
+                remove_dirs(prep.dirs.clone())
+                fail .Refused { why: copy_with_stale(copy_timeout_words(copy_limit_ns(extra.timeout_ns)), prep.stale.clone()) }
             }
             if out.code != 0u8 {
                 copy_remove_owned(prep.copy.clone(), true)
-                copy_remove_dirs(prep.dirs.clone())
+                remove_dirs(prep.dirs.clone())
                 fail .Refused { why: copy_with_stale(copy_failure(out.text.clone(), from.host.clone(), out.code), prep.stale.clone()) }
             }
             copy_finish(prep, extra, from.host.clone())?

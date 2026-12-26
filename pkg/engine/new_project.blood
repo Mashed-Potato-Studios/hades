@@ -162,13 +162,57 @@ priv fn rollback(target: str, made: Made) needs { std.sys.Fs } {
             }
         }
     }
-    let i = made.dirs.len()
+    remove_dirs(made.dirs.clone())
+}
+
+/// Removes the folders in `dirs` from the last to the first, only while each is empty: anything
+/// that appeared in one stays.
+priv fn remove_dirs(dirs: Vec<str>) needs { std.sys.Fs } {
+    let i = dirs.len()
     while i > 0u64 {
         i -= 1u64
-        let dir = made.dirs[i].clone()
-        // Remove only a folder that is empty: anything else that appeared in it stays.
-        let _ = try { std.sys.Fs.remove(dir)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(dirs[i].clone())?; true } catch { std.sys.IoError { .. } => false }
     }
+}
+
+/// Makes `start` and the parents it lacks from the top down, for the folder `target`. Returns
+/// the folders it made from the top down, or why the folder of `target` could not be made, and
+/// takes back what it made when one fails.
+priv fn make_missing_dirs(target: str, start: str) -> std.Result<Vec<str>, str> needs { std.sys.Fs } {
+    let missing: Vec<str> = []
+    let cur = start.clone()
+    while true {
+        match stat_at(cur.clone()) {
+            .Ok(.None) => {
+                missing.push(cur.clone())
+                let up = std.path.parent(cur.clone()) ?? ""
+                if up.is_empty() || up == cur { break }
+                cur = up
+            }
+            .Ok(.Some(st)) => {
+                if !(st.kind is .Dir) { return .Err("The folder ${target} could not be made: ${cur} is not a folder.") }
+                break
+            }
+            .Err(e) => return .Err("The folder ${target} could not be made: ${io_text(e)}"),
+        }
+    }
+    let made: Vec<str> = []
+    let total = missing.len()
+    for j in 0..total {
+        let dir = missing[total - 1u64 - j].clone()
+        let bad: Option<std.sys.IoKind> = try {
+            std.sys.Fs.create_dir_mode(dir.clone(), 0o755)?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(kind),
+        }
+        if bad is .Some(kind) {
+            remove_dirs(made.clone())
+            return .Err("The folder ${target} could not be made: ${dir}: ${kind}.")
+        }
+        made.push(dir)
+    }
+    .Ok(made)
 }
 
 priv fn git_do(p: GitPlace, args: Vec<str>, what: str, target: str) -> std.Result<(), str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
@@ -211,37 +255,9 @@ priv fn make_project_until(place: str, name: str, fail_step: str) -> std.Result<
     }
     // Make only the folders that are missing, from the top down, and remember which ones were made.
     if !was_there {
-        let missing: Vec<str> = []
-        let cur = target.clone()
-        while true {
-            match stat_at(cur) {
-                .Ok(.None) => {
-                    missing.push(cur.clone())
-                    let up = std.path.parent(cur) ?? ""
-                    if up.is_empty() || up == cur { break }
-                    cur = up
-                }
-                .Ok(.Some(st)) => {
-                    if !(st.kind is .Dir) { return .Err("The folder ${target} could not be made: ${cur} is not a folder.") }
-                    break
-                }
-                .Err(e) => return .Err("The folder ${target} could not be made: ${io_text(e)}"),
-            }
-        }
-        let total = missing.len()
-        for j in 0..total {
-            let dir = missing[total - 1u64 - j].clone()
-            let bad: Option<std.sys.IoKind> = try {
-                std.sys.Fs.create_dir_mode(dir, 0o755)?
-                .None
-            } catch {
-                std.sys.IoError { kind, .. } => .Some(kind),
-            }
-            if bad is .Some(kind) {
-                rollback(target, made)
-                return .Err("The folder ${target} could not be made: ${dir}: ${kind}.")
-            }
-            made.dirs.push(dir)
+        match make_missing_dirs(target.clone(), target.clone()) {
+            .Ok(dirs) => for dir in dirs { made.dirs.push(dir.clone()) },
+            .Err(why) => return .Err(why),
         }
     }
     if fail_step == "folder" {
