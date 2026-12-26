@@ -255,4 +255,4 @@ Task 1 and Task 2 share no file and can run at once. 3, 4, 5 and 6 follow one af
 | 5 Keys of a test folder | 1 |
 | 6 Set up again, Start fresh | 6 |
 | 8 Tests | in each task; by hand after 1 and 6 |
-- [ ] By hand with a pointer on the Mac: **Set up again** to the end and **Leave**; **Start fresh** with both choices, in a test folder. (Built, tested and merged on 2026-12-26; the screen was locked.)
+- [x] By hand with a pointer on the Mac (2026-12-26, test folder): **Set up again** to the end and left with Escape; **Start fresh** keeping the tasks, deleting them, and without any task. Real key names, the project and its branches unchanged; three folders put aside. Not tried: ending a real ChatGPT, account or GitHub sign-in.
