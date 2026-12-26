@@ -1,0 +1,199 @@
+/// The key storage of a test folder: the ending on every service name, the layer around the storage,
+/// the entries Hades may have made, and what the window says about them.
+namespace hades.app
+
+priv const HADES_KEYS: str = "hades"
+priv const SIGN_IN_KEYS: str = "Hades sign-in"
+priv const CHATGPT_HOST_ENTRY: str = "chatgpt-host"
+priv const CHATGPT_KNOWN_ENTRY: str = "chatgpt-known"
+priv const UPDATE_LINK_ENTRY: str = "update-link"
+
+/// What the window knows about the test folder's keys.
+/// A new account name under the key storage must be added to `entries_of` below, and to the
+/// comments where it is made: `config.blood` for providers, `pkg/connect/record.blood` for
+/// ChatGPT, `charon/client/worker.blood` for sign-ins, and the update and GitHub tasks.
+@derive(Eq, Show)
+pub struct KeyShelf {
+    /// The person closed the window and has not answered the question about the test keys.
+    pub ask_quit: bool = false,
+    /// About asked to remove the test keys.
+    pub tried: bool = false,
+    /// The entry that could not be removed, or empty.
+    pub failed: str = ""
+    /// The account's worker was told to sign out, and the keys wait for it to finish.
+    pub waiting_sign_out: bool = false
+    /// The removal that waits for the sign-out is the one that closes the window.
+    pub sign_out_quits: bool = false
+    /// The removal worked and the window should close now.
+    pub quit_now: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyShelfMsg {
+    RemoveKeys
+    QuitRemove
+    QuitKeep
+    QuitCancel
+}
+
+/// The ending of every service name in the key storage: empty for the folder Hades always uses,
+/// `" test 3f9a1c2b7d10"` for any other. `dir` and `usual` are real paths.
+pub fn shelf_tail(dir: str, usual: str) -> str needs { charon.crypto.System } {
+    if dir == usual { return "" }
+    let hex = std.enc.hex_32(charon.crypto.sha256(dir))
+    " test ${hex[0..12]}"
+}
+
+/// The key storage with that ending on every service name.
+pub layer TailedKeys(tail: str): ui.desktop.CredentialHost needs { ui.desktop.CredentialHost } {
+    fn get(service_name: str, account: str) -> Vec<u8> fails { ui.desktop.CredentialError } {
+        ui.desktop.CredentialHost.get("${service_name}${tail}", account)?
+    }
+    fn set(service_name: str, account: str, secret: [u8]) fails { ui.desktop.CredentialError } {
+        ui.desktop.CredentialHost.set("${service_name}${tail}", account, secret)?
+    }
+    fn delete(service_name: str, account: str) fails { ui.desktop.CredentialError } {
+        ui.desktop.CredentialHost.delete("${service_name}${tail}", account)?
+    }
+}
+
+/// Every entry Hades may have made: (service, account).
+pub fn entries_of(c: Config, servers: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in c.providers { out.push((HADES_KEYS, p.id.clone())) }
+    out.push((HADES_KEYS, CHATGPT_ID.clone()))
+    out.push((HADES_KEYS, CHATGPT_HOST_ENTRY.clone()))
+    out.push((HADES_KEYS, CHATGPT_KNOWN_ENTRY.clone()))
+    out.push((HADES_KEYS, UPDATE_LINK_ENTRY.clone()))
+    out.push((HADES_KEYS, hades.connect.GITHUB_ENTRY.clone()))
+    for server in servers { out.push((SIGN_IN_KEYS, server.clone())) }
+    out
+}
+
+/// Deletes them one after the other. Stops at the first that cannot be deleted and names it.
+pub fn remove_entries(entries: Vec<(str, str)>) -> Option<str> needs { ui.desktop.CredentialHost } {
+    for (service, account) in entries {
+        match try ui.desktop.CredentialHost.delete(service, account) {
+            .Ok(_) => {}
+            .Err(ui.desktop.CredentialError.NotFound) => {}
+            .Err(_) => return .Some(account.clone()),
+        }
+    }
+    .None
+}
+
+priv fn shelf_entries(s: State) -> Vec<(str, str)> {
+    let c = s.saved ?? s.settings.config
+    entries_of(c, known_servers(c))
+}
+
+/// Whether closing may go on now. A test folder whose window knows of keys or a sign-in asks once first.
+pub fn State.ask_to_quit_keys(mut s: State) -> bool {
+    if !s.test_folder { return true }
+    if s.key_shelf.ask_quit || s.key_shelf.waiting_sign_out { return false }
+    if s.keys.len() == 0 && s.plan_email.is_empty() && s.auth.user() is .None { return true }
+    s.key_shelf.ask_quit = true
+    false
+}
+
+/// Applies a message about the test folder's keys. Returns whether the window should close now.
+/// Removing keys first tells the account's worker to sign out the same way its Sign out button does.
+pub fn take_key_shelf(mut s: State, m: KeyShelfMsg, account: charon.client.Wires) -> bool {
+    match m {
+        .RemoveKeys | .QuitRemove => {
+            if !s.test_folder || s.key_shelf.waiting_sign_out { return false }
+            let quitting = m is .QuitRemove
+            if quitting { s.key_shelf.ask_quit = false }
+            s.auth.update(charon.client.Msg.SignOut, account)
+            // A marker after the sign-out: when the worker takes it, the sign-out is over.
+            let _ = account.asks.try_send(charon.client.Ask.Cancel)
+            s.key_shelf.waiting_sign_out = true
+            s.key_shelf.sign_out_quits = quitting
+            false
+        }
+        .QuitKeep => {
+            s.key_shelf.ask_quit = false
+            true
+        }
+        .QuitCancel => {
+            s.key_shelf.ask_quit = false
+            false
+        }
+    }
+}
+
+/// Removes the keys once the account's worker has handled the sign-out asked before it.
+/// Returns whether the state changed.
+pub fn finish_key_removal(mut s: State, account: charon.client.Wires) -> bool needs { ui.desktop.CredentialHost } {
+    if !s.key_shelf.waiting_sign_out || account.asks.len() > 0u64 { return false }
+    s.key_shelf.waiting_sign_out = false
+    let quitting = s.key_shelf.sign_out_quits
+    s.key_shelf.sign_out_quits = false
+    match remove_entries(shelf_entries(s)) {
+        .None => {
+            s.key_shelf.tried = true
+            s.key_shelf.failed = ""
+            s.keys = []
+            s.plan_email = ""
+            if quitting { s.key_shelf.quit_now = true }
+        }
+        .Some(why) => {
+            s.key_shelf.tried = true
+            s.key_shelf.failed = why.clone()
+            if quitting {
+                s.problem = "The test key for $why could not be removed."
+                s.key_shelf.ask_quit = true
+            }
+        }
+    }
+    true
+}
+
+/// Whether a removal asked for on quitting worked and the window should close.
+pub fn State.take_key_quit(mut s: State) -> bool {
+    if s.key_shelf.quit_now {
+        s.key_shelf.quit_now = false
+        true
+    } else {
+        false
+    }
+}
+
+/// The question before closing a window that holds test keys. Drawn over the whole window.
+pub fn draw_key_quit(s: State, mut v: ui.View<Msg>) {
+    if !s.key_shelf.ask_quit { return }
+    let (vw, vh) = (v.width(), v.height())
+    let scrim = side().with_alpha(0.6)
+    let title = title_ink(mut v, 20.0)
+    let words = ink(mut v, muted(), 13.0, ui.FACE_REGULAR)
+    v.stack("keys_quit", ui.Box { w: .Fixed { pt: vw }, h: .Fixed { pt: vh }, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.rect("backdrop", ui.Box { style: v.style(ui.Style { bg: .Some(scrim), pad: ui.Insets.zero() }), w: .Fill, h: .Fill })
+        v.on_click(.KeyShelf(.QuitCancel))
+        v.decorative()
+        v.row("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+            v.col("panel", ui.Box { style: v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(pane())
+                radius: 16.0
+                pad: ui.Insets.all(24.0)
+                shadow_blur: 40.0
+                shadow_dy: 12.0
+                shadow_alpha: 0.35
+                animate: true
+                fade_enter: true
+                enter_dy: 10.0
+            }), w: .Fixed { pt: 420.0 }, h: .Hug, gap: 14.0 }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .KeyShelf(.QuitCancel))
+                v.text_box("title", "Remove the test keys?", .Fill, .Hug, title)
+                v.text_box("message", "Keys made in this window are stored apart from your real ones.", .Fill, .Hug, words)
+                v.row("buttons", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
+                    action(mut v, "cancel", "Cancel", .Quiet, .KeyShelf(.QuitCancel))
+                    action(mut v, "keep", "Keep and quit", .Plain, .KeyShelf(.QuitKeep))
+                    action(mut v, "remove", "Remove and quit", .Danger, .KeyShelf(.QuitRemove))
+                }
+            }
+        }
+    }
+}
