@@ -77,7 +77,7 @@ pub enum StartNews { Busy { text: str }, Looked { look: hades.engine.FolderLook 
 /// The ending of every name in the key storage: empty for the folder Hades always uses, " test 3f9a1c2b7d10"
 /// for any other. `dir` and `usual` are real paths.
 pub fn shelf_tail(dir: str, usual: str) -> str needs { charon.crypto.System }
-/// The key storage with that ending on every name.
+/// The key storage with that ending on every service name.
 pub layer TailedKeys(tail: str): ui.desktop.CredentialHost needs { ui.desktop.CredentialHost }
 /// Every entry Hades may have made: (service, account).
 pub fn entries_of(c: Config, servers: Vec<str>) -> Vec<(str, str)>
@@ -85,13 +85,13 @@ pub fn entries_of(c: Config, servers: Vec<str>) -> Vec<(str, str)>
 pub fn remove_entries(entries: Vec<(str, str)>) -> Option<str> needs { ui.desktop.CredentialHost }
 ```
 
-- [ ] Tests first: the usual folder gives an empty ending, also with a slash at the end and through a link; another folder gives 12 hexadecimal digits from the SHA-256 of its real path; two folders differ; the names that reach the storage are, letter for letter, `hades` and `Hades sign-in` for the usual folder and `hades test 3f9a…` for another; a name missing under the ending is `NotFound` although the real one is there.
-- [ ] `main` makes the data folder first, resolves it and the usual one, and provides `TailedKeys` around everything after it. It is always provided, with an empty ending for the usual folder, so that there is one way and not two. When `HOME` is missing the folder counts as a test folder.
-- [ ] `entries_of` holds: every provider in the settings, `chatgpt`, `chatgpt-host`, `chatgpt-known`, `update-link` and `github account` under `hades`; every known server under `Hades sign-in`. A comment at each place that makes a new account name says to add it here, and a test compares the list with the constants.
-- [ ] `State.test_folder: bool`. While it is on, the top bar shows "Test folder" as quiet text at the right of the tabs, with the folder's path as its description for screen readers. It gives way before the tabs do when there is no room.
-- [ ] About shows, only in a test folder, **Remove test keys** and "Keys made in this window are stored apart from your real ones." Afterwards: "The test keys are gone.", or which one could not be removed.
-- [ ] Closing the window of a test folder that holds keys asks once: "Remove the test keys?" with **Remove and quit**, **Keep and quit**, **Cancel**. The question about unsaved files comes before it.
-- [ ] Gallery scenes `test-folder`, `test-folder-quit`. Commit `feat: a test folder has keys of its own`.
+- [x] Tests first: the usual folder gives an empty ending, also with a slash at the end and through a link; another folder gives 12 hexadecimal digits from the SHA-256 of its real path; two folders differ; the names that reach the storage are, letter for letter, `hades` and `Hades sign-in` for the usual folder and `hades test 3f9a…` for another; a name missing under the ending is `NotFound` although the real one is there.
+- [x] `main` makes the data folder first, resolves it and the usual one, and provides `TailedKeys` around everything after it. It is always provided, with an empty ending for the usual folder, so that there is one way and not two. When `HOME` is missing the folder counts as a test folder.
+- [x] `entries_of` holds: every provider in the settings, `chatgpt`, `chatgpt-host`, `chatgpt-known`, `update-link` and `github account` under `hades`; every known server under `Hades sign-in`. A comment at each place that makes a new account name says to add it here, and a test compares the list with the constants.
+- [x] `State.test_folder: bool`. While it is on, the top bar shows "Test folder" as quiet text at the right of the tabs, with the folder's path as its description for screen readers. It gives way before the tabs do when there is no room.
+- [x] About shows, only in a test folder, **Remove test keys** and "Keys made in this window are stored apart from your real ones." Afterwards: "The test keys are gone.", or which one could not be removed.
+- [x] Closing the window of a test folder that holds keys asks once: "Remove the test keys?" with **Remove and quit**, **Keep and quit**, **Cancel**. The question about unsaved files comes before it.
+- [x] Gallery scenes `test-folder`, `test-folder-quit`. Commit `feat: a test folder has keys of its own`.
 
 **Reviewer, by hand:** with a new folder no model and nobody signed in although the real entries exist; a pasted key appears in the key storage under the test name only; the real app still knows its models.
 
