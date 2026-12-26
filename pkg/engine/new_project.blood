@@ -1,0 +1,344 @@
+/// Starting a project: whether Git is here, and making a new project with Git.
+namespace hades.engine
+
+/// Why a project could not be started, in words for the person.
+@derive(Eq, Show)
+pub enum StartError { Refused { why: str } }
+
+/// What this computer can do about Git.
+@derive(Copy, Eq, Show)
+pub enum GitThere { Yes, No, OffersInstall }
+
+/// The words for a folder that already holds something.
+pub const FOLDER_HAS_FILES: str = "That folder already has files in it. Choose another name, or open it instead."
+
+priv const PLACE_WHY: str = "Type a full path for the place, such as /Users/you/Projects or ~/Projects."
+
+struct Made {
+    dirs: Vec<str> = []
+    files: Vec<str> = []
+    git: bool = false
+}
+
+/// The program and arguments that tell whether Git is here, on `system`.
+pub fn git_probe_command(system: std.os.Os) -> (str, Vec<str>) {
+    if system is .MacOs {
+        (("/usr/bin/xcode-select"), ["-p"])
+    } else {
+        (GIT_PROGRAM.clone(), ["--version"])
+    }
+}
+
+/// Whether Git is there on `system`. On the Mac `/usr/bin/xcode-select -p` answers it alone.
+pub fn git_there_on(system: std.os.Os) -> GitThere needs { std.sys.Process, std.sys.Clock } {
+    let (program, args) = git_probe_command(system)
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let works = try {
+        let _ = std.sys.Process.run(cmd)?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+    if works { return .Yes }
+    if system is .MacOs { .OffersInstall } else { .No }
+}
+
+/// Whether Git is there on this computer.
+pub fn git_there() -> GitThere needs { std.sys.Process, std.sys.Clock } {
+    git_there_on(std.os.target())
+}
+
+/// The path `place` names, with `~` or `~/` understood, or why it cannot be a place.
+pub fn full_place(place: str) -> std.Result<str, str> needs { std.sys.Env } {
+    let text = place.trim()
+    if text.is_empty() { return .Err(PLACE_WHY.clone()) }
+    if text == "~" || text.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() { return .Err(PLACE_WHY.clone()) }
+        let rest = if text == "~" { "" } else { text[2..text.len].clone() }
+        let joined = if rest.is_empty() { home.clone() } else { std.path.join(home, rest) }
+        if !std.path.is_abs(joined) { return .Err(PLACE_WHY.clone()) }
+        return .Ok(std.path.normalize(joined))
+    }
+    if !std.path.is_abs(text) { return .Err(PLACE_WHY.clone()) }
+    .Ok(std.path.normalize(text))
+}
+
+priv fn target_of(place: str) -> std.Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let full = full_place(place)?
+    try {
+        .Ok(std.path.resolve(full)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("The place ${place.trim()} cannot be used: ${kind}."),
+    }
+}
+
+priv fn stat_at(path: str) -> std.Result<Option<std.sys.Stat>, std.sys.IoError> needs { std.sys.Fs } {
+    try {
+        .Ok(.Some(std.sys.Fs.stat(path)?))
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { .Ok(.None) } else { .Err(std.sys.IoError { kind, path: path.clone() }) }
+    }
+}
+
+priv fn io_text(e: std.sys.IoError) -> str {
+    if e.path.is_empty() { "${e.kind}" } else { "${e.path}: ${e.kind}" }
+}
+
+/// The project that holds `target`, if one is above it or is it.
+priv fn holding_project(target: str) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let cur = target.clone()
+    let at: Option<str> = .None
+    while !cur.is_empty() {
+        match stat_at(cur) {
+            .Ok(.Some(st)) => if st.kind is .Dir {
+                at = .Some(cur.clone())
+                break
+            } else { break },
+            .Ok(.None) => {}
+            .Err(_) => break,
+        }
+        let up = std.path.parent(cur) ?? ""
+        if up.is_empty() || up == cur { break }
+        cur = up
+    }
+    let .Some(existing) = at else { return .None }
+    let found: std.Result<str, str> = try { .Ok(find_repo(existing)?) } catch {
+        GitError.Failed { .. } => .Err(""),
+        std.sys.IoError { .. } => .Err(""),
+    }
+    match found {
+        .Ok(repo) => if target != repo && target.starts_with("$repo/") { .Some(repo) } else { .None }
+        .Err(_) => .None,
+    }
+}
+
+priv fn left_out_text() -> str {
+    let lines: Vec<str> = []
+    for line in hades.core.LEFT_OUT { lines.push(line.clone()) }
+    std.text.join(lines, "\n")
+}
+
+priv fn write_new(path: str, text: str, mut made: Made) -> std.Result<(), str> needs { std.sys.Fs } {
+    let opened: std.Result<std.os.Fd, str> = try {
+        .Ok(std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?)
+    } catch {
+        std.sys.IoError { kind, path: p } => .Err("$path could not be written: ${io_text(std.sys.IoError { kind, path: p })}"),
+    }
+    let fd = match opened {
+        .Ok(fd) => fd,
+        .Err(why) => return .Err(why),
+    }
+    made.files.push(path.clone())
+    let bytes = std.bytes.of_str(text)
+    let bad: Option<str> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        .None
+    } catch {
+        std.sys.IoError { kind, path: p } => .Some(io_text(std.sys.IoError { kind, path: p })),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if bad is .Some(why) { return .Err("$path could not be written: $why") }
+    .Ok(())
+}
+
+priv fn rollback(target: str, made: Made) needs { std.sys.Fs } {
+    for file in made.files {
+        let _ = try { std.sys.Fs.remove(file)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    if made.git {
+        let git_path = "$target/.git"
+        // Only a plain folder at PLACE/.git is ours to remove as a tree, never a link or PLACE itself.
+        if git_path == "$target/.git" {
+            let plain = match stat_at(git_path) {
+                .Ok(.Some(st)) => st.kind is .Dir,
+                _ => false,
+            }
+            if plain {
+                let _ = try { std.sys.Fs.remove_tree(git_path)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+    }
+    let i = made.dirs.len()
+    while i > 0u64 {
+        i -= 1u64
+        let dir = made.dirs[i].clone()
+        // Remove only a folder that is empty: anything else that appeared in it stays.
+        let _ = try { std.sys.Fs.remove(dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn git_do(p: GitPlace, args: Vec<str>, what: str, target: str) -> std.Result<(), str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let bad: Option<str> = try {
+        let _ = git(p, args)?
+        .None
+    } catch {
+        GitError.Failed { detail, .. } => .Some(detail.clone()),
+        std.sys.IoError { kind, .. } => .Some("${kind}"),
+    }
+    if bad is .Some(why) { return .Err("${what} in ${target}: ${why}.") }
+    .Ok(())
+}
+
+priv fn make_project_until(place: str, name: str, fail_step: str) -> std.Result<str, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let target = target_of(place)?
+    let existed = match stat_at(target) {
+        .Ok(st) => st,
+        .Err(e) => return .Err("The place ${place.trim()} cannot be used: ${io_text(e)}"),
+    }
+    let made = Made {}
+    let was_there: bool = false
+    match existed {
+        .Some(st) => {
+            if st.kind is .Symlink { return .Err("${target} is a link. Choose a folder that is not a link.") }
+            if !(st.kind is .Dir) { return .Err("There is already a file at ${target}. Choose another name, or open it instead.") }
+            let listed: std.Result<Vec<std.sys.DirEntry>, str> = try { .Ok(std.sys.Fs.list(target)?) } catch {
+                std.sys.IoError { kind, .. } => .Err("The folder ${target} could not be read: ${kind}."),
+            }
+            match listed {
+                .Ok(entries) => if entries.len() > 0u64 { return .Err(FOLDER_HAS_FILES.clone()) },
+                .Err(why) => return .Err(why),
+            }
+            was_there = true
+        }
+        .None => {}
+    }
+    if holding_project(target) is .Some(repo) {
+        return .Err("${target} is inside the project ${repo}. Choose that folder if you mean the whole project.")
+    }
+    // Make only the folders that are missing, from the top down, and remember which ones were made.
+    if !was_there {
+        let missing: Vec<str> = []
+        let cur = target.clone()
+        while true {
+            match stat_at(cur) {
+                .Ok(.None) => {
+                    missing.push(cur.clone())
+                    let up = std.path.parent(cur) ?? ""
+                    if up.is_empty() || up == cur { break }
+                    cur = up
+                }
+                .Ok(.Some(st)) => {
+                    if !(st.kind is .Dir) { return .Err("The folder ${target} could not be made: ${cur} is not a folder.") }
+                    break
+                }
+                .Err(e) => return .Err("The folder ${target} could not be made: ${io_text(e)}"),
+            }
+        }
+        let total = missing.len()
+        for j in 0..total {
+            let dir = missing[total - 1u64 - j].clone()
+            let bad: Option<std.sys.IoKind> = try {
+                std.sys.Fs.create_dir_mode(dir, 0o755)?
+                .None
+            } catch {
+                std.sys.IoError { kind, .. } => .Some(kind),
+            }
+            if bad is .Some(kind) {
+                rollback(target, made)
+                return .Err("The folder ${target} could not be made: ${dir}: ${kind}.")
+            }
+            made.dirs.push(dir)
+        }
+    }
+    if fail_step == "folder" {
+        rollback(target, made)
+        return .Err("The folder ${target} could not be made.")
+    }
+    // Write both files as new files, so an existing file is never replaced.
+    let readme = "$target/README.md"
+    let content = "# ${name}\n\n"
+    match write_new(readme, content, mut made) {
+        .Ok(_) => {}
+        .Err(why) => {
+            rollback(target, made)
+            return .Err("The folder ${target} could not be made: ${why}")
+        }
+    }
+    let ignore = "$target/.gitignore"
+    match write_new(ignore, left_out_text(), mut made) {
+        .Ok(_) => {}
+        .Err(why) => {
+            rollback(target, made)
+            return .Err("The folder ${target} could not be made: ${why}")
+        }
+    }
+    if fail_step == "files" {
+        rollback(target, made)
+        return .Err("The folder ${target} could not be made: its files could not be written.")
+    }
+    let git_place: GitPlace = GitPlace { git_dir: "$target/.git", work_tree: target.clone() }
+    match stat_at("$target/.git") {
+        .Ok(.Some(_)) => {
+            rollback(target, made)
+            return .Err("The folder ${target} already has files in it. Choose another name, or open it instead.")
+        }
+        .Err(e) => {
+            rollback(target, made)
+            return .Err("The folder ${target} could not be made: ${io_text(e)}")
+        }
+        .Ok(.None) => {}
+    }
+    made.git = true
+    let init_args: Vec<str> = ["init", "--template=", "-b", "main", target.clone()]
+    let init = git_do(GitPlace { git_dir: "", work_tree: "" }, init_args, "Hades could not start Git", target)
+    if init is .Err(why) {
+        rollback(target, made)
+        return .Err("${why.clone()} Check that Git is installed and the folder can be written.")
+    }
+    if fail_step == "init" {
+        rollback(target, made)
+        return .Err("Hades could not start Git in ${target}.")
+    }
+    let add_args: Vec<str> = ["add", "--", "README.md", ".gitignore"]
+    let add = git_do(git_place, add_args, "Hades could not add the new files", target)
+    if add is .Err(why) {
+        rollback(target, made)
+        return .Err(why.clone())
+    }
+    if fail_step == "add" {
+        rollback(target, made)
+        return .Err("Hades could not add the new files in ${target}.")
+    }
+    let message = "Start ${name}"
+    let commit_base: Vec<str> = ["commit", "-m", message]
+    let ident: std.Result<Vec<str>, str> = try { .Ok(with_identity(git_place, commit_base)?) } catch {
+        GitError.Failed { detail, .. } => .Err(detail.clone()),
+        std.sys.IoError { kind, .. } => .Err("${kind}"),
+    }
+    let commit_args = match ident {
+        .Ok(args) => args,
+        .Err(why) => {
+            rollback(target, made)
+            return .Err("Hades could not make the first commit in ${target}: ${why}.")
+        }
+    }
+    let commit = git_do(git_place, commit_args, "Hades could not make the first commit", target)
+    if commit is .Err(why) {
+        rollback(target, made)
+        return .Err(why.clone())
+    }
+    if fail_step == "commit" {
+        rollback(target, made)
+        return .Err("Hades could not make the first commit in ${target}.")
+    }
+    .Ok(target)
+}
+
+/// Makes `place` with README.md, .gitignore, Git on `main` and a first commit. Returns its real path.
+pub fn make_project(place: str, name: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { StartError } {
+    match make_project_until(place, name, "") {
+        .Ok(real) => real,
+        .Err(why) => fail StartError.Refused { why: why.clone() },
+    }
+}
+
+/// Makes a project, failing at the named step once. For tests of taking back what was made.
+priv fn make_project_fail_at(place: str, name: str, step: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { StartError } {
+    match make_project_until(place, name, step) {
+        .Ok(real) => real,
+        .Err(why) => fail StartError.Refused { why: why.clone() },
+    }
+}

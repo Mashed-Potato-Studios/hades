@@ -1,0 +1,110 @@
+/// The starts thread: one job at a time, what it reports, and closing while a stand-in for Git hangs.
+namespace hades.app
+
+priv fn sw_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn sw_wait_file(path: str, within_ns: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let end = std.sys.Clock.now() + within_ns
+    while !sw_exists(path) && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(20)) }
+    sw_exists(path)
+}
+
+test "the starts thread makes one project at a time and reports Done and Failed" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-starts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let home = "$root/home"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Env.Test.set("HOME", home)
+        let dir = "$root/data"
+        let taken = "$root/taken"
+        std.sys.Fs.make_dir_all(taken.clone())?
+        std.sys.write_text("$taken/a.txt", "x")?
+        let w = new_wires()
+        let news: Vec<StartNews> = []
+        scope {
+            let worker = fork { hades.app.run_starts(dir.clone(), w); true }
+            let one = "$root/Projects/one"
+            let two = "$root/Projects/two"
+            let _ = w.starts.try_send(StartJob.Create { name: "One", place: one.clone() })
+            let _ = w.starts.try_send(StartJob.Create { name: "Two", place: two.clone() })
+            let end = std.sys.Clock.now() + 15_000_000_000
+            while news.len() < 4u64 && std.sys.Clock.now() < end {
+                if w.news.recv_timeout(50_000_000) is .Ok(.Start(n)) { news.push(n) }
+            }
+            assert news.len() >= 4u64
+            assert news[0] == .Busy { text: START_CREATE_BUSY.clone() }
+            assert news[1] == .Done { repo: one.clone(), branch: "main" }
+            assert news[2] == .Busy { text: START_CREATE_BUSY.clone() }
+            assert news[3] == .Done { repo: two.clone(), branch: "main" }
+            assert sw_exists("$one/.git") && sw_exists("$two/.git")
+            let _ = w.starts.try_send(StartJob.Create { name: "Taken", place: taken.clone() })
+            let end2 = std.sys.Clock.now() + 5_000_000_000
+            let failed = ""
+            while failed.is_empty() && std.sys.Clock.now() < end2 {
+                if w.news.recv_timeout(50_000_000) is .Ok(.Start(n)) {
+                    match n {
+                        .Failed { why } => failed = why.clone(),
+                        _ => {}
+                    }
+                }
+            }
+            assert failed == hades.engine.FOLDER_HAS_FILES
+            w.starts.close()
+            assert worker.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+test "closing while a stand-in for Git hangs ends the program in under two seconds" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-starts-hang")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        std.sys.Env.Test.set("HOME", root.clone())
+        let started = "$root/started"
+        let script = "$root/fake-git"
+        std.sys.write_text(script.clone(), "#!/bin/sh\ntouch '${started}'\nsleep 30\n")?
+        let chmod = hades.engine.RunSpec { program: "/bin/chmod", args: ["755", script.clone()], env: ["PATH=/usr/bin:/bin"] }
+        assert hades.engine.run_streaming(chmod, { _ => true })? == .Exited(0)
+        let w = new_wires()
+        scope {
+            let worker = fork {
+                run_starts_with(root.clone(), w, |_job: StartJob| -> () {
+                    let spec = hades.engine.RunSpec { program: script.clone(), args: [], env: ["PATH=/usr/bin:/bin"] }
+                    let _ = hades.engine.run_streaming(spec, { _ => !hades.app.start_stopped(w) }) catch { std.sys.IoError { .. } => .Lost }
+                })
+                true
+            }
+            let _ = w.starts.try_send(StartJob.Create { name: "Hang", place: "$root/never" })
+            assert sw_wait_file(started, 5_000_000_000)
+            let t0 = std.sys.Clock.now()
+            let _ = w.start_stop.try_send(true)
+            w.starts.close()
+            assert worker.join_ok()
+            let took = std.sys.Clock.now() - t0
+            if took >= 2_000_000_000u64 { std.r#test.fail_msg("closing took ${took} ns") }
+        }
+        drop_wires(move w)
+    }
+}
+
+test "Start and StopStart go past the desk to the starts thread" {
+    let w = new_wires()
+    let job = StartJob.Create { name: "Tide shop", place: "/tmp/never" }
+    w.send(.Start(job.clone()))
+    assert w.commands.try_recv() is .Err(.Empty)
+    match w.starts.try_recv() {
+        .Ok(got) => assert got == job,
+        .Err(_) => assert false,
+    }
+    w.send(.StopStart)
+    assert w.commands.try_recv() is .Err(.Empty)
+    match w.start_stop.try_recv() {
+        .Ok(got) => assert got == true,
+        .Err(_) => assert false,
+    }
+    drop_wires(move w)
+}

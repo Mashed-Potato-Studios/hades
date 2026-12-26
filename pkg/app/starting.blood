@@ -1,0 +1,295 @@
+/// What the window knows and says while a new project is being started.
+namespace hades.app
+
+/// The sentence that introduces the choices on setup's last step.
+pub const START_SETUP_LINE: str = "Start something new, open what you already have, or copy one from the internet."
+/// The words for a place that is not absolute after `~` is understood.
+pub const START_PLACE_WHY: str = "Type a full path for the place, such as /Users/you/Projects or ~/Projects."
+
+@derive(Copy, Eq, Show)
+pub enum StartForm { Closed, Menu, Create }
+
+@derive(Eq, Show)
+pub struct Starting {
+    pub form: StartForm = .Closed
+    pub name: str = ""
+    pub place: str = ""
+    /// The person changed the place, so it no longer follows the name.
+    pub place_typed: bool = false
+    /// What is going on, "Copying, 45 %", or empty.
+    pub busy: str = ""
+    pub problem: str = ""
+    /// The picker was opened for the place of a new project and not to open one.
+    pub picking_place: bool = false
+    /// The wide choice Up and Down are on.
+    pub chosen: u64 = 0
+    /// The person's home folder, for showing `~` and understanding `~/`.
+    pub home: str = ""
+    /// Git is needed for what the person asked, and this is what the computer offers.
+    pub git: Option<hades.engine.GitThere> = .None
+    /// The folder already holds files, so opening it is offered beside the refusal.
+    pub open_instead: bool = false
+}
+
+@derive(Eq, Show)
+pub enum StartMsg {
+    Open { form: StartForm }
+    Close
+    Name { text: str }
+    Place { text: str }
+    PickPlace
+    Create
+    OpenInstead
+    Step { down: bool }
+    InstallGit
+    TryGit
+}
+
+/// One wide choice on setup's last step and in the menu under **+**.
+@derive(Eq, Show)
+pub struct StartChoice { pub key: str, pub title: str, pub line: str, pub msg: Msg }
+
+/// The choices, in order. Later tasks add copying one from the internet as one entry more.
+pub fn start_choices() -> Vec<StartChoice> {
+    [
+        StartChoice { key: "create", title: "Create a project", line: "Start something new in an empty folder", msg: .Start(.Open { form: .Create }) },
+        StartChoice { key: "open", title: "Open a folder", line: "Something you already have on this computer", msg: .ChooseFolder },
+    ]
+}
+
+/// Whether this message asks to do something that needs Git, so `main` asks whether it is here first.
+pub fn asks_for_git(m: Msg) -> bool {
+    match m {
+        .Start(.Open { form: .Create }) => true,
+        .Start(.Create) => true,
+        _ => false,
+    }
+}
+
+/// The program and arguments that open Apple's Git installer.
+pub fn install_git_command() -> (str, Vec<str>) { (("/usr/bin/xcode-select"), ["--install"]) }
+
+/// The folder the place field starts in: the one used last, at first `~/Projects`.
+pub fn starting_place(home: str, projects_folder: str) -> str {
+    if !projects_folder.is_empty() { return projects_folder.clone() }
+    if home.is_empty() { return "~/Projects" }
+    join_place(home, "Projects")
+}
+
+priv fn join_place(base: str, leaf: str) -> str {
+    if leaf.is_empty() { return base.clone() }
+    if base.is_empty() { return leaf.clone() }
+    if base == "/" { return "/$leaf" }
+    if base.ends_with("/") { return "$base$leaf" }
+    "$base/$leaf"
+}
+
+/// `place` as a person sees it: the typed text as it is, or with the home folder written as `~`
+/// when the place follows the name or came from the picker.
+pub fn shown_starting_place(s: Starting) -> str {
+    if s.place_typed { s.place.clone() } else { shown_place(s.home.clone(), s.place.clone()) }
+}
+
+/// `place` as a person sees it, with the home folder written as `~`.
+pub fn shown_place(home: str, place: str) -> str {
+    if place.is_empty() { return "" }
+    if !home.is_empty() {
+        if place == home { return "~" }
+        if place.starts_with("$home/") { return "~${place[home.len..place.len]}" }
+    }
+    place.clone()
+}
+
+/// `text` as an absolute place, with `~/` understood, or `None` when it is not a place.
+pub fn place_understood(home: str, text: str) -> Option<str> {
+    let raw = text.trim()
+    if raw.is_empty() { return .None }
+    if raw == "~" || raw.starts_with("~/") {
+        if home.is_empty() { return .Some(raw.clone()) }
+        let rest = if raw == "~" { "" } else { raw[2..raw.len].clone() }
+        let joined = if rest.is_empty() { home.clone() } else { join_place(home.clone(), rest) }
+        if !std.path.is_abs(joined) { return .None }
+        return .Some(std.path.normalize(joined))
+    }
+    if !std.path.is_abs(raw) { return .None }
+    .Some(std.path.normalize(raw.clone()))
+}
+
+/// The place named `name` inside the picked parent folder.
+pub fn place_in_parent(home: str, parent: str, name: str) -> str {
+    let abs = place_understood(home, parent.clone()) ?? parent.trim().clone()
+    let slug = hades.core.project_folder(name.clone())
+    if slug.is_empty() { abs } else { join_place(abs, slug) }
+}
+
+/// Where the place goes when the name changes, while the person has not changed the place.
+pub fn place_for_name(old_name: str, old_place: str, new_name: str) -> str {
+    let old_slug = hades.core.project_folder(old_name)
+    let base = if old_place.is_empty() {
+        old_place.clone()
+    } else if old_slug.is_empty() {
+        old_place.clone()
+    } else {
+        parent_folder(old_place)
+    }
+    let slug = hades.core.project_folder(new_name)
+    if slug.is_empty() { base } else { join_place(base, slug) }
+}
+
+/// Applies one message about starting a project.
+pub fn State.starting_msg(mut s: State, msg: StartMsg) -> Vec<Command> {
+    match msg {
+        .Open { form: .Menu } => {
+            if s.starting.form is .Menu {
+                s.starting.form = .Closed
+            } else {
+                s.starting.form = .Menu
+                s.starting.chosen = 0
+                s.starting.problem = ""
+                s.starting.open_instead = false
+            }
+            []
+        }
+        .Open { form: .Create } => {
+            let home = s.starting.home.clone()
+            s.starting = Starting { home: home.clone(), form: .Create, place: starting_place(home, s.settings.config.projects_folder.clone()) }
+            []
+        }
+        .Open { form: .Closed } => {
+            s.starting.form = .Closed
+            s.starting.problem = ""
+            s.starting.open_instead = false
+            s.starting.picking_place = false
+            []
+        }
+        .Close => {
+            if s.starting.busy.is_empty() {
+                let home = s.starting.home.clone()
+                s.starting = Starting { home }
+            }
+            []
+        }
+        .Name { text } => {
+            let old_name = s.starting.name.clone()
+            let old_place = s.starting.place.clone()
+            s.starting.name = text.clone()
+            if !s.starting.place_typed {
+                s.starting.place = place_for_name(old_name, old_place, text.clone())
+            }
+            s.starting.problem = ""
+            s.starting.open_instead = false
+            []
+        }
+        .Place { text } => {
+            s.starting.place = text.clone()
+            s.starting.place_typed = true
+            s.starting.problem = ""
+            s.starting.open_instead = false
+            []
+        }
+        .PickPlace => {
+            s.starting.picking_place = true
+            s.starting.problem = ""
+            s.starting.open_instead = false
+            []
+        }
+        .Create => s.create_project_cmd(),
+        .OpenInstead => s.open_instead_cmd(),
+        .Step { down } => {
+            let n = start_choices().len()
+            if n > 0u64 {
+                s.starting.chosen = if down { (s.starting.chosen + 1u64) % n } else { (s.starting.chosen + n - 1u64) % n }
+            }
+            []
+        }
+        .InstallGit | .TryGit => []
+    }
+}
+
+priv fn State.create_project_cmd(mut s: State) -> Vec<Command> {
+    if !s.starting.busy.is_empty() { return [] }
+    let name = s.starting.name.trim().clone()
+    let slug = hades.core.project_folder(name.clone())
+    if name.is_empty() || slug.is_empty() {
+        s.starting.problem = "That name does not give a folder name. Type another one."
+        s.starting.open_instead = false
+        return []
+    }
+    let home = s.starting.home.clone()
+    let .Some(abs) = place_understood(home, s.starting.place.clone()) else {
+        s.starting.problem = START_PLACE_WHY.clone()
+        s.starting.open_instead = false
+        return []
+    }
+    let parent = parent_folder(abs.clone())
+    if abs.is_empty() || abs == "/" || parent.is_empty() {
+        s.starting.problem = START_PLACE_WHY.clone()
+        s.starting.open_instead = false
+        return []
+    }
+    s.starting.name = name.clone()
+    s.starting.busy = START_CREATE_BUSY.clone()
+    s.starting.problem = ""
+    s.starting.open_instead = false
+    s.starting.picking_place = false
+    [.Start(.Create { name, place: abs })]
+}
+
+/// Saves the changed layout and page, then opens the project at `path`.
+pub fn open_project_cmd(mut s: State, path: str) -> Vec<Command> {
+    let out = flush_layout(mut s)
+    out.push(.OpenProject { path: path.clone() })
+    out
+}
+
+priv fn State.open_instead_cmd(mut s: State) -> Vec<Command> {
+    let home = s.starting.home.clone()
+    let .Some(abs) = place_understood(home, s.starting.place.clone()) else {
+        s.starting.problem = START_PLACE_WHY.clone()
+        return []
+    }
+    s.starting.form = .Closed
+    s.starting.problem = ""
+    s.starting.open_instead = false
+    s.starting.busy = ""
+    open_project_cmd(mut s, abs)
+}
+
+/// Takes in what the starts thread reported.
+pub fn State.take_start_news(mut s: State, news: StartNews) {
+    match news {
+        .Busy { text } => if !(s.starting.form is .Closed) { s.starting.busy = text.clone() },
+        .Done { repo, branch: _ } => {
+            let home = s.starting.home.clone()
+            let parent = parent_folder(repo.clone())
+            if !parent.is_empty() && parent != repo && parent != "~" {
+                s.settings.config.projects_folder = parent
+            }
+            s.starting = Starting { home }
+            // The new project is on show with the New task form, and the desk fills in its folder.
+            s.screen = .NewTask
+            s.problem = ""
+            s.folder_field = false
+        }
+        .Failed { why } => {
+            s.starting.busy = ""
+            s.starting.problem = why.clone()
+            s.starting.open_instead = why == hades.engine.FOLDER_HAS_FILES
+            s.starting.picking_place = false
+        }
+    }
+}
+
+/// Notes whether Git is there for what the person asked. Returns whether it is.
+pub fn State.learn_git(mut s: State, got: hades.engine.GitThere) -> bool {
+    if got is .Yes {
+        s.starting.git = .None
+        true
+    } else {
+        s.starting.git = .Some(got)
+        false
+    }
+}
+
+/// Whether an open form, menu or the Git advice is on screen.
+pub fn starting_shown(s: State) -> bool { !(s.starting.form is .Closed) || s.starting.git is .Some(_) }
