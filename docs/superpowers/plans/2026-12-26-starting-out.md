@@ -202,13 +202,15 @@ pub enum CopyEnd { Copied { repo: str, submodules: bool }, Empty { repo: str }, 
 pub fn copy_project(from: hades.core.CopyFrom, place: str, extra: Vec<str>, on_progress: str -> (), keep_going: () -> bool) -> CopyEnd needs { … } fails { StartError }
 ```
 
-- [ ] The command: `git -c protocol.ext.allow=never -c protocol.file.allow=never clone --progress --no-recurse-submodules --template= -- URL PLACE.hades-copy-NUMBER`, at most 30 minutes. Tests copy from a repository on the same computer by allowing `file` through `extra`.
-- [ ] Environment as in `git_raw`, and besides `SSH_AUTH_SOCK` when it is set and `GIT_SSH_COMMAND=/usr/bin/ssh -o BatchMode=yes`, so that `ssh` never asks where nobody sees it.
-- [ ] Progress is read from "Receiving objects: 45%" and "Updating files: 45%", split at carriage returns too, and shown at most four times a second: "Copying, 45 %".
-- [ ] What went wrong becomes one of these, never Git's raw text: not let in (the design's sentence); no such host or no connection; "This computer has never connected to HOST. Run ssh HOST once in a terminal, then try again."; not a project; disk full; the place is taken. Everything else: "Copying did not work." with Git's last line, made one safe line, without the address.
-- [ ] After a stop or a failure the folder of its own is gone. Only that folder is removed, and only when this run made it. A left one from a crash is named in the next refusal and not removed.
-- [ ] With submodules: "NAME uses parts from other projects. They were not copied." An empty project goes on with the form of Task 4.
-- [ ] Gallery: `start-copy`, `start-copy-busy`, `start-copy-refused`. Commit `feat: copy a project from the internet`.
+- [x] The command: `git -c protocol.ext.allow=never -c protocol.file.allow=never clone --progress --no-recurse-submodules --template= -- URL PLACE.hades-copy-NUMBER`, at most 30 minutes. Tests copy from a repository on the same computer by allowing `file` through `extra`.
+- [x] Environment as in `git_raw`, and besides `SSH_AUTH_SOCK` when it is set and `GIT_SSH_COMMAND=/usr/bin/ssh -o BatchMode=yes`, so that `ssh` never asks where nobody sees it.
+- [x] Progress is read from "Receiving objects: 45%" and "Updating files: 45%", split at carriage returns too, and shown at most four times a second: "Copying, 45 %".
+- [x] What went wrong becomes one of these, never Git's raw text: not let in (the design's sentence); no such host or no connection; "This computer has never connected to HOST. Run ssh HOST once in a terminal, then try again."; not a project; disk full; the place is taken. Everything else: "Copying did not work." with Git's last line, made one safe line, without the address.
+- [x] After a stop or a failure the folder of its own is gone. Only that folder is removed, and only when this run made it. A left one from a crash is named in the next refusal and not removed.
+- [x] With submodules: "NAME uses parts from other projects. They were not copied." An empty project goes on with the form of Task 4.
+- [x] Gallery: `start-copy`, `start-copy-busy`, `start-copy-refused`. Commit `feat: copy a project from the internet`.
+
+Done on 2026-12-26. Copied for real by the main session through `copy_project`, without any saved sign-in: a small and a larger public project, one that is not there, and a server that does not exist. Each said the right sentence and left nothing behind. With real clicks on the Mac: a wrong address, **Stop** at 49 % of a large project (no folder and no Git left), a real copy up to **New task**, and a cancelled folder window, after which the form is still there and the keyboard works. Not tried yet: over ssh, a private project, and the form on Omarchy.
 
 ### Task 6: Set up again, and Start fresh
 
@@ -227,13 +229,13 @@ pub struct Fresh { pub tasks: bool }
 pub fn carry_out_fresh(dir: str) needs { … } fails { std.sys.IoError }
 ```
 
-- [ ] **Set up again** shows You, A model, A project with what is saved. **Continue** goes on and saves only what changed; **Leave** goes back to Settings from every step. A connected model shows as connected with **Continue**. No agent is stopped and no `skip_…` value changes. A test has a task at work the whole time.
+- [ ] **Set up again** shows the steps setup has now (signing in only where accounts can be used, A model, A project) with what is saved. It never asks for a name; that question went away on 2026-12-26. **Continue** goes on and saves only what changed; **Leave** goes back to Settings from every step. A connected model shows as connected with **Continue**. No agent is stopped and no `skip_…` value changes. A test has a task at work the whole time.
 - [ ] **Start fresh** is a page of its own: what goes, what stays, tasks whose work is not merged by name, **Keep the tasks** (marked) and **Delete them too**, the red button **Start fresh**, **Cancel**. While an agent works the button is off with "An agent is working. Stop it first, or wait."
-- [ ] The order: sign out at OpenAI; remove the entries; write `fresh.json`; close everything; carry it out; open again. When an entry cannot be removed, its name in plain words is shown and nothing after it happens. An unanswered sign-out does not stop it and is said afterwards.
+- [ ] The order: end the sign-ins at OpenAI, at the account server and at GitHub the way their own buttons do, and wait for each, because a thread that still holds a sign-in could write it into the key storage again; remove the entries; write `fresh.json`; close everything; carry it out; open again. When an entry cannot be removed, its name in plain words is shown and nothing after it happens. An unanswered sign-out does not stop it and is said afterwards.
 - [ ] `run_app` returns whether to begin again, and `main` calls it in a loop: the same program, a new window, no second process.
 - [ ] `carry_out_fresh` runs before `open_home` gives the folder to anybody: it renames `settings.json` and `workspaces.json` to `before-fresh/`, and with `tasks` also `hades.db` with its two neighbours, after it has removed each task's worktree with `Workspace.remove`. Branches named `hades/…` stay in the projects, and the page says so. `before-fresh/` holds only the newest one. `fresh.json` goes last, so a crash in between carries on.
 - [ ] After **Keep the tasks** the projects come back from the tasks, as `find_places` already does; setup still asks for the project.
-- [ ] Gallery: `again-you`, `again-model`, `again-project`, `fresh`, `fresh-working`, `fresh-failed`. Commit `feat: go through the first start again`.
+- [ ] Gallery: `again-model`, `again-project`, `fresh`, `fresh-working`, `fresh-failed`. Commit `feat: go through the first start again`.
 
 **Reviewer, by hand,** on the Mac and on Omarchy, in a test folder: the whole first start from nothing with each of the three choices up to a running task; **Set up again** while an agent works; **Start fresh** both ways. Then the person does it once.
 

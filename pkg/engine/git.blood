@@ -20,7 +20,7 @@ pub struct GitPlace {
 pub const GIT_PROGRAM: str = "/usr/bin/git"
 pub const GIT_PATH: str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
-pub struct GitOut { pub code: u8, pub text: str, pub stopped: bool = false }
+pub struct GitOut { pub code: u8, pub text: str, pub stopped: bool = false, pub timed_out: bool = false }
 
 /// Extra settings for one command that talks to a server: `-c` entries, environment entries,
 /// a longer limit and the program to run. `timeout_ns` of 0 keeps the usual limit.
@@ -50,6 +50,66 @@ pub fn git_raw_going(
     p: GitPlace, args: Vec<str>, drop_stderr: bool, stdin: str, extra: GitExtra, keep_going: () -> bool
 ) -> GitOut needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
     if !keep_going() { return GitOut { code: 1, text: "", stopped: true } }
+    let out = std.bytes.Bytes.new()
+    let end = git_stream(p, args.clone(), drop_stderr, stdin, extra, { b =>
+        out.push_bytes(b)
+        keep_going()
+    })?
+    let text = std.text.from_utf8_lossy(out.view_of())
+    git_raw_out(end, text, args)?
+}
+
+/// Like `git_raw_going`, and hands every chunk of output to `on_output` as it arrives. Keeps only the
+/// last `tail_bytes` of the output in `text`, so a long copy does not hold all its output in memory.
+pub fn git_raw_going_tail(
+    p: GitPlace, args: Vec<str>, drop_stderr: bool, stdin: str, extra: GitExtra,
+    keep_going: () -> bool, on_output: [u8] -> (), tail_bytes: u64
+) -> GitOut needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    if !keep_going() { return GitOut { code: 1, text: "", stopped: true } }
+    let tail = std.bytes.Bytes.new()
+    let end = git_stream(p, args.clone(), drop_stderr, stdin, extra, { b =>
+        on_output(b)
+        if tail_bytes > 0u64 && b.len() > 0u64 {
+            tail.push_bytes(b)
+            if tail.len() > tail_bytes { tail.consume(tail.len() - tail_bytes) }
+        }
+        keep_going()
+    })?
+    let text = std.text.from_utf8_lossy(tail.view_of())
+    if end is .TimedOut { return GitOut { code: 1, text: text.clone(), timed_out: true } }
+    git_raw_out(end, text, args)?
+}
+
+/// Like `git_raw_going`, and keeps only the first `head_bytes` of output in `text`, stopping Git
+/// once it has more output than that.
+pub fn git_raw_going_head(
+    p: GitPlace, args: Vec<str>, drop_stderr: bool, stdin: str, extra: GitExtra,
+    keep_going: () -> bool, head_bytes: u64
+) -> GitOut needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    if !keep_going() { return GitOut { code: 1, text: "", stopped: true } }
+    let head = std.bytes.Bytes.new()
+    let capped = false
+    let end = git_stream(p, args.clone(), drop_stderr, stdin, extra, { b =>
+        if b.len > 0u64 {
+            let room = head_bytes - head.len()
+            if b.len <= room { head.push_bytes(b) } else {
+                if room > 0u64 { head.push_bytes(b[0..room]) }
+                capped = true
+            }
+        }
+        !capped && keep_going()
+    })?
+    let text = std.text.from_utf8_lossy(head.view_of())
+    if capped { return GitOut { code: 0, text } }
+    if end is .TimedOut { return GitOut { code: 1, text: text.clone(), timed_out: true } }
+    git_raw_out(end, text, args)?
+}
+
+/// The one place that starts Git. It builds the command and hands its output to `on_output`.
+priv fn git_stream(
+    p: GitPlace, args: Vec<str>, drop_stderr: bool, stdin: str, extra: GitExtra,
+    on_output: [u8] -> bool
+) -> RunEnd needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
     let all: Vec<str> = []
     for s in SAFE { all.push(s.clone()) }
     for c in extra.config {
@@ -67,19 +127,17 @@ pub fn git_raw_going(
     for e in extra.env { env.push(e.clone()) }
     let program = if extra.program.is_empty() { GIT_PROGRAM.clone() } else { extra.program.clone() }
     let timeout_ns = if extra.timeout_ns > 0 { extra.timeout_ns } else { GIT_TIMEOUT_NS }
-    let out = std.bytes.Bytes.new()
     let spec = RunSpec {
         program, args: move all, cwd: p.work_tree.clone(), timeout_ns, drop_stderr
         stdin: stdin.clone(), env
     }
-    let end = run_streaming(spec) { b =>
-        out.push_bytes(b)
-        keep_going()
-    }?
-    let text = std.text.from_utf8_lossy(out.view_of())
+    run_streaming(spec) { b => on_output(b) }?
+}
+
+priv fn git_raw_out(end: RunEnd, text: str, args: Vec<str>) -> GitOut fails { GitError } {
     match end {
-        .Exited(code) => GitOut { code, text }
-        .Stopped => GitOut { code: 1, text, stopped: true }
+        .Exited(code) => GitOut { code, text: text.clone() }
+        .Stopped => GitOut { code: 1, text: text.clone(), stopped: true }
         _ => fail .Failed { command: std.text.join(args, " "), detail: "git did not finish: $end" }
     }
 }

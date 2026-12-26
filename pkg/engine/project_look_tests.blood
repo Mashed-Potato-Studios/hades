@@ -1,0 +1,399 @@
+/// Looking at a project with real Git in a temporary folder.
+namespace hades.engine
+
+bundle PlHost = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live }
+
+priv fn pl_ok(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn pl_sh(root: str, cwd: str, script: str) -> str needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new(); let env: Vec<str> = ["PATH=/usr/bin:/bin", "HOME=$root/home", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C"]
+    let spec = RunSpec { program: "/bin/sh", args: ["-ec", script.clone()], cwd: cwd.clone(), env }
+    let end = run_streaming(spec) { b =>
+        out.push_bytes(b); true
+    }?
+    if end != .Exited(0) {
+        std.r#test.fail_msg("$script: ${std.text.from_utf8_lossy(out.view_of())}")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pl_root(tmp: std.r#test.TempDir) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.resolve(tmp.path())?; std.sys.Fs.make_dir_all("$root/home")?; std.sys.Fs.make_dir_all("$root/repo")?; root
+}
+
+priv fn pl_init(root: str, repo: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let _ = pl_sh(root, repo, "git init -q --template= -b main && git config --global user.name Pat && git config --global user.email pat@example.com")?
+}
+
+priv fn pl_commit(root: str, repo: str, msg: str) -> str needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    pl_sh(root, repo, "git add -A && git commit -qm '$msg' && git rev-parse HEAD")?.trim()
+}
+
+priv fn pl_now(repo: str) -> ProjectNow needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    try { project_now(repo.clone(), { => true })? } catch {
+        LookError.TooSlow => { std.r#test.fail_msg("project_now stopped"); ProjectNow {} }
+        LookError.Gone { why } => { std.r#test.fail_msg("project_now gone: $why"); ProjectNow {} }
+        LookError.NoGit { why } => { std.r#test.fail_msg("project_now no git: $why"); ProjectNow {} }
+    }
+}
+
+priv fn pl_facts(repo: str, head: str) -> ProjectFacts needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    try { project_facts(repo.clone(), head.clone(), { => true })? } catch {
+        LookError.TooSlow => { std.r#test.fail_msg("project_facts stopped"); ProjectFacts {} }
+        LookError.Gone { why } => { std.r#test.fail_msg("project_facts gone: $why"); ProjectFacts {} }
+        LookError.NoGit { why } => { std.r#test.fail_msg("project_facts no git: $why"); ProjectFacts {} }
+    }
+}
+
+priv fn pl_commits(repo: str, head: str, most: u64) -> Vec<LastCommit> needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    try { project_commits(repo.clone(), head.clone(), most, { => true })? } catch {
+        LookError.TooSlow => { std.r#test.fail_msg("project_commits stopped"); [] }
+        LookError.Gone { why } => { std.r#test.fail_msg("project_commits gone: $why"); [] }
+        LookError.NoGit { why } => { std.r#test.fail_msg("project_commits no git: $why"); [] }
+    }
+}
+
+priv fn pl_patch(repo: str, id: str) -> str needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    try { commit_patch(repo.clone(), id.clone(), { => true })? } catch {
+        LookError.TooSlow => { std.r#test.fail_msg("commit_patch stopped"); "" }
+        LookError.Gone { why } => { std.r#test.fail_msg("commit_patch gone: $why"); "" }
+        LookError.NoGit { why } => { std.r#test.fail_msg("commit_patch no git: $why"); "" }
+    }
+}
+
+priv fn pl_changed(now: ProjectNow, path: str) -> Option<ChangedFile> {
+    for c in now.changed {
+        if c.path == path { return .Some(c.clone()) }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+priv struct PlSnap {
+    path: str, kind: str, len: u64, modified: i64, changed: i64, bytes: str
+}
+
+priv fn pl_kind(k: std.sys.FileKind) -> str {
+    match k { .File => "file", .Dir => "dir", .Symlink => "link", .Other => "other" }
+}
+
+priv fn pl_snap_add(rel: str, path: str, mut out: Vec<PlSnap>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path.clone())?
+    let label = if rel.is_empty() { "." } else { rel.clone() }
+    let bytes = if st.kind is .File { std.text.to_hex(std.sys.Fs.read(path.clone())?) } else { "" }
+    out.push(PlSnap { path: label, kind: pl_kind(st.kind), len: st.len, modified: st.modified.ns, changed: st.changed.ns, bytes })
+    if st.kind is .Dir {
+        for e in std.sys.Fs.list(path.clone())? {
+            let child = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+            pl_snap_add(child, "$path/${e.name}", mut out)?
+        }
+    }
+}
+
+priv fn pl_snapshot(repo: str) -> Vec<PlSnap> needs { std.sys.Fs } {
+    let out: Vec<PlSnap> = []
+    let _ = try { pl_snap_add("", repo.clone(), mut out)?; true } catch { std.sys.IoError { .. } => false }
+    out
+}
+
+priv fn pl_ps_has(repo: str) -> bool needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let spec = RunSpec { program: "/bin/ps", args: ["-axwwo", "command"] }
+    let end = run_streaming(spec) { b => out.push_bytes(b); true }?
+    if end != .Exited(0) { std.r#test.fail_msg("ps failed") }
+    let text = std.text.from_utf8_lossy(out.view_of())
+    for line in text.lines() {
+        if line.contains("git") && line.contains(repo) { return true }
+    }
+    false
+}
+
+test "the status parser reads branches, an upstream, changes, renames, conflicts and new files" {
+    let id = "0123456789abcdef0123456789abcdef01234567"; let text = ""; text.push("# branch.oid $id\0"); text.push("# branch.head main\0")
+    text.push("# branch.upstream origin/main\0"); text.push("# branch.ab +2 -1\0"); text.push("1 .M N... 100644 100644 100644 aaaa bbbb path with space\0"); text.push("2 RM N... 100644 100644 100644 aaaa bbbb R100 new name\0old name\0")
+    text.push("1 D. N... 100644 100644 100644 aaaa bbbb gone.txt\0"); text.push("u UU N... 100644 100644 100644 100644 h1 h2 h3 conflict file\0"); text.push("? fresh file\0"); text.push("? folder/\0")
+    let now = parse_status(text.clone()); assert now.head == id && now.branch == "main" && now.ahead == .Some(2u64); assert now.changed_total == 4u64 && now.changed.len() == 4u64
+    let changed = pl_changed(now.clone(), "path with space") ?? ChangedFile { path: "", shown: "", added: .None, removed: .None }
+    assert changed.shown == "path with space" && !changed.conflict
+    let renamed = pl_changed(now.clone(), "new name") ?? ChangedFile { path: "", shown: "", added: .None, removed: .None }
+    assert renamed.shown == "new name" && !renamed.conflict; assert pl_changed(now.clone(), "old name") is .None
+    let conflict = pl_changed(now.clone(), "conflict file") ?? ChangedFile { path: "", shown: "", added: .None, removed: .None }
+    assert conflict.conflict; assert now.fresh == ["fresh file", "folder/"] && now.fresh_total == 2u64; let unborn = parse_status("# branch.oid (initial)\0# branch.head main\0"); assert unborn.head.is_empty() && unborn.branch == "main" && unborn.ahead is .None
+    let detached = parse_status("# branch.oid $id\0# branch.head (detached)\0".clone()); assert detached.head == id && detached.branch.is_empty()
+    let odd = parse_status("# branch.oid HEAD\0# branch.head fix\u{202E}login\0")
+    assert odd.head.is_empty() && odd.branch == "fixlogin"
+}
+
+test "the status parser handles cuts, nonsense and very many entries without going past the end" {
+    let id = "0123456789abcdef0123456789abcdef01234567"; let sample = ""; sample.push("# branch.oid $id\0# branch.head main\0# branch.ab +1 -0\0"); sample.push("1 .M N... 100644 100644 100644 aaaa bbbb a b c\0")
+    sample.push("2 RM N... 100644 100644 100644 aaaa bbbb R100 new\0old\0"); sample.push("u UU N... 100644 100644 100644 100644 h1 h2 h3 conflict\0"); sample.push("? new name\0? folder/\0"); let n = 0u64
+    while n <= sample.len {
+        let part = parse_status(sample[0..n].clone()); assert part.changed.len() <= 200u64; n += 1u64
+    }
+    let bad: Vec<str> = ["", "\0", "# branch.oid", "# branch.ab +x -y", "1 .M N...", "1 .M N... a b c d e", "2 RM N... 100644 100644 100644 a b R100", "u UU N...", "? ", "garbage\0with\0zeros", "\0\0\0"]
+    for t in bad {
+        let got = parse_status(t); assert got.changed.len() <= 200u64 && got.fresh.len() <= 200u64
+    }
+    let fresh = ""
+    for i in 0..201u64 { fresh.push("? f${i}\0") }
+    let got_fresh = parse_status(fresh); assert got_fresh.fresh.len() == 200u64 && got_fresh.fresh_total == 201u64; let many = ""
+    for i in 0..20_000u64 { many.push("1 .M N... 100644 100644 100644 a b f${i}\0") }
+    let got_many = parse_status(many); assert got_many.changed.len() == 200u64 && got_many.changed_total == 20_000u64
+}
+
+test "no commit yet reads empty head, between branches reads empty branch" {
+    provide { PlHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pl-unborn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = pl_root(tmp)?; std.sys.Env.Test.set("HOME", "$root/home"); pl_init(root.clone(), "$root/repo".clone())?; let now = pl_now("$root/repo".clone())
+        assert now.head.is_empty() && now.branch == "main" && now.changed_total == 0u64 && now.fresh_total == 0u64; let facts = pl_facts("$root/repo".clone(), ""); assert facts.name == "repo" && facts.files == 0u64 && facts.commits.len() == 0u64 && facts.about.is_empty() && facts.tests.is_empty(); let _ = std.sys.write_text("$root/repo/a.txt".clone(), "a\n")?
+        let id = pl_commit(root.clone(), "$root/repo".clone(), "first")?; let _ = pl_sh(root.clone(), "$root/repo".clone(), "git checkout -q --detach HEAD")?; let detached = pl_now("$root/repo".clone()); assert detached.head == id && detached.branch.is_empty()
+    }
+}
+
+test "a hundred years of commits come back five at a time, newest first, and never more than 200" {
+    provide { PlHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pl-log")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = pl_root(tmp)?; std.sys.Env.Test.set("HOME", "$root/home"); pl_init(root.clone(), "$root/repo".clone())?; let repo = "$root/repo".clone()
+        let _ = std.sys.write_text("$repo/a.txt".clone(), "a\n")?; let _ = pl_commit(root.clone(), repo.clone(), "one")?; let one = pl_commits(repo.clone(), pl_now(repo.clone()).head.clone(), 5u64); assert one.len() == 1u64 && one[0].title == "one" && one[0].author == "Pat"
+        let _ = pl_sh(root.clone(), repo.clone(), "printf '2\\n' > b.txt && git add -A && git commit -qm two && printf '3\\n' > c.txt && git add -A && git commit -qm three && printf '4\\n' > d.txt && git add -A && git commit -qm four && printf '5\\n' > e.txt && git add -A && git commit -qm five")?; let five = pl_commits(repo.clone(), pl_now(repo.clone()).head.clone(), 5u64); assert five.len() == 5u64 && five[0].title == "five" && five[4].title == "one"; let _ = pl_sh(root.clone(), repo.clone(), "printf '6\\n' > f.txt && git add -A && git commit -qm six && printf '7\\n' > g.txt && git add -A && git commit -qm seven")?
+        let seven = pl_commits(repo.clone(), pl_now(repo.clone()).head.clone(), 5u64); assert seven.len() == 5u64 && seven[0].title == "seven" && seven[4].title == "three"; let capped = pl_commits(repo.clone(), pl_now(repo.clone()).head.clone(), 500u64); assert capped.len() == 7u64
+        let _ = pl_sh(root.clone(), repo.clone(), "for i in $$(seq 8 205); do git commit --allow-empty -qm c$$i; done")?; let many = pl_commits(repo.clone(), pl_now(repo.clone()).head.clone(), 500u64); assert many.len() == 200u64 && many[0].title == "c205"
+    }
+}
+
+test "changes of every kind carry line counts, binary files carry none, and a rename is one entry" {
+    provide { PlHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pl-change")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = pl_root(tmp)?; std.sys.Env.Test.set("HOME", "$root/home"); let repo = "$root/repo".clone(); pl_init(root.clone(), repo.clone())?
+        let _ = std.sys.write_text("$repo/a.txt".clone(), "one\ntwo\n")?; let _ = std.sys.write_text("$repo/gone.txt".clone(), "x\ny\n")?; let _ = std.sys.write_text("$repo/old.txt".clone(), "same\n")?; let _ = std.sys.write_text("$repo/bin.dat".clone(), "abc")?
+        let _ = pl_commit(root.clone(), repo.clone(), "base")?; let _ = std.sys.write_text("$repo/a.txt".clone(), "one\ntwo\nthree\n")?; let _ = std.sys.write_text("$repo/staged.txt".clone(), "new\n")?; let _ = pl_sh(root.clone(), repo.clone(), "git add staged.txt && rm gone.txt && git mv old.txt renamed.txt")?
+        let _ = std.sys.write_text("$repo/bin.dat".clone(), "a\0b")?; let _ = std.sys.write_text("$repo/new file.txt".clone(), "fresh\n")?; let now = pl_now(repo.clone()); assert now.changed_total == 5u64 && now.changed.len() == 5u64
+        assert now.fresh_total == 1u64 && now.fresh == ["new file.txt"]
+        let a = pl_changed(now.clone(), "a.txt") ?? ChangedFile { path: "", shown: "", added: .None, removed: .None }
+        assert a.added == .Some(1u64) && a.removed == .Some(0u64)
+        let staged = pl_changed(now.clone(), "staged.txt") ?? ChangedFile { path: "", shown: "", added: .None, removed: .None }
+        assert staged.added == .Some(1u64) && staged.removed == .Some(0u64)
+        let gone = pl_changed(now.clone(), "gone.txt") ?? ChangedFile { path: "", shown: "", added: .None, removed: .None }
+        assert gone.added == .Some(0u64) && gone.removed == .Some(2u64)
+        let renamed = pl_changed(now.clone(), "renamed.txt") ?? ChangedFile { path: "", shown: "", added: .None, removed: .None }
+        assert renamed.added is .Some(_) && renamed.removed is .Some(_); assert pl_changed(now.clone(), "old.txt") is .None
+        let bin = pl_changed(now.clone(), "bin.dat") ?? ChangedFile { path: "", shown: "", added: .None, removed: .None }
+        assert bin.added is .None && bin.removed is .None
+    }
+}
+
+test "a conflict is marked, and a folder of a thousand new files is one fresh entry while the person's ignore list holds" {
+    provide { PlHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pl-conflict")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = pl_root(tmp)?; std.sys.Env.Test.set("HOME", "$root/home"); let repo = "$root/repo".clone(); pl_init(root.clone(), repo.clone())?
+        let _ = std.sys.write_text("$repo/c.txt".clone(), "base\n")?; let _ = pl_commit(root.clone(), repo.clone(), "base")?; let _ = pl_sh(root.clone(), repo.clone(), "git checkout -qb side && printf 'side\\n' > c.txt && git commit -qam side && git checkout -q main && printf 'main\\n' > c.txt && git commit -qam main && (git merge side >/dev/null 2>&1 || true)")?; let now = pl_now(repo.clone())
+        assert now.changed_total == 1u64 && now.changed.len() == 1u64
+        let c = pl_changed(now.clone(), "c.txt") ?? ChangedFile { path: "", shown: "", added: .None, removed: .None }
+        assert c.conflict
+    }
+    provide { PlHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pl-ignore")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = pl_root(tmp)?; std.sys.Env.Test.set("HOME", "$root/home"); let repo = "$root/repo".clone(); pl_init(root.clone(), repo.clone())?
+        let _ = std.sys.write_text("$repo/a.txt".clone(), "a\n")?; let _ = pl_commit(root.clone(), repo.clone(), "base")?; let _ = pl_sh(root.clone(), "$root/home".clone(), "git config --global core.excludesFile '$root/ignore.txt' && printf 'secret.txt\\n' > '$root/ignore.txt'".clone())?; let _ = std.sys.write_text("$repo/secret.txt".clone(), "secret\n")?
+        let _ = std.sys.write_text("$repo/seen.txt".clone(), "seen\n")?; let _ = pl_sh(root.clone(), repo.clone(), "mkdir many && i=0 && while [ $$i -lt 1000 ]; do echo x > many/f$$i; i=$$((i+1)); done")?; let now = pl_now(repo.clone()); assert now.changed_total == 0u64 && now.fresh_total == 2u64 && now.fresh.len() == 2u64
+        assert now.fresh.contains("seen.txt") && now.fresh.contains("many/"); assert !now.fresh.contains("secret.txt")
+    }
+}
+
+test "odd names keep their true path and show one safe line" {
+    provide { PlHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pl-names")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = pl_root(tmp)?; std.sys.Env.Test.set("HOME", "$root/home"); let repo = "$root/repo".clone(); pl_init(root.clone(), repo.clone())?
+        let _ = std.sys.write_text("$repo/base.txt".clone(), "base\n")?; let _ = pl_commit(root.clone(), repo.clone(), "base")?
+        let names: Vec<str> = ["a b.txt", "ä.txt", "[x].txt", "-dash.txt", "line\nbreak.txt", "evil\u{202E}.txt"]
+        for name in names {
+            let _ = std.sys.write_text("$repo/$name", "x\n")?
+        }
+        let _ = pl_sh(root.clone(), repo.clone(), "git add -A")?; let now = pl_now(repo.clone()); assert now.changed_total == 6u64
+        for name in names {
+            let got = pl_changed(now, name) ?? ChangedFile { path: "", shown: "", added: .None, removed: .None }
+            assert got.path == name
+            assert !got.shown.contains("\n") && !got.shown.contains("\u{202E}")
+            assert got.shown == charon.core.one_line(name, 200u64)
+        }
+        let line = pl_changed(now.clone(), "line\nbreak.txt") ?? ChangedFile { path: "", shown: "", added: .None, removed: .None }
+        assert line.shown == "line break.txt"
+        let evil = pl_changed(now.clone(), "evil\u{202E}.txt") ?? ChangedFile { path: "", shown: "", added: .None, removed: .None }
+        assert evil.shown == "evil.txt"
+    }
+}
+
+test "three hundred changed files count all and list two hundred" {
+    provide { PlHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pl-many")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = pl_root(tmp)?; std.sys.Env.Test.set("HOME", "$root/home"); let repo = "$root/repo".clone(); pl_init(root.clone(), repo.clone())?
+        let _ = std.sys.write_text("$repo/base.txt".clone(), "base\n")?; let _ = pl_commit(root.clone(), repo.clone(), "base")?; let empty = pl_now(repo.clone()); assert empty.changed_total == 0u64 && empty.changed.len() == 0u64
+        let _ = std.sys.write_text("$repo/one.txt".clone(), "one\n")?; let one = pl_now(repo.clone()); assert one.changed_total == 0u64 && one.fresh_total == 1u64; let _ = pl_sh(root.clone(), repo.clone(), "git add one.txt")?
+        let staged_one = pl_now(repo.clone()); assert staged_one.changed_total == 1u64 && staged_one.changed.len() == 1u64; let _ = pl_sh(root.clone(), repo.clone(), "i=2; while [ $$i -le 300 ]; do echo x > f$$i.txt; i=$$((i+1)); done; git add .")?; let many = pl_now(repo.clone())
+        assert many.changed_total == 300u64 && many.changed.len() == 200u64; assert many.changed[0].added is .Some(_)
+    }
+}
+
+test "with an upstream one commit ahead is Some(1), without an upstream it is None" {
+    provide { PlHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pl-ahead")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = pl_root(tmp)?; std.sys.Env.Test.set("HOME", "$root/home"); let repo = "$root/repo".clone(); pl_init(root.clone(), repo.clone())?
+        let _ = std.sys.write_text("$repo/a.txt".clone(), "a\n")?; let _ = pl_commit(root.clone(), repo.clone(), "base")?; assert pl_now(repo.clone()).ahead is .None; let _ = pl_sh(root.clone(), root.clone(), "git init -q --bare --template= origin.git")?
+        let _ = pl_sh(root.clone(), repo.clone(), "git remote add origin '$root/origin.git' && git push -q -u origin main".clone())?; assert pl_now(repo.clone()).ahead == .Some(0u64); let _ = std.sys.write_text("$repo/b.txt".clone(), "b\n")?; let _ = pl_commit(root.clone(), repo.clone(), "ahead")?
+        assert pl_now(repo.clone()).ahead == .Some(1u64)
+    }
+}
+
+test "looking changes not one byte, size or time in the project or its .git folder" {
+    provide { PlHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pl-quiet")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = pl_root(tmp)?; std.sys.Env.Test.set("HOME", "$root/home"); let repo = "$root/repo".clone(); pl_init(root.clone(), repo.clone())?
+        let _ = std.sys.write_text("$repo/README.md".clone(), "A plain first sentence. More.\n")?; let _ = std.sys.write_text("$repo/a.txt".clone(), "one\n")?; let id = pl_commit(root.clone(), repo.clone(), "base")?; let _ = std.sys.write_text("$repo/a.txt".clone(), "one\ntwo\n")?
+        let _ = std.sys.write_text("$repo/new.txt".clone(), "new\n")?; let before = pl_snapshot(repo.clone()); let now = pl_now(repo.clone()); assert now.changed_total == 1u64 && now.fresh_total == 1u64
+        let facts = pl_facts(repo.clone(), id.clone()); assert facts.files == 2u64; let _ = pl_commits(repo.clone(), id.clone(), 5u64); let _ = pl_patch(repo.clone(), id.clone())
+        let after = pl_snapshot(repo.clone()); assert before == after
+    }
+}
+
+test "a hardened diff setting and textconv never run while looking" {
+    provide { PlHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pl-diff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = pl_root(tmp)?; std.sys.Env.Test.set("HOME", "$root/home"); let repo = "$root/repo".clone(); pl_init(root.clone(), repo.clone())?
+        let _ = std.sys.write_text("$repo/.gitattributes".clone(), "*.txt diff=evil\n")?; let _ = std.sys.write_text("$repo/a.txt".clone(), "one\n")?; let first = pl_commit(root.clone(), repo.clone(), "base")?; let _ = std.sys.write_text("$root/ext.sh".clone(), "#!/bin/sh\ntouch '$root/ext-ran'\nexit 0\n".clone())?
+        let _ = std.sys.write_text("$root/tc.sh".clone(), "#!/bin/sh\ntouch '$root/tc-ran'\ncat \"$1\"\n".clone())?; let _ = pl_sh(root.clone(), root.clone(), "chmod +x '$root/ext.sh' '$root/tc.sh'".clone())?; let _ = std.sys.write_text("$repo/a.txt".clone(), "one\ntwo\n")?; let _ = pl_sh(root.clone(), repo.clone(), "git config diff.external '$root/ext.sh' && git config diff.evil.textconv '$root/tc.sh'".clone())?
+        let now = pl_now(repo.clone()); assert now.changed_total == 1u64; let patch = pl_patch(repo.clone(), first.clone()); assert patch.contains("+one")
+        assert !pl_ok("$root/ext-ran".clone()) && !pl_ok("$root/tc-ran".clone())
+    }
+}
+
+test "a gone folder is Gone, a folder without Git is NoGit, and stopping says TooSlow with no child left" {
+    provide { PlHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pl-errors")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = pl_root(tmp)?; std.sys.Env.Test.set("HOME", "$root/home"); let repo = "$root/repo".clone(); pl_init(root.clone(), repo.clone())?
+        let _ = std.sys.write_text("$repo/big.txt".clone(), std.text.repeat("0123456789abcdef\n", 65536u64))?; let first = pl_commit(root.clone(), repo.clone(), "big")?
+        let gone = try { let _ = project_now("$root/missing".clone(), { => true })?; "ok" } catch {
+            LookError.TooSlow => "slow", LookError.Gone { why } => "gone:$why", LookError.NoGit { why } => "nogit:$why"
+        }
+        assert gone.starts_with("gone:"); std.sys.Fs.make_dir_all("$root/plain".clone())?
+        let plain = try { let _ = project_now("$root/plain".clone(), { => true })?; "ok" } catch {
+            LookError.TooSlow => "slow", LookError.Gone { why } => "gone:$why", LookError.NoGit { why } => "nogit:$why"
+        }
+        assert plain.starts_with("nogit:")
+        let stopped = try { let _ = project_now(repo.clone(), { => false })?; false } catch {
+            LookError.TooSlow => true, LookError.Gone { .. } => false, LookError.NoGit { .. } => false
+        }
+        assert stopped
+        let stopped_facts = try { let _ = project_facts(repo.clone(), first.clone(), { => false })?; false } catch {
+            LookError.TooSlow => true, LookError.Gone { .. } => false, LookError.NoGit { .. } => false
+        }
+        assert stopped_facts; let calls: u64 = 0u64
+        let stopped_patch = try { let _ = commit_patch(repo.clone(), first.clone(), { =>
+            calls += 1u64; calls < 10u64
+        })?; false } catch {
+            LookError.TooSlow => true, LookError.Gone { .. } => false, LookError.NoGit { .. } => false
+        }
+        assert stopped_patch; assert !pl_ps_has(repo.clone())?
+    }
+}
+
+test "commit_patch refuses what is not a commit ID, shows the first commit and compares a merge to its first parent" {
+    provide { PlHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pl-patch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = pl_root(tmp)?; std.sys.Env.Test.set("HOME", "$root/home"); let repo = "$root/repo".clone(); pl_init(root.clone(), repo.clone())?
+        let _ = std.sys.write_text("$repo/first.txt".clone(), "first\n")?; let first = pl_commit(root.clone(), repo.clone(), "first")?; let _ = std.sys.write_text("$repo/main.txt".clone(), "main\n")?; let _ = pl_commit(root.clone(), repo.clone(), "main")?
+        let _ = pl_sh(root.clone(), repo.clone(), "git checkout -qb side && printf 'side\\n' > side.txt && git add side.txt && git commit -qm side && git checkout -q main && git merge -q --no-ff side -m merge && git rev-parse HEAD")?; let merge = pl_sh(root.clone(), repo.clone(), "git rev-parse HEAD")?.trim(); let root_patch = pl_patch(repo.clone(), first.clone()); assert root_patch.contains("+first") && root_patch.contains("diff --git")
+        let merge_patch = pl_patch(repo.clone(), merge.clone()); assert merge_patch.contains("+side") && !merge_patch.contains("+main"); let bad: Vec<str> = ["", "HEAD", "--output=$root/oops".clone(), "abc", "g000000000000000000000000000000000000000", std.text.repeat("a", 41u64)]
+        for id in bad {
+            let refused = try { let _ = commit_patch(repo, id, { => true })?; false } catch {
+                LookError.TooSlow => false, LookError.Gone { .. } => true, LookError.NoGit { .. } => false
+            }
+            assert refused
+        }
+        assert !pl_ok("$root/oops".clone()); let long = std.text.repeat("line\n", 1_800_000u64); let cut = patch_within_limit(long.clone()); let note = "This change is too large to show in full.\n"
+        assert cut.len <= 8u64 * 1024u64 * 1024u64; assert cut.ends_with(note.clone()); let body = cut[0..cut.len - note.len].clone(); assert body.ends_with("\n") && long.starts_with(body.clone())
+    }
+}
+
+test "facts read the readme, top files, languages and test command from the last commit" {
+    provide { PlHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pl-facts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = pl_root(tmp)?; std.sys.Env.Test.set("HOME", "$root/home"); let repo = "$root/repo".clone(); pl_init(root.clone(), repo.clone())?
+        let _ = std.sys.Fs.make_dir_all("$repo/src".clone())?; let _ = std.sys.Fs.make_dir_all("$repo/lib".clone())?; let _ = std.sys.Fs.make_dir_all("$repo/node_modules/pkg".clone())?; let _ = std.sys.Fs.make_dir_all("$repo/vendor".clone())?
+        let _ = std.sys.Fs.make_dir_all("$repo/dist".clone())?; let _ = std.sys.Fs.make_dir_all("$repo/build".clone())?; let _ = std.sys.Fs.make_dir_all("$repo/target".clone())?
+        let _ = std.sys.write_text("$repo/README.md".clone(), "# Title\n\n![badge](x)\n\nFirst **plain** _sentence_ with `code` and [a link](https://x). Second.\n")?
+        for p in ["src/a.js", "src/b.js", "src/c.ts", "src/d.py", "lib/e.py", "lib/f.py", "node_modules/pkg/x.js", "vendor/old.py", "dist/a.js", "build/b.py", "target/x.rs", "data.json", "conf.yaml", "notes.md", "Cargo.lock", "yarn.lock"] {
+            let _ = std.sys.write_text("$repo/$p".clone(), "x\n")?
+        }
+        let id = pl_commit(root.clone(), repo.clone(), "base")?; let facts = pl_facts(repo.clone(), id.clone()); assert facts.head == id && facts.name == "repo"; assert facts.about == "First plain sentence with code and a link."
+        assert facts.languages == ["Python", "JavaScript", "TypeScript"]; assert facts.files == 17u64; assert facts.commits.len() == 1u64 && facts.tests.is_empty()
+    }
+}
+
+test "readme paragraphs that are not plain are skipped and a missing or huge readme gives no line" {
+    provide { PlHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pl-readme")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = pl_root(tmp)?; std.sys.Env.Test.set("HOME", "$root/home"); let repo = "$root/repo".clone(); pl_init(root.clone(), repo.clone())?
+        let _ = std.sys.write_text("$repo/a.txt".clone(), "a\n")?; let cases: Vec<(str, str)> = []; cases.push(("# Heading\n\nA plain first sentence. More text.", "A plain first sentence."))
+        cases.push(("[![badge](x)](y)\n\n[The **docs**](https://x) are `here` and _good_. Second.", "The docs are here and good."))
+        cases.push(("<div>html</div>\n\n- item\n\n> quote\n\n| a | b |\n\n```\ncode\n```\n\nReal text! More.", "Real text!")); cases.push(("A? B! C. D", "A?")); let long = std.text.repeat("a", 200u64); let cut = std.text.repeat("a", 160u64)
+        cut.push("\u{2026}")
+        cases.push((long, cut))
+        for pair in cases {
+            let _ = std.sys.write_text("$repo/README.md", pair.0)?; let id = pl_commit(root, repo, "readme")?; assert pl_facts(repo, id).about == pair.1
+        }
+        let _ = std.sys.write_text("$repo/README.md".clone(), std.text.repeat("a", 300_000u64))?; let huge = pl_commit(root.clone(), repo.clone(), "huge")?; assert pl_facts(repo.clone(), huge).about.is_empty()
+    }
+}
+
+test "the test command is the first one found at the top and a broken package.json is no answer" {
+    provide { PlHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pl-tests")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = pl_root(tmp)?; std.sys.Env.Test.set("HOME", "$root/home"); let repo = "$root/repo".clone(); pl_init(root.clone(), repo.clone())?
+        let _ = std.sys.write_text("$repo/a.txt".clone(), "a\n")?; let _ = pl_commit(root.clone(), repo.clone(), "base")?; let _ = std.sys.Fs.make_dir_all("$repo/sub".clone())?
+        let _ = std.sys.write_text("$repo/sub/package.json".clone(), "{\"scripts\":{\"test\":\"node t.js\"}}")?
+        let _ = std.sys.write_text("$repo/sub/Cargo.toml".clone(), "[package]\n")?; let id = pl_commit(root.clone(), repo.clone(), "nested")?; assert pl_facts(repo.clone(), id).tests.is_empty(); let _ = std.sys.write_text("$repo/Cargo.toml".clone(), "[package]\n")?
+        let id = pl_commit(root.clone(), repo.clone(), "cargo")?; assert pl_facts(repo.clone(), id).tests == "cargo test"
+        let _ = std.sys.write_text("$repo/package.json".clone(), "{\"scripts\":{\"test\":\"node t.js\"}}")?
+        let id = pl_commit(root.clone(), repo.clone(), "npm")?; assert pl_facts(repo.clone(), id).tests == "npm test"
+        let _ = std.sys.write_text("$repo/package.json".clone(), "{bad")?
+        let id = pl_commit(root.clone(), repo.clone(), "broken")?; assert pl_facts(repo.clone(), id).tests == "cargo test"
+        let _ = std.sys.write_text("$repo/package.json".clone(), "{\"scripts\":{\"test\":\"echo \\\"Error: no test specified\\\" && exit 1\"}}")?
+        let id = pl_commit(root.clone(), repo.clone(), "default")?; assert pl_facts(repo.clone(), id).tests == "cargo test"
+        let _ = std.sys.write_text("$repo/package.json".clone(), "{\"scripts\":{\"test\":\"node t.js\"}}")?
+        let _ = std.sys.write_text("$repo/pnpm-lock.yaml".clone(), "lock\n")?; let id = pl_commit(root.clone(), repo.clone(), "pnpm")?; assert pl_facts(repo.clone(), id).tests == "pnpm test"; let _ = pl_sh(root.clone(), repo.clone(), "rm pnpm-lock.yaml && printf 'lock\\n' > yarn.lock")?
+        let id = pl_commit(root.clone(), repo.clone(), "yarn")?; assert pl_facts(repo.clone(), id).tests == "yarn test"; let _ = pl_sh(root.clone(), repo.clone(), "rm yarn.lock && printf 'lock\\n' > bun.lockb")?; let id = pl_commit(root.clone(), repo.clone(), "bun")?
+        assert pl_facts(repo.clone(), id).tests == "bun test"; let _ = pl_sh(root.clone(), repo.clone(), "rm -f package.json Cargo.toml bun.lockb && printf 'module x\\n' > go.mod")?; let id = pl_commit(root.clone(), repo.clone(), "go")?; assert pl_facts(repo.clone(), id).tests == "go test ./..."
+        let _ = pl_sh(root.clone(), repo.clone(), "rm go.mod && printf '// swift\\n' > Package.swift")?
+        let id = pl_commit(root.clone(), repo.clone(), "swift")?; assert pl_facts(repo.clone(), id).tests == "swift test"; let _ = pl_sh(root.clone(), repo.clone(), "rm Package.swift && printf '[project]\\n' > pyproject.toml && printf 'name = \"x\"\\n' > blood.toml")?; let id = pl_commit(root.clone(), repo.clone(), "blood")?
+        assert pl_facts(repo.clone(), id).tests == "blood test"; let _ = pl_sh(root.clone(), repo.clone(), "rm blood.toml && printf '[tool.pytest.ini_options]\\n' > pyproject.toml")?; let id = pl_commit(root.clone(), repo.clone(), "pytest")?; assert pl_facts(repo.clone(), id).tests == "pytest"
+        let _ = pl_sh(root.clone(), repo.clone(), "rm pyproject.toml && printf '# package\\n' > package.blood")?; let id = pl_commit(root.clone(), repo.clone(), "package")?; assert pl_facts(repo.clone(), id).tests == "blood test"
+    }
+}
+
+test "a submodule in the last commit is one file and never breaks a look" {
+    provide { PlHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pl-sub")?; defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = pl_root(tmp)?; std.sys.Env.Test.set("HOME", "$root/home"); let repo = "$root/repo"
+        pl_init(root, repo)?; std.sys.Fs.make_dir_all("$repo/submod")?; pl_init(root, "$repo/submod")?
+        std.sys.write_text("$repo/submod/s.txt", "s\n")?; let sid = pl_commit(root, "$repo/submod", "sub")?
+        std.sys.write_text("$repo/a.txt", "a\n")?
+        let cmd = "git add a.txt && git update-index --add --cacheinfo 160000,$sid,submod && git commit -qm one && git rev-parse HEAD"
+        let id = pl_sh(root, repo, cmd)?.trim()
+        assert pl_now(repo).head == id && pl_facts(repo, id).files == 2u64
+    }
+}
