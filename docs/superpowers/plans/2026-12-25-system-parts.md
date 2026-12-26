@@ -24,6 +24,7 @@ In Debian 13 with bubblewrap 0.12.0 and passt 2025-05-03, as an ordinary user.
 - `pasta` gives a network of its own: `Local` reaches this computer's servers and not the internet, `Full` reaches the internet and not this computer's servers. Sharing the computer's network instead would open the abstract sockets of the desktop session, so it is never shared.
 - A server inside the sandbox can be reached from outside with a second `pasta` that is attached later: `pasta -f --quiet -I hades1 --host-lo-to-ns-lo -t 127.0.0.1/PORT -T none -u none -U none --userns /proc/PID/ns/user --netns /proc/PID/ns/net`, where PID is the outer `bwrap`. **Not in this step.** `-t auto` is not an answer: it opens the port to the whole home network.
 - Killing the first process ends everything inside, for `pasta` and for `bwrap` alone.
+- On Omarchy, a real Linux on x64, with bubblewrap and passt 2026-10-02: the same, 15 ms for one command. It has no `zenity` and no `kdialog`, but the desktop portal, as every desktop has.
 - `secret-tool store` cuts a secret at 8,192 bytes and still says it worked. A missing item is exit code 1 without a word. No key service is exit code 1 with words on standard error.
 
 ---
@@ -59,7 +60,7 @@ pub fn boxed(system: std.os.Target, p: SandboxPolicy, script: str, args: Vec<str
   /bin/sh -c SCRIPT sh ARGS…
   ```
 
-  For `.Local` the program is `/usr/bin/pasta` with `--quiet -t none -T auto -u none -U none -- /usr/bin/bwrap …`, for `.Full` with `--quiet --config-net --no-map-gw -t none -T none -u none -U none -- /usr/bin/bwrap …`. In both, `--unshare-net` is left out of `bwrap`, because `pasta` has already made the network. For `.Full` also `--ro-bind-try /run/systemd/resolve /run/systemd/resolve`, where many systems keep the file that `/etc/resolv.conf` points to. That folder holds no secrets.
+  For `.Local` the program is `/usr/bin/pasta` with `--quiet -t none -T auto -u none -U none -- /usr/bin/bwrap …`, for `.Full` with `--quiet --config-net --no-map-gw -t none -T none -u none -U none -- /usr/bin/bwrap …`. In both, `--unshare-net` is left out of `bwrap`, because `pasta` has already made the network. For `.Full` also `--ro-bind-try /run/systemd/resolve/resolv.conf /run/systemd/resolve/stub-resolv.conf`, `--ro-bind-try /run/NetworkManager/resolv.conf /run/NetworkManager/resolv.conf` and the same for `/run/resolvconf/resolv.conf`. `/etc/resolv.conf` is often a link to one of them. The first takes the place of a list that names 127.0.0.53, which is not there inside. Never the whole folder: it holds a socket.
 
   The environment is `HOME`, `TMPDIR` (both the private folder), `PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin` and `LANG=C.UTF-8`. Paths go through the same check as today, so `BadPath` means the same on both. `watches_files` needs nothing on Linux.
 - [ ] **3. It must be there.** Any other system answers `NotReady` with "Hades cannot protect this computer from agents' commands yet, so agents cannot run any." On Linux `run_job` and `spawn_sandboxed` first run the same command line with the script `exit 0`, which takes about 15 ms. If the program is missing or it does not end with 0, they fail with `NotReady`, and the command never starts. `why` says in plain words what is missing: "Agents cannot run commands, because bubblewrap is not installed." (or passt, for the network), or "… because this computer does not let bubblewrap start: FIRST LINE OF ITS OUTPUT". On the Mac nothing new is run. Every place that catches `SandboxError` shows `why`. A comment beside the check says that it runs before each command, so that a change made while Hades is open is noticed.
@@ -116,10 +117,53 @@ pub fn boxed(system: std.os.Target, p: SandboxPolicy, script: str, args: Vec<str
 
 ---
 
+### Task 3: What the trial on Omarchy added
+
+**Files:** `pkg/app/desktop.blood`, `pkg/app/main.blood`, `pkg/app/package.blood`, `pkg/app/linux/folder.c` (as it is), `pkg/app/desk.blood`, `pkg/app/desk_models.blood`, `pkg/app/line.blood`, `pkg/app/services.blood` (only messages), `charon/client/browser.blood`, their tests. Report: `/tmp/hades-system/desktop.report.md`.
+
+**After Task 2.** On 2026-12-25 the workspace before this plan checked there in 14 seconds. All tests of the accounts, the server, the connections and the core passed. 581 of the window's 598 passed, and the 17 others need the sandbox. OpenSSL 4 works as well.
+
+- [ ] **1. The folder dialog** comes from the desktop portal and not from `zenity` or `kdialog`, which Omarchy does not have. `pkg/app/linux/folder.c` is written and tried: `/tmp/hades-system/folder/folder.c`, with a stand-in for the portal beside it. Do not change its meaning. `hades_folder_start` once, `hades_folder_poll` on each turn of the loop, `hades_folder_stop` when Hades closes. It needs `<dbus/dbus.h>`, which Blood's window needs too. Without a portal the message about typing the path stays. Its extern service has `@target(os: "linux")`, and `package.blood` names the C file under `linux: Link` with the folders of `pkg-config --cflags dbus-1`: `-I/usr/include/dbus-1.0 -I/usr/lib/dbus-1.0/include`, and for Debian `-I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -I/usr/lib/aarch64-linux-gnu/dbus-1.0/include`, and `libs: ["dbus-1"]`. The code for `zenity` and `kdialog` goes away. An answer of -1 is Cancel, -2 is no dialog. Room for the path is 4,096 bytes.
+- [ ] **2. Opening an address must not close the browser.** `xdg-open` becomes the browser itself when none is open yet, and stays as long as it does. Today Hades waits ten seconds, says it failed and ends it. On Linux, in `browser.blood` and in `desktop.blood`: `/bin/sh -c SCRIPT sh ADDRESS`, where the script starts `setsid /usr/bin/xdg-open "$1"` in the background with all three streams at `/dev/null`, looks every 0.1 seconds for at most a second whether it has ended, answers with its exit code if it has, and with 0 if it is still running. A missing `xdg-open` is a failure. Test the script on the Mac with stand-ins for `xdg-open` and `setsid` in a temporary folder: one that ends well, one that fails, one that stays for 5 seconds and is still alive after the answer.
+- [ ] **3. No key service.** The sentence from Task 2 stands in one function, `keys_problem(system)`. The places that catch `CredentialError.Unsupported` and `AccessDenied` in `main`, `desk`, `desk_models`, `line` and `services` use it on Linux and keep today's words elsewhere.
+- [ ] **4.** Checks as in Task 2, and commit: `feat: the desktop's own folder dialog, and links that stay open`.
+
+The folder dialog was opened on Omarchy itself, and closed when the program that asked was killed. Choosing a folder there is still to be tried by hand.
+
+### Task 4: Corrections to the sandbox and git
+
+**Files:** those of Task 1. Report: `/tmp/hades-system/engine2.report.md`. Found by running Task 1 on Omarchy: every escape was blocked and the ordinary tools worked.
+
+- [ ] **1. The network choices do not start.** `PASTA_LOCAL` and `PASTA_FULL` end with `/usr/bin/bwrap`, and `linux_boxed` adds it again, so `bwrap` is asked to run `bwrap`: "execvp /usr/bin/bwrap: No such file or directory". It must be there once. Your test had the same mistake. Write its expected list by hand, from the plan, not from the code. For `.Full` also `--dns none` after `--config-net`: otherwise `pasta` writes a warning about name servers into the command's output, in spite of `--quiet`. In the test about local network access, the line that expects `.None` to refuse a server on 127.0.0.1 is for the Mac: on Linux that is the sandbox's own 127.0.0.1, which nobody else reaches.
+- [ ] **2. Names for the internet:** not the folder `/run/systemd/resolve`, which holds a socket. For `.Full`: `--ro-bind-try /run/systemd/resolve/resolv.conf /run/systemd/resolve/stub-resolv.conf`, `--ro-bind-try /run/NetworkManager/resolv.conf /run/NetworkManager/resolv.conf`, `--ro-bind-try /run/resolvconf/resolv.conf /run/resolvconf/resolv.conf`.
+- [ ] **3. A person without a name in Git.** On a new computer `git commit`, `git merge` and `git commit-tree` stop with "Author identity unknown", on every system. Before each of these the engine asks `git config --get user.name` and `user.email` in the same place. For what is missing it adds `-c user.name=Hades` or `-c user.email=hades@hades.invalid`. A name that is there always wins, and nothing is written into the person's settings. Tests: the engine's work with an empty `HOME` and `GIT_CONFIG_NOSYSTEM=1`, or whatever the tests' way of having no name is on a Mac, where git may invent one: check with `user.useConfigOnly=true` in the test's own settings.
+- [ ] **4. The test "a planted repository cannot make the engine run its programs"** gets the right answer for Linux: there the script does plant it, `commit_work` refuses with the sentence from `stage_all`, and the marker is not there. On the Mac it stays as it is.
+- [ ] **5. "An app and all it started end when Hades is gone, however it went",** `pkg/app/preview_runs_tests.blood`: on Linux the numbers in the two `.pid` files are those of the sandbox's own list, so `pv_gone` looks at strangers. Prove it another way, the same on both systems: the stubborn child adds a letter to a file in the worktree every 50 ms, and after the end the file stops growing. `ended` is signal 9 on the Mac and exit code 137 on Linux, where `pasta` passes it on.
+- [ ] **6.** Checks as in Task 1, and commit: `fix: the network choices start on Linux, and Git needs no name`.
+
+### Task 5: Icons and headings that are ours
+
+**After tasks 2 and 3 are merged. Files:** new `pkg/app/icons.blood`, new `pkg/app/font_files.blood` (made by a script, like `face_pictures.blood`), `pkg/app/look.blood`, `pkg/app/main.blood`, `pkg/app/gallery.blood`, and every file that calls `v.system_symbol`; their tests. Report: `/tmp/hades-system/icons.report.md`.
+
+Apple's symbols exist only on the Mac. Elsewhere they are empty boxes. `pkg/app/fonts` holds two small fonts, both free to ship: `hades-icons.ttf` with 28 icons cut from Lucide, and `hades-headings.ttf`, Barlow Condensed Medium, in place of Avenir Next Condensed. Long text keeps the system's own typeface on every system.
+
+- [ ] **1.** `font_files.blood` holds both as base64, as the faces are held. `scripts/` or the comment at its top says how it is made.
+- [ ] **2.** `font_dir(dir)`: on a system that is not the Mac, the two files are written to `DATA FOLDER/fonts` when they are missing or differ, before the window opens. `fonts()` takes that folder and registers `FACE_SIGN` and a new `FACE_ICON` (`ui.FACE_USER + 1`) by their paths. A path with a slash is a file for Blood. On the Mac it stays Avenir, and no file is written. If writing fails, Hades starts with the system's typeface and without icons, and does not stop. The gallery and `show_stopped` use the same.
+- [ ] **3.** `icon(mut v, key, name, box, pt, weight, color)` in `icons.blood` is the only place that draws an icon. On the Mac it calls `v.system_symbol` with the arguments of today, so not one point moves. Elsewhere it draws the character of that name in `FACE_ICON`, centred in the same box, as decoration that no screen reader reads and no pointer hits. All 18 calls of `v.system_symbol` go through it. The table of names, a test for each: every name that any screen can ask for is in it, and an unknown name draws the wrench.
+
+  ```
+  {"arrow.clockwise": 57673, "arrow.up": 57418, "checkmark": 57452, "checkmark.circle": 57894, "checkmark.circle.fill": 57468, "chevron.down": 57453, "chevron.left": 57454, "chevron.right": 57455, "circle": 57462, "clock": 57479, "doc.text": 57548, "exclamationmark.triangle.fill": 57747, "eye": 57530, "folder": 57559, "gearshape": 57684, "globe": 57576, "info.circle.fill": 57593, "lightbulb": 57794, "magnifyingglass": 57681, "pencil": 57849, "person": 57759, "plusminus": 58124, "sidebar.left": 57642, "terminal": 57729, "tray.and.arrow.up": 57758, "wrench": 57777, "xmark": 57778, "xmark.circle": 57476}
+  ```
+- [ ] **4.** Checks: as in Task 2. Commit: `feat: Hades brings its own icons and heading typeface where Apple's are missing`.
+
+---
+
 ## After both, by the reviewer
 
 - [ ] Read both changes, merge, `blood check`, all tests on the Mac.
 - [ ] In Debian, in Docker: the tests of `hades.engine`, `charon.client` and the new files of `hades.app`; `secret-tool` with a real key service; `hades.app.main.main` is built and opens under X11.
 - [ ] On the Mac, with a data folder for trials: sign-in, a key that was saved before is still found, invite link on the clipboard, folder picker, a picture of a person, a task that runs commands, a preview.
 - [ ] Later, on real Linux: Wayland, the picker, the key service's question to unlock.
-- [ ] Not in this step: the Browser tool and pictures of pages on Linux, previews that a browser outside reaches, own fonts, packages, and all of Windows.
+- [ ] Every screen in a window 626 points wide, as Omarchy gives it.
+- [ ] Done on Omarchy: `secret-tool` with a real key service in a session of its own, secrets of 5 to 20,000 bytes, a shorter one after a longer one, deleting, not found, and no service.
+- [ ] Not in this step: the Browser tool and pictures of pages on Linux, previews that a browser outside reaches, packages, and all of Windows.
