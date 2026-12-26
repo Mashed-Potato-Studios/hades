@@ -1,0 +1,102 @@
+/// Running one release step, its log, and the tools it starts.
+namespace hades.release
+
+bundle ToolHost = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live }
+
+priv fn tl_script(dir: str, name: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/$name"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "#!/bin/sh\n$body")?
+}
+
+priv fn tl_err(got: Result<str, ReleaseError>) -> ReleaseError {
+    match got {
+        .Ok(_) => ReleaseError.Refused { why: "The step should have failed." }
+        .Err(e) => e.clone()
+    }
+}
+
+test "real tools sit at their full paths, with blood under the person's home" {
+    let t = real_tools("/Users/pat")
+    assert t.blood == "/Users/pat/.blood/bin/blood"
+    assert t.git == "/usr/bin/git"
+    assert t.codesign == "/usr/bin/codesign"
+    assert t.security == "/usr/bin/security"
+    assert t.ditto == "/usr/bin/ditto"
+}
+
+test "release settings default to no signer and the hades notary profile" {
+    let empty = std.json.decode<ReleaseSettings>("{}")?
+    assert empty == ReleaseSettings {}
+    assert empty.signer == "" && empty.notary_profile == "hades"
+    let set = std.json.decode<ReleaseSettings>("{\"signer\":\"AABB\",\"notary_profile\":\"hades-test\"}")?
+    assert set.signer == "AABB" && set.notary_profile == "hades-test"
+    let again = std.json.decode<ReleaseSettings>(std.json.encode<ReleaseSettings>(set.clone()))?
+    assert again == set
+}
+
+test "a step returns its output and keeps the whole log" {
+    provide { ToolHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-tools")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root")
+        tl_script(root, "hello", "echo one\necho two >&2\nexit 0\n")?
+        let logs = "$root/logs"
+        let out = run_step("say hello", "$root/hello", [], root, logs)?
+        assert out == "one\ntwo\n"
+        assert std.sys.Fs.read_text("$logs/say-hello.log")? == "one\ntwo\n"
+    }
+}
+
+test "a failed step names itself, its exit code and the last 20 lines" {
+    provide { ToolHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-tools-fail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root")
+        tl_script(root, "noisy", "i=1\nwhile [ $$i -le 25 ]; do echo line$$i; i=$$((i+1)); done\nexit 7\n")?
+        let logs = "$root/logs"
+        let err = tl_err(try run_step("build app", "$root/noisy", [], root, logs))
+        let words = error_text(err)
+        assert words.contains("build app") && words.contains("exit code 7")
+        assert words.contains("line25")
+        assert words.contains("line6")
+        assert !words.contains("line5\n")
+        let full = std.sys.Fs.read_text("$logs/build-app.log")?
+        assert full.contains("line1\n") && full.contains("line25\n")
+    }
+}
+
+test "a step that runs too long is stopped and its output is still kept" {
+    provide { ToolHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-tools-limit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root")
+        tl_script(root, "slow", "echo started\nsleep 5\n")?
+        let logs = "$root/logs"
+        let err = tl_err(try run_step_limit("slow step", "$root/slow", [], root, logs, 1_000_000_000))
+        let words = error_text(err)
+        assert words.contains("slow step") && words.contains("ran out of time")
+        assert words.contains("started")
+        assert STEP_TIME_LIMIT_NS == 20u64 * 60u64 * 1_000_000_000u64
+    }
+}
+
+test "a signing step that runs out of time says the password window was probably not answered" {
+    provide { ToolHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-tools-sign-timeout")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root")
+        tl_script(root, "slow-sign", "echo waiting\nsleep 5\n")?
+        let logs = "$root/logs"
+        let err = tl_err(try run_step_limit("sign", "$root/slow-sign", [], root, logs, 1_000_000_000))
+        let words = error_text(err)
+        assert words.contains("sign") && words.contains("ran out of time")
+        assert words.contains("password") && words.contains("not answered")
+        assert words.contains("waiting")
+    }
+}

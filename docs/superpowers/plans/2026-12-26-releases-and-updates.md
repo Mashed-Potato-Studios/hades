@@ -122,6 +122,16 @@ pub fn make_mac_app(root: str, out: str, b: Build, signer: str, t: Tools) -> str
 
 ---
 
+### Task 2a: What the first real build showed
+
+Found on 2026-12-26 while building and signing for real.
+
+- [ ] **Signing can wait for the person.** macOS asks for the Mac's password the first time a program wants the certificate's key, and `codesign` waits silently. Before the signing step the program prints "Signing. macOS may ask for your password in a window of its own." When the step ends by its time limit, the sentence says that this window was probably not answered.
+- [ ] **No dead sign-in.** The app's account server runs inside the app and needs keys from Google or GitHub that no invited person has, so the first screen would be a dead end. While no server is named in Settings and the data folder has no `accounts-keys.env`, setup begins with "What should we call you?", and neither the setup nor the menu offers **Sign in**. With a server named or the keys there, everything stays as it is.
+- [ ] Tests first for both. Commits `fix: the release program says that macOS may ask` and `fix: no sign-in where there is nothing to sign in to`.
+
+---
+
 ## Step 2: a disk image that Apple has checked
 
 ### Task 3: Image, update archive and Apple's check

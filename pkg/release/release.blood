@@ -1,0 +1,204 @@
+/// The release commands: `release mac-app OUT [--unsigned]`.
+namespace hades.release
+
+/// Reads `settings.json` from the release folder; a file that is not there means the defaults.
+pub fn read_settings(path: str) -> ReleaseSettings needs { std.sys.Fs } fails { ReleaseError } {
+    let present = match try std.sys.Fs.exists(path) {
+        .Ok(yes) => yes,
+        .Err(e) => {
+            match e {
+                std.sys.IoError { kind: _, path: seen } => fail .Refused { why: "Could not look for $seen. Check that the release folder is there and you may read it." }
+            }
+        }
+    }
+    if !present { return ReleaseSettings {} }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: seen } => fail .Refused { why: "Could not read $seen. Check that settings.json is readable." }
+        std.Malformed { .. } => fail .Refused { why: "settings.json at $path is not text. Write it again with your signer and notary profile." }
+    }
+    match try std.json.decode<ReleaseSettings>(text) {
+        .Ok(settings) => settings,
+        .Err(e) => {
+            match e {
+                std.json.Bad { .. } => fail .Refused { why: "settings.json at $path cannot be read. Write it as {\"signer\":\"<40 hexadecimal digits>\",\"notary_profile\":\"hades\"}." }
+            }
+        }
+    }
+}
+
+/// The value of one `pub const NAME: str = "..."` in a Blood file.
+priv fn const_value(text: str, name: str) -> Option<str> {
+    let key = "pub const ${name}: str = \""
+    let start = std.text.find_sub_in(text, 0, text.len, key) ?? return .None
+    let from = start + key.len
+    let end = std.text.find_sub_in(text, from, text.len, "\"") ?? return .None
+    .Some(text[from..end].clone())
+}
+
+/// The count of a second nightly in a day, as in `0.1.0-nightly.20261227.2`.
+priv fn count_in_version(version: str) -> u64 {
+    let at = std.text.find_sub_in(version, 0, version.len, "-nightly.") ?? return 1u64
+    let rest = version[at + 9..version.len].clone()
+    let parts = std.text.split(rest, ".")
+    if parts.len() < 2u64 { return 1u64 }
+    std.text.parse_u64(parts[1]) ?? 1u64
+}
+
+/// Today's date in the machine's time zone, as 2026-12-27, falling back to UTC.
+pub fn today_date() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let dt = match try std.time.local(now) {
+        .Ok(d) => d,
+        .Err(e) => {
+            let _ = e
+            std.time.utc(now)
+        }
+    }
+    std.time.format_date(dt.date)
+}
+
+/// Lists the Developer ID Application certificates, or says none is there and how to set a signer.
+priv fn signing_help(root: str, out: str, t: Tools) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let logs = "$out/logs"
+    let steps = "Write the SHA-1 hash of the one to use in settings.json in the release folder as {\"signer\":\"<hash>\"}, or run again with --unsigned to build without signing."
+    let listed = match try run_step("list certificates", t.security, ["find-identity", "-v", "-p", "codesigning"], root, logs) {
+        .Ok(text) => text,
+        .Err(e) => return "${error_text(e)}\n$steps"
+    }
+    let found: Vec<str> = []
+    for line in std.text.split(listed, "\n") {
+        if line.contains("Developer ID Application") {
+            found.push(line.trim().clone())
+        }
+    }
+    let head = if found.is_empty() {
+        "No Developer ID Application certificate is in the keychain."
+    } else {
+        "These Developer ID Application certificates are in the keychain:\n${std.text.join(found, "\n")}"
+    }
+    "$head\n$steps"
+}
+
+/// Whether `path` is the checkout `root` itself or lies inside it.
+priv fn ma_inside_checkout(root: str, path: str) -> bool {
+    if path == root { return true }
+    path.starts_with("$root/")
+}
+
+/// Whether git ignores `path` inside the checkout at `root`.
+priv fn ma_git_ignores(root: str, path: str, t: Tools, logs: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    match try run_step("check ignored", t.git, ["check-ignore", "-q", "--", path.clone()], root, logs) {
+        .Ok(_) => true,
+        .Err(e) => match e {
+            .Failed { code: 1, .. } => false,
+            _ => fail e,
+        }
+    }
+}
+
+/// Runs `release mac-app OUT [--unsigned]` against `root` with the given day, for tests and the command.
+pub fn mac_app_command(root: str, out: str, unsigned: bool, settings: ReleaseSettings, t: Tools, today: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { ReleaseError } {
+    let had_out = match try std.sys.Fs.exists(out) {
+        .Ok(yes) => yes,
+        .Err(e) => fail ma_io_why("look for the output folder", e),
+    }
+    try { std.sys.Fs.make_dir_all(out)? } catch { e => fail ma_io_why("make the output folder", e) }
+    let full_out = match try std.path.resolve(out) {
+        .Ok(path) => path,
+        .Err(e) => fail ma_io_why("resolve the output folder", e),
+    }
+    let checkout = match try std.path.resolve(root) {
+        .Ok(path) => path,
+        .Err(e) => fail ma_io_why("resolve the checkout", e),
+    }
+    let logs = "$full_out/logs"
+    if ma_inside_checkout(checkout, full_out) {
+        if !ma_git_ignores(checkout, full_out, t, logs)? {
+            if !had_out { ma_remove_quiet(full_out) }
+            fail .Refused { why: "The output folder $full_out is inside the checkout $checkout, and git does not ignore it. Its files would make the checkout look changed. Write OUT outside the checkout or add it to .gitignore." }
+        }
+    }
+    let version_path = "$checkout/pkg/app/version.blood"
+    let text = try {
+        std.sys.Fs.read_text(version_path)?
+    } catch {
+        std.sys.IoError { kind: _, path: seen } => fail .Refused { why: "Could not read $seen. Run this from the checkout you want to release." }
+        std.Malformed { .. } => fail .Refused { why: "$version_path is not text. Fix the version file before building." }
+    }
+    let version = const_value(text, "VERSION") ?? { fail .Refused { why: "$version_path has no VERSION. Put the version in pkg/app/version.blood first." } }
+    if !valid_version(version) {
+        fail .Refused { why: "The version \"$version\" in $version_path is not a semantic version, such as 0.1.0 or 0.1.0-nightly.20261227." }
+    }
+    let signer = if unsigned { "" } else { settings.signer.clone() }
+    if !unsigned && signer.trim().is_empty() {
+        fail .Refused { why: signing_help(checkout, full_out, Tools { blood: t.blood.clone(), git: t.git.clone(), codesign: t.codesign.clone(), security: t.security.clone(), ditto: t.ditto.clone() }) }
+    }
+    let head = run_step("read commit", t.git, ["rev-parse", "HEAD"], checkout, logs)?.trim().clone()
+    if head.is_empty() {
+        fail .Refused { why: "Git did not give a commit for HEAD. Check out the commit you want to release." }
+    }
+    let number = build_number(today, count_in_version(version))
+    let b = Build { version: version.clone(), commit: head, built: today.clone(), number }
+    make_mac_app(checkout, full_out, b, signer, t)?
+}
+
+/// Prints one line to standard output, returning false if it could not be written.
+priv fn say_stdout(line: str) -> bool needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out("$line\n") {
+        .Ok(_) => true,
+        .Err(_) => false
+    }
+}
+
+/// The command line: `release mac-app OUT [--unsigned]`.
+priv fn run_cli() -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 2u64 || args[0] != "mac-app" {
+        std.sys.Stdio.eprintln("Use \"release mac-app OUT [--unsigned]\" to build the Mac app.")
+        return 2
+    }
+    let unsigned = args.len() == 3u64 && args[2] == "--unsigned"
+    if args.len() > 3u64 || (args.len() == 3u64 && !unsigned) {
+        std.sys.Stdio.eprintln("Use \"release mac-app OUT [--unsigned]\" to build the Mac app.")
+        return 2
+    }
+    let out = args[1].clone()
+    let root = match try std.path.resolve(".") {
+        .Ok(path) => path,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(error_text(ma_io_why("find the checkout you are standing in", e)))
+            return 1
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? {
+        std.sys.Stdio.eprintln("HOME is not set, so Hades cannot find the release folder. Set HOME and run this again.")
+        return 1
+    }
+    let folder = "$home/Library/Application Support/Hades Release"
+    let settings = match try read_settings("$folder/settings.json") {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(error_text(e))
+            return 1
+        }
+    }
+    let today = today_date()
+    match try mac_app_command(root, out, unsigned, settings, real_tools(home), today) {
+        .Ok(path) => {
+            if say_stdout(path) { 0 } else { 1 }
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln(error_text(e))
+            1
+        }
+    }
+}
+
+/// The release program without a window.
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        run_cli()
+    }
+}
