@@ -1,0 +1,398 @@
+/// Copying a project from an address with real Git in a temporary folder, and the words for what went wrong.
+namespace hades.engine
+bundle CopyHost = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live }
+priv fn cp_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+priv fn cp_read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+priv fn cp_sh(root: str, cwd: str, script: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let spec = RunSpec {
+        program: "/bin/sh", args: ["-ec", script.clone()], cwd: cwd.clone(),
+        env: ["PATH=/usr/bin:/bin", "HOME=$root/home", "LC_ALL=C"],
+    }
+    let out = std.bytes.Bytes.new()
+    let end = run_streaming(spec, { b => out.push_bytes(b); true })?
+    if end != .Exited(0) {
+        std.r#test.fail_msg("$script: ${std.text.from_utf8_lossy(out.view_of())}")
+    }
+}
+priv fn cp_root(tmp: std.r#test.TempDir) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.resolve(tmp.path())?
+    std.sys.Fs.make_dir_all("$root/home")?
+    std.sys.Fs.make_dir_all("$root/Projects")?
+    root
+}
+priv fn cp_chmod(script: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let spec = RunSpec { program: "/bin/chmod", args: ["755", script.clone()], env: ["PATH=/usr/bin:/bin"] }
+    if run_streaming(spec, { _ => true })? != .Exited(0) { std.r#test.fail_msg("chmod failed") }
+}
+priv fn cp_script(path: str, body: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path.clone(), body)?
+    cp_chmod(path.clone())?
+}
+priv fn cp_from(url: str, host: str) -> hades.core.CopyFrom {
+    hades.core.CopyFrom { url: url.clone(), folder: "shop", host: host.clone(), github: "" }
+}
+priv fn cp_extra(allow_file: bool) -> GitExtra {
+    if allow_file {
+        GitExtra { config: ["protocol.file.allow=always"] }
+    } else {
+        GitExtra {}
+    }
+}
+/// A source repository with one commit, made in the test's own folder.
+priv fn cp_source(root: str, path: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    cp_sh(root, root.clone(), "git init -q --template= -b main '$path' && printf hello > '$path/a.txt' && git -C '$path' add a.txt && git -C '$path' -c user.name=Pat -c user.email=pat@example.com commit -qm start")?
+}
+priv fn cp_copy(from: hades.core.CopyFrom, place: str, extra: GitExtra) -> std.Result<CopyEnd, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    try {
+        .Ok(copy_project(from.clone(), place.clone(), extra, { _ => () }, { => true })?)
+    } catch {
+        StartError.Refused { why } => .Err(why.clone()),
+    }
+}
+priv fn cp_names(root: str, parent: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let listed = try { std.sys.Fs.list("$root/$parent")? } catch { std.sys.IoError { .. } => return out }
+    for e in listed { out.push(e.name.clone()) }
+    out
+}
+test "what Git says becomes one sentence for each known trouble, and one safe line for the rest" {
+    let github = "GitHub did not let Hades in. Check the address. If the project is private, sign in to GitHub first."
+    assert copy_failure("fatal: could not read Username for 'https://github.com': terminal prompts disabled\n", "github.com", 128u8) == github; assert copy_failure("remote: Repository not found.\n", "github.com", 128u8) == github
+    assert copy_failure("fatal: Authentication failed for 'https://github.com/you/shop.git'\n", "github.com", 128u8) == github; assert copy_failure("git@github.com: Permission denied (publickey).\n", "github.com", 128u8) == github
+    let tail = "fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n"
+    assert copy_failure("git@github.com: Permission denied (publickey).\n${tail}", "github.com", 128u8) == github; assert copy_failure("git@example.com: Permission denied (publickey).\n${tail}", "example.com", 128u8)
+        == "example.com did not let Hades in. Check the address. If the project is private, sign in to example.com first."
+    assert copy_failure("fatal: repository 'https://example.com/a/b.git/' not found\n", "example.com", 128u8)
+        == "There is no project at that address on example.com. Check the address."
+    assert copy_failure("Could not resolve host: NAME\n", "example.com", 128u8)
+        == "example.com could not be reached. Check the address and your connection."
+    assert copy_failure("ssh: Could not resolve hostname NAME: nodename nor servname provided\n${tail}", "example.com", 128u8)
+        == "example.com could not be reached. Check the address and your connection."
+    assert copy_failure("Failed to connect to HOST port N after N ms: Couldn't connect to server\n", "example.com", 128u8)
+        == "example.com could not be reached. Check the address and your connection."
+    assert copy_failure("Host key verification failed.\n${tail}", "example.com", 128u8)
+        == "This computer has never connected to example.com. Run ssh example.com once in a terminal, then try again."
+    assert copy_failure("error: pack-objects died\nfatal: write error: No space left on device\n", "example.com", 128u8)
+        == "There is not enough space on this computer to copy the project."
+    let odd = copy_failure("fatal: odd failure at 'https://alice:secret@example.com/a/b.git' by git@example.com:you/shop\n", "example.com", 128u8)
+    assert odd.starts_with("Copying did not work. fatal: odd failure"); assert !odd.contains("alice") && !odd.contains("secret") && !odd.contains("example.com/") && !odd.contains("git@")
+    assert !odd.contains("\n"); assert copy_failure("", "example.com", 7u8).starts_with("Copying did not work.")
+}
+test "a copy makes the project at its place, keeps origin, and works into an empty folder and new parents" {
+    provide { CopyHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-copy-ok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = cp_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let src = "$root/src"
+        cp_source(root.clone(), src.clone())?
+        let url = "file://${src}"
+        let from = cp_from(url.clone(), "example.com")
+        let place = "$root/Projects/tide-shop"
+        let got = cp_copy(from.clone(), place.clone(), cp_extra(true))
+        assert got == .Ok(CopyEnd.Copied { repo: place.clone(), submodules: false }); assert cp_read("$place/a.txt") == "hello"
+        assert cp_exists("$place/.git")
+        let origin = git_read(repo_place(place.clone()), ["config", "--get", "remote.origin.url"])?.trim().clone()
+        assert origin == url
+        let names = cp_names(root, "Projects")
+        assert names == ["tide-shop"]
+        let old_empty = "$root/Projects/empty"
+        std.sys.Fs.create_dir_mode(old_empty.clone(), 0o755)?
+        let got2 = cp_copy(from.clone(), old_empty.clone(), cp_extra(true))
+        assert got2 == .Ok(CopyEnd.Copied { repo: old_empty.clone(), submodules: false }); assert cp_read("$old_empty/a.txt") == "hello"
+        let deep = "$root/New/deep/tide"
+        let got3 = cp_copy(from, deep.clone(), cp_extra(true))
+        assert got3 == .Ok(CopyEnd.Copied { repo: deep.clone(), submodules: false }); assert cp_read("$deep/a.txt") == "hello"
+        assert cp_exists("$root/New/deep")
+    }
+}
+test "an empty project copies with its origin, and a project with submodules says so without fetching them" {
+    provide { CopyHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-copy-empty")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = cp_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let empty_src = "$root/empty-src"
+        cp_sh(root.clone(), root.clone(), "git init -q --template= -b main '$empty_src'")?
+        let url = "file://${empty_src}"
+        let place = "$root/Projects/empty"
+        let got = cp_copy(cp_from(url.clone(), "example.com"), place.clone(), cp_extra(true))
+        assert got == .Ok(CopyEnd.Empty { repo: place.clone() }); assert cp_exists("$place/.git")
+        let origin = git_read(repo_place(place.clone()), ["config", "--get", "remote.origin.url"])?.trim().clone()
+        assert origin == url; assert cp_names(root, "Projects/empty") == [".git"]
+        let sub = "$root/sub"
+        cp_sh(root.clone(), root.clone(), "git init -q --template= -b main '$sub' && printf inner > '$sub/inner.txt' && git -C '$sub' add inner.txt && git -C '$sub' -c user.name=Pat -c user.email=pat@example.com commit -qm inner")?
+        let src = "$root/with-sub"
+        cp_sh(root.clone(), root.clone(), "git init -q --template= -b main '$src' && printf top > '$src/top.txt' && git -C '$src' add top.txt && git -C '$src' -c user.name=Pat -c user.email=pat@example.com commit -qm top && git -C '$src' -c protocol.file.allow=always -c user.name=Pat -c user.email=pat@example.com submodule add '$sub' deps/inner && git -C '$src' -c user.name=Pat -c user.email=pat@example.com commit -qm sub")?
+        let placed = "$root/Projects/with-sub"
+        let got2 = cp_copy(cp_from("file://${src}", "example.com"), placed.clone(), cp_extra(true))
+        assert got2 == .Ok(CopyEnd.Copied { repo: placed.clone(), submodules: true })
+        assert cp_exists("$placed/.gitmodules")
+        assert !cp_exists("$placed/deps/inner/inner.txt")
+    }
+}
+test "a place inside another project, or already taken, is refused and left alone" {
+    provide { CopyHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-copy-place")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = cp_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let outer = "$root/outer"
+        cp_source(root.clone(), outer.clone())?
+        let from = cp_from("https://github.com/you/shop", "github.com")
+        let inside = "$root/outer/deep/shop"
+        match cp_copy(from.clone(), inside.clone(), cp_extra(false)) {
+            .Err(why) => assert why.contains("is inside the project $outer"),
+            .Ok(_) => assert false,
+        }
+        assert !cp_exists("$root/outer/deep")
+        let file_place = "$root/Projects/file"
+        std.sys.write_text(file_place.clone(), "keep")?
+        match cp_copy(from.clone(), file_place.clone(), cp_extra(false)) {
+            .Err(why) => assert why.contains("taken"),
+            .Ok(_) => assert false,
+        }
+        assert cp_read(file_place.clone()) == "keep"
+        let real = "$root/real"
+        std.sys.Fs.make_dir_all(real.clone())?
+        let link_place = "$root/Projects/link"
+        std.sys.Fs.symlink(real.clone(), link_place.clone())?
+        match cp_copy(from.clone(), link_place.clone(), cp_extra(false)) {
+            .Err(why) => assert why.contains("taken"),
+            .Ok(_) => assert false,
+        }
+        assert cp_exists(link_place.clone())
+        assert std.sys.Fs.read_link(link_place)?.contains("real")
+        let full = "$root/Projects/full"
+        std.sys.Fs.make_dir_all(full.clone())?
+        std.sys.write_text("$full/old.txt", "old")?
+        match cp_copy(from, full.clone(), cp_extra(false)) {
+            .Err(why) => assert why.contains("taken"),
+            .Ok(_) => assert false,
+        }
+        assert cp_read("$full/old.txt") == "old"
+    }
+}
+test "a place that becomes a file or a link while Git runs is refused and the copy is taken away" {
+    provide { CopyHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-copy-race")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = cp_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let from = cp_from("https://github.com/you/shop", "github.com")
+        let place = "$root/Projects/shop"
+        let script = "$root/plant-git"
+        cp_script(script.clone(), "#!/bin/sh\nprintf keep > '$place'\nexit 0\n")?
+        let extra = GitExtra { program: script.clone(), config: ["protocol.file.allow=always"] }
+        match cp_copy(from.clone(), place.clone(), extra) {
+            .Err(why) => assert why.contains("taken"),
+            .Ok(_) => assert false,
+        }
+        assert cp_read(place.clone()) == "keep"
+        let names = cp_names(root, "Projects")
+        assert names == ["shop"]
+        let link_place = "$root/Projects/link"
+        let elsewhere = "$root/elsewhere"
+        std.sys.Fs.make_dir_all(elsewhere.clone())?
+        let script2 = "$root/link-git"
+        cp_script(script2.clone(), "#!/bin/sh\nln -s '$elsewhere' '$link_place'\nexit 0\n")?
+        let extra2 = GitExtra { program: script2, config: ["protocol.file.allow=always"] }
+        match cp_copy(from, link_place.clone(), extra2) {
+            .Err(why) => assert why.contains("taken"),
+            .Ok(_) => assert false,
+        }
+        assert std.sys.Fs.read_link(link_place)?.contains("elsewhere")
+        assert !cp_exists("$elsewhere/a.txt")
+    }
+}
+test "a failed copy leaves no copy folder, removes only the parents it made, and keeps one with something in it" {
+    provide { CopyHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-copy-fail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = cp_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let from = cp_from("https://github.com/you/shop", "github.com")
+        let script = "$root/fail-git"
+        cp_script(script.clone(), "#!/bin/sh\necho 'fatal: odd failure' >&2\nexit 1\n")?
+        let extra = GitExtra { program: script.clone(), config: ["protocol.file.allow=always"] }
+        let miss = "$root/Gone/deep/shop"
+        match cp_copy(from.clone(), miss.clone(), extra) {
+            .Err(why) => assert why == "Copying did not work. fatal: odd failure",
+            .Ok(_) => assert false,
+        }
+        assert !cp_exists("$root/Gone")
+        let place = "$root/Kept/deep/shop"
+        let keep_script = "$root/keep-git"
+        cp_script(keep_script.clone(), "#!/bin/sh\nprintf kept > '$root/Kept/deep/kept.txt'\necho bad >&2\nexit 1\n")?
+        let kept_extra = GitExtra { program: keep_script, config: ["protocol.file.allow=always"] }
+        match cp_copy(from, place, kept_extra) {
+            .Err(_) => {}
+            .Ok(_) => assert false,
+        }
+        assert cp_read("$root/Kept/deep/kept.txt") == "kept"
+        assert !cp_exists("$root/Kept/deep/shop")
+        let names = cp_names(root, "Kept/deep")
+        assert names == ["kept.txt"]
+    }
+}
+test "a stop leaves no copy folder, and a stop during the last step counts as done" {
+    provide { CopyHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-copy-stop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = cp_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let from = cp_from("https://github.com/you/shop", "github.com")
+        let marker = "$root/stop-now"
+        let script = "$root/hang-git"
+        cp_script(script.clone(), "#!/bin/sh\ntouch '$marker'\nprintf x\nsleep 30\n")?
+        let extra = GitExtra { program: script, config: ["protocol.file.allow=always"] }
+        let place = "$root/Gone/shop"
+        let got: std.Result<CopyEnd, str> = try {
+            .Ok(copy_project(from.clone(), place.clone(), extra, { _ => () }, { => !cp_exists(marker) })?)
+        } catch {
+            StartError.Refused { why } => { std.r#test.fail_msg("stopped copy failed: $why"); std.Result<CopyEnd, str>.Ok(CopyEnd.Stopped) }
+        }
+        assert got == .Ok(CopyEnd.Stopped)
+        assert !cp_exists("$root/Gone")
+        let done_marker = "$root/done-now"
+        let done_script = "$root/done-git"
+        cp_script(done_script.clone(), "#!/bin/sh\ntouch '$done_marker'\nexit 0\n")?
+        let done_extra = GitExtra { program: done_script, config: ["protocol.file.allow=always"] }
+        let done_place = "$root/Projects/finished"
+        let got2: std.Result<CopyEnd, str> = try {
+            .Ok(copy_project(from, done_place.clone(), done_extra, { _ => () }, { => !cp_exists(done_marker) })?)
+        } catch {
+            StartError.Refused { why } => { std.r#test.fail_msg("finished copy failed: $why"); std.Result<CopyEnd, str>.Ok(CopyEnd.Stopped) }
+        }
+        match got2 {
+            .Ok(.Copied { repo, .. }) => assert repo == done_place,
+            .Ok(.Empty { repo }) => assert repo == done_place,
+            _ => assert false,
+        }
+        assert cp_exists(done_place)
+    }
+}
+test "copy passes the command, safe environment and extra settings to a stand-in for Git" {
+    provide { CopyHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-copy-env")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = cp_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let log1 = "$root/log1"
+        let log2 = "$root/log2"
+        let script = "$root/log-git"
+        cp_script(script.clone(), "#!/bin/sh\n{ printf 'ARGS:'; for a in \"$$@\"; do printf ' [%s]' \"$$a\"; done; printf '\\n'; env; } > \"$$LOG\"\nprintf 'fatal: stand-in failed\\n' >&2\nexit 1\n")?
+        let from = cp_from("https://github.com/you/shop", "github.com")
+        let place = "$root/Projects/shop"
+        std.sys.Env.Test.set("SSH_AUTH_SOCK", "/tmp/agent.sock")
+        let extra1 = GitExtra {
+            program: script.clone(),
+            config: ["protocol.file.allow=always", "custom.one=two"],
+            env: ["LOG=$log1", "EXTRA_FLAG=yes"],
+        }
+        let got1 = cp_copy(from.clone(), place.clone(), extra1)
+        assert got1.is_err()
+        let text1 = cp_read(log1.clone())
+        assert text1.contains("ARGS:")
+        assert text1.contains("[clone]")
+        assert text1.contains("[--progress]")
+        assert text1.contains("[--no-recurse-submodules]")
+        assert text1.contains("[--template=]")
+        assert text1.contains("[--]")
+        assert text1.contains("[${from.url}]")
+        assert text1.contains(".hades-copy-1]")
+        assert text1.contains("protocol.ext.allow=never")
+        assert text1.contains("protocol.file.allow=never")
+        assert text1.contains("protocol.file.allow=always")
+        assert text1.contains("custom.one=two")
+        assert text1.contains("HOME=$root/home")
+        assert text1.contains("GIT_SSH_COMMAND=/usr/bin/ssh -o BatchMode=yes")
+        assert text1.contains("GIT_ASKPASS=/usr/bin/false"); assert text1.contains("SSH_ASKPASS=/usr/bin/false")
+        assert text1.contains("SSH_AUTH_SOCK=/tmp/agent.sock")
+        assert text1.contains("GIT_TERMINAL_PROMPT=0")
+        assert text1.contains("EXTRA_FLAG=yes")
+        std.sys.Env.Test.unset("SSH_AUTH_SOCK")
+        let extra2 = GitExtra {
+            program: script,
+            config: ["protocol.file.allow=always"],
+            env: ["LOG=$log2"],
+        }
+        let _ = cp_copy(from, place, extra2)
+        let text2 = cp_read(log2)
+        assert !text2.contains("SSH_AUTH_SOCK=")
+        assert text2.contains("GIT_SSH_COMMAND=/usr/bin/ssh -o BatchMode=yes")
+    }
+}
+test "progress is read from both labels at carriage returns, split chunks, and at most four times a second" {
+    provide { CopyHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-copy-progress")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = cp_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let from = cp_from("https://github.com/you/shop", "github.com")
+        let script = "$root/progress-git"
+        cp_script(script.clone(), "#!/bin/sh\nprintf 'Receiving ob'\nsleep 0.02\nprintf 'jects:  45%%\\rUpdating files:  60%%\\r'\nexit 0\n")?
+        let seen: Vec<str> = []
+        let place = "$root/Projects/one"
+        let got: std.Result<CopyEnd, str> = try { .Ok(copy_project(from.clone(), place, GitExtra { program: script, config: ["protocol.file.allow=always"] }, { t => seen.push(t.clone()) }, { => true })?) } catch { StartError.Refused { why } => { std.r#test.fail_msg("progress copy failed: $why"); std.Result<CopyEnd, str>.Ok(CopyEnd.Stopped) } }
+        assert got.is_ok()
+        assert seen.len() == 1u64
+        assert seen[0] == "Copying, 45 %"
+        let slow = "$root/slow-git"
+        cp_script(slow.clone(), "#!/bin/sh\nprintf 'Receiving objects:  45%%\\r'\nsleep 0.3\nprintf 'Updating files:  60%%\\r'\nexit 0\n")?
+        let seen2: Vec<str> = []
+        let place2 = "$root/Projects/two"
+        let _: std.Result<CopyEnd, str> = try { .Ok(copy_project(from, place2, GitExtra { program: slow, config: ["protocol.file.allow=always"] }, { t => seen2.push(t.clone()) }, { => true })?) } catch { StartError.Refused { .. } => std.Result<CopyEnd, str>.Ok(CopyEnd.Stopped) }
+        assert seen2 == ["Copying, 45 %", "Copying, 60 %"]
+    }
+}
+test "a Git stand-in that never ends is stopped at the time limit and leaves no copy" {
+    provide { CopyHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-copy-timeout")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = cp_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let from = cp_from("https://github.com/you/shop", "github.com")
+        let script = "$root/slow-git"
+        cp_script(script.clone(), "#!/bin/sh\nsleep 5\nexit 1\n")?
+        let place = "$root/Projects/slow"
+        let t0 = std.sys.Clock.now()
+        let got = cp_copy(from, place, GitExtra { program: script, config: ["protocol.file.allow=always"], timeout_ns: 300_000_000 })
+        assert got.is_err()
+        assert std.sys.Clock.now() - t0 < 3_000_000_000u64
+        let names = cp_names(root, "Projects")
+        assert names == []
+        assert COPY_TIMEOUT_NS == 1_800_000_000_000u64
+    }
+}
+test "a copy left by a crash is named in the next refusal and is not removed" {
+    provide { CopyHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-copy-stale")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = cp_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let src = "$root/src"
+        cp_source(root.clone(), src.clone())?
+        let from = cp_from("file://${src}", "example.com")
+        let stale = "$root/Projects/shop.hades-copy-1"
+        std.sys.Fs.make_dir_all(stale.clone())?
+        std.sys.write_text("$stale/kept.txt", "kept")?
+        let place = "$root/Projects/shop"
+        let got = cp_copy(from.clone(), place.clone(), cp_extra(true))
+        assert got == .Ok(CopyEnd.Copied { repo: place.clone(), submodules: false })
+        assert cp_read("$stale/kept.txt") == "kept"
+        let script = "$root/fail-git"
+        cp_script(script.clone(), "#!/bin/sh\necho 'fatal: odd failure' >&2\nexit 1\n")?
+        let other = "$root/Projects/other"
+        let other_stale = "$root/Projects/other.hades-copy-1"
+        std.sys.Fs.make_dir_all(other_stale.clone())?
+        std.sys.write_text("$other_stale/kept.txt", "kept")?
+        match cp_copy(from, other.clone(), GitExtra { program: script, config: ["protocol.file.allow=always"] }) {
+            .Err(why) => assert why.contains("other.hades-copy-1"),
+            .Ok(_) => assert false,
+        }
+        assert cp_read("$other_stale/kept.txt") == "kept"
+        assert !cp_exists(other)
+        assert !cp_exists("$root/Projects/other.hades-copy-2")
+    }
+}
