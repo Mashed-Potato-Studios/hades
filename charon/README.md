@@ -51,6 +51,7 @@ because another program can answer to it.
 | Package | What it does |
 | --- | --- |
 | `charon.core` | People, teams, roles, secrets and time limits. Plain rules |
+| `charon.crypto` | SHA-256, comparing secrets and checking an RSA signature, done by the operating system: CommonCrypto and Security on the Mac, OpenSSL's libcrypto on Linux |
 | `charon.api` | The calls between app and server, for both sides |
 | `charon.curl` | Sends requests with the system's `curl`. No secret is ever in an argument |
 | `charon.client` | The browser, the way back from it, the Keychain, the clipboard, and who is signed in |

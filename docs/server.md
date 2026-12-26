@@ -43,6 +43,10 @@ On the server:
 Then every member opens **Settings** in Hades, types `https://team.example.com` under **Account server**, saves,
 and signs in. One makes the team and sends the others an invite link.
 
+The server contains OpenSSL's libcrypto, under the Apache 2.0 licence, for SHA-256, comparing secrets in
+constant time and checking OpenAI's RSA signatures. The Mac app uses Apple's CommonCrypto and Security for the same
+work.
+
 ## Look after it
 
 | To | Do this |

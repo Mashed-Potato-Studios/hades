@@ -19,13 +19,13 @@ rsync -a --delete --exclude .blood --exclude .bin --exclude package.lock "$here/
 cd "$work"
 blood pkg lock
 blood check
-# Lint, the seven test suites and the builds do not depend on each other. Only builds must wait for one another.
+# Lint, the eight test suites and the builds do not depend on each other. Only builds must wait for one another.
 pids=""
 start() { name="$1"; shift; "$@" >"$bin/$name.log" 2>&1 & pids="$pids $!:$name"; }
 build_all() { for program in app server robot; do blood build "charon.example.$program.main" -o "$bin/$program" || return 1; done; }
-start lint blood lint core curl api server testing client ui example
+start lint blood lint core curl crypto api server testing client ui example
 start builds build_all
-for part in core curl api server testing client ui; do start "$part" blood test "$part"; done
+for part in core curl crypto api server testing client ui; do start "$part" blood test "$part"; done
 bad=0
 for each in $pids; do
     name="${each#*:}"
