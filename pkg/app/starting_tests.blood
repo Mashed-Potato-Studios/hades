@@ -42,6 +42,33 @@ priv fn st_drain(w: Wires) -> Vec<Command> {
     while w.commands.try_recv() is .Ok(c) { out.push(c) }
     out
 }
+priv fn st_where_id() -> ui.Id { at(["starting", "center", "middle", "panel", "form", "where", "box", "input"]) }
+priv fn st_field_value(s: State, id: ui.Id) -> str {
+    let words = says(s, id)
+    let mark = ", text field, "
+    if !words.contains(mark) { return "" }
+    let at = words.find(mark) ?? 0u64
+    let start = at + mark.len
+    words[start..words.len].clone()
+}
+
+test "the Where field keeps each typed character, with ~ and spaces" {
+    for want in ["~/Pro", "/Users/ada/My Folder"] {
+        let s = st_setup()
+        let _ = update(mut s, .Start(.Open { form: .Create }))
+        let _ = update(mut s, .Start(.Place { text: "" }))
+        let shown = ""
+        for cp in std.text.chars(want) {
+            let ch = std.text.from_scalar(cp)
+            assert st_field_value(s, st_where_id()) == shown
+            let next = "${st_field_value(s, st_where_id())}${ch}"
+            let _ = update(mut s, .Start(.Place { text: next.clone() }))
+            shown = next
+            assert st_field_value(s, st_where_id()) == shown
+        }
+        assert s.starting.place == want
+    }
+}
 
 test "setup's last step shows What are you working on and the wide choices" {
     let s = st_setup()
@@ -135,10 +162,10 @@ test "the place used last is where the form starts, and the person can change it
     let _ = update(mut s, .Start(.Name { text: "Tide shop" }))
     assert s.starting.place == "/home/ada/work/tide-shop"
     let _ = update(mut s, .Start(.Place { text: "~/elsewhere/my-shop" }))
-    assert s.starting.place == "/home/ada/elsewhere/my-shop" && s.starting.place_typed
+    assert s.starting.place == "~/elsewhere/my-shop" && s.starting.place_typed
     assert says(s, at(["starting", "center", "middle", "panel", "form", "where", "box", "input"])).contains("~/elsewhere/my-shop")
     let _ = update(mut s, .Start(.Name { text: "Another name" }))
-    assert s.starting.place == "/home/ada/elsewhere/my-shop"
+    assert s.starting.place == "~/elsewhere/my-shop"
     let _ = update(mut s, .Start(.Place { text: "relative/shop" }))
     let sent = update(mut s, .Start(.Create))
     assert sent.len() == 0 && s.starting.problem == START_PLACE_WHY && s.starting.busy.is_empty()
@@ -160,12 +187,13 @@ test "Choose another place picks the parent with the picker, and the answer stay
     assert plain.problem.is_empty() && st_drain(w) == [.OpenProject { path: "/picked/repo" }]
 }
 
-test "Create sends the job, remembers the parent and refuses a name with nothing usable" {
+test "Create sends the job, changes no setting and refuses a name with nothing usable" {
     let s = st_open_create()
+    let before = s.settings.config.clone()
     let _ = update(mut s, .Start(.Name { text: "  Tide shop  " }))
     let sent = update(mut s, .Start(.Create))
     assert sent == [.Start(.Create { name: "Tide shop", place: "/home/ada/Projects/tide-shop" })]
-    assert s.starting.busy == START_CREATE_BUSY && s.settings.config.projects_folder == "/home/ada/Projects"
+    assert s.starting.busy == START_CREATE_BUSY && s.settings.config == before
     assert update(mut s, .Start(.Create)).len() == 0
     let bad = st_open_create()
     let _ = update(mut bad, .Start(.Name { text: "💧💧" }))
@@ -174,6 +202,12 @@ test "Create sends the job, remembers the parent and refuses a name with nothing
     let empty = st_open_create()
     assert update(mut empty, .Start(.Create)).len() == 0
     assert empty.starting.problem.contains("another one")
+    let failed = st_open_create()
+    let _ = update(mut failed, .Start(.Name { text: "Tide shop" }))
+    let _ = update(mut failed, .Start(.Create))
+    let kept = failed.settings.config.clone()
+    take_news(mut failed, .Start(StartNews.Failed { why: "The folder could not be made." }))
+    assert failed.settings.config == kept && failed.starting.busy.is_empty()
 }
 
 test "a folder with files says the design's words and offers Open it instead" {
@@ -227,6 +261,76 @@ test "Git is asked before Create project, and the advice says what each system o
     assert says(linux, at(["starting", "center", "middle", "panel", "buttons", "install"])) == ""
     assert press(linux, at(["starting", "center", "middle", "panel", "buttons", "try"])) == [Msg.Start(StartMsg.TryGit)]
     assert install_git_command().0 == "/usr/bin/xcode-select" && install_git_command().1 == ["--install"]
+}
+
+test "Back and Escape do nothing while a project is being made, and Back is not drawn" {
+    let s = st_open_create()
+    let _ = update(mut s, .Start(.Name { text: "Tide shop" }))
+    let _ = update(mut s, .Start(.Create))
+    let busy = s.clone()
+    assert update(mut busy, .Start(.Close)).is_empty()
+    assert busy == s
+    let panel = at(["starting", "center", "middle", "panel"])
+    assert st_key_at(s, panel, .Escape) == []
+    let back = at(["starting", "center", "middle", "panel", "buttons", "back"])
+    assert says(s, back) == ""
+    assert press(s, back) == []
+    let closed = State { starting: Starting { form: .Closed, home: "/home/ada" }, ..a_state() }
+    let before = closed.clone()
+    take_news(mut closed, .Start(StartNews.Busy { text: "Copying, 45 %" }))
+    assert closed.starting == before.starting
+}
+
+test "opening a project from Open it instead saves the changed layout first" {
+    let c = Config { skip_model: true, ..st_named() }
+    let places = (Workspaces {}).visit("/a", "main", "t1")
+    let s = State {
+        screen: .Setup, saved: .Some(c.clone()), keys: ["p"], places: places.clone()
+        window: Panes { keep_repo: "/a", keep_in: 4 }
+        starting: Starting { form: .Create, home: "/home/ada", name: "Tide shop", place: "/home/ada/Projects/tide-shop" }
+        ..a_state()
+    }
+    let sent = update(mut s, .Start(.OpenInstead))
+    assert sent.len() == 2 && sent[1] == .OpenProject { path: "/home/ada/Projects/tide-shop" }
+    match sent[0] {
+        .KeepLayout { repo, .. } => assert repo == "/a",
+        _ => assert false,
+    }
+}
+
+test "the panels have an edge and setup shows only its steps while one stands over it" {
+    let panel = at(["starting", "center", "middle", "panel"])
+    let w = st_scene(hades.app.gallery.scene("start-create"), 1360.0, 860.0)
+    let ix = w.slab.shown.find(panel) ?? 0u64
+    assert w.slab.shown.style[ix].border_w == 1.0 && w.slab.shown.style[ix].border == .Some(edge())
+    let g = st_scene(hades.app.gallery.scene("start-no-git"), 1360.0, 860.0)
+    let gi = g.slab.shown.find(panel) ?? 0u64
+    assert g.slab.shown.style[gi].border_w == 1.0 && g.slab.shown.style[gi].border == .Some(edge())
+    let form = st_open_create()
+    let fw = st_scene(form, 1360.0, 860.0)
+    assert fw.slab.v.decl.find(at(["setup", "A project", "heading"])) is .None
+    assert fw.slab.v.decl.find(at(["setup", "A project", "words"])) is .None
+    assert fw.slab.v.decl.find(at(["setup", "A project", "buttons"])) is .None
+    assert fw.slab.v.decl.find(at(["setup", "steps"]).index(2).child("name")) is .Some(_)
+    let git = st_setup()
+    let _ = git.learn_git(.OffersInstall)
+    let gw = st_scene(git, 1360.0, 860.0)
+    assert gw.slab.v.decl.find(at(["setup", "A project", "heading"])) is .None
+    assert gw.slab.v.decl.find(at(["setup", "A project", "buttons"])) is .None
+    assert gw.slab.v.decl.find(at(["setup", "steps"]).index(2).child("name")) is .Some(_)
+}
+
+test "Up, Down and Enter in setup leave the folder field alone" {
+    let c = Config { skip_model: true, ..st_named() }
+    let s = State {
+        screen: .Setup, saved: .Some(c.clone()), keys: ["p"], problem: NO_FOLDER_PICKER, folder_field: true
+        new_task: TaskDraft { repo: "/picked/folder" }
+        starting: Starting { home: "/home/ada" }, ..a_state()
+    }
+    let field = at(["setup", "A project", "typed", "repo", "box", "input"])
+    assert st_key_at(s, field, .Down) == []
+    assert st_key_at(s, field, .Up) == []
+    assert st_key_at(s, field, .Enter) == [Msg.OpenProject]
 }
 
 test "a new project's new task form hints about today's tides until the project has a task" {
