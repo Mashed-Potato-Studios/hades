@@ -1,0 +1,89 @@
+/// The pure rules that let this computer reach a Linux app's own network.
+namespace hades.app
+
+test "address_port reads the printed port, or the scheme's port when there is none" {
+    assert address_port("http://localhost:5173/") == .Some(5173)
+    assert address_port("https://localhost:8443/a?b=1#c") == .Some(8443)
+    assert address_port("http://127.0.0.1/") == .Some(80)
+    assert address_port("https://[::1]/") == .Some(443)
+    assert address_port("http://localhost:65535/") == .Some(65535)
+    assert address_port("http://localhost:0/") is .None
+    assert address_port("http://localhost:65536/") is .None
+    assert address_port("http://localhost:abc/") is .None
+    assert address_port("ftp://localhost/") is .None
+    assert address_port("") is .None
+}
+
+test "first_port stays in the outside range, is stable, differs by task, and never the app's port" {
+    let same = first_port("t1", 5173u64)
+    assert same == first_port("t1", 5173u64)
+    assert same >= 49152u64 && same <= 65535u64 && same != 5173u64
+    assert first_port("t3", 5313u64) != first_port("t4", 5313u64)
+    assert first_port("t1", 5313u64) != first_port("t1", 5314u64)
+    for app_port in [0u64, 80u64, 443u64, 5173u64, 5313u64, 8080u64, 49152u64, 65535u64, 65536u64] {
+        let p = first_port("t1", app_port)
+        assert p >= 49152u64 && p <= 65535u64
+        assert p != app_port
+    }
+    // When the hash lands on the app's port, the next port in the range is taken.
+    assert first_port("", 52000u64) == 52001u64
+    assert first_port("", 65535u64) == 49152u64
+    for app_port in 49152..=65535u64 {
+        assert first_port("t1", app_port) != app_port
+    }
+}
+
+test "listens names a four listener, a six-only listener, or nobody on that port" {
+    let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+    let tcp_four = "${header}   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 1\n"
+    assert listens(tcp_four, "", 8080) == .Four
+    let tcp_all = "${header}   0: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 1\n"
+    assert listens(tcp_all, "", 8080) == .Four
+    let six_all = "${header}   0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 1\n"
+    assert listens("", six_all, 8080) == .Four
+    let six_one = "${header}   0: 00000000000000000000000001000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 1\n"
+    assert listens("", six_one, 8080) == .SixOnly
+    // Two listeners, one of them on every address, can be reached on four.
+    assert listens(tcp_four, six_one, 8080) == .Four
+    // Another state than listening, another port, or an address this rule does not know does not count.
+    let other_st = "${header}   0: 0100007F:1F90 00000000:0000 01 00000000:00000000 00:00000000 00000000  1000 0 1\n"
+    assert listens(other_st, "", 8080) == .Nobody
+    assert listens(tcp_four, "", 8081) == .Nobody
+    let other_host = "${header}   0: 0200007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 1\n"
+    assert listens(other_host, "", 8080) == .Nobody
+}
+
+test "listens skips cut lines and lines without numbers" {
+    let header = "  sl  local_address rem_address   st\n"
+    let cut = "   0: 0100007F:1F90 00000000:0000\n   1: 0100007F 00000000:0000 0A\n   2: 0100007F:1F9 00000000:0000 0A\n"
+    assert listens("${header}${cut}", "", 8080) == .Nobody
+    assert listens("words only here\n0: nothing useful at all\n", "", 8080) == .Nobody
+    assert listens("", "", 8080) == .Nobody
+}
+
+test "forward_args is the pasta line from the plan and six switches the target host" {
+    assert forward_args(4242, 5173, 4000, false) == [
+        "-f", "--quiet", "-I", "hades1", "--host-lo-to-ns-lo",
+        "-t", "127.0.0.1/5173:4000", "-T", "none", "-u", "none", "-U", "none",
+        "--userns", "/proc/4242/ns/user", "--netns", "/proc/4242/ns/net",
+    ]
+    let six = forward_args(4242, 5173, 4000, true)
+    assert six.len() == 17u64
+    assert six[6] == "::1/5173:4000"
+    assert six[14] == "/proc/4242/ns/user"
+}
+
+test "reached_address keeps the address to the letter unless the host or port changes" {
+    let same = "http://localhost:5173/map?day=1#high"
+    assert reached_address(same, 5173, false) == same
+    assert reached_address("http://localhost:5173/map?day=1#high", 8080, false) == "http://localhost:8080/map?day=1#high"
+    assert reached_address("https://localhost:8443/a?b=1#c", 9443, true) == "https://localhost:9443/a?b=1#c"
+    assert reached_address("http://127.0.0.1:5173/", 5173, true) == "http://[::1]:5173/"
+    assert reached_address("http://[::1]:5173/", 5173, false) == "http://127.0.0.1:5173/"
+    assert reached_address("http://127.0.0.1:5173/x?y=1#z", 5000, false) == "http://127.0.0.1:5000/x?y=1#z"
+    assert reached_address("http://127.0.0.1/x", 5000, true) == "http://[::1]:5000/x"
+    assert reached_address("http://localhost/x", 80, false) == "http://localhost/x"
+    assert reached_address("https://localhost/x", 443, false) == "https://localhost/x"
+    assert reached_address("https://localhost/x", 8443, true) == "https://localhost:8443/x"
+    assert reached_address("http://[::1]/", 80, true) == "http://[::1]/"
+}
