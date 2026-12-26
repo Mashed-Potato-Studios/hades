@@ -220,8 +220,10 @@ pub fn offer(now: str, system: str, channel: str, n: Newest) -> Offer
 pub fn system_name(os: std.os.Os, arm: bool) -> str    // "mac-arm64", "linux-x64", "linux-arm64"
 ```
 
-- [ ] Tests first: `0.1.0-dev` is older than `0.1.0-nightly.20261227`, which is older than `0.1.0-nightly.20261227.2`, than `0.1.0-nightly.20261228`, than `0.1.0`; the same and an older version give `Nothing`; an unknown format, a wrong channel, a size of 0 or over 200 MB, a SHA-256 that is no 64 digits, a path with `..` or a host in it, text over 64 KB, each refused; one changed byte refused; the spare key accepted; news cut to 20 lines of 200 characters and made safe.
-- [ ] Commit `feat: what a new version is, and whom to believe`.
+- [x] Tests first: `0.1.0-dev` is older than `0.1.0-nightly.20261227`, which is older than `0.1.0-nightly.20261227.2`, than `0.1.0-nightly.20261228`, than `0.1.0`; the same and an older version give `Nothing`; an unknown format, a wrong channel, a size of 0 or over 200 MB, a SHA-256 that is no 64 digits, a path with `..` or a host in it, text over 64 KB, each refused; one changed byte refused; the spare key accepted; news cut to 20 lines of 200 characters and made safe.
+- [x] Commit `feat: what a new version is, and whom to believe`.
+
+Done on 2026-12-26: 20 tests. The person's words for each refusal are in `error_text`. Not tried yet: a key of 3072 bits (Task 8) and Linux.
 
 ### Task 8: The signing key
 
