@@ -1,0 +1,229 @@
+/// Retrying Apple's submission, its refusals and log, and the text around its answer.
+namespace hades.release
+
+priv const RT_ACCEPTED: str = r#"{"status":"Accepted","id":"job-1","message":"Processing complete"}"#
+
+priv fn rt_settings(l: ImgLab) -> ReleaseSettings {
+    ReleaseSettings { signer: l.signer.clone(), notary_profile: "hades" }
+}
+
+test "no network twice then accepted is retried after 1 and 5 minutes" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-netok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        let lost = mi_err_answer(1u8, "Error: The operation couldn't be completed. Operation not permitted\n")
+        mi_scripts(l, [lost.clone(), lost.clone(), mi_ok_answer(RT_ACCEPTED.clone())], [mi_ok_answer(RT_ACCEPTED.clone())], mi_ok_answer("{}"))?
+        let made = make_mac_files(l.app, l.out, b, rt_settings(l), l.tools)?
+        assert made.len() == 2u64
+        let calls = mi_calls(l)?
+        let work = "${l.out}/.mac-20261227"
+        assert std.text.count(calls, "notarytool submit $work/Hades.zip") == 3u64
+        assert std.text.count(calls, "notarytool submit") == 4u64
+        assert std.sys.Clock.Test.reading() == 360u64 * 1_000_000_000u64
+        assert std.sys.Fs.exists("${l.out}/Hades-0.1.0.dmg")?
+    }
+}
+
+test "no network four times stops after four tries with the last line made safe" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-net4")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        let lost = mi_err_answer(1u8, "warning: trying again\nError: The operation couldn't be completed. Operation not permitted https://example.test/help someone@example.test\n")
+        mi_scripts(l, [lost], [mi_ok_answer(RT_ACCEPTED.clone())], mi_ok_answer("{}"))?
+        let words = mi_fail_text(try make_mac_files(l.app, l.out, b, rt_settings(l), l.tools))
+        assert words.contains("submit app")
+        assert words.contains("did not answer")
+        assert words.contains("Error: The operation couldn't be completed. Operation not permitted")
+        assert !words.contains("example.test")
+        let calls = mi_calls(l)?
+        assert std.text.count(calls, "notarytool submit") == 4u64
+        assert std.sys.Clock.Test.reading() == 1260u64 * 1_000_000_000u64
+        assert !std.sys.Fs.exists("${l.out}/Hades-0.1.0.dmg")?
+        assert !std.sys.Fs.exists("${l.out}/Hades-0.1.0-mac-arm64.tar.gz")?
+        assert !std.sys.Fs.exists("${l.out}/.mac-20261227")?
+    }
+}
+
+test "code 69 stops at once and names the profile to store again" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-69")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        let missing = mi_err_answer(69u8, "Error: No Keychain password item found for profile: hades\n")
+        mi_scripts(l, [missing], [mi_ok_answer(RT_ACCEPTED.clone())], mi_ok_answer("{}"))?
+        let words = mi_fail_text(try make_mac_files(l.app, l.out, b, rt_settings(l), l.tools))
+        assert words.contains("login")
+        assert words.contains("profile \"hades\"")
+        assert words.contains("xcrun notarytool store-credentials hades")
+        let calls = mi_calls(l)?
+        assert std.text.count(calls, "notarytool submit") == 1u64
+        assert std.sys.Clock.Test.reading() == 0u64
+        assert !std.sys.Fs.exists("${l.out}/Hades-0.1.0.dmg")?
+    }
+}
+
+test "HTTP status code 401 stops at once and names the profile to store again" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-401")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        let unauth = mi_err_answer(1u8, "Error: HTTP status code: 401\n")
+        mi_scripts(l, [unauth], [mi_ok_answer(RT_ACCEPTED.clone())], mi_ok_answer("{}"))?
+        let words = mi_fail_text(try make_mac_files(l.app, l.out, b, rt_settings(l), l.tools))
+        assert words.contains("login")
+        assert words.contains("xcrun notarytool store-credentials hades")
+        let calls = mi_calls(l)?
+        assert std.text.count(calls, "notarytool submit") == 1u64
+        assert std.sys.Clock.Test.reading() == 0u64
+        assert !std.sys.Fs.exists("${l.out}/Hades-0.1.0.dmg")?
+    }
+}
+
+test "HTTP status code 403 stops at once and names the profile to store again" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-403")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        let unauth = mi_err_answer(1u8, "Error: HTTP status code: 403\n")
+        mi_scripts(l, [unauth], [mi_ok_answer(RT_ACCEPTED.clone())], mi_ok_answer("{}"))?
+        let words = mi_fail_text(try make_mac_files(l.app, l.out, b, rt_settings(l), l.tools))
+        assert words.contains("xcrun notarytool store-credentials hades")
+        assert std.text.count(mi_calls(l)?, "notarytool submit") == 1u64
+        assert std.sys.Clock.Test.reading() == 0u64
+    }
+}
+
+test "a warning on standard error before accepted JSON does not hide the answer" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-warn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        let warned = mi_mixed_answer(0u8, RT_ACCEPTED.clone(), "Warning: Apple's service had a message\n")
+        mi_scripts(l, [warned], [mi_ok_answer(RT_ACCEPTED.clone())], mi_ok_answer("{}"))?
+        let made = make_mac_files(l.app, l.out, b, rt_settings(l), l.tools)?
+        assert made.len() == 2u64
+        assert std.text.count(mi_calls(l)?, "notarytool submit") == 2u64
+        assert std.sys.Clock.Test.reading() == 0u64
+    }
+}
+
+test "accepted JSON with exit code 1 is not accepted" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-acc1")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        let odd = mi_mixed_answer(1u8, RT_ACCEPTED.clone(), "Warning: exit code 1\n")
+        mi_scripts(l, [odd], [mi_ok_answer(RT_ACCEPTED.clone())], mi_ok_answer("{}"))?
+        let words = mi_fail_text(try make_mac_files(l.app, l.out, b, rt_settings(l), l.tools))
+        assert words.contains("did not answer")
+        assert std.text.count(mi_calls(l)?, "notarytool submit") == 4u64
+        assert std.sys.Clock.Test.reading() == 1260u64 * 1_000_000_000u64
+        assert !std.sys.Fs.exists("${l.out}/Hades-0.1.0.dmg")?
+    }
+}
+
+test "a refusal with exit code 1 is still a refusal and fetches its log" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-ref1")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        let refused = r#"{"status":"Invalid","id":"job-11","message":"Processing complete"}"#
+        let log_json = r#"{"status":"Invalid","id":"job-11","issues":[{"path":"Hades.app","message":"not signed"}]}"#
+        mi_scripts(l, [mi_mixed_answer(1u8, refused, "warning: exit 1\n")], [mi_ok_answer(RT_ACCEPTED.clone())], mi_ok_answer(log_json))?
+        let why = match try make_mac_files(l.app, l.out, b, rt_settings(l), l.tools) {
+            .Ok(_) => "It should have failed."
+            .Err(e) => match e {
+                .Refused { why } => why.clone()
+                .Failed { .. } => "the wrong error"
+                .Stopped { .. } => "the wrong error"
+            }
+        }
+        assert why.contains("Apple refused")
+        assert why.contains("not signed")
+        let calls = mi_calls(l)?
+        assert std.text.count(calls, "notarytool submit") == 1u64
+        assert calls.contains("xcrun notarytool log job-11 --keychain-profile hades")
+        assert std.sys.Clock.Test.reading() == 0u64
+        assert !std.sys.Fs.exists("${l.out}/Hades-0.1.0.dmg")?
+        assert !std.sys.Fs.exists("${l.out}/Hades-0.1.0-mac-arm64.tar.gz")?
+        assert !std.sys.Fs.exists("${l.out}/.mac-20261227")?
+    }
+}
+
+test "a refusal is still reported as a refusal when Apple's log cannot be fetched" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-logfail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        let refused = r#"{"status":"Invalid","id":"job-12","message":"The app is not signed."}"#
+        let log_fail = mi_err_answer(1u8, "Error: The operation couldn't be completed. Operation not permitted\n")
+        mi_scripts(l, [mi_ok_answer(refused)], [mi_ok_answer(RT_ACCEPTED.clone())], log_fail)?
+        let why = match try make_mac_files(l.app, l.out, b, rt_settings(l), l.tools) {
+            .Ok(_) => "It should have failed."
+            .Err(e) => match e {
+                .Refused { why } => why.clone()
+                .Failed { .. } => "the wrong error"
+                .Stopped { .. } => "the wrong error"
+            }
+        }
+        assert why.contains("Apple refused this file: The app is not signed.")
+        let calls = mi_calls(l)?
+        assert std.text.count(calls, "notarytool submit") == 1u64
+        assert calls.contains("xcrun notarytool log job-12 --keychain-profile hades")
+        assert std.sys.Clock.Test.reading() == 0u64
+        assert !std.sys.Fs.exists("${l.out}/Hades-0.1.0.dmg")?
+    }
+}
+
+test "a notary program that cannot be started stops at once" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-nostart")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        mi_scripts(l, [mi_ok_answer(RT_ACCEPTED.clone())], [mi_ok_answer(RT_ACCEPTED.clone())], mi_ok_answer("{}"))?
+        std.sys.Fs.remove("${l.root}/xcrun")?
+        let words = mi_fail_text(try make_mac_files(l.app, l.out, b, rt_settings(l), l.tools))
+        assert words.contains("could not be started")
+        assert std.sys.Clock.Test.reading() == 0u64
+        assert !std.sys.Fs.exists("${l.out}/Hades-0.1.0.dmg")?
+    }
+}
+
+test "a timed out submission is a no answer" {
+    match mi_read_submit(StepResult.TimedOut { why: "it ran out of time", text: "partial line" }) {
+        .NoAnswer { why, text, login } => {
+            assert why == "it ran out of time"
+            assert text == "partial line"
+            assert !login
+        }
+        _ => assert false
+    }
+}
+
+test "read_verdict reads JSON around warnings and a refused log over many lines" {
+    let wrapped = "warning: something\n{\"status\":\"Accepted\",\"id\":\"job-1\"}\nwarning: after\n"
+    match read_verdict(wrapped) {
+        .Accepted => ()
+        _ => assert false
+    }
+    let log = "warning\n{\n  \"status\": \"Invalid\",\n  \"id\": \"job-5\",\n  \"issues\": [\n    { \"path\": \"A/MacOS/Hades\", \"message\": \"not signed\" }\n  ]\n}\n"
+    match read_verdict(log) {
+        .Refused { why } => {
+            assert why.contains("A/MacOS/Hades")
+            assert why.contains("not signed")
+        }
+        _ => assert false
+    }
+}

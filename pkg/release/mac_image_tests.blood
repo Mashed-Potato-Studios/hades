@@ -1,0 +1,376 @@
+/// The verdict Apple gives, and making the disk image and update archive with stand-ins.
+namespace hades.release
+
+bundle ImgHost = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Stdio.Capture, charon.crypto.System }
+
+struct ImgLab { root: str, out: str, app: str, home: str, log: str, tools: Tools, signer: str }
+
+priv fn mi_script(dir: str, name: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/$name"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "#!/bin/sh\n$body")?
+}
+
+priv fn mi_lab(tmp: str) -> ImgLab needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let root = "${tmp}/il"
+    let out = "$root/out"
+    let app = "$out/Hades.app"
+    let home = "$root/home"
+    for d in [out.clone(), "$app/Contents".clone(), home.clone()] { std.sys.Fs.make_dir_all(d)? }
+    std.sys.write_text("$app/Contents/marker", "app")?
+    std.sys.Env.Test.set("HOME", home)
+    let log = "$root/calls.log"
+    let tools = Tools {
+        blood: "$root/blood",
+        git: "/usr/bin/git",
+        codesign: "$root/codesign",
+        security: "$root/security",
+        ditto: "$root/ditto",
+        xcrun: "$root/xcrun",
+        hdiutil: "$root/hdiutil",
+        tar: "$root/tar",
+        spctl: "$root/spctl",
+    }
+    ImgLab { root, out, app, home, log, tools, signer: "0123456789ABCDEF0123456789ABCDEF01234567" }
+}
+
+priv fn mi_fail_text(got: Result<Vec<Made>, ReleaseError>) -> str {
+    match got {
+        .Ok(_) => ""
+        .Err(e) => error_text(e)
+    }
+}
+
+priv fn mi_calls(l: ImgLab) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists(l.log)? { std.sys.Fs.read_text(l.log)? } else { "" }
+}
+
+struct FakeAnswer { code: u8, out: str, err: str }
+
+priv fn mi_ok_answer(out: str) -> FakeAnswer {
+    FakeAnswer { code: 0u8, out: out.clone(), err: "" }
+}
+
+priv fn mi_err_answer(code: u8, err: str) -> FakeAnswer {
+    FakeAnswer { code: code, out: "", err: err.clone() }
+}
+
+priv fn mi_mixed_answer(code: u8, out: str, err: str) -> FakeAnswer {
+    FakeAnswer { code: code, out: out.clone(), err: err.clone() }
+}
+
+priv fn mi_sh_quote(s: str) -> str {
+    std.text.replace(s, "'", "'\\''")
+}
+
+priv fn mi_reply_cmd(a: FakeAnswer) -> str {
+    let parts: Vec<str> = []
+    if !a.err.is_empty() {
+        parts.push("printf '%s' '${mi_sh_quote(a.err)}' >&2")
+    }
+    if !a.out.is_empty() {
+        parts.push("printf '%s' '${mi_sh_quote(a.out)}'")
+    }
+    parts.push("exit ${a.code}")
+    std.text.join(parts, "; ")
+}
+
+priv fn mi_xcrun_body(root: str, log: str, zip_answers: Vec<FakeAnswer>, dmg_answers: Vec<FakeAnswer>, log_answer: FakeAnswer) -> str {
+    let lines: Vec<str> = [
+        "printf 'xcrun %s\\n' \"$$*\" >> '$log'",
+        "if [ \"$$1\" = \"stapler\" ]; then exit 0; fi",
+        "if [ \"$$1\" != \"notarytool\" ]; then exit 0; fi",
+        "if [ \"$$2\" = \"log\" ]; then ${mi_reply_cmd(log_answer)}; fi",
+        "if [ \"$$2\" != \"submit\" ]; then exit 0; fi",
+        "case \"$$3\" in",
+        "  *.zip) kind='zip' ;;",
+        "  *.dmg) kind='dmg' ;;",
+        "  *) exit 0 ;;",
+        "esac",
+        "n=0; [ -f '$root/count-'\"$$kind\" ] && n=$$(cat '$root/count-'\"$$kind\")",
+        "n=$$((n+1)); printf '%s' \"$$n\" > '$root/count-'\"$$kind\"",
+        "if [ \"$$kind\" = 'zip' ]; then",
+        "  case $$n in",
+    ]
+    let zi: u64 = 0u64
+    while zi < zip_answers.len() {
+        let label = "${zi + 1u64}"
+        let reply = mi_reply_cmd(zip_answers[zi].clone())
+        lines.push("    ${label}) ${reply} ;;".clone())
+        zi += 1u64
+    }
+    let zip_last = mi_reply_cmd(zip_answers[zip_answers.len() - 1u64].clone())
+    lines.push("    *) ${zip_last} ;;".clone())
+    lines.push("  esac")
+    lines.push("else")
+    lines.push("  case $$n in")
+    let di: u64 = 0u64
+    while di < dmg_answers.len() {
+        let label = "${di + 1u64}"
+        let reply = mi_reply_cmd(dmg_answers[di].clone())
+        lines.push("    ${label}) ${reply} ;;".clone())
+        di += 1u64
+    }
+    let dmg_last = mi_reply_cmd(dmg_answers[dmg_answers.len() - 1u64].clone())
+    lines.push("    *) ${dmg_last} ;;".clone())
+    lines.push("  esac")
+    lines.push("fi")
+    lines.push("exit 0")
+    std.text.join(lines, "\n")
+}
+
+priv fn mi_hdiutil_body(log: str) -> str {
+    "printf 'hdiutil %s\\n' \"$$*\" >> '$log'\nprev=\"\"\nfor a in \"$$@\"; do\n  if [ \"$$prev\" = \"-srcfolder\" ]; then\n    if [ -L \"$$a/Applications\" ]; then printf 'image-link %s\\n' \"$$(readlink \"$$a/Applications\")\" >> '$log'; fi\n  fi\n  prev=\"$$a\"\ndone\nfor last; do :; done\nprintf 'dmg-bytes' > \"$$last\"\nexit 0\n"
+}
+
+priv fn mi_scripts(l: ImgLab, zip_answers: Vec<FakeAnswer>, dmg_answers: Vec<FakeAnswer>, log_answer: FakeAnswer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    mi_script(l.root, "ditto", "printf 'ditto %s\\n' \"$$*\" >> '${l.log}'\nif [ \"$$1\" = \"-c\" ]; then\n  for last; do :; done\n  printf 'zip-bytes' > \"$$last\"\nelse\n  for last; do :; done\n  mkdir -p \"$$last\"\n  printf 'copied' > \"$$last/marker\"\nfi\nexit 0\n")?
+    mi_script(l.root, "codesign", "printf 'codesign %s\\n' \"$$*\" >> '${l.log}'\nexit 0\n")?
+    mi_script(l.root, "tar", "printf 'tar COPYFILE_DISABLE=%s %s\\n' \"$$COPYFILE_DISABLE\" \"$$*\" >> '${l.log}'\nout=\"$$2\"\nprintf 'tar-bytes' > \"$$out\"\nexit 0\n")?
+    mi_script(l.root, "spctl", "printf 'spctl %s\\n' \"$$*\" >> '${l.log}'\nexit 0\n")?
+    mi_script(l.root, "hdiutil", mi_hdiutil_body(l.log))?
+    mi_script(l.root, "xcrun", mi_xcrun_body(l.root, l.log, zip_answers, dmg_answers, log_answer))?
+}
+
+priv const ACCEPTED: str = r#"{"status":"Accepted","id":"job-1","message":"Processing complete"}"#
+priv const IN_PROGRESS: str = r#"{"status":"In Progress","id":"job-2","message":"Processing"}"#
+
+test "read_verdict reads accepted, refused with issues, and no answer" {
+    match read_verdict(ACCEPTED) {
+        .Accepted => ()
+        _ => assert false
+    }
+    let refused = r#"{"status":"Invalid","id":"job-7","issues":[{"severity":"error","path":"Hades.app/Contents/MacOS/Hades","message":"The executable does not have the hardened runtime enabled.","docUrl":"https://developer.apple.com/documentation/security/x"},{"severity":"error","path":"Hades.app/Contents/Resources/bad","message":"A file is not signed.","docUrl":"https://example.test/help"}]}"#
+    match read_verdict(refused) {
+        .Refused { why } => {
+            assert why.contains("Hades.app/Contents/MacOS/Hades")
+            assert why.contains("hardened runtime")
+            assert why.contains("Hades.app/Contents/Resources/bad")
+            assert why.contains("A file is not signed.")
+            assert !why.contains("developer.apple.com")
+            assert !why.contains("example.test")
+            assert !why.contains("docUrl")
+            assert std.text.lines(why).len() == 2u64
+        }
+        _ => assert false
+    }
+    match read_verdict(IN_PROGRESS) {
+        .NoAnswer { why } => assert why.contains("In Progress")
+        _ => assert false
+    }
+    match read_verdict("not json") {
+        .NoAnswer { .. } => ()
+        _ => assert false
+    }
+    match read_verdict("{}") {
+        .NoAnswer { .. } => ()
+        _ => assert false
+    }
+}
+
+test "a refusal's issues become safe one-line text without addresses or newlines" {
+    let json = r#"{"status":"Invalid","id":"job-9","issues":[{"path":"A/MacOS/Hades","message":"bad\nline with https://example.test/address here or mail someone@example.test","docUrl":"https://developer.apple.com/x"}]}"#
+    match read_verdict(json) {
+        .Refused { why } => {
+            assert why.contains("A/MacOS/Hades")
+            assert why.contains("bad line with")
+            assert !why.contains("https://")
+            assert !why.contains("example.test")
+            assert !why.contains("someone@")
+            assert std.text.lines(why).len() == 1u64
+        }
+        _ => assert false
+    }
+}
+
+test "make_mac_files zips, sends the app, staples, packs, makes and signs the image, sends, staples and checks it" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-ok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        let big_body = "printf 'hdiutil %s\\n' \"$$*\" >> '${l.log}'\nprev=\"\"\nfor a in \"$$@\"; do\n  if [ \"$$prev\" = \"-srcfolder\" ]; then\n    if [ -L \"$$a/Applications\" ]; then printf 'image-link %s\\n' \"$$(readlink \"$$a/Applications\")\" >> '${l.log}'; fi\n  fi\n  prev=\"$$a\"\ndone\nfor last; do :; done\n: > \"$$last\"\ni=0\nwhile [ $$i -lt 2000 ]; do printf '0123456789abcdef0123456789abcdef\\n' >> \"$$last\"; i=$$((i+1)); done\nexit 0\n"
+        mi_scripts(l, [mi_ok_answer(ACCEPTED.clone())], [mi_ok_answer(ACCEPTED.clone())], mi_ok_answer("{}"))?
+        mi_script(l.root, "hdiutil", big_body)?
+        let s = ReleaseSettings { signer: l.signer.clone(), notary_profile: "hades" }
+        let made = make_mac_files(l.app, l.out, b, s, l.tools)?
+        assert made.len() == 2u64
+        let dmg = if made[0].name.ends_with(".dmg") { made[0].clone() } else { made[1].clone() }
+        let tar = if made[0].name.ends_with(".tar.gz") { made[0].clone() } else { made[1].clone() }
+        assert dmg.name == "Hades-0.1.0.dmg"
+        assert dmg.path == "${l.out}/Hades-0.1.0.dmg"
+        assert dmg.system == "mac-arm64"
+        assert dmg.size == 66_000u64
+        let all = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < 2000u64 {
+            all.push_str("0123456789abcdef0123456789abcdef\n")
+            i += 1u64
+        }
+        assert dmg.sha256 == std.enc.hex_32(charon.crypto.sha256(all.view_of()))
+        assert tar.name == "Hades-0.1.0-mac-arm64.tar.gz"
+        assert tar.path == "${l.out}/Hades-0.1.0-mac-arm64.tar.gz"
+        assert tar.system == "mac-arm64"
+        assert tar.size == 9u64
+        assert tar.sha256 == std.enc.hex_32(charon.crypto.sha256("tar-bytes"))
+        assert std.sys.Fs.read_text(dmg.path)?.len() == 66_000u64
+        assert std.sys.Fs.exists(dmg.path)?
+        assert std.sys.Fs.exists(tar.path)?
+        assert !std.sys.Fs.exists("${l.out}/.mac-20261227")?
+
+        let calls = mi_calls(l)?
+        let work = "${l.out}/.mac-20261227"
+        let ditto_zip = calls.find("ditto -c -k --keepParent ${l.app} $work/Hades.zip") ?? 0u64
+        let submit_zip = calls.find("xcrun notarytool submit $work/Hades.zip --keychain-profile hades --wait --timeout 30m --output-format json") ?? 0u64
+        let staple_app = calls.find("xcrun stapler staple ${l.app}") ?? 0u64
+        let tar_call = calls.find("tar COPYFILE_DISABLE=1 -czf $work/Hades-0.1.0-mac-arm64.tar.gz -C ${l.out} Hades.app") ?? 0u64
+        let copy_app = calls.find("ditto ${l.app} $work/image/Hades.app") ?? 0u64
+        let hdiutil = calls.find("hdiutil create -volname Hades -srcfolder $work/image -fs HFS+ -format ULFO -ov $work/Hades-0.1.0.dmg") ?? 0u64
+        let sign_image = calls.find("codesign --force --options runtime --timestamp --sign ${l.signer} $work/Hades-0.1.0.dmg") ?? 0u64
+        let submit_image = calls.find("xcrun notarytool submit $work/Hades-0.1.0.dmg --keychain-profile hades --wait --timeout 30m --output-format json") ?? 0u64
+        let staple_image = calls.find("xcrun stapler staple $work/Hades-0.1.0.dmg") ?? 0u64
+        let spctl = calls.find("spctl -a -t open --context context:primary-signature -v $work/Hades-0.1.0.dmg") ?? 0u64
+        assert ditto_zip < submit_zip && submit_zip < staple_app && staple_app < tar_call && tar_call < copy_app
+        assert copy_app < hdiutil && hdiutil < sign_image && sign_image < submit_image && submit_image < staple_image && staple_image < spctl
+        assert calls.contains("image-link /Applications")
+        let printed = std.sys.Stdio.Capture.stdout_text()?
+        assert printed.contains("Signing. macOS may ask for your password in a window of its own.")
+    }
+}
+
+test "a refusal fetches the submission log, names both issues and leaves no image" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-refused")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        let refused = r#"{"status":"Invalid","id":"job-7","message":"Processing complete"}"#
+        let log_json = r#"{"status":"Invalid","id":"job-7","issues":[{"severity":"error","path":"Hades.app/Contents/MacOS/Hades","message":"The executable does not have the hardened runtime enabled.","docUrl":"https://developer.apple.com/documentation/security/x"},{"severity":"error","path":"Hades.app/Contents/Resources/bad","message":"A file is not signed.","docUrl":"https://example.test/help"}]}"#
+        mi_scripts(l, [mi_ok_answer(refused)], [mi_ok_answer(ACCEPTED.clone())], mi_ok_answer(log_json))?
+        let s = ReleaseSettings { signer: l.signer.clone(), notary_profile: "hades" }
+        let words = mi_fail_text(try make_mac_files(l.app, l.out, b, s, l.tools))
+        assert words.contains("Apple refused")
+        assert words.contains("The executable does not have the hardened runtime enabled.")
+        assert words.contains("A file is not signed.")
+        assert words.contains("Hades.app/Contents/Resources/bad")
+        assert !words.contains("developer.apple.com")
+        assert !words.contains("example.test")
+        let calls = mi_calls(l)?
+        assert calls.contains("xcrun notarytool log job-7 --keychain-profile hades")
+        assert !calls.contains("stapler ") && !calls.contains("hdiutil ") && !calls.contains("tar COPYFILE_DISABLE") && !calls.contains("codesign ")
+        assert !std.sys.Fs.exists("${l.out}/Hades-0.1.0.dmg")?
+        assert !std.sys.Fs.exists("${l.out}/Hades-0.1.0-mac-arm64.tar.gz")?
+        assert !std.sys.Fs.exists("${l.out}/.mac-20261227")?
+    }
+}
+
+test "a refusal of the image leaves no finished image" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-refused-dmg")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        let refused = r#"{"status":"Invalid","id":"job-8","message":"Processing complete"}"#
+        let log_json = r#"{"status":"Invalid","id":"job-8","issues":[{"path":"Hades-0.1.0.dmg","message":"The disk image is not signed correctly."}]}"#
+        mi_scripts(l, [mi_ok_answer(ACCEPTED.clone())], [mi_ok_answer(refused)], mi_ok_answer(log_json))?
+        let s = ReleaseSettings { signer: l.signer.clone(), notary_profile: "hades" }
+        let words = mi_fail_text(try make_mac_files(l.app, l.out, b, s, l.tools))
+        assert words.contains("The disk image is not signed correctly.")
+        let calls = mi_calls(l)?
+        assert calls.contains("xcrun notarytool log job-8 --keychain-profile hades")
+        assert !calls.contains("spctl")
+        assert !std.sys.Fs.exists("${l.out}/Hades-0.1.0.dmg")?
+        assert !std.sys.Fs.exists("${l.out}/Hades-0.1.0-mac-arm64.tar.gz")?
+        assert !std.sys.Fs.exists("${l.out}/.mac-20261227")?
+    }
+}
+
+test "no answer three times is retried after 1, 5 and 15 minutes and then accepted" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-retry3")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        mi_scripts(l, [mi_ok_answer(IN_PROGRESS.clone()), mi_ok_answer(IN_PROGRESS.clone()), mi_ok_answer(IN_PROGRESS.clone()), mi_ok_answer(ACCEPTED.clone())], [mi_ok_answer(ACCEPTED.clone())], mi_ok_answer("{}"))?
+        let s = ReleaseSettings { signer: l.signer.clone(), notary_profile: "hades" }
+        let made = make_mac_files(l.app, l.out, b, s, l.tools)?
+        assert made.len() == 2u64
+        let calls = mi_calls(l)?
+        assert std.text.count(calls, "notarytool submit") == 5u64
+        assert std.sys.Clock.Test.reading() == 1260u64 * 1_000_000_000u64
+    }
+}
+
+test "no answer then accepted waits one minute and succeeds" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-retry1")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        mi_scripts(l, [mi_ok_answer(IN_PROGRESS.clone()), mi_ok_answer(ACCEPTED.clone())], [mi_ok_answer(ACCEPTED.clone())], mi_ok_answer("{}"))?
+        let s = ReleaseSettings { signer: l.signer.clone(), notary_profile: "hades" }
+        let made = make_mac_files(l.app, l.out, b, s, l.tools)?
+        assert made.len() == 2u64
+        let calls = mi_calls(l)?
+        assert std.text.count(calls, "notarytool submit") == 3u64
+        assert std.sys.Clock.Test.reading() == 60u64 * 1_000_000_000u64
+    }
+}
+
+test "no answer on every try stops after three retries and names the step" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-noanswer")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        mi_scripts(l, [mi_ok_answer(IN_PROGRESS.clone())], [mi_ok_answer(ACCEPTED.clone())], mi_ok_answer("{}"))?
+        let s = ReleaseSettings { signer: l.signer.clone(), notary_profile: "hades" }
+        let words = mi_fail_text(try make_mac_files(l.app, l.out, b, s, l.tools))
+        assert words.contains("submit app")
+        assert words.contains("did not answer")
+        let calls = mi_calls(l)?
+        assert std.text.count(calls, "notarytool submit") == 4u64
+        assert std.sys.Clock.Test.reading() == 1260u64 * 1_000_000_000u64
+        assert !std.sys.Fs.exists("${l.out}/Hades-0.1.0.dmg")?
+    }
+}
+
+test "a full disk stops at hdiutil with its output and leaves no files" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-disk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        mi_scripts(l, [mi_ok_answer(ACCEPTED.clone())], [mi_ok_answer(ACCEPTED.clone())], mi_ok_answer("{}"))?
+        mi_script(l.root, "hdiutil", "printf 'hdiutil %s\\n' \"$$*\" >> '${l.log}'\necho 'No space left on device' >&2\nexit 3\n")?
+        let s = ReleaseSettings { signer: l.signer.clone(), notary_profile: "hades" }
+        let words = mi_fail_text(try make_mac_files(l.app, l.out, b, s, l.tools))
+        assert words.contains("make disk image")
+        assert words.contains("exit code 3")
+        assert words.contains("No space left on device")
+        assert std.sys.Fs.read_text("${l.out}/logs/make-disk-image.log")?.contains("No space left on device")
+        assert !std.sys.Fs.exists("${l.out}/Hades-0.1.0.dmg")?
+        assert !std.sys.Fs.exists("${l.out}/Hades-0.1.0-mac-arm64.tar.gz")?
+        assert !std.sys.Fs.exists("${l.out}/.mac-20261227")?
+    }
+}
+
+test "make_mac_files refuses a missing signer, a bad signer and a missing profile before running a tool" {
+    provide { ImgHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-image-settings")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = mi_lab(tmp.path())?
+        let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
+        let empty = ReleaseSettings { signer: "", notary_profile: "hades" }
+        let missing = mi_fail_text(try make_mac_files(l.app, l.out, b, empty, l.tools))
+        assert missing.contains("signer") || missing.contains("40 hexadecimal")
+        let bad = ReleaseSettings { signer: "not-a-hash", notary_profile: "hades" }
+        let bad_words = mi_fail_text(try make_mac_files(l.app, l.out, b, bad, l.tools))
+        assert bad_words.contains("40 hexadecimal") || bad_words.contains("signer")
+        let no_profile = ReleaseSettings { signer: l.signer.clone(), notary_profile: " " }
+        let prof_words = mi_fail_text(try make_mac_files(l.app, l.out, b, no_profile, l.tools))
+        assert prof_words.contains("profile")
+        assert !mi_calls(l)?.contains("ditto")
+    }
+}

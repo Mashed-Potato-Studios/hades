@@ -24,6 +24,30 @@ test "real tools sit at their full paths, with blood under the person's home" {
     assert t.codesign == "/usr/bin/codesign"
     assert t.security == "/usr/bin/security"
     assert t.ditto == "/usr/bin/ditto"
+    assert t.xcrun == "/usr/bin/xcrun"
+    assert t.hdiutil == "/usr/bin/hdiutil"
+    assert t.tar == "/usr/bin/tar"
+    assert t.spctl == "/usr/sbin/spctl"
+}
+
+test "the notary step gets a longer limit than the 20 minute steps" {
+    assert NOTARY_TIME_LIMIT_NS > STEP_TIME_LIMIT_NS
+    assert NOTARY_TIME_LIMIT_NS > 30u64 * 60u64 * 1_000_000_000u64
+}
+
+test "a step can be given an extra environment entry, as tar needs COPYFILE_DISABLE" {
+    provide { ToolHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-tools-env")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root")
+        tl_script(root, "env", "printf '%s\\n' \"$$COPYFILE_DISABLE\"\n")?
+        let logs = "$root/logs"
+        let out = run_step_env("tar env", "$root/env", [], root, logs, ["COPYFILE_DISABLE=1"])?
+        assert out == "1\n"
+        let plain = run_step("plain env", "$root/env", [], root, logs)?
+        assert plain == "\n"
+    }
 }
 
 test "release settings default to no signer and the hades notary profile" {
@@ -98,5 +122,44 @@ test "a signing step that runs out of time says the password window was probably
         assert words.contains("sign") && words.contains("ran out of time")
         assert words.contains("password") && words.contains("not answered")
         assert words.contains("waiting")
+        let img_err = tl_err(try run_step_limit(SIGN_IMAGE_STEP, "$root/slow-sign", [], root, logs, 1_000_000_000))
+        let img_words = error_text(img_err)
+        assert img_words.contains("sign image") && img_words.contains("password") && img_words.contains("not answered")
+    }
+}
+
+test "run_step_result gives a non-zero exit code with its mixed output" {
+    provide { ToolHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-tools-result")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root")
+        tl_script(root, "mixed", "echo out\necho err >&2\nexit 7\n")?
+        let logs = "$root/logs"
+        match run_step_result("say mixed", "$root/mixed", [], root, logs, 1_000_000_000u64)? {
+            .Exited { code, text } => {
+                assert code == 7u8
+                assert text.contains("out") && text.contains("err")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "run_step_result reports a step that ran out of time as timed out" {
+    provide { ToolHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-tools-result-timeout")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root")
+        tl_script(root, "slow-result", "echo started\nsleep 5\n")?
+        let logs = "$root/logs"
+        match run_step_result("slow result", "$root/slow-result", [], root, logs, 1_000_000_000u64)? {
+            .TimedOut { why, text } => {
+                assert why.contains("ran out of time")
+                assert text.contains("started")
+            }
+            _ => assert false
+        }
     }
 }
