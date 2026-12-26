@@ -107,19 +107,23 @@ priv fn push_output(dir: str, w: Wires, mut t: AppTrack, bytes: [u8], installing
 /// Runs `$1`. The app must not outlive Hades, also when Hades crashes or is killed. Then the pipe on this
 /// shell's input closes, and the watcher that reads it ends the whole group.
 priv const TIED: str = "exec 3<&0 </dev/null; (cat <&3 >/dev/null; kill -9 0) & exec 3<&-; eval \"$$1\""
-/// Starts `/bin/sh` with `script` under the sandbox policy, its output merged (what run_job does).
-priv fn spawn_sandboxed(p: hades.engine.SandboxPolicy, script: str) -> std.Result<std.sys.IoChild, str> needs { std.sys.Process } {
-    let profile = try { hades.engine.sandbox_profile(p)? } catch {
+/// A detail already ending in a full stop is not given a second one.
+priv fn end_dot(s: str) -> str { if s.ends_with(".") { "" } else { "." } }
+
+/// Starts `/bin/sh` with `script` inside the sandbox, its output merged (what run_job does).
+priv fn spawn_sandboxed(p: hades.engine.SandboxPolicy, script: str) -> std.Result<std.sys.IoChild, str> needs { std.sys.Process, std.sys.Clock } {
+    let system = std.os.target()
+    let b = try {
+        let _ = hades.engine.ensure_ready(system, p)?
+        hades.engine.boxed(system, p, TIED.clone(), [script.clone()])?
+    } catch {
         hades.engine.SandboxError.BadPath => return .Err("a folder name has a character the sandbox cannot accept")
+        hades.engine.SandboxError.NotReady { why } => return .Err(why.clone())
     }
-    let cmd = std.sys.command("/usr/bin/sandbox-exec")
-    for a in ["-p", profile, "/bin/sh", "-c", TIED.clone(), "sh", script.clone()] { std.sys.arg(mut cmd, a) }
+    let cmd = std.sys.command(b.program)
+    for a in b.args { std.sys.arg(mut cmd, a) }
     cmd.cwd = p.worktree.clone()
-    cmd.env = .Some([
-        "HOME=${p.private_dir}", "TMPDIR=${p.private_dir}", "PATH=${hades.engine.SANDBOX_PATH}", "LANG=en_US.UTF-8",
-        "SDKROOT=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
-        "CLANG_MODULE_CACHE_PATH=${p.private_dir}/clang-modules",
-    ])
+    cmd.env = .Some(b.env.clone())
     cmd.timeout_ns = 0u64
     let opts = std.sys.SpawnOptions { stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() }
     let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { kind, path } => return .Err("$path: $kind") }
@@ -182,7 +186,7 @@ priv fn finish_child(dir: str, w: Wires, mut active: Vec<Active>, move old: Acti
                     report(dir, w, mut track, now)
                     active.push(Active { track, phase: .App, policy, command, install, child: got })
                 }
-                .Err(detail) => { track.run = .Failed { why: "The app could not run: $detail." }; report(dir, w, mut track, now) }
+                .Err(detail) => { track.run = .Failed { why: "The app could not run: $detail${end_dot(detail)}" }; report(dir, w, mut track, now) }
             }
             _ => { track.run = .Failed { why: exit_words("Installing the packages", exit) }; report(dir, w, mut track, now) }
         }
@@ -215,7 +219,7 @@ priv fn start_task(dir: str, w: Wires, mut active: Vec<Active>, task: hades.core
     match made {
         .Ok(child) => active.push(Active { track, phase: if installing { .Install } else { .App }, policy, command: command.clone(), install: install.clone(), child }),
         .Err(detail) => {
-            track.run = .Failed { why: if installing { "The packages could not be installed: $detail." } else { "The app could not run: $detail." } }
+            track.run = .Failed { why: if installing { "The packages could not be installed: $detail${end_dot(detail)}" } else { "The app could not run: $detail${end_dot(detail)}" } }
             report(dir, w, mut track, now)
         }
     }

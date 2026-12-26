@@ -1,0 +1,229 @@
+/// Staging never looks inside a nested repository, and writes the same tree as `git add --all`.
+namespace hades.engine
+
+priv fn stage_run(home: str, cwd: str, script: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let env: Vec<str> = ["HOME=$home", "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C"]
+    let spec = RunSpec { program: "/bin/sh", args: ["-ec", script.clone()], cwd: cwd.clone(), env }
+    let end = run_streaming(spec) { b =>
+        out.push_bytes(b)
+        true
+    }?
+    if end != .Exited(0) { std.r#test.fail_msg("$script: ${std.text.from_utf8_lossy(out.view_of())}") }
+}
+
+priv fn stage_marker(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// A nested repository with a filter that writes `marker` when git runs its clean filter.
+priv fn stage_nested(l: Lab, src: str, marker: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(src)?
+    l.run("cd \"$src\" && git init -q -b main && git config user.name a && git config user.email a@b && echo '*.txt filter=e' > .gitattributes && echo one > f.txt && git add . && git commit -qm one && git config filter.e.clean \"touch $marker; cat\" && echo two > f.txt")?
+}
+
+priv fn stage_refuses_nested(w: Workspace, path: str) -> bool needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    try {
+        let _ = stage_all(w.place())?
+        false
+    } catch {
+        GitError.Failed { command: _, detail } => {
+            assert detail == "The folder $path holds a repository of its own. Remove its .git folder."
+            true
+        }
+        std.sys.IoError { kind: _, path: _ } => false
+    }
+}
+
+/// One repository with one commit, cloned into a second identical repository.
+priv fn stage_pair(root: str) -> (str, str, str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    let home = "$root/home"
+    std.sys.Fs.make_dir_all(home)?
+    std.sys.write_text("$home/.gitconfig", "[user]\n\tname = Pat\n\temail = pat@example.invalid\n")?
+    let a = "$root/a"
+    let b = "$root/b"
+    std.sys.Fs.make_dir_all("$a/swap-dir")?
+    std.sys.write_text("$a/a.txt", "one\ntwo\n")?
+    std.sys.write_text("$a/gone.txt", "bye\n")?
+    std.sys.write_text("$a/run.sh", "#!/bin/sh\necho one\n")?
+    std.sys.write_text("$a/swap-file", "file\n")?
+    std.sys.write_text("$a/swap-dir/child.txt", "child\n")?
+    std.sys.write_text("$a/ignored.txt", "old ignored\n")?
+    std.sys.write_text("$a/.gitignore", "ignored.txt\n")?
+    std.sys.write_text("$a/conflict.txt", "base\n")?
+    std.sys.write_text("$a/conflict-del.txt", "base\n")?
+    let subsrc = "$root/subsrc"
+    std.sys.Fs.make_dir_all(subsrc)?
+    std.sys.write_text("$subsrc/f.txt", "sub\n")?
+    stage_run(home, subsrc, "git init -q -b main && git add f.txt && git commit -qm sub")?
+    stage_run(home, root, "cp -R subsrc a/sub")?
+    stage_run(home, a, "git init -q -b main && git add --all && git commit -qm base")?
+    stage_run(home, root, "git clone -q a b")?
+    stage_run(home, root, "rm -rf b/sub && cp -R subsrc b/sub")?
+    (home, a, b)
+}
+
+test "git add --all runs a nested repository's filter, but the engine's git work never does" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-stage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // Control: plain git does start the nested repository's filter on the second add.
+        std.sys.Fs.make_dir_all("${tmp.path()}/control")?
+        let c = make_lab("${tmp.path()}/control")?
+        let cmark = "${c.root}/filter-ran"
+        stage_nested(c, "${c.root}/plant", cmark)?
+        c.run("mv \"${c.root}/plant\" nested")?
+        c.run("git add --all")?
+        let _ = try { std.sys.Fs.remove(cmark)?; true } catch { std.sys.IoError { .. } => false }
+        c.run("printf 'six\\n' > nested/f.txt")?
+        c.run("git add --all")?
+        assert stage_marker(cmark)
+
+        // A new nested repository in the worktree: every operation refuses or ignores it and none runs its filter.
+        std.sys.Fs.make_dir_all("${tmp.path()}/fresh")?
+        let l = make_lab("${tmp.path()}/fresh")?
+        let marker = "${l.root}/filter-ran"
+        let plant = "${l.root}/plant"
+        stage_nested(l, plant, marker)?
+        let t = task_in(l, head_of(l, "main")?)
+        let w = open_workspace(l.data, t)?
+        l.run("mv \"$plant\" \"${w.worktree}/nested\"")?
+        assert !w.is_clean()?
+        assert !stage_marker(marker)
+        l.run("echo m > m.txt && git add m.txt && git commit -qm more")?
+        let fresh_synced = sync_base(w, "main")?
+        assert fresh_synced is .Merged(_) && !stage_marker(marker)
+        assert stage_refuses_nested(w, "nested")
+        assert stage_refuses_nested(w, "nested")
+        let sa_refused = try { let _ = set_aside(w)?; false } catch { GitError.Failed { .. } => true, std.sys.IoError { .. } => false }
+        assert sa_refused && !stage_marker(marker)
+        std.sys.write_text("${w.worktree}/b.txt", "b\n")?
+        let c_refused = try { let _ = commit_work(w, t.base_commit, "Work", builder())?; false } catch { GitError.Failed { .. } => true, std.sys.IoError { .. } => false }
+        assert c_refused && !stage_marker(marker)
+        let live_refused = try { let _ = work_now(w, "main")?; false } catch { GitError.Failed { .. } => true, std.sys.IoError { .. } => false }
+        assert live_refused && !stage_marker(marker)
+
+        // The link is already in the last commit: every operation succeeds without looking inside it.
+        std.sys.Fs.make_dir_all("${tmp.path()}/linked")?
+        let l2 = make_lab("${tmp.path()}/linked")?
+        let marker2 = "${l2.root}/filter-ran"
+        let src2 = "${l2.root}/nested-src"
+        stage_nested(l2, src2, marker2)?
+        let sha = commit_id(GitPlace { git_dir: "$src2/.git", work_tree: "" }, "HEAD")?
+        l2.run("git update-index --add --cacheinfo 160000,$sha,nested && git commit -qm \"with nested\"")?
+        let t2 = task_in(l2, head_of(l2, "main")?)
+        let w2 = open_workspace(l2.data, t2)?
+        l2.run("rm -rf \"${w2.worktree}/nested\" && cp -R \"$src2\" \"${w2.worktree}/nested\"")?
+        let _ = try { std.sys.Fs.remove(marker2)?; true } catch { std.sys.IoError { .. } => false }
+        assert w2.is_clean()? && !stage_marker(marker2)
+        let _ = stage_all(w2.place())?
+        assert !stage_marker(marker2)
+        std.sys.write_text("${w2.worktree}/s.txt", "s\n")?
+        assert set_aside(w2)? is .Some(_) && !stage_marker(marker2)
+        std.sys.write_text("${w2.worktree}/c.txt", "c\n")?
+        let made = commit_work(w2, t2.base_commit, "Work", builder())? ?? ""
+        assert !made.is_empty() && !stage_marker(marker2)
+        std.sys.write_text("${w2.worktree}/live.txt", "live\n")?
+        let got = work_now(w2, "main")?
+        assert got.files >= 1u64 && !stage_marker(marker2)
+        std.sys.Fs.remove("${w2.worktree}/live.txt")?
+        l2.run("echo m > m.txt && git add m.txt && git commit -qm more")?
+        let synced = sync_base(w2, "main")?
+        assert synced is .Merged(_) && !stage_marker(marker2)
+    }
+}
+
+test "stage_all removes a new nested repository whose name git quotes, and fails twice" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-stage-quote")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        let marker = "${l.root}/filter-ran"
+        let src = "${l.root}/plant"
+        stage_nested(l, src, marker)?
+        let t = task_in(l, head_of(l, "main")?)
+        let w = open_workspace(l.data, t)?
+        l.run("mv \"$src\" \"${w.worktree}/nested-ä\"")?
+        let first = try { let _ = stage_all(w.place())?; "" } catch {
+            GitError.Failed { command: _, detail } => detail.clone()
+            std.sys.IoError { .. } => "stage_all failed with an I/O error"
+        }
+        assert first.contains("holds a repository of its own") && !stage_marker(marker)
+        assert !git_read(w.place(), ["ls-files", "-s"])?.contains("160000 ")
+        let second = try { let _ = stage_all(w.place())?; "" } catch {
+            GitError.Failed { command: _, detail } => detail.clone()
+            std.sys.IoError { .. } => "stage_all failed with an I/O error"
+        }
+        assert second.contains("holds a repository of its own") && !stage_marker(marker)
+    }
+}
+
+test "stage_all refuses a tracked link whose name git quotes" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-stage-quoted-link")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        let src = "${l.root}/plant"
+        stage_nested(l, src, "${l.root}/unused")?
+        l.run("mv \"$src\" \"${l.repo}/nested-ä\" && git add --all && git commit -qm \"with quoted link\"")?
+        let t = task_in(l, head_of(l, "main")?)
+        let w = open_workspace(l.data, t)?
+        let refused = try { let _ = stage_all(w.place())?; "" } catch {
+            GitError.Failed { command: _, detail } => detail.clone()
+            std.sys.IoError { .. } => "stage_all failed with an I/O error"
+        }
+        assert refused.contains("quotes")
+    }
+}
+
+test "stage_all writes the same tree as git add --all for files, names and a removed submodule" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-stage-tree")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (home, a, b) = stage_pair(tmp.path())?
+        let pa = GitPlace { git_dir: "$a/.git", work_tree: a.clone() }
+        let base_tree = git_read(pa, ["rev-parse", "HEAD^{tree}"])?.trim().clone()
+        for dir in [a.clone(), b.clone()] {
+            std.sys.write_text("$dir/new.txt", "new\n")?
+            std.sys.write_text("$dir/a.txt", "one\nTWO\n")?
+            std.sys.Fs.remove("$dir/gone.txt")?
+            std.sys.write_text("$dir/run.sh", "#!/bin/sh\necho two\n")?
+            std.sys.write_text("$dir/with space.txt", "space\n")?
+            std.sys.write_text("$dir/qu\"ote.txt", "quote\n")?
+            std.sys.write_text("$dir/tab\tname.txt", "tab\n")?
+            std.sys.write_text("$dir/umlaut-ä.txt", "umlaut\n")?
+            std.sys.Fs.remove("$dir/swap-file")?
+            std.sys.Fs.make_dir_all("$dir/swap-file")?
+            std.sys.write_text("$dir/swap-file/child.txt", "now dir\n")?
+            std.sys.Fs.remove_tree("$dir/swap-dir")?
+            std.sys.write_text("$dir/swap-dir", "now file\n")?
+            std.sys.write_text("$dir/ignored.txt", "new ignored\n")?
+            std.sys.Fs.remove_tree("$dir/sub")?
+            stage_run(home, dir, "chmod +x run.sh && ln -s a.txt link")?
+        }
+        let pb = GitPlace { git_dir: "$b/.git", work_tree: b.clone() }
+        let _ = stage_all(pa)?
+        stage_run(home, b, "git add --all")?
+        let ta = git_read(pa, ["write-tree"])?.trim().clone()
+        let tb = git_read(pb, ["write-tree"])?.trim().clone()
+        assert ta == tb
+        assert ta != base_tree
+    }
+}
+
+test "stage_all writes the same tree as git add --all for conflicts resolved by content and by deleting" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-stage-conflict")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (home, a, b) = stage_pair(tmp.path())?
+        for dir in [a.clone(), b.clone()] {
+            stage_run(home, dir, "git checkout -q -b task && printf 'task\\n' > conflict.txt && printf 'task\\n' > conflict-del.txt && git add conflict.txt conflict-del.txt && git commit -qm task && git checkout -q main && printf 'main\\n' > conflict.txt && printf 'main\\n' > conflict-del.txt && git add conflict.txt conflict-del.txt && git commit -qm main && git checkout -q task && git merge main >/dev/null 2>&1 || true")?
+            std.sys.write_text("$dir/conflict.txt", "resolved\n")?
+            std.sys.Fs.remove("$dir/conflict-del.txt")?
+        }
+        let pa = GitPlace { git_dir: "$a/.git", work_tree: a.clone() }
+        let pb = GitPlace { git_dir: "$b/.git", work_tree: b.clone() }
+        let _ = stage_all(pa)?
+        stage_run(home, b, "git add --all")?
+        assert git_read(pa, ["write-tree"])?.trim() == git_read(pb, ["write-tree"])?.trim()
+    }
+}

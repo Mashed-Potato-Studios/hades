@@ -1,0 +1,82 @@
+/// The Linux sandbox command, built and checked on every system.
+namespace hades.engine
+
+test "Linux with no network wraps the command in bubblewrap, read-only around the worktree" {
+    let p = SandboxPolicy { worktree: "/tmp/wt", private_dir: "/tmp/priv", toolchains: ["/opt/tools"] }
+    let b = boxed(std.os.Os.Linux, p, "echo hi", ["arg one"])?
+    assert b.program == "/usr/bin/bwrap"
+    assert b.args == [
+        "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try", "--unshare-net",
+        "--die-with-parent", "--new-session", "--disable-userns", "--cap-drop", "ALL",
+        "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc",
+        "--ro-bind-try", "/bin", "/bin", "--ro-bind-try", "/sbin", "/sbin",
+        "--ro-bind-try", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64", "--ro-bind-try", "/opt", "/opt",
+        "--proc", "/proc", "--dev", "/dev", "--dir", "/tmp",
+        "--ro-bind", "/opt/tools", "/opt/tools",
+        "--bind", "/tmp/priv", "/tmp/priv",
+        "--bind", "/tmp/wt", "/tmp/wt", "--ro-bind-try", "/tmp/wt/.git", "/tmp/wt/.git",
+        "--remount-ro", "/", "--chdir", "/tmp/wt",
+        "/bin/sh", "-c", "echo hi", "sh", "arg one",
+    ]
+    assert b.env == [
+        "HOME=/tmp/priv", "TMPDIR=/tmp/priv",
+        "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LANG=C.UTF-8",
+    ]
+}
+
+test "Linux with a read-only worktree binds it read-only and keeps out its .git rule" {
+    let p = SandboxPolicy { worktree: "/tmp/wt", private_dir: "/tmp/priv", worktree_writable: false }
+    let b = boxed(std.os.Os.Linux, p, "cat a", [])?
+    let joined = std.text.join(b.args, " ")
+    assert joined.contains("--bind /tmp/priv /tmp/priv --ro-bind /tmp/wt /tmp/wt --remount-ro / --chdir /tmp/wt /bin/sh -c cat a sh")
+    assert !joined.contains("--ro-bind-try /tmp/wt/.git")
+}
+
+test "Linux's local network runs bubblewrap through pasta and keeps the network namespace out" {
+    let p = SandboxPolicy { worktree: "/tmp/wt", private_dir: "/tmp/priv", network: .Local }
+    let b = boxed(std.os.Os.Linux, p, "echo hi", ["x"])?
+    assert b.program == "/usr/bin/pasta"
+    let head: Vec<str> = ["--quiet", "-t", "none", "-T", "auto", "-u", "none", "-U", "none", "--", "/usr/bin/bwrap"]
+    assert b.args.len() > head.len()
+    for i in 0..head.len() { assert b.args[i] == head[i] }
+    let joined = std.text.join(b.args, " ")
+    assert !joined.contains("--unshare-net")
+    assert joined.contains("--bind /tmp/wt /tmp/wt --ro-bind-try /tmp/wt/.git /tmp/wt/.git --remount-ro / --chdir /tmp/wt")
+    assert !joined.contains("/run/systemd/resolve")
+}
+
+test "Linux's full network runs bubblewrap through pasta with the host's resolver folder read-only" {
+    let p = SandboxPolicy { worktree: "/tmp/wt", private_dir: "/tmp/priv", network: .Full }
+    let b = boxed(std.os.Os.Linux, p, "echo hi", ["x"])?
+    assert b.program == "/usr/bin/pasta"
+    let head: Vec<str> = ["--quiet", "--config-net", "--no-map-gw", "-t", "none", "-T", "none", "-u", "none", "-U", "none", "--", "/usr/bin/bwrap"]
+    assert b.args.len() > head.len()
+    for i in 0..head.len() { assert b.args[i] == head[i] }
+    let joined = std.text.join(b.args, " ")
+    assert !joined.contains("--unshare-net")
+    assert joined.contains("--ro-bind /etc /etc --ro-bind-try /run/systemd/resolve /run/systemd/resolve --ro-bind-try /bin /bin")
+    assert joined.contains("--bind /tmp/wt /tmp/wt --ro-bind-try /tmp/wt/.git /tmp/wt/.git --remount-ro / --chdir /tmp/wt")
+}
+
+test "the sandbox says what is missing and why it cannot start" {
+    let none = SandboxPolicy { worktree: "/tmp/wt", private_dir: "/tmp/priv", network: .None }
+    let local = SandboxPolicy { network: .Local, ..none.clone() }
+    let full = SandboxPolicy { network: .Full, ..none.clone() }
+    match probe_problem(none, true, .Lost, "") {
+        .Some(SandboxError.NotReady { why }) => assert why == "Agents cannot run commands, because bubblewrap is not installed.",
+        _ => assert false,
+    }
+    match probe_problem(local, true, .Lost, "") {
+        .Some(SandboxError.NotReady { why }) => assert why == "Agents cannot run commands, because passt is not installed.",
+        _ => assert false,
+    }
+    match probe_problem(full, true, .Lost, "") {
+        .Some(SandboxError.NotReady { why }) => assert why == "Agents cannot run commands, because passt is not installed.",
+        _ => assert false,
+    }
+    match probe_problem(none, false, .Exited(1), "first line\nsecond line\n") {
+        .Some(SandboxError.NotReady { why }) => assert why == "Agents cannot run commands, because this computer does not let bubblewrap start: first line",
+        _ => assert false,
+    }
+    assert probe_problem(none, false, .Exited(0), "") is .None
+}

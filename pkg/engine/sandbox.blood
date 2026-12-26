@@ -1,8 +1,8 @@
-/// Builds the macOS sandbox profile that every agent command and test run uses.
-/// `sandbox-exec` is deprecated by Apple; this file is the only place that knows about it.
+/// The command lines that run agent commands and tests inside a sandbox around the worktree.
+/// The Mac's profile lives in `sandbox_mac.blood`; Linux's bubblewrap and pasta in `sandbox_linux.blood`.
 namespace hades.engine
 
-/// `Local` reaches every server on this Mac, including databases, so only a person turns it on.
+/// `Local` reaches every server on this computer, including databases, so only a person turns it on.
 @derive(Copy, Eq, Show)
 pub enum NetworkAccess { None, Local, Full }
 
@@ -21,90 +21,90 @@ pub struct SandboxPolicy {
     pub watches_files: bool = false
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum SandboxError {
     /// A path was relative, was `/`, or held a character that could end the quoted string.
     BadPath
+    /// This system cannot run the sandbox, or its program is missing or refuses to start.
+    NotReady { why: str }
 }
 
-/// The developer tools' own `bin` folders come first so commands skip the `xcrun` shims, which
-/// want to write a cache outside the sandbox.
-pub const SANDBOX_PATH: str = "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+/// The command line that runs `/bin/sh -c SCRIPT sh ARGS…` inside the sandbox.
+pub struct Boxed { pub program: str, pub args: Vec<str>, pub env: Vec<str> }
 
-/// Folders any command may read: the system, Apple's developer tools and Homebrew.
-priv const READABLE: [str; 12] = [
-    "/usr", "/bin", "/sbin", "/System", "/dev", "/opt/homebrew", "/Library/Developer",
-    "/Applications/Xcode.app", "/private/etc", "/private/var/select",
-    "/private/var/db/xcode_select_link", "/Library/Preferences/com.apple.dt.Xcode.plist",
-]
+/// A system that cannot protect commands yet says so, and never guesses.
+pub const NOT_READY_WHY: str = "Hades cannot protect this computer from agents' commands yet, so agents cannot run any."
 
-priv const BASE: str = """
-    (version 1)
-    (deny default)
-    (import "system.sb")
-    (allow process-fork)
-    (allow process-exec)
-    (allow signal (target same-sandbox))
-    (allow process-info* (target same-sandbox))
-    (allow sysctl-read)
-    (allow file-read-metadata)
-    (allow file-read* (literal "/"))
-    (allow file-write* (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper"))
+/// How long the check before a Linux command may take.
+priv const PROBE_TIMEOUT_NS: u64 = 10_000_000_000u64
 
-    """
-
-/// Last, because the final matching rule wins.
-priv const DENIES: str = """
-    (deny appleevent-send)
-    (deny mach-lookup
-        (global-name "com.apple.SecurityServer")
-        (global-name "com.apple.securityd.xpc")
-        (global-name "com.apple.coreservices.launchservicesd")
-        (global-name "com.apple.coreservices.appleevents"))
-
-    """
-
-priv fn quoted(path: str) -> str fails { SandboxError } {
+/// Paths going into a command or a profile must be absolute and hold no quote, backslash or control byte.
+pub fn check_path(path: str) fails { SandboxError } {
     if path.len() < 2 || !path.starts_with("/") { fail .BadPath }
     let bytes: [u8] = path
     for b in bytes {
         if b == '"' || b == '\\' || b < ' ' { fail .BadPath }
     }
-    "\"$path\""
 }
 
-priv fn network_rules(n: NetworkAccess) -> str {
-    match n {
-        .None => "(deny network*)\n"
-        .Local => """
-            (deny network*)
-            (allow network-bind network-inbound (local ip "localhost:*"))
-            (allow network-outbound (remote ip "localhost:*"))
-
-            """
-        .Full => "(allow network*)\n(allow system-socket)\n(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\") (global-name \"com.apple.trustd.agent\"))\n"
+/// Builds the command line for one system. `script` is the shell's text and `args` reach it as `$1`, `$2`….
+pub fn boxed(system: std.os.Os, p: SandboxPolicy, script: str, args: Vec<str>) -> Boxed fails { SandboxError } {
+    match system {
+        .MacOs => mac_boxed(p, script, args)?,
+        .Linux => linux_boxed(p, script, args)?,
+        _ => fail .NotReady { why: NOT_READY_WHY.clone() },
     }
 }
 
-pub fn sandbox_profile(p: SandboxPolicy) -> str fails { SandboxError } {
-    let out = BASE.clone()
-    for r in READABLE { out.push("(allow file-read* (subpath ${quoted(r)?}))\n") }
-    for r in p.toolchains { out.push("(allow file-read* (subpath ${quoted(r)?}))\n") }
-    let wt = quoted(p.worktree)?
-    let home = quoted(p.private_dir)?
-    out.push("(allow file-read* file-write* (subpath $home))\n")
-    out.push("(allow file-read* (subpath $wt))\n")
-    // `/bin/sh` keeps a here document in a file `sh-thd-NUMBER` in the current folder, whatever `TMPDIR`
-    // says, and removes it at once. Without this, `cat <<EOF` fails for agents that may only read.
-    out.push(if p.worktree_writable { "(allow file-write* (subpath $wt))\n" }
-        else { "(allow file-write* (require-all (vnode-type REGULAR-FILE) (subpath $wt) (regex #\"/sh-thd-[0-9]+$$\")))\n" })
-    // No `.git` in any folder an agent can write to. A repository's own settings can name programs
-    // for git to run, and one built in the private folder could be moved into the worktree.
-    out.push("(deny file-write* (require-all (require-any (subpath $wt) (subpath $home)) (regex #\"/\\.[gG][iI][tT](/|$)\")))\n")
-    out.push(network_rules(p.network))
-    if p.watches_files { out.push("(allow mach-lookup (global-name \"com.apple.FSEvents\"))\n") }
-    out.push(DENIES)
-    out
+/// The first line of a program's output, trimmed, or nothing when it said nothing.
+priv fn first_line(text: str) -> str {
+    let trimmed = text.trim()
+    let lines = trimmed.lines()
+    if lines.len() == 0u64 { return "" }
+    lines[0].trim().clone()
+}
+
+/// Whether the check before a Linux command found a missing program or a refused start, and why.
+priv fn probe_problem(p: SandboxPolicy, missing: bool, end: RunEnd, output: str) -> Option<SandboxError> {
+    if end == .Exited(0) { return .None }
+    if missing {
+        let name = if p.network is .None { "bubblewrap" } else { "passt" }
+        return .Some(.NotReady { why: "Agents cannot run commands, because $name is not installed." })
+    }
+    let first = first_line(output)
+    let shown = if first.is_empty() { "it ended without a message." } else { first }
+    .Some(.NotReady { why: "Agents cannot run commands, because this computer does not let bubblewrap start: $shown" })
+}
+
+/// Checks that Linux's tools can start the sandbox. Checked before every command, so a change made
+/// while Hades is open is noticed too. On the Mac nothing new is run.
+pub fn ensure_ready(system: std.os.Os, p: SandboxPolicy) -> () needs { std.sys.Process, std.sys.Clock } fails { SandboxError } {
+    if !(system is .Linux) { return }
+    let probe = boxed(system, p, "exit 0", [])?
+    let spec = RunSpec {
+        program: probe.program.clone(), args: probe.args.clone(), cwd: p.worktree.clone(),
+        env: probe.env.clone(), timeout_ns: PROBE_TIMEOUT_NS,
+    }
+    let out = std.bytes.Bytes.new()
+    let missing = false
+    let end: RunEnd = .Lost
+    let said = ""
+    try {
+        end = run_streaming(spec) { b =>
+            if out.len() < 4096u64 { out.push_bytes(b) }
+            true
+        }?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .NotFound { missing = true } else { said = "$kind" }
+            end = .Lost
+        }
+    }
+    let text = if said.is_empty() { std.text.from_utf8_lossy(out.view_of()) } else { said }
+    match probe_problem(p, missing, end, text) {
+        .Some(e) => fail e,
+        .None => {}
+    }
 }
 
 /// What to run inside the sandbox. `args` reach the script as `$1`, `$2` and so on, so text from
@@ -125,20 +125,15 @@ pub fn run_sandboxed(
 }
 
 /// Runs `job` with `/bin/sh` inside the sandbox. There is no unsandboxed fallback: if the
-/// profile cannot be applied, `sandbox-exec` exits without starting the command.
+/// sandbox cannot be applied, its program exits without starting the command.
 pub fn run_job(p: SandboxPolicy, job: SandboxJob, on_output: [u8] -> bool) -> RunEnd needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, SandboxError } {
-    let profile = sandbox_profile(p)?
-    let args: Vec<str> = ["-p", profile, "/bin/sh", "-c", job.script.clone(), "sh"]
-    for a in job.args { args.push(a.clone()) }
+    let system = std.os.target()
+    ensure_ready(system, p)?
+    let b = boxed(system, p, job.script, job.args)?
     let spec = RunSpec {
-        program: "/usr/bin/sandbox-exec", args: move args
+        program: b.program.clone(), args: b.args.clone()
         stdin: job.stdin.clone(), drop_stderr: job.drop_stderr
-        cwd: p.worktree.clone()
-        env: [
-            "HOME=${p.private_dir}", "TMPDIR=${p.private_dir}", "PATH=$SANDBOX_PATH", "LANG=en_US.UTF-8",
-            "SDKROOT=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
-            "CLANG_MODULE_CACHE_PATH=${p.private_dir}/clang-modules",
-        ]
+        cwd: p.worktree.clone(), env: b.env.clone()
         timeout_ns: job.timeout_ns
     }
     run_streaming(spec, on_output)?
