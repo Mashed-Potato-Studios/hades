@@ -76,3 +76,86 @@ test "a conflict is left for the builder and cannot be committed unresolved" {
         assert land(l.repo, "main", m)? == .Done
     }
 }
+
+test "the base branch merge commit still names the branch" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        let base = head_of(l, "main")?
+        let t = task_in(l, base)
+        let w = open_workspace(l.data, t)?
+        std.sys.write_text("${w.worktree}/b.txt", "b\n")?
+        let _ = commit_work(w, base, "Work", builder())?
+        l.run("echo c > c.txt; git add .; git commit -qm c")?
+        let synced = sync_base(w, "main")?
+        match synced {
+            .Merged { commit } => assert git_read(w.place(), ["log", "-1", "--format=%s", commit])?.trim() == "Merge main"
+            _ => assert false
+        }
+    }
+}
+
+test "a pull request branch and the base move are merged branch first, with both names" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        let base = head_of(l, "main")?
+        let t = task_in(l, base)
+        let w = open_workspace(l.data, t)?
+        std.sys.write_text("${w.worktree}/b.txt", "b\n")?
+        let task = commit_work(w, base, "Add b", builder())? ?? ""
+        l.run("git checkout -q -b pr '$base' && echo pr > pr.txt && git add . && git commit -qm pr && git checkout -q -b moved '$base' && echo base > base.txt && git add . && git commit -qm base")?
+        let pr = commit_id(repo_place(l.repo), "refs/heads/pr")?
+        let moved = commit_id(repo_place(l.repo), "refs/heads/moved")?
+        l.run("git update-ref refs/hades/pull/43/head $pr && git update-ref refs/hades/pull/43/base $moved && git checkout -q main")?
+        let refs: Vec<str> = ["refs/hades/pull/43/head", "refs/hades/pull/43/base"]
+        let names: Vec<str> = ["add-flag", "main"]
+        let synced = sync_base(w, "main", refs, names)?
+        match synced {
+            .Merged { commit } => {
+                assert commit != task
+                let subjects = git_read(w.place(), ["log", "--first-parent", "--format=%s", "-3", commit])?
+                assert subjects == "Merge main\nMerge add-flag\nAdd b\n"
+                assert std.sys.Fs.read_text("${w.worktree}/pr.txt")? == "pr\n"
+                assert std.sys.Fs.read_text("${w.worktree}/base.txt")? == "base\n"
+                assert std.sys.Fs.read_text("${w.worktree}/b.txt")? == "b\n"
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "a conflict in the pull request branch stops before the base, and a later conflict waits for the next call" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        l.run("echo base > pr.txt && echo base > base.txt && git add . && git commit -qm files")?
+        let base = head_of(l, "main")?
+        let t = task_in(l, base)
+        let w = open_workspace(l.data, t)?
+        std.sys.write_text("${w.worktree}/pr.txt", "task\n")?
+        std.sys.write_text("${w.worktree}/base.txt", "task\n")?
+        let task = commit_work(w, base, "Both", builder())? ?? ""
+        l.run("git checkout -q -b pr '$base' && echo pr > pr.txt && git add pr.txt && git commit -qm pr && git checkout -q -b moved '$base' && echo main > base.txt && git add base.txt && git commit -qm moved && git checkout -q main")?
+        let pr = commit_id(repo_place(l.repo), "refs/heads/pr")?
+        let moved = commit_id(repo_place(l.repo), "refs/heads/moved")?
+        l.run("git update-ref refs/hades/pull/43/head $pr && git update-ref refs/hades/pull/43/base $moved")?
+        let refs: Vec<str> = ["refs/hades/pull/43/head", "refs/hades/pull/43/base"]
+        assert sync_base(w, "main", refs)? == .Conflict(["pr.txt"])
+        assert commit_id(w.place(), "HEAD")? == task
+        // The base is still not in the worktree.
+        assert std.sys.Fs.read_text("${w.worktree}/base.txt")? == "task\n"
+        std.sys.write_text("${w.worktree}/pr.txt", "resolved\n")?
+        let merged = commit_work(w, task, "Merge add-flag", builder())? ?? ""
+        assert sync_base(w, "main", refs)? == .Conflict(["base.txt"])
+        std.sys.write_text("${w.worktree}/base.txt", "final\n")?
+        let done = commit_work(w, merged, "Merge main", builder())? ?? ""
+        assert sync_base(w, "main", refs)? == .UpToDate
+        assert commit_id(w.place(), "HEAD")? == done
+        assert std.sys.Fs.read_text("${w.worktree}/pr.txt")? == "resolved\n"
+        assert std.sys.Fs.read_text("${w.worktree}/base.txt")? == "final\n"
+    }
+}

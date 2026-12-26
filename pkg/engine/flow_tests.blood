@@ -192,3 +192,31 @@ test "an approved merge does not land once the task has moved on" {
         assert head_of(r.lab, "main")? == t.base_commit
     }
 }
+
+test "a task on GitHub is left alone, and bringing both moves in goes back to tests" {
+    provide { Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let ready = test_and_review(r, build(r, r.t, "b.txt", "b\n")?)?
+        let pat = hades.core.person("pat")
+        let on = record("dev", ready, pat, .PullOpened {
+            number: 43, url: "https://github.com/me/r/pull/43", branch: "add-flag", commit: ready.head.clone()
+        })?
+        assert on.status == .OnGitHub
+        let left = advance("dev", r.w, on, [])?.task
+        assert left == on
+        let base = r.t.base_commit
+        r.lab.run("git checkout -q -b pr '$base' && echo pr > pr.txt && git add . && git commit -qm pr && git checkout -q -b moved '$base' && echo base > base.txt && git add . && git commit -qm moved && git checkout -q main")?
+        let pr = commit_id(repo_place(r.lab.repo), "refs/heads/pr")?
+        let moved = commit_id(repo_place(r.lab.repo), "refs/heads/moved")?
+        r.lab.run("git update-ref refs/hades/pull/43/head $pr && git update-ref refs/hades/pull/43/base $moved")?
+        let back = record("dev", on, pat, .SentBack { text: "", items: [] })?
+        let after = advance("dev", r.w, back, [])?.task
+        assert after.head != ready.head && after.station is .Test && after.status is .Queued
+        assert std.sys.Fs.read_text("${r.w.worktree}/pr.txt")? == "pr\n"
+        assert std.sys.Fs.read_text("${r.w.worktree}/base.txt")? == "base\n"
+        let subjects = git_read(r.w.place(), ["log", "--format=%s", "-3", after.head])?
+        assert subjects.contains("Merge main") && subjects.contains("Merge add-flag")
+    }
+}

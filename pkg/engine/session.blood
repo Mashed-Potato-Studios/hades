@@ -139,6 +139,34 @@ priv fn Session.command(mut s: Session, config: Settings, call: ToolCall) -> Did
     s.command_result(config, end, out.text())?
 }
 
+@derive(std.Json)
+priv struct AnswerArg { item: u64, text: str }
+
+@derive(std.Json)
+priv struct BuildArgs { summary: str = "", answers: Vec<AnswerArg> = [] }
+
+/// Checks drafted answers against the task's asked items before anything is recorded.
+priv fn build_answers(t: hades.core.Task, given: Vec<AnswerArg>) -> Vec<hades.core.Answer> fails { ToolError } {
+    if given.is_empty() { return [] }
+    let p = match t.pull {
+        .Some(found) => found
+        .None => fail ToolError.Failed("This task has no comment or thread to answer.")
+    }
+    let out: Vec<hades.core.Answer> = []
+    for a in given {
+        if a.item == 0u64 || a.item > p.asked.len() {
+            fail ToolError.Failed("There is no item number ${a.item}. Items are numbered from 1 to ${p.asked.len()}.")
+        }
+        let it = p.asked[a.item - 1u64].clone()
+        if !(it.id.starts_with("comment:") || it.id.starts_with("thread:")) {
+            fail ToolError.Failed("Item ${a.item} cannot be answered. Only comments and threads can be answered.")
+        }
+        if a.text.len > 4_000u64 { fail ToolError.Failed("An answer can be at most 4,000 bytes.") }
+        out.push(hades.core.Answer { item: it.id.clone(), text: a.text.clone() })
+    }
+    out
+}
+
 /// The event a submission stands for, or why it cannot be accepted.
 priv fn Session.submission(s: Session, config: Settings, input: str) -> Submitted needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { ToolError, std.sys.IoError } {
     try {
@@ -152,6 +180,14 @@ priv fn Session.submission(s: Session, config: Settings, input: str) -> Submitte
                 let a = std.json.decode<ReviewArgs>(input)?
                 let body: hades.core.Body = if a.approve { .Approved { station: .Review, commit: s.t.head.clone() } } else { .Rejected { station: .Review, reason: a.reason.clone() } }
                 Submitted { body, visual: [] }
+            }
+            .Build => {
+                let a = std.json.decode<BuildArgs>(input)?
+                let answers = build_answers(s.t, a.answers)?
+                let since = if s.t.head.is_empty() { s.t.base_commit.clone() } else { s.t.head.clone() }
+                let made = commit_work(s.w, since, s.t.title, s.me)?
+                let body: hades.core.Body = if made is .Some(c) { .Committed(c.clone()) } else { fail ToolError.Failed("Nothing in the worktree has changed, so there is nothing to submit.") }
+                Submitted { body, visual: [], answers }
             }
             _ => {
                 let since = if s.t.head.is_empty() { s.t.base_commit.clone() } else { s.t.head.clone() }
@@ -174,6 +210,7 @@ priv fn Session.submit(mut s: Session, config: Settings, call: ToolCall) -> Did 
     }
     let body = sub.body.clone()
     let visual = sub.visual.clone()
+    let answers = sub.answers.clone()
     let why = builder_problem(sub.builder, config)
     if !why.is_empty() { return .Result { output: why, failed: true } }
     try {
@@ -188,6 +225,9 @@ priv fn Session.submit(mut s: Session, config: Settings, call: ToolCall) -> Did 
         if !sub.builder.is_empty() {
             s.t = record_builder(s.device, s.t, s.me, sub.builder)
         }
+        if !answers.is_empty() {
+            s.t = record_answers(s.device, s.t, s.me, answers)
+        }
         .Over
     } catch {
         hades.core.RuleError.UncoveredCriterion => .Result { output: "Every criterion needs a step that meets it, and `meets` may only hold existing criterion numbers, starting at 0.", failed: true }
@@ -195,6 +235,16 @@ priv fn Session.submit(mut s: Session, config: Settings, call: ToolCall) -> Did 
         hades.core.RuleError.SelfApproval => .Result { output: "The reviewer cannot build and approve the same change. Name another builder.", failed: true }
         hades.core.RuleError.NotReady => .Result { output: "A goal can have at most ${hades.core.MAX_PARTS} parts.", failed: true }
         _ => ?
+    }
+}
+
+/// Records drafted answers after the commit, unless the task moved on in between.
+pub fn record_answers(device: str, t: hades.core.Task, by: hades.core.Actor, answers: Vec<hades.core.Answer>) -> hades.core.Task needs { sql.Db, std.sys.Clock } {
+    if answers.is_empty() { return t.clone() }
+    let base = catch_up(t) ?? t.clone()
+    match record_quiet(device, base, by, .AnswersDrafted { answers: answers.clone() }) {
+        .Some(next) => next
+        .None => catch_up(base) ?? base.clone()
     }
 }
 
@@ -245,7 +295,7 @@ priv fn Session.tools(s: Session, config: Settings) -> Vec<ToolSpec> needs { Pag
     if look_tool(s.t.station) is .Some(spec) {
         if Page.has_app(s.t.id) { tools.push(spec) }
     }
-    tools.push(submit_tool(s.t.station, config, s.t.is_goal))
+    tools.push(submit_tool(s.t.station, config, s.t.is_goal, answerable_asked(s.t)))
     tools
 }
 
