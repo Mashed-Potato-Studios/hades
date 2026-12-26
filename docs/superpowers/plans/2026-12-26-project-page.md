@@ -114,15 +114,15 @@ Done on 2026-12-26. Tried on real projects: 40 ms on Hades, 95 ms with 60,000 fi
 
 **Files:** create `pkg/app/line_counts.blood`, `pkg/app/project_state.blood` and their tests; modify `work.blood`, `tasks_view.blood`, `types.blood`, `update.blood`, `main.blood`, `desk.blood`.
 
-- [ ] **Step 0:** `project_facts.blood`: a paragraph of the readme is cut at 4,096 bytes, at the end of a letter, before links and marks are taken out of it. `strip_links` looks for the closing bracket anew for each opening one, so 256 KB of `[` would keep the work thread busy for ages. Test with such a readme: under 50 ms.
-- [ ] **Step 1: Failing tests for `line_counts`:** six entries for no task; each station with a task that waits, works, is queued, paused, merged and cancelled; **OnGitHub** counts at Merge; finished tasks count nowhere; two at one station of which one waits is `waiting`; parts of a goal count at their own station and an approved goal itself does not, because its parts stand for it; a goal waiting for its approval counts at Spec. One test makes every combination and checks that a task the sidebar shows under "Waiting for you" is at a station that is `waiting`, and that every unfinished task is counted once.
-- [ ] **Step 2:** `line_counts` uses the same `needs_person`, `task_finished` and `goal_approved` as `task_groups`. No second rule.
-- [ ] **Step 3: Failing tests for the timing,** as a pure function `next_project_look(now, state) -> Option<ProjectStep>`: at once for a new project; at once when the window comes to the front, and when a task was merged; every 10 seconds in front; never while the window is behind; facts only when `head` differs from the last facts; after `TooSlow` nothing by itself until **Look now**.
-- [ ] **Step 4:** the work thread runs it. File jobs, pictures and the open task's change go first; a look has 5 seconds in all and stops early when such a job arrives, then begins again after it.
-- [ ] **Step 5:** `ProjectState` keeps the last answer for each open project until the next one comes, so that changing projects shows something at once. An answer that says the same causes no new frame.
-- [ ] **Step 6:** the form for a new task offers the branch that is checked out now, and `facts.tests` as the usual test command when the project has none kept. Words the person typed are never replaced.
-- [ ] **Step 7:** the day's tokens come with the teammates' shares.
-- [ ] **Step 8:** check, lint, build, tests, commit `feat: the window knows the open project`.
+- [x] **Step 0:** `project_facts.blood`: a paragraph of the readme is cut at 4,096 bytes, at the end of a letter, before links and marks are taken out of it. `strip_links` looks for the closing bracket anew for each opening one, so 256 KB of `[` would keep the work thread busy for ages. Test with such a readme: under 50 ms.
+- [x] **Step 1: Failing tests for `line_counts`:** six entries for no task; each station with a task that waits, works, is queued, paused, merged and cancelled; **OnGitHub** counts at Merge; finished tasks count nowhere; two at one station of which one waits is `waiting`; parts of a goal count at their own station and an approved goal itself does not, because its parts stand for it; a goal waiting for its approval counts at Spec. One test makes every combination and checks that a task the sidebar shows under "Waiting for you" is at a station that is `waiting`, and that every unfinished task is counted once.
+- [x] **Step 2:** `line_counts` uses the same `needs_person`, `task_finished` and `goal_approved` as `task_groups`. No second rule.
+- [x] **Step 3: Failing tests for the timing,** as a pure function `next_project_look(now, state) -> Option<ProjectStep>`: at once for a new project; at once when the window comes to the front, and when a task was merged; every 10 seconds in front; never while the window is behind; facts only when `head` differs from the last facts; after `TooSlow` nothing by itself until **Look now**.
+- [x] **Step 4:** the work thread runs it. File jobs, pictures and the open task's change go first; a look has 5 seconds in all and stops early when such a job arrives, then begins again after it.
+- [x] **Step 5:** `ProjectState` keeps the last answer for each open project until the next one comes, so that changing projects shows something at once. An answer that says the same causes no new frame.
+- [x] **Step 6:** the form for a new task offers the branch that is checked out now, and `facts.tests` as the usual test command when the project has none kept. Words the person typed are never replaced.
+- [x] **Step 7:** the day's tokens come with the teammates' shares.
+- [x] **Step 8:** check, lint, build, tests, commit `feat: the window knows the open project`.
 
 ### Task 3: The project page
 

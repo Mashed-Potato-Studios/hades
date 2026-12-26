@@ -225,17 +225,17 @@ Done on 2026-12-26. Copied for real by the main session through `copy_project`, 
 pub again: Option<Step>        // in State
 /// Written when the person chose Start fresh, carried out at the next start before anything is opened.
 @derive(Eq, Show, std.Json)
-pub struct Fresh { pub tasks: bool }
+pub struct Fresh { pub tasks: bool, pub into: str = "" }
 pub fn carry_out_fresh(dir: str) needs { … } fails { std.sys.IoError }
 ```
 
-- [ ] **Set up again** shows the steps setup has now (signing in only where accounts can be used, A model, A project) with what is saved. It never asks for a name; that question went away on 2026-12-26. **Continue** goes on and saves only what changed; **Leave** goes back to Settings from every step. A connected model shows as connected with **Continue**. No agent is stopped and no `skip_…` value changes. A test has a task at work the whole time.
-- [ ] **Start fresh** is a page of its own: what goes, what stays, tasks whose work is not merged by name, **Keep the tasks** (marked) and **Delete them too**, the red button **Start fresh**, **Cancel**. While an agent works the button is off with "An agent is working. Stop it first, or wait."
-- [ ] The order: end the sign-ins at OpenAI, at the account server and at GitHub the way their own buttons do, and wait for each, because a thread that still holds a sign-in could write it into the key storage again; remove the entries; write `fresh.json`; close everything; carry it out; open again. When an entry cannot be removed, its name in plain words is shown and nothing after it happens. An unanswered sign-out does not stop it and is said afterwards.
-- [ ] `run_app` returns whether to begin again, and `main` calls it in a loop: the same program, a new window, no second process.
-- [ ] `carry_out_fresh` runs before `open_home` gives the folder to anybody: it renames `settings.json` and `workspaces.json` to `before-fresh/`, and with `tasks` also `hades.db` with its two neighbours, after it has removed each task's worktree with `Workspace.remove`. Branches named `hades/…` stay in the projects, and the page says so. `before-fresh/` holds only the newest one. `fresh.json` goes last, so a crash in between carries on.
-- [ ] After **Keep the tasks** the projects come back from the tasks, as `find_places` already does; setup still asks for the project.
-- [ ] Gallery: `again-model`, `again-project`, `fresh`, `fresh-working`, `fresh-failed`. Commit `feat: go through the first start again`.
+- [x] **Set up again** shows the steps setup has now (signing in only where accounts can be used, A model, A project) with what is saved. It never asks for a name; that question went away on 2026-12-26. **Continue** goes on and saves only what changed; **Leave** goes back to Settings from every step. A connected model shows as connected with **Continue**. No agent is stopped and no `skip_…` value changes. A test has a task at work the whole time.
+- [x] **Start fresh** is a page of its own: what goes, what stays, tasks whose work is not merged by name, **Keep the tasks** (marked) and **Delete them too**, the red button **Start fresh**, **Cancel**. While an agent works the button is off with "An agent is working. Stop it first, or wait."
+- [x] The order: end the sign-ins at OpenAI, at the account server and at GitHub the way their own buttons do, and wait for each, because a thread that still holds a sign-in could write it into the key storage again; remove the entries; write `fresh.json`; close everything; carry it out; open again. When an entry cannot be removed, its name in plain words is shown and nothing after it happens. An unanswered sign-out does not stop it and is said afterwards.
+- [x] `run_app` returns whether to begin again, and `main` calls it in a loop: the same program, a new window, no second process.
+- [x] `carry_out_fresh` runs before `open_home` gives the folder to anybody: it renames `settings.json` and `workspaces.json` to `before-fresh/`, and with `tasks` also `hades.db` with its two neighbours, after it has removed each task's worktree with `Workspace.remove`. Branches named `hades/…` stay in the projects, and the page says so. Every fresh start puts things aside in a folder of its own (`before-fresh`, `before-fresh-2`, …), named in `fresh.json`; nothing put aside is ever deleted. An error on the way puts `fresh.json` aside and is told in the window, so it never keeps Hades from opening and never runs again by itself. `fresh.json` goes last, so a crash in between carries on.
+- [x] After **Keep the tasks** the projects come back from the tasks, as `find_places` already does; setup still asks for the project.
+- [x] Gallery: `again-model`, `again-project`, `fresh`, `fresh-working`, `fresh-failed`. Commit `feat: go through the first start again`.
 
 **Reviewer, by hand,** on the Mac and on Omarchy, in a test folder: the whole first start from nothing with each of the three choices up to a running task; **Set up again** while an agent works; **Start fresh** both ways. Then the person does it once.
 
@@ -255,3 +255,4 @@ Task 1 and Task 2 share no file and can run at once. 3, 4, 5 and 6 follow one af
 | 5 Keys of a test folder | 1 |
 | 6 Set up again, Start fresh | 6 |
 | 8 Tests | in each task; by hand after 1 and 6 |
+- [x] By hand with a pointer on the Mac (2026-12-26, test folder): **Set up again** to the end and left with Escape; **Start fresh** keeping the tasks, deleting them, and without any task. Real key names, the project and its branches unchanged; three folders put aside. Not tried: ending a real ChatGPT, account or GitHub sign-in.

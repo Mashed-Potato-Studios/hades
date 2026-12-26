@@ -1,0 +1,371 @@
+/// Going through the first start again, and the order of a fresh start.
+namespace hades.app
+
+bundle SoRig = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, ui.desktop.CredentialHost.Memory }
+
+bundle SoDeskRig = { SoRig, sql.sqlite.Memory, charon.crypto.System }
+
+priv layer SoRefuseDelete(who: str): ui.desktop.CredentialHost needs { ui.desktop.CredentialHost } {
+    fn get(service: str, account: str) -> Vec<u8> fails { ui.desktop.CredentialError } { ui.desktop.CredentialHost.get(service, account)? }
+    fn set(service: str, account: str, secret: [u8]) fails { ui.desktop.CredentialError } { ui.desktop.CredentialHost.set(service, account, secret)? }
+    fn delete(service: str, account: str) fails { ui.desktop.CredentialError } {
+        if account == who { fail .AccessDenied }
+        ui.desktop.CredentialHost.delete(service, account)?
+    }
+}
+
+priv fn so_config() -> Config {
+    let p = Provider { id: "p1", api: .OpenAi, base_url: "https://openrouter.ai/api/v1" }
+    Config { providers: [p], server: "https://team.example", ..default_config("mac-1") }
+}
+
+priv fn so_state(c: Config) -> State {
+    State { screen: .Settings, saved: .Some(c.clone()), settings: draft_of(c), ..a_state() }
+}
+
+
+priv fn so_begin(c: Config) -> State {
+    let s = State { start_over: StartOver { open: true }, ..so_state(c) }
+    assert update(mut s, .StartOver(.BeginFresh)) == [.Fresh(.Begin { tasks: false })]
+    take_news(mut s, .Fresh(.Start { tasks: false }))
+    s
+}
+
+priv fn so_refused(w: Wires) -> bool {
+    let found = false
+    while w.news.try_recv() is .Ok(n) {
+        match n {
+            .Fresh(.Refused { why }) => if why == AGENT_WORKING { found = true },
+            _ => {}
+        }
+    }
+    found
+}
+
+priv fn fr_write_so(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$dir/$name", text)?
+}
+
+priv fn so_drain_account(account: charon.client.Wires) {
+    while account.asks.try_recv() is .Ok(_) {}
+}
+
+test "a fresh start signs out OpenAI, the account server and GitHub before it removes any entry" {
+    provide { SoRig } {
+        let c = so_config()
+        ui.desktop.CredentialHost.set("hades", "p1", "sk-test-00000001")?
+        ui.desktop.CredentialHost.set("hades", "chatgpt", "record")?
+        ui.desktop.CredentialHost.set("hades", "update-link", "https://example.invalid")?
+        let w = new_wires()
+        let account = charon.client.new_wires()
+        let s = so_begin(c)
+        assert s.start_over.stage is .OpenAI
+        let _ = take_start_over(mut s, w, account, 1_000u64)
+        match w.asks.try_recv() { .Ok(.SignOut) => {}, _ => assert false }
+        match w.asks.try_recv() { .Ok(.AfterSignOut) => {}, _ => assert false }
+        assert ui.desktop.MemoryCredentialCtrl.count() == 3u64
+        let _ = take_start_over(mut s, w, account, 2_000u64)
+        assert s.start_over.stage is .OpenAI && ui.desktop.MemoryCredentialCtrl.count() == 3u64
+        take_news(mut s, .Fresh(.OpenAIDone))
+        let _ = take_start_over(mut s, w, account, 3_000u64)
+        assert s.start_over.stage is .Account && ui.desktop.MemoryCredentialCtrl.count() == 3u64
+        match account.asks.try_recv() { .Ok(.SignOut) => {}, _ => assert false }
+        match account.asks.try_recv() { .Ok(.Cancel) => {}, _ => assert false }
+        let _ = take_start_over(mut s, w, account, 4_000u64)
+        assert s.start_over.stage is .GitHub && ui.desktop.MemoryCredentialCtrl.count() == 3u64
+        let _ = take_start_over(mut s, w, account, 4_500u64)
+        match w.hub.try_recv() { .Ok(.Disconnect) => {}, _ => assert false }
+        let _ = take_start_over(mut s, w, account, 5_000u64)
+        assert s.start_over.stage is .GitHub && ui.desktop.MemoryCredentialCtrl.count() == 3u64
+        take_news(mut s, .Hub(.NotConnected { why: "" }))
+        assert s.start_over.stage is .Removing
+        let _ = take_start_over(mut s, w, account, 6_000u64)
+        assert s.start_over.stage is .Writing && ui.desktop.MemoryCredentialCtrl.count() == 0u64
+        assert s.keys.is_empty() && s.plan_email.is_empty()
+        match w.commands.try_recv() { .Ok(.Fresh(.Write)) => {}, _ => assert false }
+        take_news(mut s, .Fresh(.Written))
+        assert s.start_over.reopen && s.start_over.stage is .Closing
+        drop_wires(move w)
+        charon.client.drop_wires(move account)
+    }
+}
+
+test "a sign-out that does not answer in ten seconds moves on and is said afterwards" {
+    provide { SoRig } {
+        let c = so_config()
+        ui.desktop.CredentialHost.set("hades", "p1", "sk-test-00000001")?
+        let w = new_wires()
+        let account = charon.client.new_wires()
+        let s = so_begin(c)
+        let _ = take_start_over(mut s, w, account, 1_000u64)
+        let _ = take_start_over(mut s, w, account, 10_000_001_000u64)
+        assert s.start_over.stage is .Account && s.start_over.late == ["OpenAI"]
+        let _ = take_start_over(mut s, w, account, 11_000_000_000u64)
+        let _ = take_start_over(mut s, w, account, 21_000_000_000u64)
+        assert s.start_over.stage is .GitHub && s.start_over.late.len() == 2u64
+        let _ = take_start_over(mut s, w, account, 22_000_000_000u64)
+        let _ = take_start_over(mut s, w, account, 32_000_000_000u64)
+        assert s.start_over.stage is .Removing && s.start_over.late.len() == 3u64
+        let _ = take_start_over(mut s, w, account, 33_000_000_000u64)
+        assert s.start_over.stage is .Writing && ui.desktop.MemoryCredentialCtrl.count() == 0u64
+        let said = fresh_late_words(s.start_over.late.clone())
+        assert said.contains("OpenAI") && said.contains("account server") && said.contains("GitHub")
+        assert said.contains("still be open")
+        drop_wires(move w)
+        charon.client.drop_wires(move account)
+    }
+}
+
+test "an entry that cannot be removed stops everything after it and is named in plain words" {
+    provide { SoRig } {
+        let c = so_config()
+        ui.desktop.CredentialHost.set("hades", "p1", "sk-test-00000001")?
+        ui.desktop.CredentialHost.set("hades", "update-link", "https://example.invalid")?
+        provide { SoRefuseDelete("p1") } {
+            let w = new_wires()
+            let account = charon.client.new_wires()
+            let s = so_begin(c.clone())
+            let _ = take_start_over(mut s, w, account, 1_000u64)
+            take_news(mut s, .Fresh(.OpenAIDone))
+            let _ = take_start_over(mut s, w, account, 2_000u64)
+            so_drain_account(account)
+            let _ = take_start_over(mut s, w, account, 3_000u64)
+            let _ = take_start_over(mut s, w, account, 3_500u64)
+            take_news(mut s, .Hub(.NotConnected { why: "" }))
+            assert s.start_over.stage is .Removing
+            let _ = take_start_over(mut s, w, account, 4_000u64)
+            assert s.start_over.stage is .Failed
+            assert s.start_over.failed.contains("OpenRouter") && !s.start_over.failed.contains("p1")
+            assert s.start_over.failed.contains("could not be removed")
+            assert s.start_over.failed == "The OpenRouter key could not be removed, so Hades did not start fresh. Your settings and tasks are as they were, but you are signed out and some keys may be gone."
+            assert s.screen is .Settings
+            assert ui.desktop.MemoryCredentialCtrl.contains("hades", "p1")
+            match w.commands.try_recv() { .Ok(.Fresh(.Stop)) => {}, _ => assert false }
+            assert w.commands.try_recv() is .Err(_)
+            drop_wires(move w)
+            charon.client.drop_wires(move account)
+        }
+    }
+}
+
+test "entry names are plain words for services, sign-ins and the update link" {
+    let c = so_config()
+    let servers = known_servers(c.clone())
+    assert fresh_entry_name(c.clone(), servers.clone(), "p1") == "OpenRouter key"
+    assert fresh_entry_name(c.clone(), servers.clone(), "chatgpt") == "ChatGPT sign-in"
+    assert fresh_entry_name(c.clone(), servers.clone(), "github account") == "GitHub sign-in"
+    assert fresh_entry_name(c.clone(), servers.clone(), "update-link") == "update link"
+    assert fresh_entry_name(c, servers, "https://team.example") == "account sign-in for https://team.example"
+}
+
+test "the desk refuses Start fresh while an agent works, with the same sentence" {
+    provide { SoDeskRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-so-desk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        save_config(dir, default_config("mac-1"))?
+        hades.engine.open_store()?
+        let pat = hades.core.person("mac-1")
+        let e = hades.engine.append("mac-1", "t1", pat, .TaskCreated { title: "Work", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false })?
+        let t = hades.core.apply(.None, e)?
+        let _ = hades.engine.record("mac-1", t, hades.core.agent("planner"), .StationStarted { station: .Spec })?
+        let w = new_wires()
+        defer drop_wires(move w)
+        let d = new_desk(dir, load_config(dir)?)
+        d.look(w)?
+        d.begin_fresh(w, false)?
+        assert so_refused(w)
+    }
+}
+
+test "a task that begins between opening the page and pressing the button is refused by the desk" {
+    provide { SoDeskRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-so-desk2")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        save_config(dir, default_config("mac-1"))?
+        hades.engine.open_store()?
+        let pat = hades.core.person("mac-1")
+        let e = hades.engine.append("mac-1", "t1", pat, .TaskCreated { title: "Work", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false })?
+        let t = hades.core.apply(.None, e)?
+        let w = new_wires()
+        defer drop_wires(move w)
+        let d = new_desk(dir, load_config(dir)?)
+        d.look(w)?
+        let s = State { tasks: d.tasks.clone(), start_over: StartOver { open: true }, ..a_state() }
+        assert !s.agent_working()
+        let _ = hades.engine.record("mac-1", t, hades.core.agent("planner"), .StationStarted { station: .Spec })?
+        d.begin_fresh(w, false)?
+        assert so_refused(w)
+    }
+}
+
+test "while a fresh start is on its way the desk starts no new turn, and Stop brings work back" {
+    provide { SoDeskRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-so-desk3")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        save_config(dir, default_config("mac-1"))?
+        hades.engine.open_store()?
+        let pat = hades.core.person("mac-1")
+        let e = hades.engine.append("mac-1", "t1", pat, .TaskCreated { title: "Work", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false })?
+        let t = hades.core.apply(.None, e)?
+        let w = new_wires()
+        defer drop_wires(move w)
+        let d = new_desk(dir, load_config(dir)?)
+        d.look(w)?
+        go_on(w, t.clone())
+        assert w.shift.has_waiting()
+        d.begin_fresh(w, true)?
+        let started = false
+        while w.news.try_recv() is .Ok(n) {
+            match n {
+                .Fresh(.Start { tasks }) => if tasks { started = true },
+                _ => {}
+            }
+        }
+        assert started && !w.shift.has_waiting()
+        d.try_act(w, .Resume { task: "t1" })?
+        assert !w.shift.has_waiting()
+        d.try_act(w, .Fresh(.Stop))?
+        assert d.fresh == false && w.shift.has_waiting()
+    }
+}
+
+test "the window loop begins the fresh sign-outs through take_outside" {
+    provide { SoRig } {
+        let c = so_config()
+        let w = new_wires()
+        let account = charon.client.new_wires()
+        let s = State { start_over: StartOver { open: true, stage: .OpenAI }, ..so_state(c) }
+        assert hades.app.main.take_outside(mut s, w, account)
+        assert s.start_over.stage is .OpenAI && s.start_over.armed
+        match w.asks.try_recv() { .Ok(.SignOut) => {}, _ => assert false }
+        match w.asks.try_recv() { .Ok(.AfterSignOut) => {}, _ => assert false }
+        drop_wires(move w)
+        charon.client.drop_wires(move account)
+    }
+}
+
+test "an OpenAI sign-out that did not answer is said afterwards" {
+    provide { SoRig } {
+        let w = new_wires()
+        let account = charon.client.new_wires()
+        let s = so_begin(so_config())
+        let _ = take_start_over(mut s, w, account, 1_000u64)
+        take_news(mut s, .Notice { text: "You are signed out here. OpenAI did not answer, so also disconnect Hades in ChatGPT Settings." })
+        assert s.start_over.late == ["OpenAI"]
+        take_news(mut s, .Fresh(.OpenAIDone))
+        assert s.start_over.stage is .Account
+        drop_wires(move w)
+        charon.client.drop_wires(move account)
+    }
+}
+
+test "after Keep the tasks the projects come back from the tasks and setup still asks for the project" {
+    provide { SoRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-so-kept")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all(dir.clone())?
+        fr_write_so(dir, "settings.json", "S")?
+        fr_write_so(dir, "fresh.json", std.json.encode<Fresh>(Fresh { tasks: false, into: "before-fresh" }))?
+        let (said, kept) = carry_out_fresh_noted(dir)?
+        assert said.is_empty() && kept
+        let p = Provider { id: "p", api: .Claude, base_url: "https://api.anthropic.com" }
+        let c = add_model(add_service(Config { skip_sign_in: true, ..default_config("mac-1") }, p), PickedModel { provider: "p", id: "m", name: "m" }, ["p"])
+        let s = State {
+            screen: .Setup, saved: .Some(c.clone()), settings: draft_of(c), keys: ["p"],
+            places: (Workspaces {}).visit("/r", "main", "t1"), start_over: StartOver { fresh_kept: true }, ..a_state()
+        }
+        assert next_step(s) == .Some(.Project)
+        let heard = s.clone()
+        take_news(mut heard, .Places { places: (Workspaces {}).visit("/r", "main", "t1") })
+        assert !heard.start_over.fresh_kept && next_step(heard) is .None
+    }
+}
+
+test "an account sign-out the server did not answer is said afterwards" {
+    provide { SoRig } {
+        let w = new_wires()
+        let account = charon.client.new_wires()
+        let base = so_state(so_config())
+        let s = State {
+            start_over: StartOver { open: true, stage: .Account, armed: true, since: 1u64 },
+            auth: charon.client.Auth { shown: charon.client.Shown { trouble: .Some(.OnlyHere) }, ..base.auth.clone() },
+            ..base
+        }
+        let _ = take_start_over(mut s, w, account, 2u64)
+        assert s.start_over.stage is .GitHub && s.start_over.late == ["account server"]
+        drop_wires(move w)
+        charon.client.drop_wires(move account)
+    }
+}
+
+test "the desk writes fresh.json after the keys are gone and says it is written" {
+    provide { SoDeskRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-so-write")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        save_config(dir, default_config("mac-1"))?
+        hades.engine.open_store()?
+        let w = new_wires()
+        defer drop_wires(move w)
+        let d = new_desk(dir, load_config(dir)?)
+        d.look(w)?
+        d.begin_fresh(w, true)?
+        d.try_act(w, .Fresh(.Write))?
+        assert std.sys.Fs.read_text("$dir/fresh.json")? == r#"{"tasks":true,"into":"before-fresh"}"#
+        let written = false
+        while w.news.try_recv() is .Ok(n) {
+            match n {
+                .Fresh(.Written) => written = true,
+                _ => {}
+            }
+        }
+        assert written && d.fresh
+    }
+}
+
+test "a second fresh start writes the next free before-fresh name" {
+    provide { SoDeskRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-so-write2")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        save_config(dir, default_config("mac-1"))?
+        hades.engine.open_store()?
+        std.sys.Fs.make_dir_all("$dir/before-fresh")?
+        let w = new_wires()
+        defer drop_wires(move w)
+        let d = new_desk(dir, load_config(dir)?)
+        d.look(w)?
+        d.begin_fresh(w, false)?
+        d.try_act(w, .Fresh(.Write))?
+        assert std.sys.Fs.read_text("$dir/fresh.json")? == r#"{"tasks":false,"into":"before-fresh-2"}"#
+    }
+}
+
+test "after a failure the two choices and Start fresh are accepted again" {
+    let base = State { start_over: StartOver { open: true, stage: .Failed, failed: "old", delete_tasks: true }, ..so_state(so_config()) }
+    let keep = base.clone()
+    assert update(mut keep, .StartOver(.KeepTasks)).is_empty() && !keep.start_over.delete_tasks && keep.start_over.stage is .Failed
+    let del = base.clone()
+    assert update(mut del, .StartOver(.DeleteTasks)).is_empty() && del.start_over.delete_tasks
+    let again = base.clone()
+    assert update(mut again, .StartOver(.BeginFresh)) == [.Fresh(.Begin { tasks: true })]
+    assert again.start_over.stage is .AskingDesk
+    assert again.start_over.failed.is_empty() && again.problem.is_empty() && again.screen is .Stopped
+}
+
+test "the account server is said with its the, and cancelled tasks are not unmerged" {
+    assert fresh_late_words(["OpenAI"]) == "The sign-out at OpenAI did not answer. That sign-in may still be open."
+    assert fresh_late_words(["account server"]) == "The sign-out at the account server did not answer. That sign-in may still be open."
+    let both = fresh_late_words(["OpenAI", "account server"])
+    assert both.contains("OpenAI and the account server") && both.contains("Those sign-ins may still be open.")
+    let merged = hades.core.Task { id: "m", title: "Merged", repo: "/r", base_branch: "main", base_commit: "b", status: .Merged }
+    let cancelled = hades.core.Task { id: "c", title: "Cancelled", repo: "/r", base_branch: "main", base_commit: "b", status: .Cancelled }
+    let queued = hades.core.Task { id: "q", title: "Queued", repo: "/r", base_branch: "main", base_commit: "b", status: .Queued }
+    let s = State { tasks: [merged, cancelled, queued.clone()], ..a_state() }
+    let list = unmerged_tasks(s)
+    assert list.len() == 1u64 && list[0].id == "q"
+}

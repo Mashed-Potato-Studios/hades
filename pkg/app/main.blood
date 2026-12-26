@@ -155,6 +155,7 @@ pub fn take_outside(mut s: hades.app.State, w: hades.app.Wires, account: charon.
         let was_copy = was_done && s.starting.form is .Copy
         let empty_copy = !need_folder.is_empty() && s.starting.form is .Copy && s.copy_done_fits(need_folder.clone())
         let takes_done = was_done && s.start_done_fits(done_repo.clone())
+        let changed = false
         if !need_folder.is_empty() {
             if empty_copy {
                 s.remember_copy_parent(need_folder.clone())
@@ -162,8 +163,9 @@ pub fn take_outside(mut s: hades.app.State, w: hades.app.Wires, account: charon.
                 if !folder.is_empty() { w.send(.KeepProjectsFolder { folder }) }
             }
             for c in s.take_needs_git(need_folder.clone()) { w.send(c) }
+            changed = true
         } else {
-            hades.app.take_news(mut s, n)
+            changed = hades.app.take_news_changed(mut s, n)
         }
         if takes_done {
             // The desk stays the only one that keeps the list of projects and the folder used last.
@@ -174,14 +176,16 @@ pub fn take_outside(mut s: hades.app.State, w: hades.app.Wires, account: charon.
             }
             for c in hades.app.open_project_cmd(mut s, done_repo.clone()) { w.send(c) }
         }
-        any = true
+        if changed { any = true }
     }
     if s.take_auth(account) { any = true }
     if hades.app.finish_key_removal(mut s, account) { any = true }
+    if hades.app.take_start_over(mut s, w, account, std.sys.Clock.now()) { any = true }
     for c in s.offer_name() { w.send(c); any = true }
     for c in s.want_look() { w.send(c) }
     for c in hades.app.take_send_commands(mut s) { w.send(c) }
     for j in hades.app.take_send_jobs(mut s) { let _ = w.work.try_send(j.clone()) }
+    for j in hades.app.take_project_jobs(mut s, std.sys.Clock.now()) { let _ = w.work.try_send(j.clone()) }
     any
 }
 
@@ -206,7 +210,7 @@ priv fn open_outside(mut s: hades.app.State) needs { ui.desktop.Host } {
     try { ui.desktop.open_url(s.browser.address)? } catch { e => s.problem = "The browser did not open: $e" }
 }
 
-priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, avatars: hades.app.Avatars, fonts_dir: str) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, hades.app.FolderDialog, hades.app.TitleBar, hades.app.WebPane, Shells, charon.client.Clipboard, std.sys.Process, std.sys.Clock, std.sys.Env } {
+priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, avatars: hades.app.Avatars, fonts_dir: str) -> (bool, str) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, hades.app.FolderDialog, hades.app.TitleBar, hades.app.WebPane, Shells, charon.client.Clipboard, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let still = s.still
     let account = a.wires
     let server = hades.app.server_of(s.settings.config)
@@ -232,7 +236,9 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
         { mut s, move m, mut cmds =>
             let _ = take_outside(mut s, w, account)
             // Nothing is done yet if it would lose text that is not saved: the window asks first.
-            if s.take_key_quit() {
+            if s.start_over.reopen {
+                cmds.quit()
+            } else if s.take_key_quit() {
                 cmds.quit()
             } else if s.gate(m) is .Some(go) {
                 if go is .Quit && s.ask_to_quit() {
@@ -352,7 +358,7 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
         if now >= look_at {
             look_at = now + NEWS_MS * 1_000_000
             if take_outside(mut s, w, account) { r.invalidate(ui.app.MAIN) }
-            if s.take_key_quit() { break }
+            if s.take_key_quit() || s.start_over.reopen { break }
         }
         let chosen = hades.app.server_of(s.saved ?? s.settings.config)
         if s.saved is .Some(_) && chosen != server {
@@ -380,8 +386,11 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
     hades.app.close_all_shells(move shells)
     hades.app.WebPane.close(0u64)
     // A layout moved just before the window closed has not been saved yet.
-    for c in hades.app.flush_layout(mut s) { let _ = w.commands.try_send(c.clone()) }
+    if !s.start_over.reopen { for c in hades.app.flush_layout(mut s) { let _ = w.commands.try_send(c.clone()) } }
+    let again = s.start_over.reopen
+    let told = hades.app.fresh_late_words(s.start_over.late.clone())
     r.close()
+    (again, told)
 }
 
 /// A window with nothing behind it, for a start that failed. Otherwise the person would see nothing at all.
@@ -425,8 +434,8 @@ pub fn prepare_dir(dir: str, usual: Option<str>) -> (str, str) needs { std.sys.F
     (real, usual_real)
 }
 
-/// Opens everything saved and runs until the window closes.
-priv fn run_app(dir: str, test_folder: bool) needs { Computer, hades.app.WebLook, hades.accounts.Machine, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, hades.app.TitleBar, hades.app.WebPane, hades.app.FolderDialog, hades.app.Typefaces, Shells, charon.crypto.System } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
+/// Opens everything saved and runs until the window closes. Returns whether to begin again.
+priv fn run_app(dir: str, test_folder: bool, opening: str, kept: bool, notes: std.sync.Channel<str>) -> bool needs { Computer, hades.app.WebLook, hades.accounts.Machine, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, hades.app.TitleBar, hades.app.WebPane, hades.app.FolderDialog, hades.app.Typefaces, Shells, charon.crypto.System } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
     let lock = hades.app.open_home(dir)?
     defer std.sys.Fs.close_quiet(move lock)
     hades.app.reset_requests(dir)?
@@ -442,6 +451,8 @@ priv fn run_app(dir: str, test_folder: bool) needs { Computer, hades.app.WebLook
         let w = hades.app.new_wires()
         let a = Account { wires: charon.client.new_wires(), up: hades.accounts.new_up(), stop: std.sync.Channel.unbounded<bool>(), servers: std.sync.Channel.unbounded<str>(), key }
         let avatars = hades.app.new_avatars()
+        let again = false
+        let said = ""
         // One list, because the compiler refuses this function when it holds one more fork of its own.
         let parts: Vec<Part> = [.Errands, .Services, .Work, .Preview, .Hub, .Starts]
         for _ in 0..hades.core.MAX_AT_ONCE { parts.push(.Line) }
@@ -454,7 +465,9 @@ priv fn run_app(dir: str, test_folder: bool) needs { Computer, hades.app.WebLook
             let account = fork { keep_account(a, hades.app.server_of(config)) }
             let home = std.sys.Env.var("HOME") ?? ""
             provide { charon.client.SystemClipboard(std.sys.Env.var("WAYLAND_DISPLAY") is .Some(display) && !display.is_empty()) } {
-                open_window(hades.app.State { screen: .Splash, settings: hades.app.draft_of(config), still, keys_file_there, test_folder, terminal: hades.app.TerminalState { root: dir.clone() }, starting: hades.app.Starting { home } }, w, a, avatars, fonts_dir)
+                let end = open_window(hades.app.State { screen: .Splash, problem: opening.clone(), settings: hades.app.draft_of(config), still, keys_file_there, test_folder, terminal: hades.app.TerminalState { root: dir.clone() }, starting: hades.app.Starting { home }, start_over: hades.app.StartOver { fresh_kept: kept } }, w, a, avatars, fonts_dir)
+                again = end.0
+                said = end.1
             }
             let _ = w.start_stop.try_send(true)
             w.starts.close()
@@ -479,6 +492,8 @@ priv fn run_app(dir: str, test_folder: bool) needs { Computer, hades.app.WebLook
         std.sync.Channel.release(move stop)
         std.sync.Channel.release(move servers)
         hades.app.drop_wires(move w)
+        if again && !said.is_empty() { let _ = notes.try_send(said.clone()) }
+        again
     }
 }
 
@@ -517,14 +532,34 @@ pub fn main() -> u8 {
         let tail = hades.app.shelf_tail(real.clone(), usual_real)
         let test_folder = !tail.is_empty()
         provide { hades.app.TailedKeys(tail) } {
+            let notes = std.sync.Channel.unbounded<str>()
+            let told = ""
+            let kept = false
             let (why, file) = try {
-                run_app(real.clone(), test_folder)?
+                let going = true
+                while going {
+                    let (carried, was_kept) = hades.app.carry_out_fresh_locked(real.clone())?
+                    if !carried.is_empty() { told = carried }
+                    if was_kept { kept = true }
+                    let again = run_app(real, test_folder, told, kept, notes)?
+                    told = ""
+                    kept = false
+                    if !again {
+                        going = false
+                    } else {
+                        match notes.try_recv() {
+                            .Ok(late) => told = late,
+                            .Err(_) => {}
+                        }
+                    }
+                }
                 ("", "")
             } catch {
                 std.sys.IoError { kind, path } => why_stopped(std.sys.IoError { kind, path: path.clone() }, real.clone())
                 hades.app.BadConfig.Field(text) => (text.clone(), "$real/settings.json")
                 e => ("The log at $real/hades.db cannot be opened ($e). Check that this computer has free space and try again. If that does not help, put back a copy of the file, or move it away to start with no tasks.", "$real/hades.db")
             }
+            std.sync.Channel.release(move notes)
             if why.is_empty() { return 0 }
             std.sys.Stdio.eprintln("Hades could not start: $why")
             let fonts_dir = hades.app.font_dir(real)

@@ -27,10 +27,15 @@ struct Desk {
     shown: str
     /// The last number of tokens sent to the window, and when the log was last asked for it.
     day_used: u64
+    day_by: Vec<hades.engine.UsedBy>
     day_asked: u64
     day_any: bool
     /// Why parts of goals could not start, as already said to the person.
     told: Vec<str>
+    /// Start fresh is on its way, so no new turn begins.
+    fresh: bool
+    /// Whether Start fresh also takes the tasks away.
+    fresh_tasks: bool
 }
 
 pub struct Wires {
@@ -443,6 +448,15 @@ priv fn say_words(dir: str, t: hades.core.Task, written: str, picked: Option<Pic
 }
 
 priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, std.sys.IoError, hades.engine.GitError, ui.desktop.CredentialError, BadConfig } {
+    if d.fresh {
+        match c {
+            .Fresh(.Write) => d.write_fresh_plan(w),
+            .Fresh(.Stop) => d.stop_fresh(w),
+            .Fresh(.Begin { .. }) => tell(w, .Fresh(.Refused { why: AGENT_WORKING.clone() })),
+            _ => {}
+        }
+        return
+    }
     match c {
         .Open { task } => {
             d.open_task(w, task)?
@@ -525,6 +539,11 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
         .SubmitParts { task, parts } => desk_submit_parts(d, task, parts)?
         .ApproveSpecs { specs } => desk_approve_specs(d, w, specs)?
         .RecordPull { task, person, body, why } => d.record_pull(w, task, person, body, why)?
+        .Fresh(cmd) => match cmd {
+            .Begin { tasks } => d.begin_fresh(w, tasks)?,
+            .Write => d.write_fresh_plan(w),
+            .Stop => d.stop_fresh(w),
+        }
         // `Wires.send` takes these to the services thread, the hub and the starts thread.
         .Ask(_) | .Wish(_) | .Hub(_) | .Start(_) | .StopStart | .Quit => {}
     }
@@ -570,16 +589,20 @@ priv fn Desk.record_pull(mut d: Desk, w: Wires, task: str, person: bool, body: h
     }
 }
 
-/// Tells the window the team's token count today when it changed, never more than once a second.
+/// Tells the window the team's token count today, with each teammate's share, when it changed, never
+/// more than once a second.
 priv fn say_day(mut d: Desk, w: Wires) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = std.sys.Clock.now()
     if d.day_any && now < d.day_asked + 1_000_000_000u64 { return }
     d.day_asked = now
-    let used = hades.engine.used_today()?
-    if d.day_any && used == d.day_used { return }
+    let by = hades.engine.used_today_by()?
+    let used = 0u64
+    for u in by.clone() { used += u.tokens }
+    if d.day_any && used == d.day_used && by == d.day_by { return }
     d.day_used = used
+    d.day_by = by.clone()
     d.day_any = true
-    tell(w, .Day { used })
+    tell(w, .Day { used, by })
 }
 
 /// Passes on everything recorded since the last look, by either thread, and starts due parts.
@@ -603,7 +626,7 @@ fn Desk.look(mut d: Desk, w: Wires) needs { Desking } fails { sql.Error, hades.e
             }
         }
     }
-    if changed { start_due_parts(mut d, w)? }
+    if changed && !d.fresh { start_due_parts(mut d, w)? }
     say_day(mut d, w)?
 }
 
@@ -684,7 +707,7 @@ priv fn Desk.pause_all(d: Desk) needs { sql.Db, std.sys.Clock } fails { sql.Erro
 }
 
 priv fn new_desk(dir: str, config: Config) -> Desk {
-    Desk { dir: dir.clone(), config: config.clone(), places: Workspaces {}, places_locked: false, tasks: [], open: "", shown: "", day_used: 0, day_asked: 0, day_any: false, told: [] }
+    Desk { dir: dir.clone(), config: config.clone(), places: Workspaces {}, places_locked: false, tasks: [], open: "", shown: "", day_used: 0, day_by: [], day_asked: 0, day_any: false, told: [], fresh: false, fresh_tasks: false }
 }
 
 /// Runs until `Quit`, or until the log cannot be used.

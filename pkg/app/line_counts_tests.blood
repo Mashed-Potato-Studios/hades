@@ -1,0 +1,218 @@
+/// The six stations and the tasks counted at each, shared with the sidebar.
+namespace hades.app
+
+priv fn lc_at(counts: Vec<StationCount>, st: hades.core.Station) -> StationCount {
+    for c in counts {
+        if c.station == st { return c.clone() }
+    }
+    StationCount { station: st, tasks: [], waiting: false, working: false }
+}
+
+priv fn lc_has(counts: Vec<StationCount>, id: str) -> bool {
+    for c in counts {
+        if c.tasks.contains(id) { return true }
+    }
+    false
+}
+
+test "no tasks still gives six stations in line order" {
+    let none: Vec<hades.core.Task> = []
+    let counts = line_counts(none)
+    assert counts.len() == 6u64
+    for i in 0..6u64 {
+        assert counts[i].station == STATIONS[i]
+        assert counts[i].tasks.is_empty() && !counts[i].waiting && !counts[i].working
+    }
+}
+
+test "each station counts waiting, working, queued and paused tasks, and finished ones count nowhere" {
+    for st in STATIONS {
+        let wait = hades.core.Task { station: st, status: .WaitingForPerson, ..a_task("wait") }
+        let work = hades.core.Task { station: st, status: .Running, ..a_task("work") }
+        let queued = hades.core.Task { station: st, status: .Queued, ..a_task("queued") }
+        let paused = hades.core.Task { station: st, status: .Paused, ..a_task("paused") }
+        let merged = hades.core.Task { station: st, status: .Merged, ..a_task("merged") }
+        let cancelled = hades.core.Task { station: st, status: .Cancelled, ..a_task("cancelled") }
+        let counts = line_counts([wait.clone(), work.clone(), queued.clone(), paused.clone(), merged.clone(), cancelled.clone()])
+        let one = lc_at(counts.clone(), st)
+        assert one.tasks.contains("wait") && one.tasks.contains("work") && one.tasks.contains("queued") && one.tasks.contains("paused")
+        assert !one.tasks.contains("merged") && !one.tasks.contains("cancelled")
+        assert one.waiting && one.working
+
+        let alone = lc_at(line_counts([queued.clone()]), st)
+        assert alone.tasks == ["queued"] && !alone.waiting && !alone.working
+        let alone = lc_at(line_counts([wait.clone()]), st)
+        assert alone.tasks == ["wait"] && alone.waiting && !alone.working
+        let alone = lc_at(line_counts([work.clone()]), st)
+        assert alone.tasks == ["work"] && !alone.waiting && alone.working
+        let alone = lc_at(line_counts([paused.clone()]), st)
+        assert alone.tasks == ["paused"] && alone.waiting && !alone.working
+        let alone = lc_at(line_counts([merged.clone()]), st)
+        assert alone.tasks.is_empty() && !alone.waiting && !alone.working
+        let alone = lc_at(line_counts([cancelled.clone()]), st)
+        assert alone.tasks.is_empty() && !alone.waiting && !alone.working
+    }
+}
+
+test "On GitHub counts at Merge, never at the station it still names" {
+    let github = hades.core.Task { station: .Build, status: .OnGitHub, ..a_task("pr") }
+    let counts = line_counts([github])
+    assert lc_at(counts.clone(), .Merge).tasks == ["pr"]
+    assert lc_at(counts.clone(), .Build).tasks.is_empty()
+    let one = lc_at(counts, .Merge)
+    assert !one.waiting && !one.working
+}
+
+test "two at one station, one waiting, is waiting and puts the waiting task first" {
+    let work = hades.core.Task { station: .Build, status: .Running, ..a_task("work") }
+    let wait = hades.core.Task { station: .Build, status: .WaitingForPerson, ..a_task("wait") }
+    let one = lc_at(line_counts([work, wait]), .Build)
+    assert one.tasks == ["wait", "work"]
+    assert one.waiting && one.working
+}
+
+test "parts of a goal count at their own station, an approved goal does not, and a goal waiting for approval counts at Spec" {
+    let parts: Vec<hades.core.Part> = [
+        hades.core.Part { title: "One", brief: "", builder: "builder", after: [] },
+        hades.core.Part { title: "Two", brief: "", builder: "back_end", after: [] },
+    ]
+    let goal = hades.core.Task { id: "g1", is_goal: true, station: .Spec, status: .Merged, parts: parts.clone(), ..a_task("g1") }
+    let p1 = hades.core.Task { id: "g1-1", part_of: "g1", station: .Build, status: .Running, ..a_task("g1-1") }
+    let p2 = hades.core.Task { id: "g1-2", part_of: "g1", station: .Test, status: .WaitingForPerson, ..a_task("g1-2") }
+    let approval = hades.core.Task { id: "g2", is_goal: true, station: .Spec, status: .WaitingForPerson, ..a_task("g2") }
+    let counts = line_counts([p2.clone(), goal.clone(), p1.clone(), approval.clone()])
+    assert !lc_has(counts.clone(), "g1")
+    assert lc_at(counts.clone(), .Build).tasks == ["g1-1"]
+    assert lc_at(counts.clone(), .Test).tasks == ["g1-2"]
+    let spec = lc_at(counts.clone(), .Spec)
+    assert spec.tasks == ["g2"]
+    assert spec.waiting
+    assert lc_at(counts, .Test).waiting
+
+    let all_done = line_counts([
+        hades.core.Task { id: "g1", is_goal: true, station: .Spec, status: .Merged, parts: parts.clone(), ..a_task("g1") },
+        hades.core.Task { id: "g1-1", part_of: "g1", station: .Build, status: .Merged, ..a_task("g1-1") },
+        hades.core.Task { id: "g1-2", part_of: "g1", station: .Test, status: .Merged, ..a_task("g1-2") },
+    ])
+    for c in all_done { assert c.tasks.is_empty() && !c.waiting && !c.working }
+}
+
+test "a part at work is not waiting just because its goal waits" {
+    let parts: Vec<hades.core.Part> = [
+        hades.core.Part { title: "One", brief: "", builder: "builder", after: [] },
+        hades.core.Part { title: "Two", brief: "", builder: "back_end", after: [] },
+    ]
+    let goal = hades.core.Task { id: "g1", is_goal: true, station: .Spec, status: .Merged, parts, ..a_task("g1") }
+    let review = hades.core.Task { id: "g1-1", part_of: "g1", station: .Review, status: .WaitingForPerson, ..a_task("g1-1") }
+    let build = hades.core.Task { id: "g1-2", part_of: "g1", station: .Build, status: .Running, ..a_task("g1-2") }
+    let counts = line_counts([build, goal, review])
+    let at_build = lc_at(counts.clone(), .Build)
+    assert at_build.tasks == ["g1-2"] && !at_build.waiting && at_build.working
+    let at_review = lc_at(counts, .Review)
+    assert at_review.tasks == ["g1-1"] && at_review.waiting
+}
+
+test "an approved goal with no counted part waiting is counted at its own station, waiting" {
+    let parts: Vec<hades.core.Part> = [
+        hades.core.Part { title: "Table", brief: "", builder: "back_end", after: [] },
+        hades.core.Part { title: "Sign in", brief: "", builder: "designer", after: [0] },
+    ]
+    let goal = hades.core.Task { id: "g1", is_goal: true, station: .Spec, status: .Merged, parts, ..a_task("g1") }
+    let gone = hades.core.Task { id: "g1-1", part_of: "g1", station: .Build, status: .Cancelled, ..a_task("g1-1") }
+    let counts = line_counts([goal, gone])
+    let spec = lc_at(counts, .Spec)
+    assert spec.tasks == ["g1"] && spec.waiting && !spec.working
+}
+
+test "every combination keeps the sidebar order, waiting stations red, and each unfinished task counted once" {
+    let tasks: Vec<hades.core.Task> = []
+    let n = 0u64
+    for st in STATIONS {
+        for status in [hades.core.Status.Queued, .Running, .WaitingForPerson, .Paused, .Merged, .Cancelled, .OnGitHub] {
+            let id = "t$n"
+            tasks.push(hades.core.Task { station: st, status, ..a_task(id.clone()) })
+            n += 1u64
+        }
+    }
+    let parts: Vec<hades.core.Part> = [
+        hades.core.Part { title: "One", brief: "", builder: "builder", after: [] },
+        hades.core.Part { title: "Two", brief: "", builder: "back_end", after: [] },
+    ]
+    let goal = hades.core.Task { id: "g1", is_goal: true, station: .Spec, status: .Merged, parts, ..a_task("g1") }
+    let p0 = hades.core.Task { id: "g1-1", part_of: "g1", station: .Build, status: .Running, ..a_task("g1-1") }
+    let p1 = hades.core.Task { id: "g1-2", part_of: "g1", station: .Test, status: .Paused, ..a_task("g1-2") }
+    let approval = hades.core.Task { id: "g2", is_goal: true, station: .Spec, status: .WaitingForPerson, ..a_task("g2") }
+    tasks.push(goal.clone()); tasks.push(p0.clone()); tasks.push(p1.clone()); tasks.push(approval.clone())
+
+    let groups = task_groups(tasks.clone())
+    let counts = line_counts(tasks.clone())
+    let order: Vec<str> = []
+    let waiting_group: Vec<str> = []
+    for g in groups {
+        for t in g.tasks {
+            if !order.contains(t.id.clone()) { order.push(t.id.clone()) }
+            if g.title == "Waiting for you" && !waiting_group.contains(t.id.clone()) { waiting_group.push(t.id.clone()) }
+        }
+    }
+    // The station's ids follow the sidebar, waiting or not.
+    for ci in 0..counts.len() {
+        let expected: Vec<str> = []
+        for id in order.clone() {
+            if counts[ci].tasks.contains(id.clone()) { expected.push(id.clone()) }
+        }
+        assert counts[ci].tasks == expected
+        if counts[ci].waiting {
+            let any_wait = false
+            for id in counts[ci].tasks.clone() {
+                if (waiting_group.any { w => w == id }) { any_wait = true }
+            }
+            assert any_wait
+        }
+    }
+    let all = tasks.clone()
+    for t in tasks.clone() {
+        let id = t.id.clone()
+        if task_finished(t, all) { assert !lc_has(counts, id); continue }
+        if t.is_goal && goal_approved(t) {
+            assert !lc_has(counts, id)
+            continue
+        }
+        let found = 0u64
+        for ci in 0..counts.len() { if (counts[ci].tasks.any { x => x == id }) { found += 1u64 } }
+        assert found == 1u64
+        let in_waiting = waiting_group.any { w => w == id }
+        if in_waiting {
+            let at = 0u64
+            for ci in 0..counts.len() {
+                if (counts[ci].tasks.any { x => x == id }) { assert counts[ci].waiting; at += 1u64 }
+            }
+            assert at == 1u64
+        }
+    }
+    // Every task the sidebar shows under "Waiting for you" that itself wants the person is at a
+    // station that waits, and if that group is not empty at least one station waits.
+    for t in tasks.clone() {
+        if !waiting_group.contains(t.id.clone()) { continue }
+        if !wants_person(t.clone(), tasks.clone()) { continue }
+        let st = if t.status is .OnGitHub { hades.core.Station.Merge } else { t.station }
+        assert lc_at(counts, st).waiting
+    }
+    if !waiting_group.is_empty() {
+        let any_wait = false
+        for c in counts.clone() { if c.waiting { any_wait = true } }
+        assert any_wait
+    }
+}
+
+test "the counts come from the tasks of the project on show" {
+    let here = hades.core.Task { station: .Build, status: .Running, repo: "/a", ..a_task("here") }
+    let there = hades.core.Task { station: .Test, status: .Running, repo: "/b", ..a_task("there") }
+    let s = State {
+        tasks: [here, there],
+        places: Workspaces { open: "/a", list: [Workspace { repo: "/a" }, Workspace { repo: "/b" }] },
+        ..a_state()
+    }
+    let counts = s.line_counts()
+    assert lc_at(counts.clone(), .Build).tasks == ["here"]
+    assert lc_at(counts, .Test).tasks.is_empty()
+}
