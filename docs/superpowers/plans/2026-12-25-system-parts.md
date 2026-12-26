@@ -119,10 +119,16 @@ pub fn boxed(system: std.os.Target, p: SandboxPolicy, script: str, args: Vec<str
 
 ### Task 3: What the trial on Omarchy added
 
-**After tasks 1 and 2 are merged.** On 2026-12-25 the workspace before this plan checked there in 14 seconds. All tests of the accounts, the server, the connections and the core passed. 581 of the window's 598 passed, and the 17 others need the sandbox. OpenSSL 4 works as well.
+**Files:** `pkg/app/desktop.blood`, `pkg/app/main.blood`, `pkg/app/package.blood`, `pkg/app/linux/folder.c` (as it is), `pkg/app/desk.blood`, `pkg/app/desk_models.blood`, `pkg/app/line.blood`, `pkg/app/services.blood` (only messages), `charon/client/browser.blood`, their tests. Report: `/tmp/hades-system/desktop.report.md`.
 
-- [ ] **1. The folder dialog** comes from the desktop portal and not from `zenity` or `kdialog`, which Omarchy does not have. `pkg/app/linux/folder.c` is written and tried: `/tmp/hades-system/folder/folder.c`, with a stand-in for the portal beside it. Do not change its meaning. `hades_folder_start` once, `hades_folder_poll` on each turn of the loop, `hades_folder_stop` when Hades closes. It needs `<dbus/dbus.h>`, which Blood's window needs too. Without a portal the message about typing the path stays.
-- [ ] The folder dialog was opened on Omarchy itself, and closed when the program that asked was killed. Choosing a folder there is still to be tried by hand.
+**After Task 2.** On 2026-12-25 the workspace before this plan checked there in 14 seconds. All tests of the accounts, the server, the connections and the core passed. 581 of the window's 598 passed, and the 17 others need the sandbox. OpenSSL 4 works as well.
+
+- [ ] **1. The folder dialog** comes from the desktop portal and not from `zenity` or `kdialog`, which Omarchy does not have. `pkg/app/linux/folder.c` is written and tried: `/tmp/hades-system/folder/folder.c`, with a stand-in for the portal beside it. Do not change its meaning. `hades_folder_start` once, `hades_folder_poll` on each turn of the loop, `hades_folder_stop` when Hades closes. It needs `<dbus/dbus.h>`, which Blood's window needs too. Without a portal the message about typing the path stays. Its extern service has `@target(os: "linux")`, and `package.blood` names the C file under `linux: Link` with the folders of `pkg-config --cflags dbus-1`: `-I/usr/include/dbus-1.0 -I/usr/lib/dbus-1.0/include`, and for Debian `-I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -I/usr/lib/aarch64-linux-gnu/dbus-1.0/include`, and `libs: ["dbus-1"]`. The code for `zenity` and `kdialog` goes away. An answer of -1 is Cancel, -2 is no dialog. Room for the path is 4,096 bytes.
+- [ ] **2. Opening an address must not close the browser.** `xdg-open` becomes the browser itself when none is open yet, and stays as long as it does. Today Hades waits ten seconds, says it failed and ends it. On Linux, in `browser.blood` and in `desktop.blood`: `/bin/sh -c SCRIPT sh ADDRESS`, where the script starts `setsid /usr/bin/xdg-open "$1"` in the background with all three streams at `/dev/null`, looks every 0.1 seconds for at most a second whether it has ended, answers with its exit code if it has, and with 0 if it is still running. A missing `xdg-open` is a failure. Test the script on the Mac with stand-ins for `xdg-open` and `setsid` in a temporary folder: one that ends well, one that fails, one that stays for 5 seconds and is still alive after the answer.
+- [ ] **3. No key service.** The sentence from Task 2 stands in one function, `keys_problem(system)`. The places that catch `CredentialError.Unsupported` and `AccessDenied` in `main`, `desk`, `desk_models`, `line` and `services` use it on Linux and keep today's words elsewhere.
+- [ ] **4.** Checks as in Task 2, and commit: `feat: the desktop's own folder dialog, and links that stay open`.
+
+The folder dialog was opened on Omarchy itself, and closed when the program that asked was killed. Choosing a folder there is still to be tried by hand.
 
 ### Task 4: Corrections to the sandbox and git
 
@@ -159,4 +165,5 @@ Apple's symbols exist only on the Mac. Elsewhere they are empty boxes. `pkg/app/
 - [ ] On the Mac, with a data folder for trials: sign-in, a key that was saved before is still found, invite link on the clipboard, folder picker, a picture of a person, a task that runs commands, a preview.
 - [ ] Later, on real Linux: Wayland, the picker, the key service's question to unlock.
 - [ ] Every screen in a window 626 points wide, as Omarchy gives it.
+- [ ] Done on Omarchy: `secret-tool` with a real key service in a session of its own, secrets of 5 to 20,000 bytes, a shorter one after a longer one, deleting, not found, and no service.
 - [ ] Not in this step: the Browser tool and pictures of pages on Linux, previews that a browser outside reaches, packages, and all of Windows.
