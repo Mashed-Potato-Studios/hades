@@ -1,0 +1,350 @@
+/// Git with GitHub: fetching, sending and reading a pull request's refs.
+/// The token is only ever written to a private credential file for one command.
+namespace hades.engine
+
+/// Where and with what Git talks to GitHub. `url` has no name and no password in it. No Show.
+pub struct Remote { pub url: str, pub token: str, pub requests: str }
+
+@derive(Eq, Show)
+pub enum RemoteError {
+    Failed { why: str }
+}
+
+@derive(Eq, Show)
+pub enum Pushed {
+    Done
+    Taken
+    Behind
+    Refused { why: str }
+    NoAnswer
+}
+
+priv const NET_TIMEOUT_NS: u64 = 600_000_000_000
+priv const WHY_LFS: str = "This change holds files kept with Git LFS. Hades cannot send those yet."
+priv const WHY_BRANCH: str = "That branch name cannot be used."
+
+/// One network command's output, with the token gone.
+priv struct NetOut {
+    pub code: u8 = 0
+    pub text: str = ""
+    pub stopped: bool = false
+    pub trouble: str = ""
+}
+
+priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Writes the credential at mode 0600 from the start. Called for one command and removed after it.
+priv fn write_credential(path: str, token: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "https://x-access-token:$token@github.com\n")?
+}
+
+/// A new name in the requests folder. The clock and a counter make it unique and unpredictable
+/// enough for a file whose contents are already private.
+priv fn credential_path(r: Remote) -> str needs { std.sys.Clock } {
+    "${r.requests}/cred-${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}"
+}
+
+/// The test-only value lets file addresses work in the scratch repositories of tests.
+priv fn test_file_allowed() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("HADES_TEST_GIT_FILE") {
+        .Some(v) => v == "1"
+        .None => false
+    }
+}
+
+priv fn net_extra(path: str) -> GitExtra needs { std.sys.Env } {
+    let config: Vec<str> = [
+        "credential.helper=",
+        "credential.helper=store --file=$path",
+        "protocol.allow=never",
+        "protocol.https.allow=always",
+        "http.followRedirects=false",
+    ]
+    if test_file_allowed() { config.push("protocol.file.allow=always") }
+    GitExtra {
+        config, env: ["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"], timeout_ns: NET_TIMEOUT_NS
+    }
+}
+
+/// Without a scheme's address left in the text.
+priv fn without_addresses(text: str) -> str {
+    let cur = text.clone()
+    loop {
+        let b: [u8] = cur
+        let at = cur.find("://") ?? break
+        let start = at
+        while start > 0 && b[start - 1] > 32 && b[start - 1] != 39 && b[start - 1] != 34 && b[start - 1] != 60 && b[start - 1] != 40 && b[start - 1] != 91 { start -= 1 }
+        let end = at + 3
+        while end < b.len && b[end] > 32 && b[end] != 39 && b[end] != 34 && b[end] != 62 && b[end] != 41 && b[end] != 93 { end += 1 }
+        let next = cur[0..start].clone()
+        next.push(cur[end..cur.len].clone())
+        cur = next
+    }
+    cur
+}
+
+/// The token is never in the text, and what remains is one safe line without addresses.
+priv fn safe_line(text: str, token: str) -> str {
+    let clean = if token.is_empty() { text.clone() } else { std.text.replace(text, token, "") }
+    charon.core.one_line(without_addresses(clean), 500)
+}
+
+/// Runs one command that talks to a server with its own credential file, removed on every exit.
+priv fn net_git(
+    repo: str, r: Remote, args: Vec<str>, keep_going: () -> bool
+) -> NetOut needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let ready = try { std.sys.Fs.make_dir_all(r.requests)?; true } catch { std.sys.IoError { .. } => false }
+    if !ready { return NetOut { code: 1, stopped: false, trouble: "The requests folder could not be made." } }
+    let path = credential_path(r)
+    defer { let _ = remove_quiet(path) }
+    let made = try {
+        write_credential(path, r.token)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !made { return NetOut { code: 1, stopped: false, trouble: "The credential file could not be made." } }
+    let extra = net_extra(path)
+    let trouble = ""
+    let ran: Option<GitOut> = try {
+        .Some(git_raw_going(repo_place(repo), args, false, "", extra, keep_going)?)
+    } catch {
+        GitError.Failed { detail, .. } => {
+            trouble = safe_line(detail, r.token)
+            .None
+        }
+        std.sys.IoError { .. } => {
+            trouble = "Git could not finish the command."
+            .None
+        }
+    }
+    match ran {
+        .Some(out) => {
+            let text = if r.token.is_empty() { out.text.clone() } else { std.text.replace(out.text, r.token, "") }
+            NetOut { code: out.code, text, stopped: out.stopped, trouble: "" }
+        }
+        .None => NetOut { code: 1, stopped: false, trouble }
+    }
+}
+
+priv fn branch_ok(repo: str, branch: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if branch.is_empty() { return false }
+    try { git_asks(repo_place(repo), ["check-ref-format", "refs/heads/$branch"])? } catch {
+        GitError.Failed { .. } => false
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn delete_ref(repo: str, ref: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let _ = try {
+        let _ = git_raw(repo_place(repo), ["update-ref", "-d", ref.clone()])?;
+        true
+    } catch {
+        GitError.Failed { .. } => false
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn remote_line_of(line: str) -> str {
+    let rest = line.trim()
+    loop {
+        if !rest.starts_with("remote:") { break }
+        rest = rest[7..rest.len].trim()
+    }
+    rest.clone()
+}
+
+/// The server's own words, preferring the line that names a known refusal.
+priv fn pick_remote(text: str) -> str {
+    let first = ""
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.starts_with("remote:") { continue }
+        let said = remote_line_of(t)
+        if said.is_empty() { continue }
+        if first.is_empty() { first = said.clone() }
+        let low = std.text.lower(said)
+        if low.contains("gh007") || low.contains("gh001") || low.contains("protected branch")
+            || low.contains("workflow") || low.contains("lfs") || low.contains("large files")
+            || low.contains("permission") || low.contains("denied") || low.contains("refusing")
+        {
+            return said
+        }
+    }
+    first
+}
+
+priv fn rejected_reason(text: str) -> str {
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.contains("[rejected]") && !t.contains("[remote rejected]") { continue }
+        let open = t.rfind("(") ?? t.len
+        let close = t.rfind(")") ?? t.len
+        if open < close && close < t.len { return t[open + 1..close].clone() }
+    }
+    ""
+}
+
+priv fn first_error_line(text: str) -> str {
+    let fallback = ""
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("hint:") || t.starts_with("To ") || t.starts_with("Done") || t.starts_with("*\t") || t.starts_with("!\t") { continue }
+        let low = std.text.lower(t)
+        if low.starts_with("fatal:") || low.starts_with("error:") { return t.clone() }
+        if fallback.is_empty() { fallback = t.clone() }
+    }
+    fallback
+}
+
+priv fn refusal_why(text: str, token: str) -> str {
+    if text.contains("GH008") { return WHY_LFS }
+    let remote = pick_remote(text)
+    if !remote.is_empty() { return safe_line(remote, token) }
+    let rejected = rejected_reason(text)
+    if !rejected.is_empty() { return safe_line("Git refused the push: $rejected.", token) }
+    let line = first_error_line(text)
+    if !line.is_empty() { return safe_line(line, token) }
+    "Git refused the push."
+}
+
+priv fn push_result(out: NetOut, token: str) -> Pushed {
+    if out.stopped || !out.trouble.is_empty() { return .NoAnswer }
+    if out.code == 0 { return .Done }
+    let text = out.text
+    if text.contains("non-fast-forward") || text.contains("fetch first") { return .Behind }
+    if text.contains("stale info") { return .Taken }
+    .Refused { why: refusal_why(text, token) }
+}
+
+priv fn fetch_failure(out: NetOut, token: str, what: str) -> RemoteError {
+    if out.stopped { return RemoteError.Failed { why: "The $what was stopped." } }
+    if !out.trouble.is_empty() { return RemoteError.Failed { why: out.trouble.clone() } }
+    let why = refusal_why(out.text, token)
+    if why.is_empty() { RemoteError.Failed { why: "Git could not $what." } } else { RemoteError.Failed { why } }
+}
+
+/// Fetches into refs/hades/pull/N/head and refs/hades/pull/N/base. Gives both commits.
+pub fn fetch_pull(
+    repo: str, r: Remote, number: u64, base: str, keep_going: () -> bool
+) -> (str, str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { RemoteError } {
+    if !branch_ok(repo, base) { fail .Failed { why: WHY_BRANCH } }
+    let head_ref = "refs/hades/pull/$number/head"
+    let base_ref = "refs/hades/pull/$number/base"
+    delete_ref(repo, head_ref)
+    delete_ref(repo, base_ref)
+    let args: Vec<str> = [
+        "fetch", "--no-tags", "--no-recurse-submodules", r.url.clone(),
+        "refs/pull/$number/head:$head_ref", "refs/heads/$base:$base_ref",
+    ]
+    let out = net_git(repo, r, args, keep_going)
+    if out.stopped || !out.trouble.is_empty() || out.code != 0 { fail fetch_failure(out, r.token, "fetch the pull request") }
+    let p = repo_place(repo)
+    let head = try { commit_id(p, head_ref)? } catch { GitError.Failed { .. } | std.sys.IoError { .. } => fail .Failed { why: "The fetched pull request commit could not be read." } }
+    let base_commit = try { commit_id(p, base_ref)? } catch { GitError.Failed { .. } | std.sys.IoError { .. } => fail .Failed { why: "The fetched base commit could not be read." } }
+    (head, base_commit)
+}
+
+/// Fetches the base branch's newest commit into a hidden ref and gives its commit.
+pub fn fetch_base(
+    repo: str, r: Remote, base: str, keep_going: () -> bool
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { RemoteError } {
+    if !branch_ok(repo, base) { fail .Failed { why: WHY_BRANCH } }
+    let ref = "refs/hades/base/$base"
+    delete_ref(repo, ref)
+    let args: Vec<str> = ["fetch", "--no-tags", "--no-recurse-submodules", r.url.clone(), "refs/heads/$base:$ref"]
+    let out = net_git(repo, r, args, keep_going)
+    if out.stopped || !out.trouble.is_empty() || out.code != 0 { fail fetch_failure(out, r.token, "fetch the base branch") }
+    try { commit_id(repo_place(repo), ref)? } catch { GitError.Failed { .. } | std.sys.IoError { .. } => fail .Failed { why: "The fetched base commit could not be read." } }
+}
+
+/// Removes both refs of a pull request from the project.
+pub fn forget_pull(repo: str, number: u64) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    delete_ref(repo, "refs/hades/pull/$number/head")
+    delete_ref(repo, "refs/hades/pull/$number/base")
+}
+
+/// Sends `commit` as the new branch `branch`. A branch that already holds this task's work is
+/// finished with `push_more` instead of being written over.
+pub fn push_new(
+    repo: str, r: Remote, t: hades.core.Task, branch: str, commit: str, keep_going: () -> bool
+) -> Pushed needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !branch_ok(repo, branch) { return .Refused { why: WHY_BRANCH } }
+    let args: Vec<str> = [
+        "push", "--porcelain", "--no-tags", "--no-recurse-submodules",
+        "--force-with-lease=refs/heads/$branch:", r.url.clone(), "$commit:refs/heads/$branch",
+    ]
+    let out = net_git(repo, r, args, keep_going)
+    if out.stopped || !out.trouble.is_empty() { return .NoAnswer }
+    if out.code == 0 { return .Done }
+    if !out.text.contains("stale info") { return push_result(out, r.token) }
+    // The branch exists. Its commit is this task's own if it is our commit or a commit on the
+    // way to it that is not already in the base branch.
+    let fetch_args: Vec<str> = ["fetch", "--no-tags", "--no-recurse-submodules", r.url.clone(), "refs/heads/$branch"]
+    let fetched = net_git(repo, r, fetch_args, keep_going)
+    if fetched.stopped || !fetched.trouble.is_empty() { return .NoAnswer }
+    if fetched.code != 0 { return push_result(fetched, r.token) }
+    let p = repo_place(repo)
+    let theirs = try { commit_id(p, "FETCH_HEAD")? } catch { GitError.Failed { .. } | std.sys.IoError { .. } => return .NoAnswer }
+    let mine = try {
+        if theirs == commit { true }
+        else {
+            let from_base = if branch_ok(repo, t.base_branch) { "refs/heads/${t.base_branch}" } else { t.base_commit.clone() }
+            git_asks(p, ["merge-base", "--is-ancestor", theirs.clone(), commit.clone()])?
+                && !git_asks(p, ["merge-base", "--is-ancestor", theirs.clone(), from_base])?
+        }
+    } catch {
+        GitError.Failed { .. } => false
+        std.sys.IoError { .. } => false
+    }
+    if mine { push_more(repo, r, branch, commit, keep_going) } else { .Taken }
+}
+
+/// Sends `commit` to an existing branch without forcing it.
+pub fn push_more(
+    repo: str, r: Remote, branch: str, commit: str, keep_going: () -> bool
+) -> Pushed needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !branch_ok(repo, branch) { return .Refused { why: WHY_BRANCH } }
+    let args: Vec<str> = [
+        "push", "--porcelain", "--no-tags", "--no-recurse-submodules", r.url.clone(), "$commit:refs/heads/$branch",
+    ]
+    push_result(net_git(repo, r, args, keep_going), r.token)
+}
+
+/// The three-dot change of a pull request, as `diff_text` writes one.
+pub fn pull_diff(repo: str, number: u64) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    git_read(repo_place(repo), [
+        "diff", "--no-ext-diff", "--no-textconv", "--text", "--ignore-submodules=all",
+        "refs/hades/pull/$number/base...refs/hades/pull/$number/head",
+    ])?
+}
+
+/// Files of a change that run on GitHub.
+pub fn automation_files(repo: str, from: str, to: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let text = git_read(repo_place(repo), ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", "$from...$to"])?
+    let out: Vec<str> = []
+    for raw in text.split("\0") {
+        let path = raw.clone()
+        if path.is_empty() { continue }
+        if path.starts_with(".github/workflows/") || path.starts_with(".github/actions/") { out.push(path) }
+    }
+    out
+}
+
+/// A free name for a branch, from the title: "show-todays-tides", then "show-todays-tides-2".
+pub fn branch_for(title: str, taken: Vec<str>) -> str {
+    let cleaned = std.text.replace(std.text.replace(title, "'", ""), "’", "")
+    let made = hades.core.project_folder(cleaned)
+    let base = if made.is_empty() { "task" } else { made }
+    if !taken.contains(base.clone()) { return base }
+    let n = 2u64
+    loop {
+        let name = "$base-$n"
+        if !taken.contains(name.clone()) { return name }
+        n += 1
+    }
+}

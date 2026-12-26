@@ -1,0 +1,316 @@
+/// Git with GitHub: a source repository and a bare remote in a temporary folder.
+namespace hades.engine
+
+priv struct Web { l: Lab, remote: str, requests: str, token: str, url: str }
+
+/// A scratch source repository and a bare remote, with its own HOME and requests folder.
+priv fn make_web(tmp: str) -> Web needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let l = make_lab(tmp)?
+    let remote = "${l.root}/remote.git"
+    l.run("git init -q --bare -b main '$remote' && git remote add origin 'file://$remote' && git push -q origin main")?
+    make_dir("${l.root}/requests")?
+    Web {
+        l, remote, requests: "${l.root}/requests"
+        token: "ghs_test_secret_0123456789abcdef"
+        url: "file://$remote"
+    }
+}
+
+priv fn make_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.make_dir_all(path)? }
+}
+
+/// The test's own HOME and the test-only value that lets Git use file addresses.
+priv fn use_web(w: Web) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "${w.l.root}/home")
+    std.sys.Env.Test.set("HADES_TEST_GIT_FILE", "1")
+}
+
+priv fn remote_of(w: Web) -> Remote { Remote { url: w.url.clone(), token: w.token.clone(), requests: w.requests.clone() } }
+
+priv fn web_write(w: Web, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(at, .Truncate, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+priv fn task_work(w: Web, base: str) -> (Workspace, hades.core.Task) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, GitError } {
+    let t = task_in(w.l, base)
+    (open_workspace(w.l.data, t)?, t)
+}
+
+priv fn add_commit(ws: Workspace, since: str, name: str, text: str, msg: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    std.sys.write_text("${ws.worktree}/$name", text)?
+    commit_work(ws, since, msg, builder())? ?? ""
+}
+
+priv fn remote_head(w: Web, branch: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    commit_id(GitPlace { git_dir: w.remote.clone(), work_tree: "" }, "refs/heads/$branch")?
+}
+
+priv fn link(w: Web, sha: str, branch: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    w.l.run("git update-ref refs/heads/$branch $sha")?
+}
+
+priv fn requests_clean(w: Web) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(w.requests) ?? false) { return true }
+    let listed = try { std.sys.Fs.list(w.requests)? } catch { std.sys.IoError { .. } => return false }
+    listed.is_empty()
+}
+
+bundle WebHost = { LabHost, std.sys.Env.Test }
+
+test "push_new makes a new branch, and push_more adds a commit to it" {
+    provide { WebHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-remote")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = make_web(tmp.path())?
+        use_web(w)
+        let r = remote_of(w)
+        let base = head_of(w.l, "main")?
+        let (ws, t) = task_work(w, base)?
+        let c1 = add_commit(ws, base, "b.txt", "b\n", "Add b")?
+        assert push_new(w.l.repo, r, t, "show-tides", c1, { => true }) == .Done
+        assert remote_head(w, "show-tides")? == c1
+        let c2 = add_commit(ws, c1, "c.txt", "c\n", "Add c")?
+        assert push_more(w.l.repo, r, "show-tides", c2, { => true }) == .Done
+        assert remote_head(w, "show-tides")? == c2
+        assert requests_clean(w)
+    }
+}
+
+test "a branch taken by a stranger is not written over" {
+    provide { WebHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-remote")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = make_web(tmp.path())?
+        use_web(w)
+        let r = remote_of(w)
+        let base = head_of(w.l, "main")?
+        w.l.run("git checkout -q -b their-work && echo theirs > theirs.txt && git add . && git commit -qm theirs && git push -q origin their-work:refs/heads/show-tides && git checkout -q main")?
+        let theirs = commit_id(repo_place(w.l.repo), "refs/heads/their-work")?
+        let (ws, t) = task_work(w, base)?
+        let c1 = add_commit(ws, base, "b.txt", "b\n", "Add b")?
+        assert push_new(w.l.repo, r, t, "show-tides", c1, { => true }) == .Taken
+        assert remote_head(w, "show-tides")? == theirs
+        assert requests_clean(w)
+    }
+}
+
+test "a branch that holds this task's work from before a crash is finished" {
+    provide { WebHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-remote")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = make_web(tmp.path())?
+        use_web(w)
+        let r = remote_of(w)
+        let base = head_of(w.l, "main")?
+        let (ws, t) = task_work(w, base)?
+        let c1 = add_commit(ws, base, "b.txt", "b\n", "Add b")?
+        assert push_new(w.l.repo, r, t, "show-tides", c1, { => true }) == .Done
+        let c2 = add_commit(ws, c1, "c.txt", "c\n", "Add c")?
+        // The branch already holds c1 on the server, which is not in main.
+        assert push_new(w.l.repo, r, t, "show-tides", c2, { => true }) == .Done
+        assert remote_head(w, "show-tides")? == c2
+    }
+}
+
+test "somebody added a commit and a rewritten server history are behind" {
+    provide { WebHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-remote")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = make_web(tmp.path())?
+        use_web(w)
+        let r = remote_of(w)
+        let base = head_of(w.l, "main")?
+        let (ws, t) = task_work(w, base)?
+        let c1 = add_commit(ws, base, "b.txt", "b\n", "Add b")?
+        assert push_new(w.l.repo, r, t, "show-tides", c1, { => true }) == .Done
+        w.l.run("git checkout -q -b somebody $c1 && echo extra > x.txt && git add . && git commit -qm extra && git push -q origin somebody:refs/heads/show-tides && git checkout -q main")?
+        let c2 = add_commit(ws, c1, "c.txt", "c\n", "Add c")?
+        assert push_more(w.l.repo, r, "show-tides", c2, { => true }) == .Behind
+        w.l.run("git checkout -q -b rewritten main && echo new > n.txt && git add . && git commit -qm rewritten && git push -q --force origin rewritten:refs/heads/show-tides && git checkout -q main")?
+        assert push_more(w.l.repo, r, "show-tides", c2, { => true }) == .Behind
+    }
+}
+
+test "server words become one safe line, and known refusals say what they mean" {
+    provide { WebHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-remote")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = make_web(tmp.path())?
+        use_web(w)
+        let r = remote_of(w)
+        let base = head_of(w.l, "main")?
+        let (ws, t) = task_work(w, base)?
+        let c1 = add_commit(ws, base, "b.txt", "b\n", "Add b")?
+        let hook = "${w.remote}/hooks/pre-receive"
+        make_dir("${w.remote}/hooks")?
+        web_write(w, hook, "#!/bin/sh\necho 'error: GH008: missing object' >&2\nexit 1\n")?
+        assert push_new(w.l.repo, r, t, "lfs", c1, { => true }) == .Refused { why: "This change holds files kept with Git LFS. Hades cannot send those yet." }
+        web_write(w, hook, "#!/bin/sh\necho 'error: GH007: Your push would publish a private email address.' >&2\nexit 1\n")?
+        assert push_new(w.l.repo, r, t, "private", c1, { => true }) == .Refused { why: "error: GH007: Your push would publish a private email address." }
+        web_write(w, hook, "#!/bin/sh\necho 'error: GH001: Large files detected. https://help.github.com/articles/about-large-file-storage/' >&2\nexit 1\n")?
+        let big = push_new(w.l.repo, r, t, "big", c1, { => true })
+        match big {
+            .Refused { why } => assert why.contains("Large files detected") && !why.contains("https://")
+            _ => assert false
+        }
+        web_write(w, hook, "#!/bin/sh\nprintf 'error: GH006: Protected branch update failed\\n' >&2\necho 'remote: refusing workflow scope https://github.com/me/r' >&2\nexit 1\n")?
+        let held = push_new(w.l.repo, r, t, "held", c1, { => true })
+        match held {
+            .Refused { why } => assert why.contains("Protected branch") && !why.contains("https://") && !why.contains("\n")
+            _ => assert false
+        }
+        web_write(w, hook, "#!/bin/sh\nprintf 'denied \\342\\200\\256 https://evil.example/x\\n' >&2\nexit 1\n")?
+        let denied = push_new(w.l.repo, r, t, "denied", c1, { => true })
+        match denied {
+            .Refused { why } => assert why.contains("denied") && !why.contains("https://") && !why.contains("\u{202e}")
+            _ => assert false
+        }
+        web_write(w, hook, "#!/bin/sh\nsleep 5\nexit 1\n")?
+        let start = std.sys.Clock.now()
+        let stopped = push_new(w.l.repo, r, t, "slow", c1, { => std.sys.Clock.now() - start < 300_000_000 })
+        assert stopped == .NoAnswer && std.sys.Clock.now() - start < 4_000_000_000
+        assert requests_clean(w)
+    }
+}
+
+test "the token is in no argument or environment, and the credential file is private and removed" {
+    provide { WebHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-remote")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = make_web(tmp.path())?
+        use_web(w)
+        let r = remote_of(w)
+        let base = head_of(w.l, "main")?
+        let (ws, t) = task_work(w, base)?
+        let c1 = add_commit(ws, base, "b.txt", "b\n", "Add b")?
+        let log = "${w.l.root}/git-log"
+        let program = "${w.l.root}/git-stand-in"
+        let script = "#!/bin/sh\ncred=\"\"\nfor a in \"$$@\"; do\n  case \"$$a\" in\n    credential.helper=store*) cred=\"$${a#*--file=}\" ;;\n  esac\ndone\n{\n  printf 'ARGS:%s\\n' \"$$*\"\n  env\n  if [ -n \"$$cred\" ] && [ -f \"$$cred\" ]; then\n    printf 'MODE:%s\\n' \"$$(if [ \"$$(uname)\" = Darwin ]; then stat -f %Lp \"$$cred\"; else stat -c %a \"$$cred\"; fi)\"\n    printf 'LEN:%s\\n' \"$$(wc -c < \"$$cred\" | tr -d ' ')\"\n  fi\n} >> '$log'\nexec /usr/bin/git \"$$@\"\n"
+        web_write(w, program, script)?
+        std.sys.Env.Test.set("HADES_TEST_GIT_PROGRAM", program)
+        assert push_new(w.l.repo, r, t, "show-tides", c1, { => true }) == .Done
+        let _ = fetch_base(w.l.repo, r, "main", { => true })?
+        let text = std.sys.Fs.read_text(log)?
+        assert text.contains("ARGS:") && text.contains("credential.helper=store --file=${w.requests}/")
+        assert !text.contains(w.token)
+        assert text.contains("GIT_CONFIG_GLOBAL=/dev/null")
+        assert text.contains("GIT_CONFIG_NOSYSTEM=1")
+        assert text.contains("GIT_TERMINAL_PROMPT=0")
+        assert text.contains("MODE:600")
+        assert text.contains("LEN:${"https://x-access-token:${w.token}@github.com\n".len}")
+        assert requests_clean(w)
+        // The file is gone after a command that fails too.
+        let hook = "${w.remote}/hooks/pre-receive"
+        make_dir("${w.remote}/hooks")?
+        web_write(w, hook, "#!/bin/sh\necho no >&2\nexit 1\n")?
+        let c2 = add_commit(ws, c1, "c.txt", "c\n", "Add c")?
+        let refused = push_more(w.l.repo, r, "show-tides", c2, { => true })
+        assert refused is .Refused(_) && requests_clean(w)
+    }
+}
+
+test "fetch_pull and fetch_base bring the remote commits into hidden refs, and forget_pull clears them" {
+    provide { WebHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-remote")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = make_web(tmp.path())?
+        use_web(w)
+        let r = remote_of(w)
+        let base = head_of(w.l, "main")?
+        w.l.run("git checkout -q -b pr-work '$base' && echo pr > pr.txt && git add . && git commit -qm pr && git push -q origin pr-work:refs/pull/43/head && git checkout -q -b moved-work '$base' && echo moved > moved.txt && git add . && git commit -qm moved && git push -q origin moved-work:refs/heads/main && git checkout -q main")?
+        let pr = commit_id(repo_place(w.l.repo), "refs/heads/pr-work")?
+        let moved = commit_id(repo_place(w.l.repo), "refs/heads/moved-work")?
+        let got = fetch_pull(w.l.repo, r, 43, "main", { => true })?
+        assert got == (pr.clone(), moved.clone())
+        let p = repo_place(w.l.repo)
+        assert commit_id(p, "refs/hades/pull/43/head")? == pr
+        assert commit_id(p, "refs/hades/pull/43/base")? == moved
+        assert commit_id(p, "refs/heads/main")? == base
+        let diff = pull_diff(w.l.repo, 43)?
+        assert diff.contains("+pr") && !diff.contains("+moved")
+        let fresh = fetch_base(w.l.repo, r, "main", { => true })?
+        assert fresh == moved
+        assert commit_id(p, "refs/heads/main")? == base
+        assert land(w.l.repo, "main", fresh)? == .Done
+        assert commit_id(p, "refs/heads/main")? == moved
+        forget_pull(w.l.repo, 43)
+        let left = git_raw(p, ["show-ref", "--verify", "refs/hades/pull/43/head"])?
+        assert left.code != 0
+        assert requests_clean(w)
+    }
+}
+
+test "automation_files names only GitHub workflow and action files, and branch_for makes a free name" {
+    provide { WebHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-remote")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = make_web(tmp.path())?
+        use_web(w)
+        let base = head_of(w.l, "main")?
+        w.l.run("mkdir -p .github/workflows .github/actions/check src && echo a > .github/workflows/ci.yml && echo b > .github/actions/check/action.yml && echo c > src/a.txt && git add . && git commit -qm auto")?
+        let tip = head_of(w.l, "main")?
+        assert automation_files(w.l.repo, base, tip)? == [".github/actions/check/action.yml", ".github/workflows/ci.yml"]
+        assert branch_for("Show today's tides", []) == "show-todays-tides"
+        assert branch_for("Show today's tides", ["show-todays-tides"]) == "show-todays-tides-2"
+        assert branch_for("Show today's tides", ["show-todays-tides", "show-todays-tides-2"]) == "show-todays-tides-3"
+        assert branch_for("  !!!  ", []) == "task"
+    }
+}
+
+test "no permission and a hook that says no are refused in the server's words" {
+    provide { WebHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-remote")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = make_web(tmp.path())?
+        use_web(w)
+        let r = remote_of(w)
+        let base = head_of(w.l, "main")?
+        let (ws, t) = task_work(w, base)?
+        let c1 = add_commit(ws, base, "b.txt", "b\n", "Add b")?
+        let hook = "${w.remote}/hooks/pre-receive"
+        make_dir("${w.remote}/hooks")?
+        web_write(w, hook, "#!/bin/sh\necho 'Permission to me/r.git denied to pat.' >&2\nexit 1\n")?
+        match push_new(w.l.repo, r, t, "no-right", c1, { => true }) {
+            .Refused { why } => assert why.contains("Permission") && why.contains("denied")
+            _ => assert false
+        }
+        web_write(w, hook, "#!/bin/sh\necho 'no pushing today' >&2\nexit 1\n")?
+        match push_new(w.l.repo, r, t, "hook-no", c1, { => true }) {
+            .Refused { why } => assert why == "no pushing today"
+            _ => assert false
+        }
+        assert requests_clean(w)
+    }
+}
+
+test "a conflict in both moves is handled after fetching from the second repository" {
+    provide { WebHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-remote")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = make_web(tmp.path())?
+        use_web(w)
+        let r = remote_of(w)
+        let base = head_of(w.l, "main")?
+        let (ws, t) = task_work(w, base)?
+        std.sys.write_text("${ws.worktree}/pr.txt", "task\n")?
+        std.sys.write_text("${ws.worktree}/base.txt", "task\n")?
+        let task = commit_work(ws, base, "Both", builder())? ?? ""
+        w.l.run("git checkout -q -b pr '$base' && echo pr > pr.txt && git add pr.txt && git commit -qm pr && git push -q origin pr:refs/pull/43/head && git checkout -q -b moved '$base' && echo main > base.txt && git add base.txt && git commit -qm moved && git push -q origin moved:refs/heads/main && git checkout -q main")?
+        let pulled = fetch_pull(w.l.repo, r, 43, "main", { => true })?
+        assert pulled.0 == commit_id(repo_place(w.l.repo), "refs/heads/pr")?
+        let refs: Vec<str> = ["refs/hades/pull/43/head", "refs/hades/pull/43/base"]
+        assert sync_base(ws, "main", refs)? == .Conflict(["pr.txt"])
+        assert commit_id(ws.place(), "HEAD")? == task
+        std.sys.write_text("${ws.worktree}/pr.txt", "resolved\n")?
+        let merged = commit_work(ws, task, "Merge add-flag", builder())? ?? ""
+        assert sync_base(ws, "main", refs)? == .Conflict(["base.txt"])
+        std.sys.write_text("${ws.worktree}/base.txt", "final\n")?
+        let done = commit_work(ws, merged, "Merge main", builder())? ?? ""
+        assert sync_base(ws, "main", refs)? == .UpToDate && commit_id(ws.place(), "HEAD")? == done
+        forget_pull(w.l.repo, 43)
+    }
+}

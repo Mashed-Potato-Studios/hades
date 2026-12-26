@@ -20,17 +20,34 @@ pub enum Landed {
     BaseMoved
 }
 
-/// Merges the base branch into the task branch if it has moved.
-pub fn sync_base(w: Workspace, base_branch: str) -> Synced needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+priv fn ref_label(ref: str) -> str {
+    if ref.starts_with("refs/heads/") { return ref[11..ref.len].clone() }
+    if ref.starts_with("refs/") { return ref[5..ref.len].clone() }
+    ref.clone()
+}
+
+/// Merges the base branch into the task branch if it has moved. A task with a pull request gives
+/// its own refs in the order to bring them in; a task without one keeps the base branch alone.
+pub fn sync_base(w: Workspace, base_branch: str, refs: Vec<str> = [], names: Vec<str> = []) -> Synced needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
     let p = w.place()
-    let base = commit_id(p, "refs/heads/$base_branch")?
-    if git_asks(p, ["merge-base", "--is-ancestor", base.clone(), "HEAD"])? { return .UpToDate }
-    let r = git_raw(p, with_identity(p, ["merge", "--quiet", "--no-commit", "--no-ff", "--no-verify", base.clone()])?)?
-    let files = git_read(p, ["diff", "--name-only", "--diff-filter=U", "--ignore-submodules=dirty", "-z"])?.split("\0").filter { f => !f.is_empty() }
-    if files.len() > 0 { return .Conflict(files) }
-    if r.code != 0 { fail GitError.Failed { command: "merge $base_branch", detail: r.text.trim() } }
-    let _ = git(p, with_identity(p, commit_args("Merge $base_branch", w.task_id, hades.core.engine()))?)?
-    .Merged(commit_id(p, "HEAD")?)
+    let list: Vec<str> = if refs.is_empty() { ["refs/heads/$base_branch"] } else { refs.clone() }
+    let merged: Option<str> = .None
+    for i in 0..list.len() {
+        let ref = list[i].clone()
+        let target = commit_id(p, ref)?
+        if git_asks(p, ["merge-base", "--is-ancestor", target.clone(), "HEAD"])? { continue }
+        let label = if i < names.len() && !names[i].is_empty() { names[i].clone() } else { ref_label(ref) }
+        let r = git_raw(p, with_identity(p, ["merge", "--quiet", "--no-commit", "--no-ff", "--no-verify", target.clone()])?)?
+        let files = git_read(p, ["diff", "--name-only", "--diff-filter=U", "--ignore-submodules=dirty", "-z"])?.split("\0").filter { f => !f.is_empty() }
+        if files.len() > 0 { return .Conflict(files) }
+        if r.code != 0 { fail GitError.Failed { command: "merge $label", detail: r.text.trim() } }
+        let _ = git(p, with_identity(p, commit_args("Merge $label", w.task_id, hades.core.engine()))?)?
+        merged = .Some(commit_id(p, "HEAD")?)
+    }
+    match merged {
+        .Some(commit) => .Merged { commit }
+        .None => .UpToDate
+    }
 }
 
 /// The folder that has `branch` checked out, if any.
