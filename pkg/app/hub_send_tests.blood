@@ -1,0 +1,562 @@
+/// The hub's writes against a small GitHub server on 127.0.0.1 and a bare repository.
+namespace hades.app
+
+priv const HS_TOKEN: str = "ghu_hub_send_secret_0123456789"
+priv const HS_REFRESH: str = "ghr_hub_send_secret_0123456789"
+
+@derive(Eq, Show)
+priv struct HsPr { pub number: u64, pub url: str, pub branch: str, pub title: str, pub body: str, pub draft: bool }
+
+@derive(Eq, Show)
+priv struct HsMade { pub name: str, pub id: str, pub private: bool }
+
+@derive(Eq, Show)
+priv struct HsState {
+    pub mode: str = "ok"
+    pub prs: Vec<HsPr> = []
+    pub next: u64 = 43u64
+    pub repo: str = "you/tidepool"
+    pub made: Vec<HsMade> = []
+}
+
+priv fn hs_jval(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn hs_jstr(v: std.json.Value, key: str) -> str {
+    match hs_jval(v, key) { .Str { value } => value.clone(), _ => "" }
+}
+priv fn hs_jbool(v: std.json.Value, key: str) -> bool {
+    match hs_jval(v, key) { .Bool { value } => value, _ => false }
+}
+
+priv fn hs_json(status: u16, move text: str) -> http.Response { http.Response.text(status, move text).with_content_type("application/json") }
+
+/// A pretend GitHub that keeps pull requests across calls and logs every request without the token.
+priv layer HSrv(control: std.sync.Channel<str>, log: std.sync.Channel<str>): http.App needs { std.sys.Clock } {
+    let state: std.sync.Mutex<HsState> = std.sync.Mutex.new(HsState {})
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_lossy(req.path())
+        let method_post = req.method() == http.Method.Post
+        let method = if method_post { "POST" } else { "GET" }
+        let body = std.text.from_utf8_lossy(req.body_bytes())
+        let bearer = req.header("authorization") ?? ""
+        let _ = log.try_send("$method $path $body")
+        std.sync.Mutex.with(state, |mut st: HsState| -> http.Response {
+            while control.try_recv() is .Ok(cmd) {
+                if cmd.starts_with("mode:") { st.mode = cmd[5u64..cmd.len].clone() }
+                if cmd == "clear-prs" { st.prs = []; st.next = 43u64 }
+            }
+            let root = std.json.Value.parse(body.clone()) ?? .Null
+            if path == "/graphql" {
+                if bearer != "Bearer $HS_TOKEN" { return hs_json(401, "{}") }
+                let query = hs_jstr(root, "query")
+                let vars = hs_jval(root, "variables")
+                if query == hades.github.LIST_QUERY {
+                    if st.mode == "fail-list" { return hs_json(500, "{}") }
+                    let owner = hs_jstr(vars, "owner")
+                    let name = hs_jstr(vars, "name")
+                    let repo = if owner.is_empty() || name.is_empty() { st.repo.clone() } else { "$owner/$name" }
+                    let exists = repo == "you/tidepool" || (st.mode == "taken" && repo == "maya/tidepool")
+                    let found_private = true
+                    let found_id = "R_1"
+                    let found = exists
+                    for m in st.made {
+                        if m.name == repo {
+                            found = true
+                            found_id = m.id.clone()
+                            found_private = m.private
+                        }
+                    }
+                    if !found {
+                        return hs_json(200, "{\"data\":{\"repository\":null},\"errors\":[{\"type\":\"NOT_FOUND\",\"message\":\"Could not resolve to a Repository.\"}]}")
+                    }
+                    if st.mode == "public-list" { found_private = false }
+                    let priv_word = if found_private { "true" } else { "false" }
+                    let text = "{\"data\":{\"repository\":{\"id\":\"$found_id\",\"nameWithOwner\":\"$repo\",\"isPrivate\":$priv_word,\"viewerPermission\":\"WRITE\",\"viewerDefaultMergeMethod\":\"MERGE\",\"mergeCommitAllowed\":true,\"squashMergeAllowed\":true,\"rebaseMergeAllowed\":false,\"defaultBranchRef\":{\"name\":\"main\"},\"pullRequests\":{\"totalCount\":0,\"nodes\":[]}}}}"
+                    return hs_json(200, text)
+                }
+                if query == hades.github.FIND_QUERY {
+                    if st.mode == "fail-find" { return hs_json(500, "{}") }
+                    let branch = hs_jstr(vars, "branch")
+                    let nodes = ""
+                    let first = true
+                    for pr in st.prs {
+                        if pr.branch != branch { continue }
+                        if !first { nodes.push(",") }
+                        first = false
+                        nodes.push("{\"id\":\"PR_${pr.number}\",\"number\":${pr.number},\"url\":${std.json.encode(pr.url.clone())},\"headRefOid\":\"h1\"}")
+                    }
+                    return hs_json(200, "{\"data\":{\"repository\":{\"pullRequests\":{\"nodes\":[$nodes]}}}}")
+                }
+                if query == hades.github.CREATE_QUERY {
+                    if st.mode == "fail-create" { return hs_json(500, "{}") }
+                    let input = hs_jval(vars, "input")
+                    let branch = hs_jstr(input, "headRefName")
+                    let title = hs_jstr(input, "title")
+                    let pr_body = hs_jstr(input, "body")
+                    let draft = hs_jbool(input, "draft")
+                    let n = st.next
+                    st.next += 1u64
+                    let url = "https://github.com/${st.repo}/pull/$n"
+                    st.prs.push(HsPr { number: n, url: url.clone(), branch: branch.clone(), title: title.clone(), body: pr_body.clone(), draft })
+                    let _ = log.try_send("PR @$n $branch")
+                    let _ = log.try_send("CREATE @$n $branch $title $draft $pr_body")
+                    if st.mode == "lose-create" { return hs_json(502, "{}") }
+                    if st.mode == "lose-create-fail-find" {
+                        st.mode = "fail-find"
+                        return hs_json(502, "{}")
+                    }
+                    return hs_json(200, "{\"data\":{\"createPullRequest\":{\"pullRequest\":{\"number\":$n,\"url\":\"$url\",\"headRefOid\":\"h1\"}}}}")
+                }
+                return hs_json(200, "{\"data\":{}}")
+            }
+            if !method_post && path == "/user" {
+                if bearer != "Bearer $HS_TOKEN" { return hs_json(401, "{}") }
+                return hs_json(200, "{\"login\":\"maya\"}")
+            }
+            if !method_post && path == "/user/installations" {
+                if bearer != "Bearer $HS_TOKEN" { return hs_json(401, "{}") }
+                return hs_json(200, "{\"total_count\":2,\"installations\":[{\"id\":11,\"account\":{\"login\":\"maya\"}},{\"id\":22,\"account\":{\"login\":\"tidepool\"}}]}")
+            }
+            if !method_post && path.starts_with("/user/installations/") && path.contains("/repositories") {
+                if bearer != "Bearer $HS_TOKEN" { return hs_json(401, "{}") }
+                let items = "{\"node_id\":\"R_maya\",\"full_name\":\"maya/newest\",\"private\":true,\"default_branch\":\"main\",\"permissions\":{\"push\":true},\"allow_merge_commit\":true,\"allow_squash_merge\":true,\"pushed_at\":\"2026-12-26T00:00:00Z\"},{\"node_id\":\"R_tide\",\"full_name\":\"tidepool/older\",\"private\":false,\"default_branch\":\"main\",\"permissions\":{\"push\":true},\"allow_merge_commit\":true,\"allow_squash_merge\":true,\"pushed_at\":\"2026-12-01T00:00:00Z\"}"
+                let total = 2u64 + st.made.len()
+                for m in st.made {
+                    let pw = if m.private { "true" } else { "false" }
+                    items.push(",{\"node_id\":\"${m.id}\",\"full_name\":\"${m.name}\",\"private\":$pw,\"default_branch\":\"main\",\"permissions\":{\"push\":true},\"allow_merge_commit\":true,\"allow_squash_merge\":true,\"pushed_at\":\"2026-12-26T00:00:00Z\"}")
+                }
+                return hs_json(200, "{\"total_count\":$total,\"repositories\":[$items]}")
+            }
+            if method_post && (path == "/user/repos" || path.starts_with("/orgs/")) {
+                if bearer != "Bearer $HS_TOKEN" { return hs_json(401, "{}") }
+                let req_body = root
+                let name = hs_jstr(req_body, "name")
+                let asked_private = hs_jbool(req_body, "private")
+                let owner = if path == "/user/repos" {
+                    "maya"
+                } else {
+                    let parts = path.split("/")
+                    if parts.len() > 2u64 { parts[2].clone() } else { "maya" }
+                }
+                let _ = log.try_send("MAKE $owner/$name")
+                if st.mode == "taken" {
+                    return hs_json(422, "{\"message\":\"Repository creation failed.\",\"errors\":[{\"resource\":\"Repository\",\"code\":\"custom\",\"field\":\"name\",\"message\":\"name already exists on this account\"}]}")
+                }
+                let private = if st.mode == "wrong-private" || st.mode == "lose-make-wrong" {
+                    !asked_private
+                } else { asked_private }
+                let priv_word = if private { "true" } else { "false" }
+                let id = "R_made_${st.made.len() + 1u64}"
+                let full = "$owner/$name"
+                st.made.push(HsMade { name: full.clone(), id: id.clone(), private })
+                let text = "{\"node_id\":\"$id\",\"full_name\":\"$full\",\"private\":$priv_word,\"default_branch\":\"main\",\"permissions\":{\"push\":true,\"admin\":false,\"maintain\":false},\"allow_merge_commit\":true,\"allow_squash_merge\":true,\"allow_rebase_merge\":false,\"pushed_at\":\"\"}"
+                if st.mode == "lose-make" || st.mode == "lose-make-wrong" { return hs_json(502, "{}") }
+                return hs_json(201, text)
+            }
+            http.Response.empty(404)
+        })
+    }
+}
+
+priv layer HsBrowser: charon.client.Browser {
+    fn open(url: str) fails { charon.client.BrowserError } {}
+}
+
+bundle HsRig = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, ui.desktop.CredentialHost.Memory, sql.sqlite.Memory, charon.crypto.System, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live }
+
+priv fn hs_places(port: u16) -> hades.connect.Places {
+    let api = "http://127.0.0.1:$port"
+    hades.connect.Places { openrouter: api.clone(), openai_auth: api.clone(), github: api.clone(), github_api: api }
+}
+
+priv fn hs_put_record(in_s: u64) needs { ui.desktop.CredentialHost, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let ends = now.to_u64() + in_s
+    let text = "{\"login\":\"maya\",\"access_token\":\"$HS_TOKEN\",\"refresh_token\":\"$HS_REFRESH\",\"ends_s\":$ends}"
+    let _ = try ui.desktop.CredentialHost.set("hades", hades.connect.GITHUB_ENTRY, text)
+}
+
+priv fn hs_sh(script: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let spec = hades.engine.RunSpec { program: "/bin/sh", args: ["-ec", script.clone()], env: ["PATH=/usr/bin:/bin", "HOME=/var/empty"] }
+    let ran: std.Result<hades.engine.RunEnd, std.sys.IoError> = try { .Ok(hades.engine.run_streaming(spec, { _ => true })?) } catch { e => .Err(e) }
+    match ran {
+        .Ok(end) => end == .Exited(0),
+        .Err(_) => false,
+    }
+}
+
+priv struct HsRepo { pub repo: str, pub bare: str, pub base: str, pub head: str }
+
+priv fn hs_make_repo(root: str, with_origin: bool) -> HsRepo needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, hades.engine.GitError } {
+    let repo = "$root/repo"
+    std.sys.Fs.make_dir_all(repo.clone())?
+    let origin = if with_origin { "git remote add origin https://github.com/you/tidepool" } else { "true" }
+    assert hs_sh("cd '$repo' && git init -q -b main && git config user.name t && git config user.email t@t.invalid && echo base > base.txt && git add . && git commit -qm base && git checkout -q -b hades/t1 && mkdir -p .github/workflows && echo 'on: push' > .github/workflows/ci.yml && echo b > b.txt && git add . && git commit -qm task && $origin")
+    let base = hades.engine.commit_id(hades.engine.repo_place(repo.clone()), "refs/heads/main")?
+    let head = hades.engine.commit_id(hades.engine.repo_place(repo.clone()), "refs/heads/hades/t1")?
+    let bare = "$root/bare.git"
+    assert hs_sh("git init -q --bare -b main '$bare' && git -C '$repo' push -q 'file://$bare' main && git -C '$repo' checkout -q main")
+    HsRepo { repo, bare, base, head }
+}
+
+priv fn hs_seed_merge(repo: str, base: str, head: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let me = hades.core.person("dev")
+    let planner = hades.core.agent("planner")
+    let builder = hades.core.agent("builder")
+    let reviewer = hades.core.agent("reviewer")
+    let eng = hades.core.engine()
+    let _ = hades.engine.append("dev", "t1", me.clone(), .TaskCreated { title: "Show tides", repo: repo.clone(), base_branch: "main", base_commit: base.clone(), local_network: false })?
+    let _ = hades.engine.append("dev", "t1", planner.clone(), .SpecSubmitted { goal: "Show tides", criteria: ["It shows"], test_command: "true" })?
+    let _ = hades.engine.append("dev", "t1", me.clone(), .Approved { station: .Spec, commit: "" })?
+    let _ = hades.engine.append("dev", "t1", planner.clone(), .PlanSubmitted([hades.core.PlanStep { text: "Do it", files: ["b.txt"], meets: [0] }]))?
+    let _ = hades.engine.append("dev", "t1", builder, .Committed(head.clone()))?
+    let _ = hades.engine.append("dev", "t1", eng, .TestFinished { commit: head.clone(), exit_code: 0, output: "" })?
+    let _ = hades.engine.append("dev", "t1", reviewer, .Approved { station: .Review, commit: head.clone() })?
+}
+
+priv fn hs_part(
+    dir: str, places: hades.connect.Places, w: Wires, remote: HubRemote,
+    control: std.sync.Channel<str>, log: std.sync.Channel<str>
+) -> bool needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost, charon.crypto.System } fails { sql.Error, hades.engine.StoreError } {
+    provide { HSrv(control, log), http.Call.Loopback, HsBrowser } {
+        run_hub_with(dir, places, w, remote)?
+    }
+    true
+}
+
+priv fn hs_wait_did(w: Wires, within_ns: u64) -> (str, str) needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + within_ns
+    while std.sys.Clock.now() < end {
+        match w.news.recv_timeout(50_000_000) {
+            .Ok(.Hub(.Did { what, why })) => return (what.clone(), why.clone()),
+            .Ok(_) => {}
+            .Err(.Timeout) => {}
+            .Err(.Closed) => return ("", ""),
+        }
+    }
+    ("", "")
+}
+
+priv fn hs_wait_command(w: Wires, within_ns: u64) -> Option<Command> needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + within_ns
+    while std.sys.Clock.now() < end {
+        match w.commands.recv_timeout(50_000_000) {
+            .Ok(c) => return .Some(c.clone()),
+            .Err(.Timeout) => {}
+            .Err(.Closed) => return .None,
+        }
+    }
+    .None
+}
+
+priv fn hs_drain_cmds(w: Wires) -> Vec<Command> {
+    let out: Vec<Command> = []
+    while w.commands.try_recv() is .Ok(c) { out.push(c.clone()) }
+    out
+}
+
+priv fn hs_drain(ch: std.sync.Channel<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    while ch.try_recv() is .Ok(s) { out.push(s.clone()) }
+    out
+}
+
+priv fn hs_load(id: str) -> Vec<hades.core.Event> needs { sql.Db } {
+    let got: std.Result<Vec<hades.core.Event>, bool> = try { .Ok(hades.engine.load(id)?) } catch { e => .Err(false) }
+    match got { .Ok(v) => v, .Err(_) => [] }
+}
+
+priv fn hx_task(id: str) -> Option<hades.core.Task> needs { sql.Db } {
+    let got: std.Result<hades.core.Task, bool> = try { .Ok(hades.core.replay(hs_load(id))?) } catch { e => .Err(false) }
+    match got { .Ok(t) => .Some(t), .Err(_) => .None }
+}
+
+priv fn hs_count(lines: Vec<str>, needle: str) -> u64 {
+    let n = 0u64
+    for line in lines { if line.contains(needle) { n += 1u64 } }
+    n
+}
+
+priv fn hs_file_has(path: str, needle: str) -> bool needs { std.sys.Fs } {
+    let got = try { std.sys.Fs.read(path.clone())? } catch { std.sys.IoError { .. } => return false }
+    std.text.from_utf8_lossy(got.view_of()).contains(needle.clone())
+}
+
+priv fn hs_tree_has(path: str, needle: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path.clone())? } catch { std.sys.IoError { .. } => return false }
+    if st.kind is .Dir {
+        let entries = try { std.sys.Fs.list(path.clone())? } catch { std.sys.IoError { .. } => return false }
+        for e in entries {
+            if hs_tree_has("$path/${e.name}", needle) { return true }
+        }
+        return false
+    }
+    hs_file_has(path, needle)
+}
+
+priv fn hs_take_news(w: Wires, within_ns: u64) -> Vec<News> needs { std.sys.Clock } {
+    let out: Vec<News> = []
+    let end = std.sys.Clock.now() + within_ns
+    while std.sys.Clock.now() < end {
+        match w.news.recv_timeout(20_000_000) {
+            .Ok(n) => out.push(n.clone()),
+            .Err(.Timeout) => {}
+            .Err(.Closed) => break,
+        }
+    }
+    out
+}
+
+test "Open sends one branch, one pull request and one event, and stops after each step begin again" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-hub-open")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = hs_make_repo(tmp.path(), true)?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        hs_seed_merge(r.repo.clone(), r.base.clone(), r.head.clone())?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4511)
+        let hr = HubRemote { url: "file://${r.bare}", allow_file: true }
+        let ask = HubAsk.Open {
+            task: "t1", commit: r.head.clone(), title: "Show tides", body: "Body",
+            branch: "show-tides", draft: false, ticked: true, to: "you/tidepool", private: true
+        }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            let _ = control.try_send("mode:fail-list")
+            let _ = w.hub.try_send(ask.clone())
+            let (what1, why1) = hs_wait_did(w, 4_000_000_000)
+            assert what1 == "open" && !why1.is_empty()
+            assert !hs_sh("git --git-dir='${r.bare}' show-ref --verify --quiet refs/heads/show-tides")
+            let _ = control.try_send("mode:fail-find")
+            let _ = w.hub.try_send(ask.clone())
+            let (what2, why2) = hs_wait_did(w, 4_000_000_000)
+            assert what2 == "open" && !why2.is_empty()
+            assert hs_sh("git --git-dir='${r.bare}' show-ref --verify --quiet refs/heads/show-tides")
+            assert hs_drain_cmds(w).is_empty()
+            let _ = control.try_send("mode:ok")
+            let _ = w.hub.try_send(ask.clone())
+            let cmd3 = hs_wait_command(w, 5_000_000_000)
+            assert hs_drain_cmds(w).is_empty()
+            match cmd3 {
+                .Some(.RecordPull { task, person, body, .. }) => {
+                    assert task == "t1" && person
+                    match body {
+                        .PullOpened { number, url, branch, commit } => {
+                            assert number == 43u64 && url == "https://github.com/you/tidepool/pull/43"
+                            assert branch == "show-tides" && commit == r.head
+                        }
+                        _ => assert false,
+                    }
+                }
+                _ => assert false,
+            }
+            let tip_res: std.Result<str, bool> = try { .Ok(hades.engine.commit_id(hades.engine.GitPlace { git_dir: r.bare.clone(), work_tree: "" }, "refs/heads/show-tides")?) } catch { e => .Err(false) }
+            let tip = match tip_res { .Ok(v) => v, .Err(_) => "" }
+            assert tip == r.head
+            assert hs_sh("git --git-dir='${r.bare}' for-each-ref --format='%(refname)' refs/heads > '${tmp.path()}/refs' && test $(wc -l < '${tmp.path()}/refs') -eq 2")
+            let logs = hs_drain(log)
+            assert hs_count(logs.clone(), "createPullRequest") == 1u64
+            assert hs_count(logs.clone(), "PR @") == 1u64
+            assert logs.any { l => l.contains("CREATE @43 show-tides Show tides false") && l.contains("Body") }
+            assert hs_count(logs.clone(), HS_TOKEN) == 0u64 && hs_count(logs.clone(), HS_REFRESH) == 0u64
+            assert !hs_tree_has(r.repo.clone(), HS_TOKEN) && !hs_tree_has(dir.clone(), HS_TOKEN)
+            assert !hs_tree_has(r.repo.clone(), HS_REFRESH) && !hs_tree_has(dir.clone(), HS_REFRESH)
+            assert hs_sh("cd '${r.repo}' && test \"$(git remote get-url origin)\" = 'https://github.com/you/tidepool'")
+            let t = hx_task("t1") ?? hades.core.Task { id: "", title: "", repo: "", base_branch: "", base_commit: "" }
+            let rec: std.Result<hades.core.Task, bool> = try { .Ok(hades.engine.record("dev", t, hades.core.person("dev"), .PullOpened {
+                number: 43u64, url: "https://github.com/you/tidepool/pull/43", branch: "show-tides", commit: r.head.clone()
+            })?) } catch { e => .Err(false) }
+            assert rec is .Ok(_)
+            let _ = w.hub.try_send(ask.clone())
+            let (what4, why4) = hs_wait_did(w, 3_000_000_000)
+            assert what4 == "open" && why4.is_empty()
+            assert hs_drain_cmds(w).is_empty()
+            let opened = hs_load("t1").filter { e => e.body is .PullOpened { .. } }
+            assert opened.len() == 1u64
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "an answer lost after GitHub opened the pull request is looked up and does not open another" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-hub-lost")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = hs_make_repo(tmp.path(), true)?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        hs_seed_merge(r.repo.clone(), r.base.clone(), r.head.clone())?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4512)
+        let hr = HubRemote { url: "file://${r.bare}", allow_file: true }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            let _ = control.try_send("mode:lose-create")
+            let _ = w.hub.try_send(HubAsk.Open {
+                task: "t1", commit: r.head.clone(), title: "Show tides", body: "Body",
+                branch: "show-tides", draft: false, ticked: true, to: "you/tidepool", private: true
+            })
+            let cmd = hs_wait_command(w, 5_000_000_000)
+            assert cmd is .Some(.RecordPull { .. })
+            assert hs_drain_cmds(w).is_empty()
+            let logs = hs_drain(log)
+            assert hs_count(logs.clone(), "createPullRequest") == 1u64
+            assert hs_count(logs.clone(), "PR @") == 1u64
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "Open refuses a missing Git object and says nothing was sent" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-open-object")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = hs_make_repo(tmp.path(), true)?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        hs_seed_merge(r.repo.clone(), r.base.clone(), r.head.clone())?
+        std.sys.Fs.remove("${r.repo}/.git/objects/${r.head[0..2]}/${r.head[2..r.head.len]}")?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4540)
+        let hr = HubRemote { url: "file://${r.bare}", allow_file: true }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(HubAsk.Open {
+                task: "t1", commit: r.head.clone(), title: "Show tides", body: "Body",
+                branch: "show-tides", draft: false, ticked: true, to: "you/tidepool", private: true
+            })
+            let (what, why) = hs_wait_did(w, 4_000_000_000)
+            assert what == "open" && why == "Git could not read this change, so nothing was sent."
+            assert hs_drain(log).is_empty()
+            assert hs_drain_cmds(w).is_empty()
+            assert !hs_sh("git --git-dir='${r.bare}' show-ref --verify --quiet refs/heads/show-tides")
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "Open refuses when origin names another project or GitHub shows another visibility" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-open-changed")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = hs_make_repo(tmp.path(), true)?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        hs_seed_merge(r.repo.clone(), r.base.clone(), r.head.clone())?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4541)
+        let hr = HubRemote { url: "file://${r.bare}", allow_file: true }
+        let ask = HubAsk.Open {
+            task: "t1", commit: r.head.clone(), title: "Show tides", body: "Body",
+            branch: "show-tides", draft: false, ticked: true, to: "you/tidepool", private: true
+        }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            assert hs_sh("cd '${r.repo}' && git remote set-url origin https://github.com/other/project")
+            let _ = w.hub.try_send(ask.clone())
+            let (what1, why1) = hs_wait_did(w, 4_000_000_000)
+            assert what1 == "open" && why1 == "The project at GitHub has changed. Look at it again before you send it."
+            assert hs_sh("cd '${r.repo}' && git remote set-url origin https://github.com/you/tidepool")
+            let _ = control.try_send("mode:public-list")
+            let _ = w.hub.try_send(ask.clone())
+            let (what2, why2) = hs_wait_did(w, 5_000_000_000)
+            assert what2 == "open" && why2 == "The project at GitHub has changed. Look at it again before you send it."
+            assert !hs_sh("git --git-dir='${r.bare}' show-ref --verify --quiet refs/heads/show-tides")
+            let logs = hs_drain(log)
+            assert hs_count(logs.clone(), "createPullRequest") == 0u64
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "after a pull request is opened at the hub the project list is read again at once" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-open-list")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = hs_make_repo(tmp.path(), true)?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        hs_seed_merge(r.repo.clone(), r.base.clone(), r.head.clone())?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4542)
+        let hr = HubRemote { url: "file://${r.bare}", allow_file: true }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(HubAsk.Look { repo: r.repo.clone(), number: 0u64, front: true })
+            let _ = w.hub.try_send(HubAsk.Open {
+                task: "t1", commit: r.head.clone(), title: "Show tides", body: "Body",
+                branch: "show-tides", draft: false, ticked: true, to: "you/tidepool", private: true
+            })
+            let cmd = hs_wait_command(w, 6_000_000_000)
+            assert cmd is .Some(.RecordPull { .. })
+            let seen = hs_take_news(w, 2_000_000_000)
+            assert seen.any { n => n is .Hub(.List { repo: rr, project: .Some(_), .. }) && rr == r.repo }
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "the desk says in the window when an opened pull request event does not fit" {
+    provide { HsRig } {
+        hades.engine.open_store()?
+        let w = new_wires()
+        defer drop_wires(move w)
+        let d = new_desk("nowhere", default_config("dev"))
+        let me = hades.core.person("dev")
+        let _ = hades.engine.append("dev", "t1", me, .TaskCreated { title: "T", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false })?
+        let before = hs_load("t1").len()
+        let url = "https://github.com/you/tidepool/pull/43"
+        d.try_act(w, .RecordPull {
+            task: "t1", person: true, why: "",
+            body: .PullOpened { number: 43u64, url: url.clone(), branch: "show-tides", commit: "h" }
+        })?
+        assert hs_load("t1").len() == before
+        let heard = false
+        while w.news.try_recv() is .Ok(n) {
+            if n is .Notice { text } && text.contains("The pull request is open at GitHub, but the task has moved on.") && text.contains(url) { heard = true }
+        }
+        assert heard
+    }
+}
