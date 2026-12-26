@@ -168,3 +168,11 @@ Apple's symbols exist only on the Mac. Elsewhere they are empty boxes. `pkg/app/
 - [ ] Every screen in a window 626 points wide, as Omarchy gives it.
 - [ ] Done on Omarchy: `secret-tool` with a real key service in a session of its own, secrets of 5 to 20,000 bytes, a shorter one after a longer one, deleting, not found, and no service.
 - [ ] Not in this step: the Browser tool and pictures of pages on Linux, previews that a browser outside reaches, packages, and all of Windows.
+
+## Task 6: What the hand check on Linux found
+
+**Branch:** `wb-system-engine` (Task 5 is committed there). Own files: `pkg/app/terminal_font.blood`, `pkg/app/launch_view.blood`, the place where the device id is made, `pkg/app/main.blood` (only the text `"mac"` passed to `default_config`), and their tests.
+
+- [ ] **Step 1: The shell's font must not take the icons' slot.** `FACE_SHELL` is `FACE_SIGN + 1u8`, the same number as `FACE_ICON`. On a computer with a Nerd Font every icon would turn into another symbol. Move the shell's two slots to `FACE_SIGN + 2u8` and `FACE_SIGN + 3u8`. Test: the four slots `FACE_SIGN`, `FACE_ICON`, `FACE_SHELL`, `FACE_SHELL_BOLD` are all different.
+- [ ] **Step 2: "Open your first project" needs a field for the folder's path.** When no folder dialog opens, the message says "Type the folder's path instead", but the first-start page has no field. When, and only when, the page shows that message, draw a labelled field "Project folder" and the button "Open this folder" under it, reusing the field and messages of the New task page and the same check of the folder. Enter in the field does the same as the button. Same on the empty main page ("Open a project") if it can show that message. Tests: no field without the message; with it the field is there, and a typed path opens the project; a folder without Git shows the usual message.
+- [ ] **Step 3: The device id does not say "mac" on every system.** New ids start with `device-` instead of `mac-`. Ids that are already saved stay exactly as they are, since tasks and teams refer to them. Look for every place that reads the prefix (search for `mac-`) before you change it; samples and tests may keep theirs. Test: a new id starts with `device-`; a saved `mac-…` id is loaded unchanged.
