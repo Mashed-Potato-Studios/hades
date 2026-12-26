@@ -88,7 +88,7 @@ Task 1 needs nothing. Task 2 touches the sidebar and the window's data, so it st
 
 **Files:** create `pkg/engine/project_look.blood`, `pkg/engine/project_look_tests.blood`; modify `pkg/engine/day.blood`, `day_tests.blood`.
 
-- [ ] **Step 1: Failing tests** in temporary repositories with a `HOME` of their own:
+- [x] **Step 1: Failing tests** in temporary repositories with a `HOME` of their own:
   - no commit yet: `head` is empty, no failure; between branches: `branch` is empty; one commit, five, seven (five come back, newest first).
   - 0, 1 and 300 changed files: 200 in the list, 300 in the total. Changed, staged, deleted, renamed, in conflict, not text. A renamed file is one entry, and the next entry after it is right.
   - names with a space, `ä`, `[`, a leading `-`, a line break, and U+202E: `path` is the true one, `shown` is one line without control or direction marks.
@@ -98,20 +98,23 @@ Task 1 needs nothing. Task 2 touches the sidebar and the window's data, so it st
   - a `.gitattributes` with `diff=evil` and a `diff.evil.textconv` and `diff.external` in `.git/config` that would each write a file: the file is not there afterwards.
   - `keep_going` that turns false: `TooSlow`, and no child process is left. A folder that is gone: `Gone`. A folder without Git: `NoGit`.
   - `commit_patch` refuses everything that is not 40 or 64 hex digits, also `HEAD` and `--output=x`; the first commit of a project has a patch; a merge shows its change against its first parent (`-m --first-parent`).
-- [ ] **Step 2: `project_now`** as tried above. Added and removed lines are asked only when something changed and at most 500 files did; otherwise they are `.None`.
-- [ ] **Step 3: `project_facts`.**
+- [x] **Step 2: `project_now`** as tried above. Added and removed lines are asked only when something changed and at most 500 files did; otherwise they are `.None`.
+- [x] **Step 3: `project_facts`.**
   - `name` is the folder's last part.
   - `about`: `README.md`, `README`, `README.txt`, `README.rst`, `readme.md` at the top, the first that exists, at most 256 KB, read with `git cat-file blob ID` from the last commit. The first paragraph that is plain text: no heading, picture, badge, HTML, list, table, quote or code. Links become their words, `*`, `_` and `` ` `` go away. Up to the first `. `, `! ` or `? `, else cut at 160 letters with "…".
   - `languages` by file ending, by number of files, at most three; a fixed list of about 30 endings; files under `node_modules`, `vendor`, `dist`, `build`, `target`, and lock files do not count. Data and text (JSON, YAML, Markdown) are not languages.
   - `tests`: the first of `package.json` with `scripts.test` that is not npm's own "no test specified" (`npm test`, or `pnpm test`, `yarn test`, `bun test` when that lock file is there), `Cargo.toml` (`cargo test`), `go.mod` (`go test ./...`), `Package.swift` (`swift test`), `pyproject.toml` that names pytest (`pytest`), `blood.toml` or `package.blood` (`blood test`). Files at the top only, at most 256 KB, from the last commit. `package.json` is read with `std.Json`; a broken one is no answer and no failure. The script's text is never shown or run here.
-- [ ] **Step 4: `project_commits`** with at most 200, and `commit_patch` with at most 8 MB, cut at the end of a line with a last line that says so.
-- [ ] **Step 5: `used_today_by`** with one question to the database, grouped by `actor_kind, actor_id`. Its test checks that the sum is `used_today()`.
-- [ ] **Step 6:** `blood check`, `blood lint`, all tests of `pkg/engine`, format, commit `feat: look at a project with Git`.
+- [x] **Step 4: `project_commits`** with at most 200, and `commit_patch` with at most 8 MB, cut at the end of a line with a last line that says so.
+- [x] **Step 5: `used_today_by`** with one question to the database, grouped by `actor_kind, actor_id`. Its test checks that the sum is `used_today()`.
+- [x] **Step 6:** `blood check`, `blood lint`, all tests of `pkg/engine`, format, commit `feat: look at a project with Git`.
+
+Done on 2026-12-26. Tried on real projects: 40 ms on Hades, 95 ms with 60,000 files. The first step of Task 2 closes what is left.
 
 ### Task 2: Counting the line, and the window's data
 
 **Files:** create `pkg/app/line_counts.blood`, `pkg/app/project_state.blood` and their tests; modify `work.blood`, `tasks_view.blood`, `types.blood`, `update.blood`, `main.blood`, `desk.blood`.
 
+- [ ] **Step 0:** `project_facts.blood`: a paragraph of the readme is cut at 4,096 bytes, at the end of a letter, before links and marks are taken out of it. `strip_links` looks for the closing bracket anew for each opening one, so 256 KB of `[` would keep the work thread busy for ages. Test with such a readme: under 50 ms.
 - [ ] **Step 1: Failing tests for `line_counts`:** six entries for no task; each station with a task that waits, works, is queued, paused, merged and cancelled; **OnGitHub** counts at Merge; finished tasks count nowhere; two at one station of which one waits is `waiting`; parts of a goal count at their own station and an approved goal itself does not, because its parts stand for it; a goal waiting for its approval counts at Spec. One test makes every combination and checks that a task the sidebar shows under "Waiting for you" is at a station that is `waiting`, and that every unfinished task is counted once.
 - [ ] **Step 2:** `line_counts` uses the same `needs_person`, `task_finished` and `goal_approved` as `task_groups`. No second rule.
 - [ ] **Step 3: Failing tests for the timing,** as a pure function `next_project_look(now, state) -> Option<ProjectStep>`: at once for a new project; at once when the window comes to the front, and when a task was merged; every 10 seconds in front; never while the window is behind; facts only when `head` differs from the last facts; after `TooSlow` nothing by itself until **Look now**.

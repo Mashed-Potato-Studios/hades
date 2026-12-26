@@ -73,3 +73,19 @@ __attribute__((constructor)) static void center_window_buttons(void) {
         set(window, name, style == NSWindowToolbarStyleUnified ? NSWindowToolbarStyleUnifiedCompact : style);
     }));
 }
+
+// After the system's folder window closes, no window of Hades has the keyboard until somebody clicks, so
+// Escape and typing would go nowhere. The frontmost window that can take it gets it back.
+__attribute__((constructor)) static void take_keyboard_back(void) {
+    [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResignKeyNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        if (![note.object isKindOfClass:[NSSavePanel class]]) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!NSApp.active || NSApp.keyWindow || NSApp.modalWindow) return;
+            for (NSWindow *window in NSApp.orderedWindows) {
+                if (!window.visible || !window.canBecomeKeyWindow || [window isKindOfClass:[NSPanel class]]) continue;
+                [window makeKeyAndOrderFront:nil];
+                return;
+            }
+        });
+    }];
+}
