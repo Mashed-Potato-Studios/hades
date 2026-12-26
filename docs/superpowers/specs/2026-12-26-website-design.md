@@ -33,7 +33,7 @@ The page is the line. A task runs down the front page through the same six stati
 | `/i/SECRET/` | The invite: name, downloads, install, the link to paste, what is new | Only who has the link |
 | `/404.html` | "This page does not exist", with a way to the front page | Everyone |
 
-The front page is public and names no download. Without an invite there is only **Ask for an invite**, which opens an email to a public address with the subject filled in.
+The front page is public and names no download. Without an invite there is only **Ask for an invite**, which leads to `/ask/`: an email address, an optional line about what the person wants to build, and a button. A small program at Vercel (`site/ask.mjs`, the only part of the site that is not a finished page) passes the request to the public address through Resend, and a reply goes to the person. The page also names the public address for people who prefer to write. Decided on 2026-12-26.
 
 **An invite that was taken away** leads to the same page as any wrong address. Below it stands one line for everyone: "Did you follow an invite? It may have ended. Ask for a new one."
 
@@ -62,7 +62,7 @@ The front page is public and names no download. Without an invite there is only 
 ## 6. Safe and private
 
 - No cookies, no counting, no outside scripts, typefaces or pictures. Vercel's own analytics stay off.
-- `vercel.json`, written by the same program, sets: `Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex` for `/i/` and the folder with the files, and no caching for `/i/`.
+- `vercel.json`, written by the same program, sets: `Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex` for `/i/` and the folder with the files, and no caching for `/i/`.
 - `/privacy/` says honestly that Vercel, as the host, sees internet addresses and the pages asked for, as every host does, and links to its rules.
 - No page, header or file holds the person's name, private address or computer name. A test looks for them in the finished files; the words to look for come from the Mac's own settings and are not in the repository.
 - The secret of an invite stands only in its own page and folder. It is not in a log, a public page or another person's page.
@@ -84,7 +84,7 @@ Real headings in order, one `main`, pictures described or marked as decoration, 
 3. The mark as app icon and tab picture. The Mac app of the release plan needs it first, so this can go ahead of 1.
 4. `vercel.json`, checks in browsers, first upload with one invite for the person. It is uploaded only after the person has said yes.
 
-**Not in this step:** an address of its own (the site starts on `vercel.app`), a form for asking, a newsletter, other languages, a blog, a try-out in the browser.
+**Not in this step:** an address of its own (the site starts on `vercel.app`), a newsletter, other languages, a blog, a try-out in the browser.
 
 ## 10. What the person gives
 
