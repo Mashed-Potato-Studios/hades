@@ -117,6 +117,16 @@ pub fn boxed(system: std.os.Target, p: SandboxPolicy, script: str, args: Vec<str
 
 ---
 
+### Task 3: What the trial on Omarchy added
+
+**After tasks 1 and 2 are merged.** On 2026-12-25 the workspace before this plan checked there in 14 seconds. All tests of the accounts, the server, the connections and the core passed. 581 of the window's 598 passed, and the 17 others need the sandbox. OpenSSL 4 works as well.
+
+- [ ] **1. The folder dialog** comes from the desktop portal and not from `zenity` or `kdialog`, which Omarchy does not have. `pkg/app/linux/folder.c` is written and tried: `/tmp/hades-system/folder/folder.c`, with a stand-in for the portal beside it. Do not change its meaning. `hades_folder_start` once, `hades_folder_poll` on each turn of the loop, `hades_folder_stop` when Hades closes. It needs `<dbus/dbus.h>`, which Blood's window needs too. Without a portal the message about typing the path stays.
+- [ ] **2. Names for the internet inside the sandbox:** the three files named in step 2 of Task 1 now, if the agent had read an earlier version of it with the whole folder `/run/systemd/resolve`.
+- [ ] **3. A person without a name in Git.** On a new computer `git commit`, `git merge` and `git commit-tree` stop with "Author identity unknown", on every system. Before each of these the engine asks `git config --get user.name` and `user.email`. For what is missing it adds `-c user.name=Hades` or `-c user.email=hades@hades.invalid`. A name that is there always wins, and nothing is written into the person's settings. A test runs a task from build to merge with an empty `HOME`.
+
+---
+
 ## After both, by the reviewer
 
 - [ ] Read both changes, merge, `blood check`, all tests on the Mac.
