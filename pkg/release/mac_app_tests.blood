@@ -1,0 +1,322 @@
+/// The plain rules of the Mac app, and make_mac_app against a small repository with stand-ins.
+namespace hades.release
+
+bundle MacHost = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live }
+
+priv fn ml_script(dir: str, name: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/$name"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "#!/bin/sh\n$body")?
+}
+
+priv fn ml_shell(cwd: str, home: str, script: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let env: Vec<str> = ["HOME=$home", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1"]
+    let spec = hades.engine.RunSpec { program: "/bin/sh", args: ["-ec", script.clone()], cwd: cwd.clone(), env }
+    let end = hades.engine.run_streaming(spec) { b =>
+        out.push_bytes(b)
+        true
+    }?
+    if end != .Exited(0) { std.r#test.fail_msg("$script: ${std.text.from_utf8_lossy(out.view_of())}") }
+}
+
+priv const ORIGINAL_VERSION: str = "/// The version of this build. The release program writes this file in its own checkout; here it stays `-dev`.\nnamespace hades.app\n\npub const VERSION: str = \"0.1.0-dev\"\n/// The commit it was built from, or empty for a build by hand.\npub const COMMIT: str = \"\"\n/// The day it was built, as 2026-12-27, or empty.\npub const BUILT: str = \"\"\n"
+
+struct MacLab { root: str, repo: str, out: str, home: str, head: str, log: str, tools: Tools }
+
+priv fn ml_lab(tmp: str, version_text: str) -> MacLab needs { std.r#test.Asserts, std.sys.Fs, std.sys.Env.TestControl, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let root = "${tmp}/lab"
+    let repo = "$root/repo"
+    let out = "$root/out"
+    let home = "$root/home"
+    for d in [repo.clone(), "$repo/pkg/app/icon".clone(), out.clone(), home.clone()] { std.sys.Fs.make_dir_all(d)? }
+    std.sys.write_text("$repo/pkg/app/version.blood", version_text)?
+    std.sys.Fs.write("$repo/pkg/app/icon/hades.icns", [104u8, 105u8, 99u8, 111u8, 110u8])?
+    std.sys.Env.Test.set("HOME", home)
+    ml_shell(repo, home, "git init -q -b main; git config user.name Pat; git config user.email pat@example.com; git add .; git commit -qm one; git rev-parse HEAD > '$root/head'")?
+    let head = std.sys.Fs.read_text("$root/head")?.trim().clone()
+    let log = "$root/calls.log"
+    let tools = Tools { blood: "$root/blood", git: "/usr/bin/git", codesign: "$root/codesign", security: "$root/security", ditto: "/usr/bin/ditto" }
+    MacLab { root, repo, out, home, head, log, tools }
+}
+
+priv fn ml_fail_text(got: Result<str, ReleaseError>) -> str {
+    match got {
+        .Ok(_) => ""
+        .Err(e) => error_text(e)
+    }
+}
+
+priv fn ml_calls(l: MacLab) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists(l.log)? { std.sys.Fs.read_text(l.log)? } else { "" }
+}
+
+test "short_version keeps only the three numbers macOS takes" {
+    assert short_version("0.1.0") == "0.1.0"
+    assert short_version("0.1.0-nightly.20261227") == "0.1.0"
+    assert short_version("12.34.56-nightly.20261227.2") == "12.34.56"
+    assert short_version("1.2.3+build.7") == "1.2.3"
+}
+
+test "build_number is the day, and the count after it when the day has more than one" {
+    assert build_number("2026-12-27", 1) == "20261227"
+    assert build_number("2026-12-27", 2) == "20261227.2"
+    assert build_number("20261227", 1) == "20261227"
+    assert build_number("20261227", 3) == "20261227.3"
+}
+
+test "valid_version asks semver for strict SemVer 2.0.0 versions" {
+    assert valid_version("0.1.0")
+    assert valid_version("0.1.0-nightly.20261227")
+    assert valid_version("12.34.56-nightly.20261227.2")
+    assert valid_version("1.2.3+build.7")
+    assert !valid_version("1.2")
+    assert !valid_version("01.2.3")
+    assert !valid_version("1.2.3-01")
+    assert !valid_version("v1.2.3")
+    assert !valid_version("1.2.3-")
+    assert !valid_version("")
+}
+
+test "the expected --version line follows about_view and omits the date without a commit" {
+    let no_commit = Build { version: "0.1.0", commit: "", built: "2026-12-27", number: "20261227" }
+    assert ma_version_line(no_commit) == "Hades 0.1.0"
+    let no_day = Build { version: "0.1.0", commit: "9d9ac87ac076abcdef0123456789abcdef012345", built: "", number: "20261227" }
+    assert ma_version_line(no_day) == "Hades 0.1.0 (9d9ac87ac076)"
+    let full = Build { version: "0.1.0", commit: "9d9ac87ac076abcdef0123456789abcdef012345", built: "2026-12-27", number: "20261227" }
+    assert ma_version_line(full) == "Hades 0.1.0 (9d9ac87ac076, 2026-12-27)"
+}
+
+test "version_file matches the real version.blood for the dev constants" {
+    provide { std.sys.SystemFs } {
+        let real = std.sys.Fs.read_text("pkg/app/version.blood")?
+        let b = Build { version: "0.1.0-dev", commit: "", built: "", number: "20261227" }
+        assert version_file(b) == real
+    }
+}
+
+test "version_file writes only the three constants" {
+    let b = Build { version: "0.1.0-nightly.20261227", commit: "9d9ac87ac076abcdef0123456789abcdef012345", built: "2026-12-27", number: "20261227" }
+    let text = version_file(b)
+    assert text.starts_with("/// The version of this build.")
+    assert text.contains("namespace hades.app\n")
+    assert text.contains("pub const VERSION: str = \"0.1.0-nightly.20261227\"\n")
+    assert text.contains("pub const COMMIT: str = \"9d9ac87ac076abcdef0123456789abcdef012345\"\n")
+    assert text.contains("pub const BUILT: str = \"2026-12-27\"\n")
+    assert !text.contains("version_line")
+    assert !text.contains("pub fn")
+}
+
+test "info_plist is the whole file, with every key the Mac needs" {
+    let b = Build { version: "0.1.0-nightly.20261227", commit: "9d9ac87ac076abcdef0123456789abcdef012345", built: "2026-12-27", number: "20261227" }
+    let want = std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+        "<plist version=\"1.0\">",
+        "<dict>",
+        "\t<key>CFBundleIdentifier</key>",
+        "\t<string>studio.mashedpotato.hades</string>",
+        "\t<key>CFBundleName</key>",
+        "\t<string>Hades</string>",
+        "\t<key>CFBundleDisplayName</key>",
+        "\t<string>Hades</string>",
+        "\t<key>CFBundleExecutable</key>",
+        "\t<string>Hades</string>",
+        "\t<key>CFBundleIconFile</key>",
+        "\t<string>Hades</string>",
+        "\t<key>CFBundlePackageType</key>",
+        "\t<string>APPL</string>",
+        "\t<key>CFBundleInfoDictionaryVersion</key>",
+        "\t<string>6.0</string>",
+        "\t<key>CFBundleShortVersionString</key>",
+        "\t<string>0.1.0</string>",
+        "\t<key>CFBundleVersion</key>",
+        "\t<string>20261227</string>",
+        "\t<key>LSMinimumSystemVersion</key>",
+        "\t<string>15.0</string>",
+        "\t<key>LSApplicationCategoryType</key>",
+        "\t<string>public.app-category.developer-tools</string>",
+        "\t<key>NSHighResolutionCapable</key>",
+        "\t<true/>",
+        "\t<key>HadesVersion</key>",
+        "\t<string>0.1.0-nightly.20261227</string>",
+        "</dict>",
+        "</plist>",
+        "",
+    ], "\n")
+    assert info_plist(b) == want
+}
+
+test "info_plist escapes XML in the version text" {
+    let b = Build { version: "1.2.3-<&>\"'", commit: "", built: "", number: "20261227" }
+    let text = info_plist(b)
+    assert text.contains("<string>1.2.3-&lt;&amp;&gt;&quot;&apos;</string>")
+}
+
+test "sign_args signs with the hardened runtime and a time stamp" {
+    let signer = "0123456789ABCDEF0123456789ABCDEF01234567"
+    let app = "/tmp/out/Hades.app"
+    assert sign_args(signer, app) == ["--force", "--options", "runtime", "--timestamp", "--sign", signer.clone(), app.clone()]
+}
+
+test "make_mac_app builds, checks the version, bundles and signs in order, and keeps the old app until the end" {
+    provide { MacHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-mac-ok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = ml_lab(tmp.path(), ORIGINAL_VERSION)?
+        let b = Build { version: "0.1.0-nightly.20261227", commit: l.head.clone(), built: "2026-12-27", number: "20261227" }
+        let expected_line = "Hades 0.1.0-nightly.20261227 (${l.head[0..12]}, 2026-12-27)"
+        let out_bin = "${l.out}/.new-20261227/Hades"
+        let blood = "#!/bin/sh\nprintf 'blood %s\\n' \"$$*\" >> '${l.log}'\nmkdir -p '${l.out}/.new-20261227'\ncat > '$out_bin' <<'END'\n#!/bin/sh\nprintf 'version\\n' >> '${l.log}'\necho '$expected_line'\nEND\nchmod +x '$out_bin'\nexit 0\n"
+        ml_script(l.root, "blood", blood)?
+        let codesign_script = "printf 'codesign %s\\n' \"$$*\" >> '${l.log}'\nexit 0\n"
+        ml_script(l.root, "codesign", codesign_script)?
+        std.sys.Fs.make_dir_all("${l.out}/Hades.app/Contents")?
+        std.sys.write_text("${l.out}/Hades.app/Contents/marker", "old")?
+        let app = make_mac_app(l.repo, l.out, b, "0123456789ABCDEF0123456789ABCDEF01234567", l.tools)?
+        assert app == "${l.out}/Hades.app"
+        assert std.sys.Fs.read_text("${l.repo}/pkg/app/version.blood")? == ORIGINAL_VERSION
+        assert std.sys.Fs.read_text("${l.out}/Hades.app/Contents/Info.plist")? == info_plist(b)
+        assert std.sys.Fs.read("${l.out}/Hades.app/Contents/Resources/Hades.icns")? == [104u8, 105u8, 99u8, 111u8, 110u8]
+        assert std.sys.Fs.exists("${l.out}/Hades.app/Contents/MacOS/Hades")?
+        assert !std.sys.Fs.exists("${l.out}/Hades.app/Contents/marker")?
+        let calls = ml_calls(l)?
+        assert calls.contains("blood build hades.app.main.main --release -o ${l.out}/.new-20261227/Hades")
+        let first = calls.find("blood build") ?? 0u64
+        let second = calls.find("version") ?? 0u64
+        let third = calls.find("codesign --force") ?? 0u64
+        let fourth = calls.find("codesign --verify") ?? 0u64
+        assert first < second && second < third && third < fourth
+        assert !std.sys.Fs.exists("${l.out}/.new-20261227")?
+    }
+}
+
+test "make_mac_app without a signer builds and checks the version but runs no codesign" {
+    provide { MacHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-mac-unsigned")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = ml_lab(tmp.path(), ORIGINAL_VERSION)?
+        let b = Build { version: "0.1.0-nightly.20261227", commit: l.head.clone(), built: "2026-12-27", number: "20261227" }
+        let expected_line = "Hades 0.1.0-nightly.20261227 (${l.head[0..12]}, 2026-12-27)"
+        let out_bin = "${l.out}/.new-20261227/Hades"
+        let blood = "#!/bin/sh\nprintf 'blood %s\\n' \"$$*\" >> '${l.log}'\nmkdir -p '${l.out}/.new-20261227'\ncat > '$out_bin' <<'END'\n#!/bin/sh\nprintf 'version\\n' >> '${l.log}'\necho '$expected_line'\nEND\nchmod +x '$out_bin'\nexit 0\n"
+        ml_script(l.root, "blood", blood)?
+        ml_script(l.root, "codesign", "printf 'codesign %s\\n' \"$$*\" >> '${l.log}'\nexit 0\n")?
+        let _ = make_mac_app(l.repo, l.out, b, "", l.tools)?
+        let calls = ml_calls(l)?
+        assert calls.contains("blood build") && !calls.contains("codesign")
+    }
+}
+
+test "a dirty checkout or a different commit is refused before anything runs" {
+    provide { MacHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-mac-dirty")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = ml_lab(tmp.path(), ORIGINAL_VERSION)?
+        let b = Build { version: "0.1.0-nightly.20261227", commit: l.head.clone(), built: "2026-12-27", number: "20261227" }
+        std.sys.write_text("${l.repo}/changed.txt", "not committed")?
+        let dirty_text = try {
+            let _ = make_mac_app(l.repo, l.out, b, "", l.tools)?
+            ""
+        } catch {
+            ReleaseError.Refused { why } => why.clone()
+            ReleaseError.Failed { .. } => "the wrong failure"
+            ReleaseError.Stopped { .. } => "the wrong failure"
+        }
+        assert dirty_text.contains("not committed")
+        assert !ml_calls(l)?.contains("blood")
+        assert std.sys.Fs.read_text("${l.repo}/pkg/app/version.blood")? == ORIGINAL_VERSION
+        ml_shell(l.repo, l.home, "git add changed.txt; git commit -qm two")?
+        let wrong = Build { commit: "0000000000000000000000000000000000000000", ..b.clone() }
+        let wrong_text = ml_fail_text(try make_mac_app(l.repo, l.out, wrong, "", l.tools))
+        assert wrong_text.contains("commit")
+        assert !ml_calls(l)?.contains("blood")
+    }
+}
+
+test "a version semver refuses and a signer that is not 40 hex digits are refused before building" {
+    provide { MacHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-mac-bad")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = ml_lab(tmp.path(), ORIGINAL_VERSION)?
+        let b = Build { version: "1.2", commit: l.head.clone(), built: "2026-12-27", number: "20261227" }
+        let bad_version = ml_fail_text(try make_mac_app(l.repo, l.out, b, "", l.tools))
+        assert bad_version.contains("1.2") && bad_version.contains("semantic version")
+        let ok = Build { version: "0.1.0", commit: l.head.clone(), built: "2026-12-27", number: "20261227" }
+        let bad_signer = ml_fail_text(try make_mac_app(l.repo, l.out, ok, "not-a-hash", l.tools))
+        assert bad_signer.contains("40 hexadecimal") || bad_signer.contains("signer")
+        assert !ml_calls(l)?.contains("blood")
+    }
+}
+
+test "each build step failing once leaves the old app and the version file as they were" {
+    provide { MacHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-mac-fail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = ml_lab(tmp.path(), ORIGINAL_VERSION)?
+        let b = Build { version: "0.1.0-nightly.20261227", commit: l.head.clone(), built: "2026-12-27", number: "20261227" }
+        let expected_line = "Hades 0.1.0-nightly.20261227 (${l.head[0..12]}, 2026-12-27)"
+        std.sys.Fs.make_dir_all("${l.out}/Hades.app/Contents")?
+        std.sys.write_text("${l.out}/Hades.app/Contents/marker", "old")?
+        let out_bin = "${l.out}/.new-20261227/Hades"
+        let good_blood = "#!/bin/sh\nprintf 'blood %s\\n' \"$$*\" >> '${l.log}'\nmkdir -p '${l.out}/.new-20261227'\ncat > '$out_bin' <<'END'\n#!/bin/sh\necho '$expected_line'\nEND\nchmod +x '$out_bin'\nexit 0\n"
+        let fail_build = "#!/bin/sh\nprintf 'blood %s\\n' \"$$*\" >> '${l.log}'\necho build broke >&2\nexit 4\n"
+        ml_script(l.root, "blood", fail_build)?
+        ml_script(l.root, "codesign", "printf 'codesign %s\\n' \"$$*\" >> '${l.log}'\nexit 0\n")?
+        let build_err = ml_fail_text(try make_mac_app(l.repo, l.out, b, "", l.tools))
+        assert build_err.contains("build") && build_err.contains("exit code 4") && build_err.contains("build broke")
+        assert std.sys.Fs.read_text("${l.out}/Hades.app/Contents/marker")? == "old"
+        assert std.sys.Fs.read_text("${l.repo}/pkg/app/version.blood")? == ORIGINAL_VERSION
+        assert std.sys.Fs.read_text("${l.out}/logs/build.log")? == "build broke\n"
+        std.sys.Fs.remove(l.log)?
+
+        ml_script(l.root, "blood", good_blood)?
+        let wrong_version = good_blood.replace("echo '$expected_line'", "echo 'Hades 9.9.9'")
+        ml_script(l.root, "blood", wrong_version)?
+        let version_err = ml_fail_text(try make_mac_app(l.repo, l.out, b, "", l.tools))
+        assert version_err.contains("Hades 9.9.9") && version_err.contains("$expected_line")
+        assert std.sys.Fs.read_text("${l.out}/Hades.app/Contents/marker")? == "old"
+        assert std.sys.Fs.read_text("${l.repo}/pkg/app/version.blood")? == ORIGINAL_VERSION
+
+        ml_script(l.root, "blood", good_blood)?
+        ml_script(l.root, "codesign", "case \"$$1\" in --force) echo sign broke >&2; exit 5;; esac\nprintf 'codesign %s\\n' \"$$*\" >> '${l.log}'\nexit 0\n")?
+        let sign_err = ml_fail_text(try make_mac_app(l.repo, l.out, b, "0123456789ABCDEF0123456789ABCDEF01234567", l.tools))
+        assert sign_err.contains("sign") && sign_err.contains("exit code 5") && sign_err.contains("sign broke")
+        assert std.sys.Fs.read_text("${l.out}/Hades.app/Contents/marker")? == "old"
+        assert std.sys.Fs.read_text("${l.repo}/pkg/app/version.blood")? == ORIGINAL_VERSION
+        assert !ml_calls(l)?.contains("--verify")
+
+        std.sys.Fs.remove(l.log)?
+        ml_script(l.root, "codesign", "printf 'codesign %s\\n' \"$$*\" >> '${l.log}'\ncase \"$$1\" in --verify) echo verify broke >&2; exit 6;; esac\nexit 0\n")?
+        let verify_err = ml_fail_text(try make_mac_app(l.repo, l.out, b, "0123456789ABCDEF0123456789ABCDEF01234567", l.tools))
+        assert verify_err.contains("verify") && verify_err.contains("exit code 6") && verify_err.contains("verify broke")
+        assert std.sys.Fs.read_text("${l.out}/Hades.app/Contents/marker")? == "old"
+        assert std.sys.Fs.read_text("${l.repo}/pkg/app/version.blood")? == ORIGINAL_VERSION
+        assert std.sys.Fs.read_text("${l.out}/logs/verify.log")? == "verify broke\n"
+    }
+}
+
+test "writing version.blood failing restores it through git too" {
+    provide { MacHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-mac-write")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = ml_lab(tmp.path(), ORIGINAL_VERSION)?
+        let b = Build { version: "0.1.0-nightly.20261227", commit: l.head.clone(), built: "2026-12-27", number: "20261227" }
+        let git_calls = "${l.root}/git-calls"
+        ml_script(l.root, "git-wrap", "printf '%s\\n' \"$$*\" >> '$git_calls'\nexec /usr/bin/git \"$$@\"\n")?
+        let tools = Tools {
+            blood: l.tools.blood.clone(),
+            git: "${l.root}/git-wrap",
+            codesign: l.tools.codesign.clone(),
+            security: l.tools.security.clone(),
+            ditto: l.tools.ditto.clone(),
+        }
+        ml_shell(l.repo, l.home, "chmod 500 pkg/app")?
+        let err = ml_fail_text(try make_mac_app(l.repo, l.out, b, "", tools))
+        ml_shell(l.repo, l.home, "chmod 700 pkg/app")?
+        assert err.contains("write pkg/app/version.blood")
+        assert std.sys.Fs.read_text("${l.repo}/pkg/app/version.blood")? == ORIGINAL_VERSION
+        assert std.sys.Fs.read_text(git_calls)?.contains("checkout -- pkg/app/version.blood")
+    }
+}
