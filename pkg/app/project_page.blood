@@ -1,0 +1,377 @@
+/// The page about the open project: what it is, what is in the way, and what Hades found.
+namespace hades.app
+
+priv const PP_SLOW_TEXT: str = "This project is large. Changes are looked at when you ask."
+priv const PP_NOTHING_TEXT: str = "Nothing is committed in this project yet. Agents start from a commit."
+priv const PP_MODEL_HEAD: str = "Connect a model to start the line"
+priv const PP_MODEL_LINE: str = "Your agents need a model from a service: OpenRouter, a ChatGPT plan, OpenCode, Claude or your own server."
+
+/// The styles the page's parts share, made once for each drawing pass.
+@derive(Copy, Eq)
+priv struct PPStyles {
+    pub title: ui.StyleId, pub about: ui.StyleId, pub body: ui.StyleId, pub quiet: ui.StyleId,
+    pub heading: ui.StyleId, pub label: ui.StyleId,
+    pub commit_hit: ui.StyleId, pub commit_title: ui.StyleId,
+}
+
+/// Where the columns and text fit inside the middle, and the styles they draw with.
+@derive(Copy, Eq)
+priv struct PPLayout { pub content_w: f32, pub col_w: f32, pub narrow: bool, pub metrics: PPMetrics, pub styles: PPStyles }
+
+/// Makes the page's shared styles once for one frame.
+priv fn pp_styles(mut v: ui.View<Msg>) -> PPStyles {
+    let hit = v.style(ui.Style {
+        bg: .Some(raised().with_alpha(0.0)), hover_bg: .Some(raised().with_alpha(0.4)), pressed_bg: .Some(raised().with_alpha(0.7))
+        radius: 7.0, font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), animate: true
+    })
+    PPStyles {
+        title: title_ink(mut v, 30.0), about: ink(mut v, muted(), 15.0, ui.FACE_REGULAR), body: body_ink(mut v),
+        quiet: quiet_ink(mut v), heading: ink(mut v, text(), 14.0, ui.FACE_SEMIBOLD),
+        label: ink(mut v, muted(), 13.0, ui.FACE_REGULAR),
+        commit_hit: hit, commit_title: ink(mut v, text(), 13.0, ui.FACE_MEDIUM),
+    }
+}
+
+/// Whether the project page is the middle of the line's own screen.
+pub fn project_page_shown(s: State) -> bool {
+    s.screen is .Line && s.open.is_empty() && s.pulls.open is .None && !s.places.open.is_empty()
+}
+
+/// How long ago a commit was made, from the clock the window already has.
+pub fn ago_words(now_s: u64, at_s: u64) -> str {
+    let age = if now_s > at_s { now_s - at_s } else { 0u64 }
+    if age < 60u64 { return "Just now" }
+    if age < 3_600u64 {
+        let m = age / 60u64
+        return if m == 1u64 { "1 minute ago" } else { "$m minutes ago" }
+    }
+    if age < 86_400u64 {
+        let h = age / 3_600u64
+        return if h == 1u64 { "1 hour ago" } else { "$h hours ago" }
+    }
+    let d = age / 86_400u64
+    if d == 1u64 { "1 day ago" } else { "$d days ago" }
+}
+
+/// Whether the age words on the page differ between two clock readings. Used by the window loop.
+pub fn project_page_aged(s: State, before: u64, after: u64) -> bool {
+    if before == after || !project_page_shown(s) { return false }
+    let .Some(e) = s.project_entry() else { return false }
+    for c in pp_commits(e) {
+        if ago_words(before, c.at_s) != ago_words(after, c.at_s) { return true }
+    }
+    false
+}
+
+/// The last part of a folder path, made safe to show.
+priv fn pp_folder(repo: str) -> str {
+    let clean = repo.trim()
+    let n = clean.len
+    while n > 1u64 && clean.byte(n - 1u64) == 47u8 { n -= 1u64 }
+    let base = clean[0..n].clone()
+    let at = std.text.rfind(base, "/") ?? base.len
+    let leaf = if at < base.len { base[at + 1u64..].clone() } else { base.clone() }
+    charon.core.one_line(if leaf.is_empty() { repo.clone() } else { leaf }, 200u64)
+}
+
+/// The project's name: its facts' name when known, else the folder's own.
+priv fn pp_name(s: State, e: ProjectEntry) -> str {
+    let facts = pp_facts(e)
+    if !facts.name.is_empty() { return facts.name.clone() }
+    let repo = if e.repo.is_empty() { s.places.open.clone() } else { e.repo.clone() }
+    pp_folder(repo)
+}
+
+/// The branch of the project on show.
+priv fn pp_branch(s: State) -> str {
+    match s.places.now() {
+        .Some(p) => p.branch.clone(),
+        .None => "",
+    }
+}
+
+/// What the red box is when the project has no model connected.
+priv fn pp_draw_no_model(styles: PPStyles, mut v: ui.View<Msg>) {
+    v.text_box("model_heading", PP_MODEL_HEAD, .Fill, .Hug, styles.heading)
+    v.text_box("model_line", PP_MODEL_LINE, .Fill, .Hug, styles.body)
+    action(mut v, "connect_model", "Connect a model", .Plain, .ShowStep { step: .Model })
+}
+
+/// Draws the red box, or the single grey line when only new files are there.
+priv fn pp_red_box(s: State, e: ProjectEntry, branch: str, styles: PPStyles, mut v: ui.View<Msg>) {
+    let info = pp_red_info(s, e, branch)
+    if info.changed == 0u64 && info.warn.is_empty() && !info.no_model {
+        if info.fresh > 0u64 { v.text_box("new_files", pp_fresh_words(info.fresh), .Fill, .Hug, styles.quiet) }
+        return
+    }
+    let box_st = v.style(ui.Style { bg: .Some(tint(bright(), 0.10)), radius: 9.0, pad: ui.Insets.xy(PP_BOX_PAD_X, PP_BOX_PAD_Y) })
+    v.col("in_the_way", ui.Box { w: .Fill, h: .Hug, gap: PP_BOX_GAP, style: box_st }) { mut v =>
+        if info.changed > 0u64 {
+            v.text_box("files_line", pp_changed_words(info.changed, branch), .Fill, .Hug, styles.body)
+            action(mut v, "show_them", "Show them", .Plain, .Project(.ShowPanel(.Files)))
+        }
+        if info.fresh > 0u64 { v.text_box("new_files", pp_fresh_words(info.fresh), .Fill, .Hug, styles.quiet) }
+        if !info.warn.is_empty() { v.text_box("branch_line", info.warn.clone(), .Fill, .Hug, styles.body) }
+        if info.no_model { pp_draw_no_model(styles, mut v) }
+    }
+}
+
+/// Whether the hub's answers belong to the project on show.
+priv fn pp_github_here(s: State) -> bool {
+    !s.hub.repo.is_empty() && s.hub.repo == s.places.open
+}
+
+/// Whether the GitHub line has anything to say on the page.
+priv fn pp_github_answer(s: State) -> bool {
+    s.hub.login.is_empty() || pp_github_here(s)
+}
+
+/// The pull requests of the project on show that no task already stands for.
+priv fn pp_pulls(s: State) -> Vec<hades.github.PullLine> {
+    let repo = github_repo(s)
+    let out: Vec<hades.github.PullLine> = []
+    for line in s.hub.lines {
+        let mine = false
+        for t in s.tasks {
+            if t.repo != repo { continue }
+            match t.pull {
+                .Some(p) => if p.number == line.number { mine = true },
+                .None => {}
+            }
+        }
+        if !mine { out.push(line.clone()) }
+    }
+    out
+}
+
+/// A quiet text action, on the line of its label at the answers' left edge.
+priv fn pp_quiet_action(mut v: ui.View<Msg>, key: str, label: str, height: f32, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR), bg: .Some(raised().with_alpha(0.0)), color: .Some(muted())
+        hover_bg: .Some(raised()), pressed_bg: .Some(raised().with_alpha(0.7)), hover_color: .Some(text()), pressed_color: .Some(text())
+        radius: 7.0, pad: ui.Insets.zero(), text_align: .Some(.Left), focus_for: v.scope_id().child(key), animate: true
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: height }, st, move msg)
+}
+
+/// Draws the GitHub answer: Connect GitHub, Not on GitHub, or the count.
+priv fn pp_github_row(s: State, metrics: PPMetrics, styles: PPStyles, mut v: ui.View<Msg>) {
+    v.row("github", ui.Box { w: .Fill, h: .Hug, gap: PP_LABEL_GAP, align: .Start }) { mut v =>
+        v.text_box("label", "GitHub", .Fixed { pt: PP_LABEL_W }, .Hug, styles.label)
+        if s.hub.login.is_empty() {
+            pp_quiet_action(mut v, "connect", "Connect GitHub", metrics.body, .ShowGitHub)
+        } else if pp_github_here(s) {
+            if s.hub.trouble is .NotOnGitHub {
+                v.text_box("value", "Not on GitHub", .Fill, .Hug, styles.body)
+            } else {
+                let lines = pp_pulls(s)
+                let n = lines.len()
+                if n == 1u64 {
+                    let msg: Msg = .OpenPull { repo: github_repo(s), number: lines[0u64].number }
+                    pp_quiet_action(mut v, "open", "1 pull request", metrics.body, msg)
+                } else {
+                    v.text_box("value", if n == 1u64 { "1 pull request" } else { "$n pull requests" }, .Fill, .Hug, styles.body)
+                }
+            }
+        }
+    }
+}
+
+/// Draws one label and answer in What Hades found.
+priv fn pp_found_row(mut v: ui.View<Msg>, key: str, label: str, value: str, styles: PPStyles) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: PP_LABEL_GAP, align: .Start }) { mut v =>
+        v.text_box("label", label, .Fixed { pt: PP_LABEL_W }, .Hug, styles.label)
+        v.text_box("value", value, .Fill, .Hug, styles.body)
+    }
+}
+
+/// Draws one answer of What Hades found.
+priv fn pp_draw_found_row(
+    s: State, kind: PFound, facts: hades.engine.ProjectFacts, metrics: PPMetrics, styles: PPStyles, mut v: ui.View<Msg>
+) {
+    match kind {
+        .Written => pp_found_row(mut v, "written", "Written in", std.text.join(facts.languages, ", "), styles),
+        .Files => pp_found_row(mut v, "files", "Files", "${facts.files}", styles),
+        .Tests => pp_found_row(mut v, "tests", "Tests", facts.tests, styles),
+        .Runs => pp_found_row(mut v, "runs", "Runs with", pp_run(s), styles),
+        .Github => pp_github_row(s, metrics, styles, mut v),
+    }
+}
+
+/// Draws one commit as two lines inside one real button.
+priv fn pp_commit_button(
+    s: State, c: hades.engine.LastCommit, show_author: bool, width: f32, metrics: PPMetrics, styles: PPStyles, mut v: ui.View<Msg>
+) {
+    let title = fit_title(mut v, c.title, width, ui.Font.sized(13.0, ui.FACE_MEDIUM))
+    let ago = ago_words(s.hub.now_s, c.at_s)
+    let meta = if show_author { "${c.author}, $ago" } else { ago }
+    let meta_shown = fit_title(mut v, meta, width, ui.Font.sized(12.0, ui.FACE_REGULAR))
+    let label = "${c.title}, $meta"
+    let button_h = pp_commit_slot(metrics) - PP_COMMIT_GAP
+    v.col("face", ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 2.0, pad: ui.Insets { left: 0.0, top: PP_COMMIT_PAD, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.text_box("title", title, .Fixed { pt: width }, .Hug, styles.commit_title)
+        v.text_box("meta", meta_shown, .Fixed { pt: width }, .Hug, styles.quiet)
+    }
+    v.button_box("open", label, .Fixed { pt: width }, .Fixed { pt: button_h }, styles.commit_hit, .Project(.OpenCommit { id: c.id.clone() }))
+}
+
+/// Draws the row below New task that holds both columns: headings, first commits and What Hades found.
+priv fn pp_draw_wide(
+    s: State, e: ProjectEntry, row: PRow, show_author: bool, layout: PPLayout,
+    commits: Vec<hades.engine.LastCommit>, facts: hades.engine.ProjectFacts,
+    found: Vec<PFound>, found_h: Vec<f32>, mut v: ui.View<Msg>
+) {
+    let metrics = layout.metrics
+    let styles = layout.styles
+    let head_slot = metrics.heading + PP_HEAD_GAP
+    let commit_slot = pp_commit_slot(metrics)
+    v.row("cols", ui.Box { w: .Fill, h: .Fixed { pt: row.h }, gap: PP_COL_GAP, align: .Start }) { mut v =>
+        v.col("left", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.stack_ix(0u64, ui.Box { w: .Fill, h: .Fixed { pt: head_slot } }) { mut v =>
+                v.text("heading", "Latest work", styles.heading)
+            }
+            if pp_head(e).is_empty() {
+                let h = pp_text_h(mut v, PP_NOTHING_TEXT, ui.Font.sized(13.0, ui.FACE_REGULAR), layout.col_w, metrics.body)
+                v.stack_ix(1u64, ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
+                    v.text_box("nothing", PP_NOTHING_TEXT, .Fill, .Hug, styles.body)
+                }
+            } else {
+                for i in 0..row.first_commits {
+                    v.stack_ix(1u64 + i, ui.Box { w: .Fill, h: .Fixed { pt: commit_slot } }) { mut v =>
+                        if i < commits.len() { pp_commit_button(s, commits[i].clone(), show_author, layout.col_w, metrics, styles, mut v) }
+                    }
+                }
+                if row.show_all_inside {
+                    v.stack_ix(1u64 + row.first_commits, ui.Box { w: .Fill, h: .Fixed { pt: PP_ACTION_H } }) { mut v =>
+                        action(mut v, "show_all", "Show all", .Plain, .Project(.ShowAll))
+                    }
+                }
+            }
+        }
+        v.col("right", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if !found.is_empty() {
+                v.stack_ix(0u64, ui.Box { w: .Fill, h: .Fixed { pt: head_slot } }) { mut v =>
+                    v.text("heading", "What Hades found", styles.heading)
+                }
+                for fi in 0..found.len() {
+                    let kind = found[fi]
+                    v.stack_ix(1u64 + fi, ui.Box { w: .Fill, h: .Fixed { pt: found_h[fi] } }) { mut v =>
+                        pp_draw_found_row(s, kind, facts, metrics, styles, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws one item of the page.
+priv fn pp_draw_item(
+    s: State, e: ProjectEntry, item: PItem, show_author: bool, width: f32, layout: PPLayout,
+    commits: Vec<hades.engine.LastCommit>, facts: hades.engine.ProjectFacts, mut v: ui.View<Msg>
+) {
+    let metrics = layout.metrics
+    let styles = layout.styles
+    match item {
+        .Name => {
+            let shown = fit_title(mut v, pp_name(s, e), width, ui.Font.sized(30.0, FACE_SIGN))
+            v.text_box("name", shown, .Fill, .Hug, styles.title)
+        }
+        .About => if !facts.about.is_empty() { v.text_box("about", facts.about, .Fill, .Hug, styles.about) },
+        .Slow => {
+            v.col("slow", ui.Box { w: .Fill, h: .Hug, gap: PP_SLOW_GAP }) { mut v =>
+                v.text_box("slow_line", PP_SLOW_TEXT, .Fill, .Hug, styles.body)
+                action(mut v, "look_now", "Look now", .Plain, .Project(.LookNow))
+            }
+        }
+        .Box => pp_red_box(s, e, pp_branch(s), styles, mut v),
+        .FreshAlone => {
+            let info = pp_red_info(s, e, pp_branch(s))
+            v.text_box("new_files", pp_fresh_words(info.fresh), .Fill, .Hug, styles.quiet)
+        }
+        .NewTask => action(mut v, "new_task", "New task", .Main, .ShowNewTask),
+        .LatestHead => v.text("heading", "Latest work", styles.heading),
+        .Nothing => v.text_box("nothing", PP_NOTHING_TEXT, .Fill, .Hug, styles.body),
+        .Commit { ix } => if ix < commits.len() { pp_commit_button(s, commits[ix].clone(), show_author, width, metrics, styles, mut v) },
+        .ShowAll => action(mut v, "show_all", "Show all", .Plain, .Project(.ShowAll)),
+        .FoundHead => v.text("heading", "What Hades found", styles.heading),
+        .FoundRow { kind } => pp_draw_found_row(s, kind, facts, metrics, styles, mut v),
+        .ErrorWhy => v.text_box("why", charon.core.one_line(pp_why_line(e), 600u64), .Fill, .Hug, styles.body),
+        .ErrorPath => {
+            let path = if e.repo.is_empty() { s.places.open.clone() } else { e.repo.clone() }
+            v.text_box("path", charon.core.one_line(path, 600u64), .Fill, .Hug, ink(mut v, muted(), 13.0, ui.FACE_MONO))
+        }
+        .OpenAnother => action(mut v, "open_another", "Open another project", .Plain, .ShowStep { step: .Project }),
+    }
+}
+
+/// Draws one row of the page's virtual list.
+priv fn pp_draw_row(
+    s: State, e: ProjectEntry, row: PRow, ix: u64, show_author: bool, layout: PPLayout,
+    commits: Vec<hades.engine.LastCommit>, facts: hades.engine.ProjectFacts,
+    found: Vec<PFound>, found_h: Vec<f32>, mut v: ui.View<Msg>
+) {
+    v.stack_ix(ix, ui.Box { w: .Fill, h: .Fixed { pt: row.h } }) { mut v =>
+        if row.wide {
+            pp_draw_wide(s, e, row, show_author, layout, commits, facts, found, found_h, mut v)
+        } else if row.item is .Some(item) {
+            let width = if row.in_left { layout.col_w } else { layout.content_w }
+            pp_draw_item(s, e, item, show_author, width, layout, commits, facts, mut v)
+        }
+    }
+}
+
+/// Draws the loaded project page with all its rows in one scroll area.
+priv fn pp_draw_loaded(s: State, e: ProjectEntry, width: f32, height: f32, mut v: ui.View<Msg>) {
+    let metrics = pp_metrics(mut v)
+    let styles = pp_styles(mut v)
+    let facts = pp_facts(e)
+    let commits = pp_commits(e)
+    let limit = if e.show_all { commits.len() } else { std.num.min(commits.len(), 5u64) }
+    let show_author = pp_show_author(commits, limit)
+    let content_w = pp_content_w(width)
+    let narrow = width < PAGE_TWO_MIN_W
+    let col_w = if narrow { content_w } else { std.num.max(0.0, (content_w - PP_COL_GAP) / 2.0) }
+    let layout = PPLayout { content_w, col_w, narrow, metrics, styles }
+    let branch = pp_branch(s)
+    let found = pp_found_rows(s, e)
+    let found_h = pp_found_heights(s, e, found, facts, col_w, mut v)
+    let all_rows = if pp_fatal(e) { pp_gone_rows(s, e, content_w, metrics, mut v) }
+        else { pp_above_rows(s, e, branch, content_w, facts, metrics, mut v) }
+    for r in pp_column_rows(s, e, commits, limit, content_w, width, found, found_h, facts, metrics, mut v) { all_rows.push(r) }
+    let offsets: Vec<f32> = [0.0]
+    let total = 0.0
+    for r in all_rows {
+        total += r.h
+        offsets.push(total)
+    }
+    let room = std.num.max(0.0, height - HEAD_TOP)
+    let vh = if s.project.page_view_h > 0.0 { std.num.min(s.project.page_view_h, room) } else { room }
+    let (at, _y) = list_window(offsets, s.project.page_scroll, vh, room)
+    let max_y = std.num.max(0.0, total - vh)
+    v.col("page", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: PAGE_PAD, top: HEAD_TOP, right: PAGE_PAD, bottom: 0.0 } }) }) { mut v =>
+        v.list("content", ui.Box { w: .Fill, h: .Fill, max_w: PAGE_MAX_W }, at, |mut v| {
+            for i in at.first..at.end {
+                pp_draw_row(s, e, all_rows[i], i, show_author, layout, commits, facts, found, found_h, mut v)
+            }
+        })
+        v.on_input { move ev =>
+            match ev.kind {
+                .Wheel { dy, .. } => .Send(.Project(.ScrollPage { dy, view_h: ev.rect.h, max_y })),
+                _ => .Pass,
+            }
+        }
+    }
+}
+
+/// Draws the open project's page in the middle. `width` is the middle's own width.
+pub fn draw_project_page(s: State, width: f32, height: f32, mut v: ui.View<Msg>) {
+    let at_ix: Option<u64> = .None
+    for i in 0..s.project.entries.len() {
+        if s.project.entries[i].repo == s.places.open {
+            at_ix = .Some(i)
+            break
+        }
+    }
+    if at_ix is .Some(i) { pp_draw_loaded(s, s.project.entries[i], width, height, mut v) }
+    else { pp_draw_loaded(s, ProjectEntry { repo: s.places.open.clone() }, width, height, mut v) }
+}

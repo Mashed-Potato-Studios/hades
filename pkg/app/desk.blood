@@ -148,7 +148,19 @@ priv fn Desk.tell_open(d: Desk, w: Wires) {
 /// Creates a task or a goal, opens it, and puts its planner on the floor.
 priv fn Desk.create(mut d: Desk, w: Wires, repo: str, title: str, branch: str, local_network: bool, is_goal: bool) needs { Desking } fails { sql.Error, std.sys.IoError, hades.engine.GitError, hades.core.RuleError } {
     let real = hades.engine.find_repo(repo)?
-    let base = hades.engine.commit_id(hades.engine.repo_place(real), "refs/heads/$branch")?
+    let place = hades.engine.repo_place(real)
+    if !hades.engine.git_asks(place, ["rev-parse", "--verify", "--quiet", "HEAD"])? {
+        let all = hades.engine.git_raw(place, ["rev-list", "--all", "--max-count=1"], true)?
+        if all.code != 0u8 || all.text.trim().is_empty() {
+            tell(w, .Problem("Nothing is committed in this project yet. Agents start from a commit."))
+            return
+        }
+    }
+    if !hades.engine.git_asks(place, ["show-ref", "--verify", "--quiet", "refs/heads/$branch"])? {
+        tell(w, .Problem("There is no branch $branch in this project."))
+        return
+    }
+    let base = hades.engine.commit_id(place, "refs/heads/$branch")?
     let id = "t${std.sys.Clock.wall().ns / 1_000_000}"
     let body: hades.core.Body = if is_goal {
         .GoalCreated { title: title.clone(), repo: real.clone(), base_branch: branch.clone(), base_commit: base, local_network }
@@ -529,12 +541,26 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
         .KeepLayout { repo, layout } => d.remember(d.places.keep_layout(repo, layout))?
         .KeepBrowser { repo, url } => d.remember(d.places.keep_browser(repo, url))?
         .KeepRun { repo, run } => d.remember(d.places.keep_run(repo, run))?
+        .ShowProject { repo } => {
+            d.open = ""
+            d.shown = ""
+            d.tell_open(w)
+            tell_work(w, .Watch { task: "" })
+            let visited = d.places.visit(repo, "", "")
+            let list: Vec<Workspace> = []
+            for ws in visited.list.clone() {
+                list.push(if ws.repo == repo { Workspace { task: "", ..ws.clone() } } else { ws.clone() })
+            }
+            d.remember(Workspaces { list, ..visited })?
+        }
         .KeepSends { repo, sends } => d.remember(d.places.keep_sends(repo, sends))?
-        .ShowProject { repo } => d.remember(d.places.visit(repo, "", ""))?
         .HideProject { repo } => d.remember(d.places.hide(repo))?
         .SideTabs { on } => d.remember(Workspaces { side_tabs: on, ..d.places.clone() })?,
         .TerminalNotice { show } => d.remember(Workspaces { terminal_notice: show, ..d.places.clone() })?
-        .WatchWork { task } => tell_work(w, .Watch { task: task.clone() })
+        .WatchWork { task } => {
+            let watch = if task == d.open { task.clone() } else { "" }
+            tell_work(w, .Watch { task: watch })
+        }
         .CreateGoal { repo, title, branch, local_network } => d.create(w, repo, title, branch, local_network, true)?
         .SubmitParts { task, parts } => desk_submit_parts(d, task, parts)?
         .ApproveSpecs { specs } => desk_approve_specs(d, w, specs)?
