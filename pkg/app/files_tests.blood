@@ -296,3 +296,115 @@ test "a clean editor takes the newer version while an unsaved editor keeps its t
     take_news(mut s, .FileRead { task: "t1", project: "", path: "a.txt", result: FilesReadResult.Text { text: "three\n" } })
     assert s.files.conflict is .Some(_) && s.files.before == "two\n"
 }
+
+test "Files keeps the open file and the place apart for the project and each task" {
+    let t1 = hades.core.Task { id: "t1", title: "Task", repo: "/r", base_branch: "main", base_commit: "b0", station: .Build, status: .Running }
+    let t2 = hades.core.Task { id: "t2", title: "Task", repo: "/r", base_branch: "main", base_commit: "b0", station: .Build, status: .Running }
+    let s = State {
+        tasks: [t1, t2], open: "t1", screen: .Line,
+        places: Workspaces { open: "/r", list: [Workspace { repo: "/r", task: "t1" }] },
+        tool_picked: true, window: Panes { loose: .Some(hades.panels.open(hades.panels.standard(), .Files)) },
+        ..a_state()
+    }
+    let _ = update(mut s, .Tick)
+    let _ = take_file_jobs(mut s)
+    fs_list(mut s, "t1", ["a.txt", "b.txt"])
+    let _ = update(mut s, .Files(.Open { path: "a.txt" }))
+    let _ = take_file_jobs(mut s)
+    take_news(mut s, .FileRead { task: "t1", project: "", path: "a.txt", result: .Text { text: "one\ntwo\n" } })
+    let _ = update(mut s, .Files(.ScrollCode { dy: 40.0, max: 200.0 }))
+    let _ = update(mut s, .Files(.ScrollTree { dy: 12.0, max: 200.0 }))
+    let task_scroll = s.files.scroll_code
+    let task_tree = s.files.scroll_tree
+    let _ = update(mut s, .Panel(.ShowProject { repo: "/r" }))
+    assert s.files.context == "project:/r" && s.files.path.is_empty()
+    let _ = update(mut s, .Tick)
+    let _ = take_file_jobs(mut s)
+    take_news(mut s, .FileList { task: "", project: "/r", files: ["README.md"], why: "" })
+    let _ = update(mut s, .Files(.Open { path: "README.md" }))
+    let _ = take_file_jobs(mut s)
+    take_news(mut s, .FileRead { task: "", project: "/r", path: "README.md", result: .Text { text: "readme\n" } })
+    let _ = update(mut s, .Files(.ScrollCode { dy: 20.0, max: 200.0 }))
+    let project_scroll = s.files.scroll_code
+    let _ = update(mut s, .OpenTask { id: "t1" })
+    assert s.files.context == "task:t1" && s.files.path == "a.txt"
+    assert s.files.scroll_code == task_scroll && s.files.scroll_tree == task_tree
+    let _ = update(mut s, .OpenTask { id: "t2" })
+    assert s.files.context == "task:t2" && s.files.path.is_empty()
+    let _ = update(mut s, .Panel(.ShowProject { repo: "/r" }))
+    assert s.files.context == "project:/r" && s.files.path == "README.md"
+    assert s.files.scroll_code == project_scroll
+}
+
+test "the Files tool on a pull request page reads the project's folder and cannot edit it" {
+    let t = hades.core.Task { id: "t1", title: "Task", repo: "/r", base_branch: "main", base_commit: "b0", station: .Build, status: .Running }
+    let s = State {
+        tasks: [t], open: "t1", screen: .Line, tool_picked: true,
+        places: Workspaces { open: "/r", list: [Workspace { repo: "/r", task: "t1", layout: hades.panels.open(hades.panels.standard(), .Files) }] },
+        pulls: PullState { open: .Some(OpenPull { repo: "/r", number: 4u64 }) },
+        window: Panes { loose: .Some(hades.panels.open(hades.panels.standard(), .Files)) },
+        ..a_state()
+    }
+    assert files_context_key(s) == "project:/r"
+    let _ = update(mut s, .Tick)
+    let jobs = take_file_jobs(mut s)
+    let listed = jobs.any { j => match j { .ListFiles { task, project, .. } => task.is_empty() && project == "/r", _ => false } }
+    assert listed
+    assert !s.files_can_edit() && s.files_locked_words() == "Open a task to change files."
+    let _ = update(mut s, .Files(.StartEdit))
+    assert s.files.editing is .None
+    let _ = update(mut s, .Files(.Save))
+    assert take_file_jobs(mut s).is_empty()
+}
+
+test "nothing sent to the Files tool on the project page writes a file" {    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-page-write")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let folder = tmp.path().clone()
+        let path = "$folder/a.txt"
+        std.sys.Fs.write_atomic(path.clone(), "one\n")?
+        let before = std.sys.Fs.read_text(path.clone())?
+        let s = State {
+            screen: .Line, tool_picked: true,
+            places: Workspaces { open: folder.clone(), list: [Workspace { repo: folder.clone() }] },
+            project: ProjectState { entries: [ProjectEntry { repo: folder.clone() }], open: folder.clone() },
+            ..a_state()
+        }
+        let _ = update(mut s, .Panel(.OpenTool { tool: .Files }))
+        let msgs: Vec<FilesMsg> = [
+            .Open { path: "a.txt" }, .ToggleFolder { path: "dir" }, .Search { text: "a" },
+            .SearchStep { down: true }, .SearchOpen, .SearchEscape,
+            .ScrollTree { dy: 20.0, max: 100.0 }, .ScrollCode { dy: 20.0, max: 100.0 },
+            .AllFiles, .StartEdit, .StopEdit, .Save, .LoadNew, .KeepMine,
+            .AskSave, .AskDiscard, .AskCancel, .WindowFocus { on: true },
+        ]
+        for m in msgs {
+            let _ = update(mut s, .Files(m.clone()))
+            let jobs = take_file_jobs(mut s)
+            for j in jobs { assert !(j is .SaveFile { .. }) }
+        }
+        let .Some(doc) = ui.SharedDocument.new(ui.key("files-doc-page"), "changed\n", ui.doc.HistoryLimit {}, 1) else { assert false; return }
+        let .Some(owner) = doc.mount(ui.key("files-editor-page"), 1u64) else { assert false; return }
+        s.files.path = "a.txt"
+        s.files.before = "one\n"
+        s.files.editing = .Some(FilesDoc { doc, owner, path: "a.txt", gen: 1u64 })
+        let _ = update(mut s, .Files(.Save))
+        assert take_file_jobs(mut s).is_empty()
+        let _ = update(mut s, .Files(.AskSave))
+        assert take_file_jobs(mut s).is_empty()
+        assert std.sys.Fs.read_text(path)? == before
+    }
+}
+
+test "what was typed in a file stays with its task" {
+    let s = fs_typed()
+    assert s.open == "t1" && s.files_dirty()
+    let _ = update(mut s, .OpenTask { id: "t2" })
+    assert s.open == "t2" && s.files.editing is .None
+    let _ = update(mut s, .OpenTask { id: "t1" })
+    assert s.open == "t1" && s.files.path == "a.txt" && s.files_dirty()
+    match s.files.editing {
+        .Some(d) => assert FilesState.doc_text(d) == "mine\n",
+        .None => assert false,
+    }
+}
