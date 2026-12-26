@@ -1,13 +1,24 @@
 /// Choosing a folder, opening an address and showing a file on each system.
 namespace hades.app
 
+/// What to tell a person when the desktop has no folder dialog to show.
+pub const NO_FOLDER_PICKER: str = "This computer has no folder picker. Type the folder's path instead."
+/// Room for a folder's path from the desktop portal.
+pub const FOLDER_ROOM: u64 = 4096
+
 @derive(Eq, Show)
 pub struct DesktopCommand { pub program: str, pub args: Vec<str> }
+
+/// Linux's xdg-open stays as long as the browser it started, so it runs through a shell script
+/// that answers within a second and leaves it in the background.
+priv fn xdg_open_command(arg: str) -> DesktopCommand {
+    DesktopCommand { program: "/bin/sh", args: ["-c", charon.client.XDG_OPEN_SCRIPT.clone(), "sh", arg.clone()] }
+}
 
 /// The command that opens a web address on Linux, or `.None` on the systems where `ui.desktop` does it.
 pub fn open_url_command(system: std.os.Os, url: str) -> Option<DesktopCommand> {
     if system is .Linux && (url.starts_with("http://") || url.starts_with("https://")) {
-        .Some(DesktopCommand { program: "/usr/bin/xdg-open", args: [url.clone()] })
+        .Some(xdg_open_command(url))
     } else { .None }
 }
 
@@ -25,16 +36,8 @@ pub fn parent_folder(path: str) -> str {
 /// How Linux shows a file: it opens the folder that holds it.
 pub fn reveal_command(system: std.os.Os, path: str) -> Option<DesktopCommand> {
     if system is .Linux {
-        .Some(DesktopCommand { program: "/usr/bin/xdg-open", args: [parent_folder(path)] })
+        .Some(xdg_open_command(parent_folder(path)))
     } else { .None }
-}
-
-pub fn zenity_command(title: str) -> Option<DesktopCommand> {
-    .Some(DesktopCommand { program: "/usr/bin/zenity", args: ["--file-selection", "--directory", "--title=$title"] })
-}
-
-pub fn kdialog_command() -> Option<DesktopCommand> {
-    .Some(DesktopCommand { program: "/usr/bin/kdialog", args: ["--getexistingdirectory"] })
 }
 
 priv fn run_desktop_command(cmd: DesktopCommand) -> std.Result<(), ui.desktop.Error> needs { std.sys.Process } {
@@ -127,58 +130,67 @@ pub layer Desktop: ui.desktop.Host needs { ui.desktop.Host, std.sys.Process } {
     }
 }
 
-priv struct PickerRun { child: std.sys.IoChild }
+/// The desktop portal's folder dialog, compiled only on Linux from `linux/folder.c`.
+@target(os: "linux")
+pub extern service FolderDialogSys {
+    fn start() -> i32 = "hades_folder_start"
+    fn poll(mut out: [u8]) -> i32 = "hades_folder_poll"
+    fn stop() = "hades_folder_stop"
+}
 
-pub struct FolderPicker { priv runs: Vec<PickerRun> = Vec.new_linear<PickerRun>() }
+/// A folder dialog that answers without making the window wait.
+pub service FolderDialog {
+    fn start() -> i32
+    fn poll(mut out: [u8]) -> i32
+    fn stop()
+}
+
+/// The desktop portal on Linux. Elsewhere there is no dialog.
+pub layer FolderDialog.Portal: FolderDialog needs { FolderDialogSys } {
+    fn start() -> i32 {
+        if !(std.os.target() is .Linux) { return 0 }
+        FolderDialogSys.start()
+    }
+    fn poll(mut out: [u8]) -> i32 {
+        if !(std.os.target() is .Linux) { return -2 }
+        FolderDialogSys.poll(mut out)
+    }
+    fn stop() {
+        if std.os.target() is .Linux { FolderDialogSys.stop() }
+    }
+}
+
+pub struct FolderPicker { priv open: bool = false }
 
 @derive(Eq, Show)
 pub struct PickTurn { pub picked: Option<str> = .None, pub changed: bool = false, pub finished: bool = false }
 
+/// What the portal's poll answer says: 0 waits, a positive length is the path, -1 is Cancel,
+/// -2 is no dialog.
 @derive(Eq, Show)
-pub enum PickerStart { Started, NoPicker, Failed { why: str } }
+pub enum FolderAnswer { Waiting, Picked { path: str }, Cancelled, NoDialog }
 
-pub fn new_folder_picker() -> FolderPicker { FolderPicker { runs: Vec.new_linear<PickerRun>() } }
-
-priv fn spawn_picker(cmd: DesktopCommand) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
-    let c = std.sys.command(cmd.program)
-    for a in cmd.args { std.sys.arg(mut c, a) }
-    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, ..std.sys.SpawnOptions.piped() }
-    std.sys.spawn_io(c, opts)?
+/// Reads one answer from the portal. Anything else that is not a path in the buffer means no dialog.
+pub fn folder_answer(code: i32, bytes: [u8]) -> FolderAnswer {
+    if code == 0i32 { return .Waiting }
+    if code == -1i32 { return .Cancelled }
+    if code > 0i32 {
+        let n = code.to_u64()
+        if n <= bytes.len { return .Picked { path: std.text.from_utf8_lossy(bytes[0..n]) } }
+    }
+    .NoDialog
 }
 
-priv fn start_picker(mut picker: FolderPicker, primary: DesktopCommand, fallback: DesktopCommand) -> PickerStart needs { std.sys.Process } {
-    if !picker.runs.is_empty() { return .Started }
-    match try { spawn_picker(primary)? } {
-        .Ok(child) => {
-            picker.runs.push(PickerRun { child })
-            return .Started
-        }
-        .Err(e) => match e {
-            std.sys.IoError { kind, path } => {
-                if !(kind is .NotFound) { return .Failed { why: "$path: $kind" } }
-            }
-        }
-    }
-    match try { spawn_picker(fallback)? } {
-        .Ok(child) => {
-            picker.runs.push(PickerRun { child })
-            .Started
-        }
-        .Err(e) => match e {
-            std.sys.IoError { kind, path } => {
-                if kind is .NotFound { .NoPicker } else { .Failed { why: "$path: $kind" } }
-            }
-        }
-    }
-}
+pub fn new_folder_picker() -> FolderPicker { FolderPicker { open: false } }
 
-priv fn choose_folder_linux(mut picker: FolderPicker, mut s: State, primary: DesktopCommand, fallback: DesktopCommand) needs { std.sys.Process } {
-    if !picker.runs.is_empty() { return }
-    match start_picker(mut picker, primary, fallback) {
-        .Started => {}
-        .NoPicker => s.problem = "This computer has no folder picker. Type the folder's path instead."
-        .Failed { why } => s.problem = "The folder picker did not open: $why"
+/// Starts the portal's dialog once; a second press while it is open does nothing.
+priv fn choose_folder_portal(mut picker: FolderPicker, mut s: State) needs { FolderDialog } {
+    if picker.open { return }
+    if FolderDialog.start() != 1 {
+        s.problem = NO_FOLDER_PICKER.clone()
+        return
     }
+    picker.open = true
 }
 
 /// A chosen folder opens that project; any old problem goes away.
@@ -190,12 +202,10 @@ pub fn accept_folder(mut s: State, w: Wires, path: str) {
 }
 
 /// Asks for a folder. On the Mac the system's picker answers here as before; on Linux it starts the
-/// picker and `keep_folder_picker` looks at it on each turn of the window's loop.
-pub fn choose_folder(mut picker: FolderPicker, mut s: State, w: Wires) needs { ui.desktop.Host, std.sys.Process } {
+/// portal's dialog and `keep_folder_picker` looks at it on each turn of the window's loop.
+pub fn choose_folder(mut picker: FolderPicker, mut s: State, w: Wires) needs { ui.desktop.Host, FolderDialog } {
     if std.os.target() is .Linux {
-        let .Some(primary) = zenity_command("Choose") else { return }
-        let .Some(fallback) = kdialog_command() else { return }
-        choose_folder_linux(mut picker, mut s, primary, fallback)
+        choose_folder_portal(mut picker, mut s)
         return
     }
     let picked = try {
@@ -209,74 +219,33 @@ pub fn choose_folder(mut picker: FolderPicker, mut s: State, w: Wires) needs { u
     }
 }
 
-/// Looks at the running picker once. A finished picker removes itself, and closing Hades ends it.
-pub fn keep_folder_picker(mut picker: FolderPicker, mut s: State) -> PickTurn needs { std.sys.Process } {
-    if picker.runs.is_empty() { return PickTurn {} }
-    let run = try { picker.runs.remove(0u64)? } catch { std.NotFound { .. } => return PickTurn {} }
-    let PickerRun { child } = run
-    let waited = try { child.try_wait()? }
-    match waited {
-        .Err(e) => {
-            child.abort()
-            s.problem = "The folder picker did not open."
-            return PickTurn { changed: true, finished: true }
+/// Looks at the portal's answer once. A finished dialog is forgotten, and closing Hades ends it.
+pub fn keep_folder_picker(mut picker: FolderPicker, mut s: State) -> PickTurn needs { FolderDialog } {
+    if !picker.open { return PickTurn {} }
+    let buf = Vec.filled<u8>(FOLDER_ROOM, 0u8)
+    let code = FolderDialog.poll(mut buf)
+    let view: [u8] = buf.view_of()
+    let answer = folder_answer(code, view)
+    match answer {
+        .Waiting => PickTurn {}
+        .Picked { path } => {
+            picker.open = false
+            PickTurn { picked: .Some(path), changed: true, finished: true }
         }
-        .Ok(.None) => {
-            picker.runs.push(PickerRun { child })
-            return PickTurn {}
+        .Cancelled => {
+            picker.open = false
+            PickTurn { finished: true }
         }
-        .Ok(.Some(exit)) => {
-            let buf = std.bytes.Bytes.new()
-            let ok = true
-            let reads = 0u64
-            while reads < 16u64 {
-                let got = try { child.read_stdout_within(mut buf, 0u64)? }
-                match got {
-                    .Ok(0u64) => break,
-                    .Ok(_) => {
-                        reads += 1
-                        if buf.len() > 16_384u64 { ok = false; break }
-                    }
-                    .Err(e) => { ok = false; break }
-                }
-            }
-            child.abort()
-            if !ok {
-                s.problem = "The folder picker did not open."
-                return PickTurn { changed: true, finished: true }
-            }
-            match exit {
-                .Code { code } => {
-                    if code == 1u8 { return PickTurn { finished: true } }
-                    if code != 0u8 {
-                        s.problem = "The folder picker did not open."
-                        return PickTurn { changed: true, finished: true }
-                    }
-                    let view: [u8] = buf.view_of()
-                    let end = view.len()
-                    let last = end
-                    while last > 0 && (view[last - 1] == 10u8 || view[last - 1] == 13u8) { last -= 1 }
-                    if last == 0u64 {
-                        s.problem = "The folder picker did not open."
-                        return PickTurn { changed: true, finished: true }
-                    }
-                    let path = std.text.from_utf8_lossy(view[0..last])
-                    PickTurn { picked: .Some(path), changed: true, finished: true }
-                }
-                .Signal { number: _ } | .Unknown => {
-                    s.problem = "The folder picker did not open."
-                    PickTurn { changed: true, finished: true }
-                }
-            }
+        .NoDialog => {
+            picker.open = false
+            s.problem = NO_FOLDER_PICKER.clone()
+            PickTurn { changed: true, finished: true }
         }
     }
 }
 
-/// Closing Hades ends the picker it started.
-pub fn close_folder_picker(move picker: FolderPicker) needs { std.sys.Process } {
-    let FolderPicker { runs } = move picker
-    for r in move runs {
-        let PickerRun { child } = move r
-        child.abort()
-    }
+/// Closing Hades ends the portal's dialog.
+pub fn close_folder_picker(move picker: FolderPicker) needs { FolderDialog } {
+    let FolderPicker { open: _ } = move picker
+    FolderDialog.stop()
 }

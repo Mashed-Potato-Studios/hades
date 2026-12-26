@@ -3,12 +3,109 @@ namespace charon.client
 
 priv fn bl(program: str, move args: Vec<str>, move input: str) -> Launch { Launch { program: program.clone(), args, input } }
 
-test "the browser starts the same Mac command as before and xdg-open on Linux" {
+priv fn bl_script(dir: str, name: str, script: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = "$dir/$name"
+    std.sys.Fs.write_atomic(path, script)?
+    let c = std.sys.command("/bin/chmod")
+    std.sys.arg(mut c, "+x")
+    std.sys.arg(mut c, path)
+    let _ = std.sys.Process.run_status(c)?
+}
+
+priv fn bl_run(dir: str, url: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("/bin/sh")
+    for a in ["-c", XDG_OPEN_SCRIPT.clone(), "sh", url.clone()] { std.sys.arg(mut c, a) }
+    c.env = .Some(["PATH=$dir:/usr/bin:/bin", "HOME=$dir"])
+    std.sys.Process.run_status(c)?
+}
+
+priv fn bl_code(out: std.sys.Output) -> i32 {
+    match out.status {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => -number.to_i32(),
+        .Unknown => -1,
+    }
+}
+
+priv fn bl_alive(pid: u64) -> bool needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { .. } => false }
+}
+
+priv fn bl_kill(pid: u64) -> bool needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid, 9)?; true } catch { std.os.Errno { .. } => false }
+}
+
+priv fn bl_wait_gone(pid: u64) -> bool needs { std.sys.Process, std.sys.SleepSys } {
+    for _ in 0..100u64 {
+        if !bl_alive(pid) { return true }
+        let _ = std.sys.SleepSys.usleep(5_000i32)
+    }
+    !bl_alive(pid)
+}
+
+test "the browser starts the same Mac command as before and a Linux shell that does not wait for the browser" {
     let url = "https://accounts.example.com/start?state=s"
     assert browser_launch(.MacOs, url) == .Some(bl("/usr/bin/osascript", ["-"], "open location \"$url\""))
-    assert browser_launch(.Linux, url) == .Some(bl("/usr/bin/xdg-open", [url.clone()], ""))
+    assert browser_launch(.Linux, url) == .Some(bl("/bin/sh", ["-c", XDG_OPEN_SCRIPT.clone(), "sh", url.clone()], ""))
     assert browser_launch(.Windows, url) is .None
     assert browser_launch(.Wasm, url) is .None
+}
+
+test "the Linux browser script answers with xdg-open's exit code, and fails when it is missing" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-browser")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let fake_setsid = r#"#!/bin/sh
+dir=$(dirname "$0")
+shift
+exec "$dir/xdg-open" "$@"
+"#
+        bl_script(dir, "setsid", fake_setsid)?
+        let good = r#"#!/bin/sh
+printf '%s' "$1" > "$(dirname "$0")/opened"
+exit 0
+"#
+        bl_script(dir, "xdg-open", good)?
+        let url = "https://example.com/a?b=c"
+        let out = bl_run(dir, url)?
+        assert bl_code(out) == 0
+        assert std.sys.Fs.read_text("$dir/opened")? == url
+        let bad = r#"#!/bin/sh
+exit 7
+"#
+        bl_script(dir, "xdg-open", bad)?
+        assert bl_code(bl_run(dir, url)?) == 7
+        bl_script(dir, "setsid", "#!/bin/sh\nexit 127\n")?
+        assert bl_code(bl_run(dir, url)?) == 127
+    }
+}
+
+test "the Linux browser script leaves a slow browser running and answers after about a second" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SleepSys } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-browser-slow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let fake_setsid = r#"#!/bin/sh
+dir=$(dirname "$0")
+shift
+exec "$dir/xdg-open" "$@"
+"#
+        bl_script(dir, "setsid", fake_setsid)?
+        let slow = r#"#!/bin/sh
+echo $$ > "$(dirname "$0")/live.pid"
+exec /bin/sleep 5
+"#
+        bl_script(dir, "xdg-open", slow)?
+        let out = bl_run(dir, "https://slow.example/")?
+        assert bl_code(out) == 0
+        assert out.elapsed_ms >= 500u64 && out.elapsed_ms < 4_000u64
+        let raw = std.sys.Fs.read_text("$dir/live.pid")?
+        let pid = std.text.parse_u64(raw.trim()) ?? 0u64
+        assert pid > 0u64 && bl_alive(pid)
+        assert bl_kill(pid)
+        assert bl_wait_gone(pid)
+    }
 }
 
 test "the clipboard keeps pbcopy on the Mac and chooses the Wayland or X11 tool on Linux" {
