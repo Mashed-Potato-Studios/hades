@@ -1,0 +1,511 @@
+/// Looking at a folder that does not use Git yet, and starting Git in it with the files the person saw.
+namespace hades.engine
+
+@derive(Eq, Show)
+pub struct SeenFile { pub path: str, pub size: u64, pub secret: bool }
+
+/// What the first commit of a folder would hold, largest first. `inner` are folders with a Git of their own.
+@derive(Eq, Show)
+pub struct FolderLook {
+    pub folder: str
+    pub files: Vec<SeenFile>
+    pub total: u64
+    pub inner: Vec<str>
+    pub has_ignore: bool
+    pub has_git: bool
+    pub left_out: Vec<str>
+}
+
+pub const LOOK_LIMIT_NS: u64 = 20_000_000_000
+pub const MANY_FILES: u64 = 20_000
+pub const LARGE_FILE: u64 = 50 * 1024 * 1024
+
+priv const LOOK_TOO_LARGE: str = "This folder is very large. Choose a smaller one."
+priv const LOOK_STOPPED: str = "Stopped."
+
+priv fn look_in_time(keep_going: () -> bool, deadline: u64) -> bool needs { std.sys.Clock } {
+    keep_going() && std.sys.Clock.now() < deadline
+}
+
+priv fn look_extra(excludes: str) -> GitExtra {
+    GitExtra {
+        config: ["core.bare=false", "core.excludesFile=${excludes}", "core.quotepath=false"]
+        env: ["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_LITERAL_PATHSPECS=1"]
+    }
+}
+
+priv fn look_clean_extra() -> GitExtra {
+    GitExtra { env: ["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"] }
+}
+
+priv fn look_error_why(e: std.sys.IoError) -> str {
+    if e.path.is_empty() { "${e.kind}" } else { "${e.path}: ${e.kind}" }
+}
+
+/// The real folder and a sentence why it cannot be looked at.
+priv fn look_checked(folder: str) -> std.Result<str, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if folder.trim().is_empty() { return .Err("${folder} is not a folder. Choose a folder instead.") }
+    let resolved: std.Result<str, str> = try { .Ok(std.path.resolve(folder.clone())?) } catch {
+        std.sys.IoError { .. } => .Err("${folder} is not a folder. Choose a folder instead."),
+    }
+    let real = match resolved { .Ok(r) => r, .Err(why) => return .Err(why) }
+    match stat_at(real.clone()) {
+        .Ok(.Some(st)) => if !(st.kind is .Dir) { return .Err("${folder} is not a folder. Choose a folder instead.") },
+        .Ok(.None) => return .Err("${folder} is not a folder. Choose a folder instead."),
+        .Err(e) => return .Err("${folder} could not be read: ${look_error_why(e)}."),
+    }
+    if real == "/" { return .Err("The folder / cannot be made into a project. Choose a folder inside it.") }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let home_real: std.Result<str, str> = try { .Ok(std.path.resolve(home.clone())?) } catch {
+            std.sys.IoError { .. } => .Err(home.clone()),
+        }
+        match home_real {
+            .Ok(h) => if real == h { return .Err("The home folder ${real} cannot be made into a project. Choose a folder inside it.") },
+            .Err(_) => {},
+        }
+    }
+    if holding_project(real.clone()) is .Some(repo) {
+        return .Err("${real} is inside the project ${repo}. Choose that folder if you mean the whole project.")
+    }
+    .Ok(real)
+}
+
+priv fn look_has_ignore(real: str) -> bool needs { std.sys.Fs } {
+    match stat_at("$real/.gitignore") {
+        .Ok(.Some(st)) => !(st.kind is .Dir),
+        _ => false,
+    }
+}
+
+priv fn look_has_git(real: str) -> bool needs { std.sys.Fs } {
+    match stat_at("$real/.git") {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+}
+
+struct LookScratch { base: str = "", look_git: str = "", excludes: str = "" }
+
+priv fn look_scratch_made(scratch: str, has_ignore: bool) -> std.Result<LookScratch, str> needs { std.sys.Fs, std.sys.Clock } {
+    let made = try { std.sys.Fs.make_dir_all(scratch)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return .Err("Hades could not make a folder to look at this project.") }
+    let base = "${scratch}/look-${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}"
+    let ok = try { std.sys.Fs.create_dir_mode(base.clone(), 0o700)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return .Err("Hades could not make a folder to look at this project.") }
+    let excludes = "$base/left-out"
+    let text = if has_ignore { "" } else { left_out_text() }
+    let wrote = try { std.sys.write_text(excludes.clone(), text)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        let _ = try { std.sys.Fs.remove_tree(base.clone())?; true } catch { std.sys.IoError { .. } => false }
+        return .Err("Hades could not look at this project: its scratch file could not be written.")
+    }
+    .Ok(LookScratch { base, look_git: "$base/look.git", excludes })
+}
+
+priv fn look_stop_why(keep_going: () -> bool, deadline: u64) -> str needs { std.sys.Clock } {
+    if !keep_going() { return LOOK_STOPPED.clone() }
+    if std.sys.Clock.now() >= deadline { return LOOK_TOO_LARGE.clone() }
+    ""
+}
+
+priv fn look_abort(why: str) -> StartError {
+    StartError.Refused { why: why.clone() }
+}
+
+priv fn look_init_repo(look_git: str, keep_going: () -> bool, deadline: u64) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let ran: std.Result<GitOut, ()> = try {
+        .Ok(git_raw_going(
+            GitPlace { git_dir: "", work_tree: "" },
+            ["init", "-q", "--bare", "--template=", look_git.clone()],
+            true, "", look_clean_extra(), { => look_in_time(keep_going, deadline) },
+        )?)
+    } catch {
+        GitError.Failed { .. } => .Err(()),
+        std.sys.IoError { .. } => .Err(()),
+    }
+    match ran {
+        .Ok(out) => out.code == 0 && !out.stopped,
+        .Err(_) => false,
+    }
+}
+
+priv fn look_list(real: str, scratch: LookScratch, keep_going: () -> bool, deadline: u64) -> std.Result<GitOut, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let place = GitPlace { git_dir: scratch.look_git.clone(), work_tree: real.clone() }
+    let args: Vec<str> = ["ls-files", "--others", "--exclude-standard", "-z"]
+    try {
+        .Ok(git_raw_going(place, args, true, "", look_extra(scratch.excludes.clone()), { => look_in_time(keep_going, deadline) })?)
+    } catch {
+        GitError.Failed { detail, .. } => .Err(detail.clone()),
+        std.sys.IoError { kind, .. } => .Err("${kind}"),
+    }
+}
+
+priv fn look_glob(name: str, pat: str) -> bool {
+    let ni = 0u64
+    let pi = 0u64
+    let star: Option<u64> = .None
+    let mark = 0u64
+    while ni < name.len {
+        if pi < pat.len && (pat.byte(pi) == 63u8 || pat.byte(pi) == name.byte(ni)) {
+            ni += 1u64
+            pi += 1u64
+        } else if pi < pat.len && pat.byte(pi) == 42u8 {
+            star = .Some(pi)
+            pi += 1u64
+            mark = ni
+        } else if star is .Some(at) {
+            pi = at + 1u64
+            mark += 1u64
+            ni = mark
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len && pat.byte(pi) == 42u8 { pi += 1u64 }
+    pi == pat.len
+}
+
+priv fn look_line_matches(name: str, is_dir: bool, line: str) -> bool {
+    if line.is_empty() || line.starts_with("#") { return false }
+    let pat = line.clone()
+    if pat.starts_with("!") { pat = pat[1..pat.len].clone() }
+    let dir_only = pat.ends_with("/")
+    if dir_only { pat = pat[0..pat.len - 1u64].clone() }
+    if dir_only && !is_dir { return false }
+    look_glob(name.clone(), pat)
+}
+
+priv fn look_left_out(real: str) -> Vec<str> needs { std.sys.Fs } {
+    let listed: std.Result<Vec<std.sys.DirEntry>, ()> = try { .Ok(std.sys.Fs.list(real.clone())?) } catch {
+        std.sys.IoError { .. } => .Err(()),
+    }
+    let entries = match listed { .Ok(e) => e, .Err(_) => return [] }
+    let winners: Vec<str> = []
+    for entry in entries {
+        let ignored = false
+        let winner = ""
+        let entry_name = entry.name.clone()
+        let is_dir = entry.kind is .Dir
+        for line in hades.core.LEFT_OUT {
+            if line.is_empty() || line.starts_with("#") { continue }
+            let negated = line.starts_with("!")
+            if !look_line_matches(entry_name, is_dir, line.clone()) { continue }
+            if negated {
+                ignored = false
+                winner = ""
+            } else {
+                ignored = true
+                winner = line.clone()
+            }
+        }
+        if ignored && !winner.is_empty() && !winners.contains(winner.clone()) { winners.push(winner) }
+    }
+    let out: Vec<str> = []
+    for line in hades.core.LEFT_OUT {
+        if winners.contains(line.clone()) { out.push(line.clone()) }
+    }
+    out
+}
+
+priv fn look_finish(real: str, scratch: LookScratch, has_ignore: bool, has_git: bool, out: GitOut, keep_going: () -> bool, deadline: u64) -> std.Result<FolderLook, StartError> needs { std.sys.Clock, std.sys.Fs } {
+    if out.stopped || out.code != 0u8 {
+        let stop = look_stop_why(keep_going, deadline)
+        if !stop.is_empty() { return .Err(look_abort(stop)) }
+        return .Err(look_abort("Hades could not look at ${real}."))
+    }
+    let files: Vec<SeenFile> = []
+    let inner: Vec<str> = []
+    let total = 0u64
+    for raw in out.text.split("\0") {
+        if raw.is_empty() { continue }
+        if raw.ends_with("/") {
+            inner.push(raw[0..raw.len - 1u64].clone())
+            continue
+        }
+        let stop = look_stop_why(keep_going, deadline)
+        if !stop.is_empty() { return .Err(look_abort(stop)) }
+        let st = match stat_at("$real/$raw") {
+            .Ok(.Some(st)) => st,
+            .Ok(.None) => continue,
+            .Err(_) => continue,
+        }
+        if st.kind is .Dir { inner.push(raw.clone()); continue }
+        let size = st.len
+        files.push(SeenFile { path: raw.clone(), size, secret: hades.core.is_secret_file(raw.clone()) })
+        total += size
+    }
+    let all_total = total
+    if !has_ignore {
+        let ignore_size = std.bytes.of_str(left_out_text()).len()
+        files.push(SeenFile { path: ".gitignore", size: ignore_size, secret: false })
+        all_total += ignore_size
+    }
+    let left_out: Vec<str> = if has_ignore { [] } else { look_left_out(real.clone()) }
+    let stopped_after = look_stop_why(keep_going, deadline)
+    if !stopped_after.is_empty() { return .Err(look_abort(stopped_after)) }
+    files.sort_by(|a: SeenFile, b: SeenFile| -> std.Ordering {
+        let by_size = b.size.cmp(a.size)
+        if by_size != .Equal { by_size } else { std.text.cmp(a.path, b.path) }
+    })
+    .Ok(FolderLook { folder: real.clone(), files, total: all_total, inner, has_ignore, has_git, left_out })
+}
+
+/// What the first commit of `folder` would hold, largest first. The scratch repository lives in `scratch` and is removed.
+pub fn look_at_folder(folder: str, scratch: str, keep_going: () -> bool) -> FolderLook needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { StartError } {
+    let real = match look_checked(folder.clone()) {
+        .Ok(r) => r,
+        .Err(why) => fail .Refused { why },
+    }
+    let deadline = std.sys.Clock.now() + LOOK_LIMIT_NS
+    let has_ignore = look_has_ignore(real.clone())
+    let has_git = look_has_git(real.clone())
+    let scratch_dir = match look_scratch_made(scratch.clone(), has_ignore) {
+        .Ok(s) => s,
+        .Err(why) => fail .Refused { why },
+    }
+    defer {
+        let _ = try { std.sys.Fs.remove_tree(scratch_dir.base.clone())?; true } catch { std.sys.IoError { .. } => false }
+    }
+    if !look_init_repo(scratch_dir.look_git.clone(), keep_going, deadline) {
+        let stop = look_stop_why(keep_going, deadline)
+        if !stop.is_empty() { fail .Refused { why: stop } }
+        fail .Refused { why: "Hades could not look at ${real} with Git." }
+    }
+    let listed = match look_list(real.clone(), scratch_dir.clone(), keep_going, deadline) {
+        .Ok(out) => out,
+        .Err(_) => {
+            let stop = look_stop_why(keep_going, deadline)
+            if !stop.is_empty() { fail .Refused { why: stop } }
+            fail .Refused { why: "Hades could not look at ${real} with Git." }
+        }
+    }
+    let look = match look_finish(real.clone(), scratch_dir, has_ignore, has_git, listed, keep_going, deadline) {
+        .Ok(l) => l,
+        .Err(e) => match e { StartError.Refused { why } => fail .Refused { why } },
+    }
+    look
+}
+
+@derive(Copy)
+priv struct StartMade { git: bool = false, ignore: bool = false }
+
+priv fn start_rollback(real: str, made: StartMade) needs { std.sys.Fs } {
+    if made.ignore {
+        let _ = try { std.sys.Fs.remove("$real/.gitignore")?; true } catch { std.sys.IoError { .. } => false }
+    }
+    if made.git {
+        let _ = try { std.sys.Fs.remove_tree("$real/.git")?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn start_create_ignore(real: str) -> std.Result<(), str> needs { std.sys.Fs } {
+    let path = "$real/.gitignore"
+    let opened: std.Result<std.os.Fd, str> = try { .Ok(std.sys.Fs.open(path.clone(), std.sys.OpenHow.CreateNew)?) } catch {
+        std.sys.IoError { kind, .. } => .Err("${path} could not be written: ${kind}."),
+    }
+    let fd = match opened { .Ok(fd) => fd, .Err(why) => return .Err(why) }
+    let bad: std.Result<(), str> = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(left_out_text()).view_of())?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("${path} could not be written: ${kind}."),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match bad {
+        .Ok(_) => .Ok(()),
+        .Err(why) => {
+            let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+            .Err(why)
+        }
+    }
+}
+
+priv fn start_paths_ok(real: str, files: Vec<str>, write_ignore: bool) -> std.Result<Vec<str>, str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    for f in files {
+        if f.is_empty() || f.starts_with("/") || f.contains("\0") || (f.split("/").any { p => p == ".." }) {
+            return .Err("The file name ${f} cannot be used.")
+        }
+        if write_ignore && f == ".gitignore" { continue }
+        match stat_at("$real/$f") {
+            .Ok(.Some(st)) => if st.kind is .Dir { return .Err("${f} is a folder, not a file.") },
+            .Ok(.None) => return .Err("${f} is gone. Look at the folder again."),
+            .Err(_) => return .Err("${f} could not be read. Look at the folder again."),
+        }
+        paths.push(f.clone())
+    }
+    if write_ignore && !paths.contains(".gitignore") { paths.push(".gitignore") }
+    .Ok(paths)
+}
+
+priv fn start_nul_names(paths: Vec<str>) -> str {
+    let out = ""
+    for p in paths {
+        out.push(p.clone())
+        out.push("\0")
+    }
+    out
+}
+
+priv fn start_git_try(
+    real: str, files: Vec<str>, write_ignore: bool, name: str, keep_going: () -> bool, mut made: StartMade
+) -> std.Result<str, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let paths = match start_paths_ok(real.clone(), files, write_ignore) { .Ok(p) => p, .Err(why) => return .Err(why) }
+    let has_git = look_has_git(real.clone())
+    if write_ignore {
+        match start_create_ignore(real.clone()) {
+            .Ok(_) => made.ignore = true,
+            .Err(why) => return .Err(why),
+        }
+    }
+    let place = GitPlace { git_dir: "", work_tree: real.clone() }
+    if has_git {
+        let head: std.Result<GitOut, str> = try {
+            .Ok(git_raw(place.clone(), ["rev-parse", "--verify", "--quiet", "HEAD"], true)?)
+        } catch {
+            GitError.Failed { detail, .. } => .Err(detail.clone()),
+            std.sys.IoError { kind, .. } => .Err("${kind}"),
+        }
+        match head {
+            .Ok(out) => if out.code == 0u8 {
+                return .Err("This folder already has a commit. Open it instead.")
+            },
+            .Err(_) => {},
+        }
+        let refs: std.Result<GitOut, ()> = try {
+            .Ok(git_raw(place.clone(), ["for-each-ref", "--count=1"], true)?)
+        } catch {
+            GitError.Failed { .. } => .Err(()),
+            std.sys.IoError { .. } => .Err(()),
+        }
+        match refs {
+            .Ok(out) => if out.code == 0u8 && !out.text.trim().is_empty() {
+                return .Err("${real} has no commit on the branch that is checked out. Check out another branch, then choose it again.")
+            },
+            .Err(_) => {},
+        }
+    } else {
+        made.git = true
+        let ran: std.Result<GitOut, str> = try {
+            .Ok(git_raw_going(
+                GitPlace { git_dir: "", work_tree: "" },
+                ["init", "--template=", "-b", "main", real.clone()],
+                true, "", GitExtra {}, { => keep_going() },
+            )?)
+        } catch {
+            GitError.Failed { detail, .. } => .Err(detail.clone()),
+            std.sys.IoError { kind, .. } => .Err("${kind}"),
+        }
+        match ran {
+            .Ok(out) => {
+                if out.stopped { return .Err(if keep_going() { "Hades could not start Git in ${real}." } else { LOOK_STOPPED.clone() }) }
+                if out.code != 0u8 { return .Err("Hades could not start Git in ${real}.") }
+            }
+            .Err(_) => return .Err("Hades could not start Git in ${real}."),
+        }
+    }
+    if !keep_going() { return .Err(LOOK_STOPPED.clone()) }
+    let git_dir = start_git_dir(real.clone())?
+    let own_index = "$git_dir/hades-index"
+    // A crash can leave an index of ours behind; a fresh one is what keeps a staged file out.
+    let _ = try { std.sys.Fs.remove(own_index.clone())?; true } catch { std.sys.IoError { .. } => false }
+    defer {
+        let _ = try { std.sys.Fs.remove(own_index.clone())?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let own_place = GitPlace { git_dir: "", work_tree: real.clone(), index: own_index.clone() }
+    let stdin = start_nul_names(paths)
+    let add_args: Vec<str> = ["--literal-pathspecs", "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"]
+    let add_extra = GitExtra { env: ["GIT_LITERAL_PATHSPECS=1"] }
+    let added: std.Result<GitOut, str> = try {
+        .Ok(git_raw_going(own_place.clone(), add_args, false, stdin, add_extra.clone(), keep_going)?)
+    } catch {
+        GitError.Failed { detail, .. } => .Err(detail.clone()),
+        std.sys.IoError { kind, .. } => .Err("${kind}"),
+    }
+    match added {
+        .Ok(out) => {
+            if out.stopped { return .Err(if keep_going() { "Hades could not add the files in ${real} to Git." } else { LOOK_STOPPED.clone() }) }
+            if out.code != 0u8 { return .Err("Hades could not add the files in ${real} to Git.") }
+        }
+        .Err(_) => return .Err("Hades could not add the files in ${real} to Git."),
+    }
+    if !keep_going() { return .Err(LOOK_STOPPED.clone()) }
+    let message = "Start ${name}"
+    let commit_base: Vec<str> = ["commit", "-m", message]
+    let ident: std.Result<Vec<str>, str> = try { .Ok(with_identity(own_place.clone(), commit_base)?) } catch {
+        GitError.Failed { detail, .. } => .Err(detail.clone()),
+        std.sys.IoError { kind, .. } => .Err("${kind}"),
+    }
+    let commit_args = match ident {
+        .Ok(a) => a,
+        .Err(why) => return .Err("Hades could not make the first commit in ${real}: ${why}."),
+    }
+    let committed: std.Result<GitOut, str> = try {
+        .Ok(git_raw_going(own_place, commit_args, false, "", add_extra, keep_going)?)
+    } catch {
+        GitError.Failed { detail, .. } => .Err(detail.clone()),
+        std.sys.IoError { kind, .. } => .Err("${kind}"),
+    }
+    match committed {
+        .Ok(out) => {
+            if out.stopped { return .Err(if keep_going() { "Hades could not make the first commit in ${real}." } else { LOOK_STOPPED.clone() }) }
+            if out.code != 0u8 { return .Err("Hades could not make the first commit in ${real}.") }
+        }
+        .Err(why) => return .Err("Hades could not make the first commit in ${real}: ${why}."),
+    }
+    let placed: std.Result<(), str> = try {
+        std.sys.Fs.rename(own_index.clone(), "$git_dir/index")?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("${kind}"),
+    }
+    match placed {
+        .Ok(_) => {},
+        .Err(why) => return .Err("Hades could not keep the files in Git in ${real}: ${why}."),
+    }
+    .Ok(real.clone())
+}
+
+priv fn start_git_dir(real: str) -> std.Result<str, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out: std.Result<str, str> = try {
+        .Ok(git_read(GitPlace { git_dir: "", work_tree: real.clone() }, ["rev-parse", "--path-format=absolute", "--git-dir"])?)
+    } catch {
+        GitError.Failed { detail, .. } => .Err(detail.clone()),
+        std.sys.IoError { kind, .. } => .Err("${kind}"),
+    }
+    match out {
+        .Ok(text) => {
+            let path = text.trim().clone()
+            if path.is_empty() { .Err("Hades could not find the Git folder in ${real}.") } else { .Ok(path) }
+        }
+        .Err(why) => .Err("Hades could not find the Git folder in ${real}: ${why}."),
+    }
+}
+
+/// Starts Git and commits exactly `files`. A folder whose Git has no commit yet keeps its Git.
+pub fn start_git_going(folder: str, files: Vec<str>, write_ignore: bool, name: str, keep_going: () -> bool) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { StartError } {
+    let resolved: std.Result<str, str> = try { .Ok(std.path.resolve(folder.clone())?) } catch {
+        std.sys.IoError { .. } => .Err("${folder} is not a folder."),
+    }
+    let real = match resolved { .Ok(r) => r, .Err(why) => fail .Refused { why } }
+    match stat_at(real.clone()) {
+        .Ok(.Some(st)) => if !(st.kind is .Dir) { fail .Refused { why: "${folder} is not a folder." } },
+        .Ok(.None) => fail .Refused { why: "${folder} is not a folder." },
+        .Err(e) => fail .Refused { why: "${folder} could not be read: ${look_error_why(e)}." },
+    }
+    let made = StartMade {}
+    let result = start_git_try(real.clone(), files, write_ignore, name, keep_going, mut made)
+    match result {
+        .Ok(done) => done,
+        .Err(why) => {
+            start_rollback(real.clone(), made)
+            fail .Refused { why }
+        }
+    }
+}
+
+/// Starts Git and commits exactly `files`. A folder whose Git has no commit yet keeps its Git.
+pub fn start_git(folder: str, files: Vec<str>, write_ignore: bool, name: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { StartError } {
+    start_git_going(folder, files, write_ignore, name, { => true })?
+}
