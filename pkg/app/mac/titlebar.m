@@ -61,3 +61,15 @@ __attribute__((constructor)) static void keep_top_bar_clear(void) {
     show(NSWindowWillEnterFullScreenNotification, NO);
     show(NSWindowDidExitFullScreenNotification, YES);
 }
+
+// The window library asks for the tall kind of toolbar, whose three buttons sit lower than the tabs beside
+// them. The compact kind is about as tall as Hades' top bar, so the buttons are on the same line.
+__attribute__((constructor)) static void center_window_buttons(void) {
+    SEL name = @selector(setToolbarStyle:);
+    Method method = class_getInstanceMethod([NSWindow class], name);
+    if (!method) return;
+    void (*set)(id, SEL, NSWindowToolbarStyle) = (void *)method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(^(id window, NSWindowToolbarStyle style) {
+        set(window, name, style == NSWindowToolbarStyleUnified ? NSWindowToolbarStyleUnifiedCompact : style);
+    }));
+}
