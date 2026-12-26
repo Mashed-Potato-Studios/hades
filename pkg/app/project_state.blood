@@ -1,0 +1,373 @@
+/// What the window knows of the open projects, and when to look at them again.
+namespace hades.app
+
+/// How often a project's status is read while the window is in front.
+pub const PROJECT_LOOK_NS: u64 = 10_000_000_000u64
+/// How long a look the person asked for may take after TooSlow.
+pub const PROJECT_LOOK_NOW_NS: u64 = 60_000_000_000u64
+
+/// What the window asks of the work thread about the project on show.
+@derive(Eq, Show)
+pub enum ProjectAsk {
+    /// Read status and HEAD, and the rest of the project when HEAD moved.
+    Look { repo: str, front: bool, patient: bool = false },
+    /// Read status and HEAD alone.
+    Now,
+    Commits,
+    Patch { id: str },
+}
+
+/// What the work thread tells the window about the project.
+@derive(Eq, Show)
+pub enum ProjectNews {
+    Now { repo: str, now: hades.engine.ProjectNow },
+    Facts { repo: str, facts: hades.engine.ProjectFacts },
+    Commits { repo: str, list: Vec<hades.engine.LastCommit> },
+    Patch { repo: str, id: str, text: str },
+    Trouble { repo: str, what: hades.engine.LookError },
+}
+
+/// What the person asks about the project on show.
+@derive(Eq, Show)
+pub enum ProjectMsg {
+    /// Look again after TooSlow, with up to a minute.
+    LookNow,
+    /// Show all the commits, not only the last five.
+    ShowAll,
+    /// Show one commit's change in the Change tool.
+    OpenCommit { id: str },
+}
+
+/// When the project should be looked at next.
+@derive(Eq, Show)
+pub enum ProjectStep {
+    Look { repo: str, front: bool, patient: bool = false },
+    Now,
+}
+
+/// One commit's change, as kept for the Change tool.
+@derive(Eq, Show)
+pub struct ProjectPatch { pub id: str = "", pub text: str = "" }
+
+/// The last answers for one open project.
+@derive(Eq, Show)
+pub struct ProjectEntry {
+    pub repo: str = "",
+    pub now: Option<hades.engine.ProjectNow> = .None,
+    pub facts: Option<hades.engine.ProjectFacts> = .None,
+    pub commits: Option<Vec<hades.engine.LastCommit>> = .None,
+    pub patch: Option<ProjectPatch> = .None,
+    pub open_commit: str = "",
+    pub trouble: Option<hades.engine.LookError> = .None,
+    pub too_slow: bool = false,
+    pub show_all: bool = false,
+    pub waiting: bool = false,
+    pub asked_ns: u64 = 0u64,
+    pub merged: bool = false,
+    pub look_now: bool = false,
+}
+
+/// Every open project's last answers, what the look timing saw, and asks not sent yet.
+@derive(Eq, Show)
+pub struct ProjectState {
+    pub entries: Vec<ProjectEntry> = [],
+    pub open: str = "",
+    pub sent_repo: str = "",
+    pub front: bool = false,
+    pub front_seen: bool = false,
+    pub outbox: Vec<ProjectAsk> = [],
+    pub branch_typed: bool = false,
+}
+
+pub fn ProjectState.entry(s: ProjectState, repo: str) -> Option<ProjectEntry> {
+    for e in s.entries {
+        if e.repo == repo { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// The last answers for the project on show.
+pub fn State.project_entry(s: State) -> Option<ProjectEntry> {
+    s.project.entry(s.places.open.clone())
+}
+
+fn project_index(s: ProjectState, repo: str) -> Option<u64> {
+    for i in 0..s.entries.len() {
+        if s.entries[i].repo == repo { return .Some(i) }
+    }
+    .None
+}
+
+fn project_head_moved(e: ProjectEntry) -> bool {
+    match e.now {
+        .Some(n) => match e.facts {
+            .Some(f) => n.head != f.head,
+            .None => true,
+        },
+        .None => e.facts is .Some(_),
+    }
+}
+
+/// What to ask of the work thread next, from the last answers and the clock.
+pub fn next_project_look(now: u64, state: ProjectState) -> Option<ProjectStep> {
+    let repo = state.open.clone()
+    if repo.is_empty() { return .None }
+    let found = project_index(state, repo.clone())
+    if found is .Some(i) {
+        if state.entries[i].look_now { return .Some(.Look { repo, front: state.front, patient: true }) }
+    }
+    if !state.front { return .None }
+    let .Some(i) = found else { return .Some(.Look { repo, front: state.front, patient: false }) }
+    if state.entries[i].waiting { return .None }
+    if state.entries[i].too_slow || state.entries[i].trouble is .Some(.TooSlow) { return .None }
+    if state.entries[i].trouble is .None {
+        let has_now = state.entries[i].now is .Some(_)
+        let has_facts = state.entries[i].facts is .Some(_)
+        if !has_now || !has_facts || project_head_moved(state.entries[i]) {
+            return .Some(.Look { repo, front: state.front, patient: false })
+        }
+    }
+    let entry_seen = state.entries[i].asked_ns
+    let entry_merged = state.entries[i].merged
+    let due = !state.front_seen || state.sent_repo != repo || entry_merged || now >= entry_seen + PROJECT_LOOK_NS
+    if !due { return .None }
+    if state.sent_repo != repo { return .Some(.Look { repo, front: state.front, patient: false }) }
+    let has_now = state.entries[i].now is .Some(_)
+    let has_facts = state.entries[i].facts is .Some(_)
+    if !has_now || !has_facts { return .Some(.Look { repo, front: state.front, patient: false }) }
+    .Some(.Now)
+}
+
+/// The project whose answers the window keeps: this tick's state, filled from the window.
+fn project_ensure(mut s: State, repo: str) -> u64 {
+    for i in 0..s.project.entries.len() {
+        if s.project.entries[i].repo == repo { return i }
+    }
+    s.project.entries.push(ProjectEntry { repo: repo.clone() })
+    s.project.entries.len() - 1u64
+}
+
+/// Whether a project still has a tab the window shows.
+fn project_open(s: State, repo: str) -> bool {
+    if repo.is_empty() { return false }
+    if s.places.open == repo { return true }
+    for p in s.places.visible() {
+        if p.repo == repo { return true }
+    }
+    false
+}
+
+/// The asks the work thread should get now, from the timing and the person's presses.
+pub fn take_project_jobs(mut s: State, now: u64) -> Vec<WorkJob> {
+    s.project.open = s.places.open.clone()
+    s.project.front = s.files.window_focused
+    let out: Vec<WorkJob> = []
+    match next_project_look(now, s.project) {
+        .Some(.Look { repo, front, patient }) => {
+            let i = project_ensure(mut s, repo.clone())
+            s.project.entries[i].waiting = true
+            s.project.entries[i].asked_ns = now
+            s.project.entries[i].merged = false
+            s.project.entries[i].look_now = false
+            if patient {
+                s.project.entries[i].too_slow = false
+                s.project.entries[i].trouble = .None
+            }
+            s.project.sent_repo = repo.clone()
+            out.push(.Project(.Look { repo, front, patient }))
+        }
+        .Some(.Now) => {
+            let i = project_ensure(mut s, s.places.open.clone())
+            s.project.entries[i].waiting = true
+            s.project.entries[i].asked_ns = now
+            s.project.entries[i].merged = false
+            out.push(.Project(.Now))
+        }
+        .None => {}
+    }
+    let queued = s.project.outbox.clone()
+    s.project.outbox = []
+    for ask in queued { out.push(.Project(ask.clone())) }
+    s.project.front_seen = s.project.front
+    out
+}
+
+/// Offers the branch that is checked out now, when the person has not typed another.
+fn project_offer_branch(mut s: State, repo: str, branch: str) -> bool {
+    if branch.is_empty() || s.project.branch_typed || s.new_task.repo != repo { return false }
+    if s.new_task.branch == branch { return false }
+    s.new_task.branch = branch.clone()
+    true
+}
+
+fn project_branch(s: ProjectState, repo: str) -> str {
+    for e in s.entries {
+        if e.repo == repo {
+            match e.now {
+                .Some(n) => return n.branch.clone(),
+                .None => return "",
+            }
+        }
+    }
+    ""
+}
+
+fn project_tests_command(s: ProjectState, repo: str) -> str {
+    for e in s.entries {
+        if e.repo == repo {
+            match e.facts {
+                .Some(f) => return f.tests.clone(),
+                .None => return "",
+            }
+        }
+    }
+    ""
+}
+
+/// Offers the project's usual test command where a new task's spec is first filled, when empty.
+pub fn State.project_offer_tests(mut s: State) -> bool {
+    if !s.drafts.test_command.is_empty() { return false }
+    let .Some(t) = s.task() else { return false }
+    if t.is_goal || !(t.station is .Spec) || !t.criteria.is_empty() { return false }
+    let tests = project_tests_command(s.project, t.repo.clone())
+    if tests.is_empty() { return false }
+    s.drafts.test_command = tests
+    true
+}
+
+/// Drops what belonged to a project whose tab is closed.
+pub fn State.project_forget_closed(mut s: State) {
+    let open = s.places.open.clone()
+    let before = s.project.entries.len()
+    let visible: Vec<str> = [p.repo.clone() for p in s.places.visible()]
+    let kept: Vec<ProjectEntry> = []
+    for e in s.project.entries.clone() {
+        if e.repo == open || visible.contains(e.repo.clone()) { kept.push(e.clone()) }
+    }
+    s.project.entries = kept
+    if s.project.entries.len() != before { s.project.outbox = [] }
+}
+
+/// Keeps the per-project state in step after a message or news.
+pub fn State.project_after(mut s: State) {
+    let _ = s.project_offer_tests()
+    let repo = s.new_task.repo.clone()
+    if !repo.is_empty() {
+        let branch = project_branch(s.project, repo.clone())
+        if !branch.is_empty() { let _ = project_offer_branch(mut s, repo, branch) }
+    }
+    s.project_forget_closed()
+}
+
+/// The tail every piece of news shares, with the project's own offers and cleanup.
+pub fn State.after_news(mut s: State) {
+    if !s.peek_valid() { s.peek = .None }
+    s.files_watch()
+    s.sync_change()
+    s.proof_watch()
+    s.project_after()
+}
+
+/// A task merged, so its project's status is read at once.
+pub fn State.project_note_merged(mut s: State, repo: str) {
+    for i in 0..s.project.entries.len() {
+        if s.project.entries[i].repo == repo { s.project.entries[i].merged = true }
+    }
+}
+
+fn project_take_now(mut s: State, repo: str, now: hades.engine.ProjectNow) -> bool {
+    if !project_open(s, repo.clone()) { return false }
+    let i = project_ensure(mut s, repo.clone())
+    let same = s.project.entries[i].now == .Some(now.clone())
+    let had_trouble = s.project.entries[i].trouble is .Some(_)
+    let was_slow = s.project.entries[i].too_slow
+    s.project.entries[i].now = .Some(now.clone())
+    s.project.entries[i].trouble = .None
+    s.project.entries[i].too_slow = false
+    s.project.entries[i].waiting = false
+    let branch = project_offer_branch(mut s, repo.clone(), now.branch.clone())
+    !same || had_trouble || was_slow || branch
+}
+
+fn project_take_facts(mut s: State, repo: str, facts: hades.engine.ProjectFacts) -> bool {
+    if !project_open(s, repo.clone()) { return false }
+    let i = project_ensure(mut s, repo.clone())
+    let same = s.project.entries[i].facts == .Some(facts.clone())
+    let had_trouble = s.project.entries[i].trouble is .Some(_)
+    let was_slow = s.project.entries[i].too_slow
+    s.project.entries[i].facts = .Some(facts.clone())
+    s.project.entries[i].trouble = .None
+    s.project.entries[i].too_slow = false
+    let offered = s.project_offer_tests()
+    !same || had_trouble || was_slow || offered
+}
+
+fn project_take_commits(mut s: State, repo: str, list: Vec<hades.engine.LastCommit>) -> bool {
+    if !project_open(s, repo.clone()) { return false }
+    let i = project_ensure(mut s, repo.clone())
+    let same = s.project.entries[i].commits == .Some(list.clone())
+    let had_trouble = s.project.entries[i].trouble is .Some(_)
+    s.project.entries[i].commits = .Some(list.clone())
+    s.project.entries[i].trouble = .None
+    !same || had_trouble
+}
+
+fn project_take_patch(mut s: State, repo: str, id: str, text: str) -> bool {
+    if !project_open(s, repo.clone()) { return false }
+    let i = project_ensure(mut s, repo.clone())
+    let patch = ProjectPatch { id: id.clone(), text: text.clone() }
+    let same = s.project.entries[i].patch == .Some(patch.clone())
+    let had_trouble = s.project.entries[i].trouble is .Some(_)
+    s.project.entries[i].patch = .Some(patch)
+    s.project.entries[i].trouble = .None
+    !same || had_trouble
+}
+
+fn project_take_trouble(mut s: State, repo: str, what: hades.engine.LookError) -> bool {
+    if !project_open(s, repo.clone()) { return false }
+    let i = project_ensure(mut s, repo.clone())
+    let same = s.project.entries[i].trouble == .Some(what.clone())
+    s.project.entries[i].trouble = .Some(what.clone())
+    s.project.entries[i].too_slow = what is .TooSlow
+    s.project.entries[i].waiting = false
+    s.project.entries[i].look_now = false
+    !same
+}
+
+/// Takes in one answer about a project. Says whether it changes what is shown.
+pub fn State.take_project_news(mut s: State, n: ProjectNews) -> bool {
+    match n {
+        .Now { repo, now } => project_take_now(mut s, repo.clone(), now.clone()),
+        .Facts { repo, facts } => project_take_facts(mut s, repo.clone(), facts.clone()),
+        .Commits { repo, list } => project_take_commits(mut s, repo.clone(), list.clone()),
+        .Patch { repo, id, text } => project_take_patch(mut s, repo.clone(), id.clone(), text.clone()),
+        .Trouble { repo, what } => project_take_trouble(mut s, repo.clone(), what.clone()),
+    }
+}
+
+/// What the person asked about the project on show.
+pub fn State.project_msg(mut s: State, m: ProjectMsg) -> Vec<Command> {
+    let repo = s.places.open.clone()
+    if repo.is_empty() { return [] }
+    match m {
+        .LookNow => {
+            let i = project_ensure(mut s, repo)
+            s.project.entries[i].look_now = true
+            s.project.entries[i].too_slow = false
+            s.project.entries[i].trouble = .None
+            s.project.entries[i].waiting = false
+        }
+        .ShowAll => {
+            let i = project_ensure(mut s, repo)
+            s.project.entries[i].show_all = true
+            if s.project.entries[i].commits is .None { s.project.outbox.push(.Commits) }
+        }
+        .OpenCommit { id } => {
+            let i = project_ensure(mut s, repo)
+            s.project.entries[i].open_commit = id.clone()
+            s.project.outbox.push(.Patch { id: id.clone() })
+            s.show_tool(.Change)
+        }
+    }
+    []
+}

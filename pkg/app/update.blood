@@ -130,7 +130,7 @@ priv fn State.draft_task(mut s: State, msg: Msg) -> Vec<Command> {
         .DropStep { at } => s.drafts.steps = without(s.drafts.steps, at)
         .DraftRepo { text } => s.new_task.repo = text.clone()
         .DraftTitle { text } => s.new_task.title = text.clone()
-        .DraftBranch { text } => s.new_task.branch = text.clone()
+        .DraftBranch { text } => { s.new_task.branch = text.clone(); s.project.branch_typed = true }
         .DraftLocalNetwork { on } => s.new_task.local_network = on
         .DraftIsGoal { on } => s.new_task.is_goal = on
         _ => {}
@@ -231,6 +231,7 @@ pub fn update(mut s: State, msg: Msg) -> Vec<Command> {
     for c in s.want_lists() { commands.push(c.clone()) }
     s.files_watch()
     for c in s.want_work() { commands.push(c.clone()) }
+    s.project_after()
     s.sync_change()
     s.proof_watch()
     commands
@@ -310,6 +311,7 @@ priv fn State.apply(mut s: State, msg: Msg) -> Vec<Command> {
         | .DraftMinutes { .. } | .DraftAtOnce { .. } | .DraftDayTokens { .. } | .DraftServer { .. } | .DraftToolchains { .. } | .CheckRole { .. } | .SaveSettings
         | .ToggleFace { .. } | .CloseFace => s.change_settings(msg)
         .Start(m) => s.starting_msg(m)
+        .Project(m) => s.project_msg(m)
         _ => s.draft_task(msg)
     }
 }
@@ -327,8 +329,21 @@ priv fn State.put_task(mut s: State, t: hades.core.Task) {
 
 /// Takes in what another thread reported.
 pub fn take_news(mut s: State, news: News) {
+    let _ = take_news_changed(mut s, news)
+}
+
+/// Takes in what another thread reported. Says whether it changes what is shown.
+pub fn take_news_changed(mut s: State, news: News) -> bool {
+    if news is .Project(_) {
+        let .Project(n) = news else { return false }
+        if !s.take_project_news(n) { return false }
+        s.window.stirred = true
+        s.after_news()
+        return true
+    }
     s.window.stirred = true
     match news {
+        .Project(_) => {}
         .Setup { config, keys } => {
             let typed = s.settings.config.name.clone()
             let keep = s.screen is .Settings && (match s.saved { .Some(old) => old.name != typed, .None => false }) && config.name != typed.trim()
@@ -349,6 +364,7 @@ pub fn take_news(mut s: State, news: News) {
                 s.folder_field = false
                 if s.screen is .NewTask || s.new_task.title.is_empty() {
                     s.new_task = TaskDraft { repo: p.repo.clone(), branch: p.branch.clone(), ..s.new_task.clone() }
+                    s.project.branch_typed = false
                 }
             }
         }
@@ -371,6 +387,7 @@ pub fn take_news(mut s: State, news: News) {
             if !s.files_dirty() { s.clear_task(task) }
         }
         .TaskChanged { task, added } => {
+            if task.status is .Merged { s.project_note_merged(task.repo.clone()) }
             let id = task.id.clone()
             let now_finished = task.is_finished()
             let was_finished = match (s.tasks.find { old => old.id == id }) {
@@ -416,7 +433,7 @@ pub fn take_news(mut s: State, news: News) {
             if !shown.is_empty() { s.holds.push(Hold { task: task.clone(), text: shown.clone() }) }
         }
         .AskRemove { task } => s.ask_remove = task.clone()
-        .Day { used } => s.day_used = used
+        .Day { used, by } => { s.day_used = used; s.day_by = by.clone() }
         .Notice { text } => s.notice = text.clone()
         .Problem { text } => {
             s.problem = s.team().words(text)
@@ -431,8 +448,6 @@ pub fn take_news(mut s: State, news: News) {
         .FileList { .. } | .FileRead { .. } | .FileSaved { .. } => s.files_news(news.clone())
         .Hub(n) => s.take_hub_news(n)
     }
-    if !s.peek_valid() { s.peek = .None }
-    s.files_watch()
-    s.sync_change()
-    s.proof_watch()
+    s.after_news()
+    true
 }
