@@ -72,6 +72,8 @@ priv fn pv_pid(path: str) -> str needs { std.r#test.Asserts, std.sys.Fs } {
 
 priv fn pv_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
 
+priv fn pv_pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
 priv fn pv_look(task: str, path: str, width: u64) -> std.Result<hades.engine.PageLook, str> needs { hades.engine.Page } {
     try { .Ok(hades.engine.Page.look(task, path, width)?) } catch {
         hades.engine.PageError.Failed { why } => .Err(why.clone())
@@ -491,20 +493,29 @@ test "an app and all it started end when Hades is gone, however it went" {
         std.sys.Fs.make_dir_all("$root/wt")?
         std.sys.Fs.make_dir_all("$root/home")?
         let policy = hades.engine.SandboxPolicy { worktree: "$root/wt", private_dir: "$root/home", network: .Local }
-        let script = "(trap '' TERM HUP; echo $$$$ > main.pid; sleep 30) & echo $$! > child.pid; sleep 30"
+        let script = r#"(trap '' TERM HUP; while true; do printf a >> grow.txt; sleep 0.05; done) &
+while true; do sleep 0.1; done"#
         let .Ok(child) = spawn_sandboxed(policy, script) else { std.r#test.fail_msg("it did not start"); return }
+        let growth = "$root/wt/grow.txt"
         let end = std.sys.Clock.now() + 5_000_000_000u64
-        while !pv_exists("$root/wt/child.pid") && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(20)) }
-        std.sys.Clock.sleep(std.time.millis(100))
-        let main = pv_pid("$root/wt/main.pid")
-        let other = pv_pid("$root/wt/child.pid")
+        while !pv_exists(growth) && std.sys.Clock.now() < end { pv_pause(20) }
+        assert pv_exists(growth)
+        let before = (std.sys.Fs.read_text(growth) ?? "").len()
+        pv_pause(200)
+        let growing = (std.sys.Fs.read_text(growth) ?? "").len()
+        assert growing > before
         // What the system does to the pipe of a process that dies.
         child.close_stdin()
         // A dead process stays in the list until its parent has asked how it ended.
         let ended = child.wait_within(5_000_000_000u64) ?? .None
-        pv_gone(main)
-        pv_gone(other)
+        match ended {
+            .Some(.Signal { number }) => assert number == 9 && !(std.os.target() is .Linux)
+            .Some(.Code { code }) => assert code == 137 && std.os.target() is .Linux
+            _ => assert false
+        }
+        let stopped = (std.sys.Fs.read_text(growth) ?? "").len()
+        pv_pause(300)
+        assert (std.sys.Fs.read_text(growth) ?? "").len() == stopped
         child.abort()
-        assert ended is .Some(.Signal { number: 9 })
     }
 }
