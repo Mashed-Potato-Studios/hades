@@ -24,6 +24,14 @@
 - **The commit can hold exactly what the person saw:** the same names, each followed by a zero byte, go to `git --literal-pathspecs add --pathspec-from-file=- --pathspec-file-nul` through standard input. Names with spaces, letters such as `ä`, and `[` work.
 - Keys: `ui.desktop.CredentialHost` is a service, and `OnePass` in `pkg/app/services.blood` shows how a layer wraps the service of the same name. All key names in Hades and Charon pass through that service.
 - `/usr/bin/git` on a Mac without Apple's developer tools is only a stub that opens Apple's installer window. `/usr/bin/xcode-select -p` ends with 0 when real tools are there and opens nothing.
+- **What Git says when a copy goes wrong** (Git of Apple's tools, `LC_ALL=C`, exit code 128 each time). Every ssh failure ends with the same four lines, "fatal: Could not read from remote repository. / Please make sure you have the correct access rights / and the repository exists.", so the last line is useless there; the line before it counts:
+  - private or not there, over https: `fatal: could not read Username for 'https://github.com': terminal prompts disabled`. GitHub answers the same for both. With a saved sign-in: `remote: Repository not found.` or `fatal: Authentication failed for '…'`.
+  - not there on other servers: `fatal: repository 'https://example.com/a/b.git/' not found`
+  - no such host: `Could not resolve host: NAME`; over ssh `ssh: Could not resolve hostname NAME: …`
+  - nobody answers: `Failed to connect to HOST port N after N ms: …`
+  - ssh does not know the host: `Host key verification failed.`
+  - ssh is not let in: `git@github.com: Permission denied (publickey).`
+- An empty project copies with exit code 0 and "warning: You appear to have cloned an empty repository."; then `rev-parse --verify HEAD` fails.
 
 ## How it hangs together
 
