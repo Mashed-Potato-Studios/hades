@@ -29,7 +29,9 @@ Settings, the log of every task and the agents' copies of your projects are in H
 
 This site sets no cookies and counts nobody. It loads nothing from other companies.
 
-It is hosted by Vercel. Like every host, Vercel sees the internet address you come from, the page you ask for and what your browser says about itself. Its rules are in [Vercel's privacy notice](https://vercel.com/legal/privacy-policy).
+If you ask for an invite, your email address and what you wrote go through Resend, a company that delivers email, to our inbox. We use them only to answer you. Resend's rules are in [its privacy policy](https://resend.com/legal/privacy-policy).
+
+This site is hosted by Vercel. Like every host, Vercel sees the internet address you come from, the page you ask for and what your browser says about itself. Its rules are in [Vercel's privacy notice](https://vercel.com/legal/privacy-policy).
 
 ## Your invite
 

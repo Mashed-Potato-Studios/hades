@@ -1,0 +1,75 @@
+/// The starts thread: makes and later looks at and copies projects, one job at a time.
+namespace hades.app
+
+/// What is sent to the starts thread.
+@derive(Eq, Show)
+pub enum StartJob {
+    Create { name: str, place: str }
+}
+
+/// What the starts thread tells the window.
+@derive(Eq, Show)
+pub enum StartNews {
+    Busy { text: str }
+    Done { repo: str, branch: str }
+    Failed { why: str }
+}
+
+pub const START_CREATE_BUSY: str = "Creating the project..."
+priv const START_WAIT_NS: u64 = 100_000_000
+
+priv fn start_tell(w: Wires, n: StartNews) { let _ = w.news.try_send(.Start(n.clone())) }
+
+/// Whether the running job was asked to stop, or the thread is closing.
+pub fn start_stopped(w: Wires) -> bool {
+    if w.starts.is_closed() { return true }
+    loop {
+        match w.start_stop.try_recv() {
+            .Ok(_) => return true,
+            .Err(.Empty) => return false,
+            .Err(.Closed) => return true,
+        }
+    }
+}
+
+priv fn drain_stops(w: Wires) {
+    while w.start_stop.try_recv() is .Ok(_) {}
+}
+
+/// Runs one starting job and tells the window how it ended.
+fn run_start_job(move job: StartJob, w: Wires) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    match job {
+        .Create { name, place } => {
+            start_tell(w, .Busy { text: START_CREATE_BUSY.clone() })
+            let made: std.Result<str, str> = try { .Ok(hades.engine.make_project(place.clone(), name.clone())?) } catch {
+                hades.engine.StartError.Refused { why } => .Err(why.clone()),
+            }
+            match made {
+                .Ok(repo) => start_tell(w, .Done { repo, branch: "main" }),
+                .Err(why) => start_tell(w, .Failed { why: why.clone() }),
+            }
+        }
+    }
+}
+
+/// Does one job at a time until `starts` closes. Tests pass another job runner.
+priv fn run_starts_with(dir: str, w: Wires, run: |StartJob| -> ()) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let _ = dir
+    loop {
+        match w.starts.recv_timeout(START_WAIT_NS) {
+            .Ok(job) => {
+                if w.starts.is_closed() { break }
+                drain_stops(w)
+                run(job)
+                if w.starts.is_closed() { break }
+            }
+            .Err(.Closed) => break,
+            .Err(.Timeout) => if w.starts.is_closed() { break },
+        }
+    }
+}
+
+/// The starts thread. Ends when `starts` closes; closing Hades stops the running job too.
+pub fn run_starts(dir: str, w: Wires) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    run_starts_with(dir, w, |job: StartJob| -> () { run_start_job(job.clone(), w) })
+}

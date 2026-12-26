@@ -2,7 +2,7 @@
 namespace hades.site
 
 @derive(std.Json)
-priv struct Settings { pub contact: str = "" }
+priv struct Settings { pub contact: str = "", pub home: str = "", pub date: str = "" }
 
 /// The version in the text of `pkg/app/version.blood`.
 pub fn read_version(text: str) -> Option<str> {
@@ -50,19 +50,26 @@ pub fn settings_contact(text: str) -> str fails { std.json.Bad } {
     s.contact.trim()
 }
 
-priv fn read_contact(root: str, mut warnings: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn read_settings(root: str, mut warnings: Vec<str>) -> Settings needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let path = std.path.join(root, "site/settings.json")
     if !(std.sys.Fs.exists(path)?) {
-        warnings.push("site/settings.json is missing; using hello@hades.example.")
-        return "hello@hades.example"
+        warnings.push("site/settings.json is missing; using hello@hades.example and https://hades.example.")
+        return Settings { contact: "hello@hades.example", home: "https://hades.example", date: "" }
     }
     let text = std.sys.Fs.read_text(path)?
-    let contact = settings_contact(text)?
+    let s = std.json.decode<Settings>(text)?
+    let contact = s.contact.trim()
+    let home = s.home.trim()
+    let date = s.date.trim()
     if contact.is_empty() {
         warnings.push("site/settings.json has no contact address; using hello@hades.example.")
-        return "hello@hades.example"
+        contact = "hello@hades.example"
     }
-    contact
+    if home.is_empty() {
+        warnings.push("site/settings.json has no home address; using https://hades.example.")
+        home = "https://hades.example"
+    }
+    Settings { contact: contact, home: home, date: date }
 }
 
 priv fn read_pages(root: str) -> Vec<hades.site.Page> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
@@ -122,6 +129,7 @@ priv fn read_assets(root: str, window: Option<str>, mut warnings: Vec<str>) -> V
     if std.sys.Fs.exists(std.path.join(root, "site/site.js"))? {
         assets.push(("site.js", std.sys.Fs.read(std.path.join(root, "site/site.js"))?))
     }
+    assets.push(("api/ask.mjs", std.sys.Fs.read(std.path.join(root, "site/ask.mjs"))?))
     assets.push(("icon.svg", std.sys.Fs.read(std.path.join(root, "pkg/app/icon/hades.svg"))?))
     for name in ["hades-headings.ttf", "hades-text-regular.ttf", "hades-text-semibold.ttf", "hades-mono.ttf"] {
         assets.push(("fonts/$name", std.sys.Fs.read(std.path.join(root, "pkg/app/fonts/$name"))?))
@@ -142,24 +150,30 @@ priv fn read_assets(root: str, window: Option<str>, mut warnings: Vec<str>) -> V
     assets
 }
 
-priv fn sample_input(version: str, contact: str, pages: Vec<hades.site.Page>, news: Vec<hades.site.NewsPage>, assets: Vec<(str, Vec<u8>)>) -> hades.site.SiteInput {
-    hades.site.SiteInput {
-        home: "https://hades.example",
-        contact: contact.clone(),
-        version: version.clone(),
-        date: "2026-12-27",
-        nightly: .None,
-        downloads: [
+priv fn build_input(version: str, settings: Settings, pages: Vec<hades.site.Page>, news: Vec<hades.site.NewsPage>, assets: Vec<(str, Vec<u8>)>, samples: bool) -> hades.site.SiteInput {
+    let downloads: Vec<hades.site.Download> = if samples {
+        [
             hades.site.Download { system: "mac-arm64", path: "Hades-${version}.dmg", size: 7_100_000u64 },
             hades.site.Download { system: "linux-x64", path: "hades-${version}-linux-x64.tar.gz", size: 13_400_000u64 },
             hades.site.Download { system: "linux-arm64", path: "hades-${version}-linux-arm64.tar.gz", size: 13_400_000u64 },
-        ],
-        nightly_downloads: [],
-        nightly_news: [],
-        invites: [
+        ]
+    } else { [] }
+    let invites: Vec<hades.site.Invite> = if samples {
+        [
             hades.site.Invite { secret: "samplepreview", name: "Ada", channel: "preview" },
             hades.site.Invite { secret: "samplenightly", name: "", channel: "nightly" },
-        ],
+        ]
+    } else { [] }
+    hades.site.SiteInput {
+        home: settings.home.clone(),
+        contact: settings.contact.clone(),
+        version: version.clone(),
+        date: settings.date.clone(),
+        nightly: .None,
+        downloads: downloads,
+        nightly_downloads: [],
+        nightly_news: [],
+        invites: invites,
         pages: pages.clone(),
         news: news.clone(),
         assets: assets.clone(),
@@ -177,34 +191,67 @@ priv fn write_files(out: str, files: Vec<hades.site.SiteFile>) -> () needs { std
 }
 
 /// Builds the site from the repository at `root` and writes it to `out`. Returns the warnings and the file count.
-pub fn build_site(root: str, out: str, window: Option<str>) -> (Vec<str>, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, hades.site.SiteError } {
+pub fn build_site(root: str, out: str, window: Option<str>, samples: bool) -> (Vec<str>, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, hades.site.SiteError } {
     let warnings: Vec<str> = []
+    if !samples && (std.sys.Fs.exists(std.path.join(out, "i"))?) {
+        fail hades.site.SiteError.BadInput { what: "${out} still holds invites from an earlier build" }
+    }
+    let settings = read_settings(root, mut warnings)?
+    if settings.date.trim().is_empty() {
+        fail hades.site.SiteError.BadInput { what: "date" }
+    }
     let version_text = std.sys.Fs.read_text(std.path.join(root, "pkg/app/version.blood"))?
     let version = match read_version(version_text) {
         .Some(v) => v,
         .None => fail hades.site.SiteError.BadInput { what: "version" },
     }
-    let contact = read_contact(root, mut warnings)?
     let assets = read_assets(root, window, mut warnings)?
     let pages = read_pages(root)?
-    let news = read_news(root, "2026-12-27")?
-    let input = sample_input(version, contact, pages, news, assets)
+    let news = read_news(root, settings.date)?
+    let input = build_input(version, settings, pages, news, assets, samples)
     let files = hades.site.site_files(input)?
     write_files(out, files)?
     (warnings, files.len())
 }
 
+priv const USAGE: str = "Say a folder for the site: blood run hades.site.main -- FOLDER [WINDOW_PICTURE] [--samples] (--samples is only for looking at it on this computer)"
+
+priv struct SiteArgs { pub out: str, pub window: Option<str>, pub samples: bool }
+
+priv fn parse_args(args: Vec<str>) -> Option<SiteArgs> {
+    if args.len() < 1u64 { return .None }
+    let folder = args[0].clone()
+    if folder.starts_with("--") { return .None }
+    let window: Option<str> = .None
+    let samples = false
+    for idx in 1..args.len() {
+        let arg = args[idx].clone()
+        if arg == "--samples" {
+            samples = true
+        } else if arg.starts_with("--") {
+            return .None
+        } else if window is .None {
+            window = .Some(arg)
+        } else {
+            return .None
+        }
+    }
+    .Some(SiteArgs { out: folder, window: window, samples: samples })
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio } {
         let args = std.os.args()
-        if args.len() < 1u64 {
-            std.sys.Stdio.eprintln("Say a folder for the site: blood run hades.site.main -- FOLDER [WINDOW_PICTURE]")
-            return 2
+        let parsed = match parse_args(args) {
+            .Some(v) => v,
+            .None => {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            },
         }
-        let out = args[0].clone()
-        let window: Option<str> = if args.len() >= 2u64 { Option.Some(args[1].clone()) } else { Option.None }
+        let SiteArgs { out, window, samples } = move parsed
         let why = try {
-            let (warnings, count) = build_site("", out, window)?
+            let (warnings, count) = build_site("", out, window, samples)?
             for w in warnings { std.sys.Stdio.eprintln(w) }
             let line = "Wrote $count files to $out.\n"
             std.sys.Stdio.write_out(line) ?? ()

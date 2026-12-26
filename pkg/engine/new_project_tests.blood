@@ -1,0 +1,325 @@
+/// Starting a project with real Git in a temporary folder, and whether Git is there.
+namespace hades.engine
+
+bundle ProjHost = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, charon.crypto.System }
+
+priv layer ProbeProc(log: std.sync.Channel<str>, ok: bool): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let line = cmd.program.clone()
+        for a in cmd.args { line.push(" "); line.push(a.clone()) }
+        let _ = log.try_send(line)
+        let code: u8 = if ok { 0u8 } else { 1u8 }
+        std.sys.Output { status: std.sys.Exit.Code { code }, stdout: "", stderr: "" }
+    }
+    ..
+}
+
+/// A file system that fails one folder creation once, after something else appeared beside it.
+priv layer FailDirFs(blocked: str, foreign: str): std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        if path == blocked {
+            let _ = try { std.sys.Fs.write(foreign.clone(), std.bytes.of_str("kept"))?; true } catch { std.sys.IoError { .. } => false }
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    ..
+}
+
+/// A file system that cannot write .gitignore, and puts a file in a folder made above the place.
+priv layer FailIgnoreFs(blocked: str, foreign: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == blocked {
+            let _ = try { std.sys.Fs.write(foreign.clone(), std.bytes.of_str("kept"))?; true } catch { std.sys.IoError { .. } => false }
+            fail std.sys.io(std.sys.IoKind.Denied, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+/// A file system where somebody puts a file at `path` just before it is opened.
+priv layer PlantBeforeOpenFs(path: str, words: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(target: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if target == path {
+            let there = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+            if !there { let _ = try { std.sys.Fs.write(path.clone(), std.bytes.of_str(words.clone()))?; true } catch { std.sys.IoError { .. } => false } }
+        }
+        std.sys.Fs.open(target, how)?
+    }
+    ..
+}
+
+/// A file system where removing the first file lets something else appear in a folder this run made.
+priv layer KeepParentFs(foreign: str): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path.ends_with("README.md") {
+            let there = try { std.sys.Fs.exists(foreign.clone())? } catch { std.sys.IoError { .. } => false }
+            if !there { let _ = try { std.sys.Fs.write(foreign.clone(), std.bytes.of_str("kept"))?; true } catch { std.sys.IoError { .. } => false } }
+        }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+priv fn pj_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn pj_sh(cwd: str, script: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let spec = RunSpec { program: "/bin/sh", args: ["-ec", script.clone()], cwd: cwd.clone(), env: ["PATH=/usr/bin:/bin", "HOME=/var/empty"] }
+    if run_streaming(spec, { _ => true })? != .Exited(0) { std.r#test.fail_msg("script failed: $script") }
+}
+
+priv fn pj_read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+priv fn pj_make(place: str, name: str) -> str needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    try { make_project(place.clone(), name.clone())? } catch {
+        StartError.Refused { why } => { std.r#test.fail_msg("make_project failed: $why"); "" },
+    }
+}
+
+test "Mac asks xcode-select -p alone, and other systems ask git --version" {
+    assert git_probe_command(.MacOs).0 == "/usr/bin/xcode-select"
+    assert git_probe_command(.MacOs).1 == ["-p"]
+    assert git_probe_command(.Linux).0 == GIT_PROGRAM
+    assert git_probe_command(.Linux).1 == ["--version"]
+    assert git_probe_command(.Windows).0 == GIT_PROGRAM
+}
+
+test "the system decides what it offers when Git is missing or there" {
+    let log = std.sync.Channel.unbounded<str>()
+    provide { std.sys.Clock.Live, std.sys.SystemProcess, ProbeProc(log, true) } {
+        assert git_there_on(.MacOs) is .Yes
+        assert git_there_on(.Linux) is .Yes
+    }
+    match log.try_recv() {
+        .Ok(line) => assert line == "/usr/bin/xcode-select -p",
+        .Err(_) => assert false,
+    }
+    match log.try_recv() {
+        .Ok(line) => assert line == "/usr/bin/git --version",
+        .Err(_) => assert false,
+    }
+    assert log.try_recv() is .Err(.Empty)
+    std.sync.Channel.release(move log)
+
+    let bad = std.sync.Channel.unbounded<str>()
+    provide { std.sys.Clock.Live, std.sys.SystemProcess, ProbeProc(bad, false) } {
+        assert git_there_on(.MacOs) is .OffersInstall
+        assert git_there_on(.Linux) is .No
+    }
+    assert bad.try_recv() is .Ok("/usr/bin/xcode-select -p")
+    assert bad.try_recv() is .Ok("/usr/bin/git --version")
+    assert bad.try_recv() is .Err(.Empty)
+    std.sync.Channel.release(move bad)
+}
+
+test "a new project holds the two files, main, and a first commit by the person" {
+    provide { ProjHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let home = "$root/home"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Env.Test.set("HOME", home.clone())
+        std.sys.write_text("$home/.gitconfig", "[user]\n\tname = Pat Stone\n\temail = pat@example.com\n")?
+        let place = "$root/places/tide-shop"
+        let real = pj_make(place.clone(), "Tide shop")
+        assert real == place
+        assert pj_read("$real/README.md") == "# Tide shop\n\n"
+        let ignore = pj_read("$real/.gitignore")
+        let want_lines: Vec<str> = ["# Installed and built", "node_modules/", ".venv/", "target/", "build/", "dist/", "# Secrets", ".env", ".env.*", "!.env.example", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "# System", ".DS_Store", ""]
+        assert ignore == std.text.join(want_lines, "\n")
+        assert git_read(repo_place(real.clone()), ["rev-parse", "--abbrev-ref", "HEAD"])?.trim() == "main"
+        assert git_read(repo_place(real.clone()), ["log", "-1", "--format=%s"])?.trim() == "Start Tide shop"
+        assert git_read(repo_place(real.clone()), ["log", "-1", "--format=%an <%ae>"])?.trim() == "Pat Stone <pat@example.com>"
+        let files = git_read(repo_place(real.clone()), ["ls-files"])?
+        let names: Vec<str> = []
+        for line in files.lines() { if !line.is_empty() { names.push(line.clone()) } }
+        names.sort()
+        assert names == [".gitignore", "README.md"]
+    }
+}
+
+test "with no Git name the first commit is Hades', and missing parents and an empty folder work" {
+    provide { ProjHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let home = "$root/home"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Env.Test.set("HOME", home.clone())
+        let place = "$root/one/two/three"
+        std.sys.Fs.make_dir_all(place.clone())?
+        let real = pj_make(place.clone(), "Empty Start")
+        assert real == place
+        assert git_read(repo_place(real.clone()), ["log", "-1", "--format=%an <%ae>|%cn <%ce>"])?.trim() == "Hades <hades@hades.invalid>|Hades <hades@hades.invalid>"
+        assert git_read(repo_place(real.clone()), ["log", "-1", "--format=%s"])?.trim() == "Start Empty Start"
+        let deeper = pj_make("$root/four/five/six/shop", "Shop")
+        assert deeper == "$root/four/five/six/shop"
+        assert pj_read("$deeper/README.md") == "# Shop\n\n"
+    }
+}
+
+test "a folder with files, even one hidden file, or a file at the place is refused in the design's words" {
+    provide { ProjHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let full = "$root/full"
+        std.sys.Fs.make_dir_all(full.clone())?
+        std.sys.write_text("$full/.secret", "x")?
+        let why = try { let _ = make_project(full.clone(), "Tide shop")?; "" } catch { StartError.Refused { why } => why.clone() }
+        assert why == FOLDER_HAS_FILES
+        assert pj_exists("$full/.secret") && !pj_exists("$full/README.md")
+        let file = "$root/where-a-file-is"
+        std.sys.write_text(file.clone(), "x")?
+        let why2 = try { let _ = make_project(file.clone(), "Tide shop")?; "" } catch { StartError.Refused { why } => why.clone() }
+        assert why2.contains(file) && why2.contains("file")
+        assert pj_read(file) == "x"
+    }
+}
+
+test "a place inside another project is refused with that project's name" {
+    provide { ProjHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let home = "$root/home"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Env.Test.set("HOME", home.clone())
+        let repo = "$root/outer"
+        std.sys.Fs.make_dir_all(repo.clone())?
+        pj_sh(repo.clone(), "git init -q --template= -b main && printf hi > a.txt && git add a.txt && git -c user.name=t -c user.email=t@t.invalid commit -qm start")?
+        let inside = "$repo/deep/new"
+        let why = try { let _ = make_project(inside.clone(), "Tide shop")?; "" } catch { StartError.Refused { why } => why.clone() }
+        assert why.contains("is inside the project $repo")
+        assert why.contains(inside)
+        assert !pj_exists("$repo/deep")
+    }
+}
+
+test "a place that is not absolute after ~ is understood is refused with a sentence" {
+    provide { ProjHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let home = "$root/home"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Env.Test.set("HOME", home.clone())
+        for bad in ["", "  ", "relative/shop", "~someone/shop"] {
+            let why = try { let _ = make_project(bad.clone(), "Tide shop")?; "" } catch { StartError.Refused { why } => why.clone() }
+            assert why.contains("full path") && why.contains("~/Projects")
+        }
+        let real = pj_make("~/Projects/shop", "Shop")
+        assert real == "$home/Projects/shop"
+        assert pj_exists("$real/.git")
+    }
+}
+
+test "after each step fails once, everything made is gone and an empty folder that was there stays" {
+    provide { ProjHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let home = "$root/home"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Env.Test.set("HOME", home.clone())
+        let steps = ["folder", "files", "init", "add", "commit"]
+        for step in steps {
+            let fresh = "$root/fresh-$step/one/two/project"
+            let why = try { let _ = make_project_fail_at(fresh.clone(), "Tide shop", step)?; "" } catch { StartError.Refused { why } => why.clone() }
+            assert why.contains("project") || why.contains("fresh-$step")
+            assert !pj_exists(fresh) && !pj_exists("$root/fresh-$step")
+            let existing = "$root/existing-$step"
+            std.sys.Fs.make_dir_all(existing.clone())?
+            let why2 = try { let _ = make_project_fail_at(existing.clone(), "Tide shop", step)?; "" } catch { StartError.Refused { why } => why.clone() }
+            assert why2.contains(existing)
+            assert pj_exists(existing)
+            assert std.sys.Fs.list(existing)?.len() == 0u64
+        }
+    }
+}
+
+test "folders that were made stay when something else appeared in them" {
+    provide { ProjHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let home = "$root/home"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Env.Test.set("HOME", home.clone())
+
+        let base = "$root/folder-case"
+        let first = "$base/top"
+        let blocked = "$first/two"
+        let foreign = "$first/kept.txt"
+        let why = try {
+            provide { FailDirFs(blocked.clone(), foreign.clone()) } {
+                let _ = make_project("$blocked/project", "Tide shop")?
+                ""
+            }
+        } catch { StartError.Refused { why } => why.clone() }
+        assert why.contains("could not be made")
+        assert !pj_exists(blocked) && !pj_exists("$blocked/project")
+        assert pj_exists(first) && pj_read(foreign) == "kept"
+
+        let base2 = "$root/files-case"
+        let parent = "$base2/top"
+        let place2 = "$parent/middle/project"
+        let foreign2 = "$parent/kept.txt"
+        let why2 = try {
+            provide { FailIgnoreFs("$place2/.gitignore", foreign2.clone()) } {
+                let _ = make_project(place2.clone(), "Tide shop")?
+                ""
+            }
+        } catch { StartError.Refused { why } => why.clone() }
+        assert why2.contains("could not be made")
+        assert !pj_exists(place2) && !pj_exists("$parent/middle")
+        assert pj_exists(parent) && pj_read(foreign2) == "kept"
+    }
+}
+
+test "when a file removal lets another file appear, the folder that holds it stays" {
+    provide { ProjHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let home = "$root/home"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Env.Test.set("HOME", home.clone())
+        let parent = "$root/keep/top"
+        let place = "$parent/project"
+        let foreign = "$parent/kept.txt"
+        let why = try {
+            provide { KeepParentFs(foreign.clone()) } {
+                let _ = make_project_fail_at(place.clone(), "Tide shop", "commit")?
+                ""
+            }
+        } catch { StartError.Refused { why } => why.clone() }
+        assert why.contains("could not make the first commit")
+        assert !pj_exists(place) && !pj_exists("$place/.git") && !pj_exists("$place/README.md")
+        assert pj_exists(parent) && pj_read(foreign) == "kept"
+    }
+}
+
+test "a file put there before writing is never replaced" {
+    provide { ProjHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let home = "$root/home"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Env.Test.set("HOME", home.clone())
+        let place = "$root/race/project"
+        let readme = "$place/README.md"
+        let why = try {
+            provide { PlantBeforeOpenFs(readme.clone(), "someone else's file") } {
+                let _ = make_project(place.clone(), "Tide shop")?
+                ""
+            }
+        } catch { StartError.Refused { why } => why.clone() }
+        assert why.contains("could not be written")
+        assert pj_read(readme) == "someone else's file"
+        assert !pj_exists("$place/.git") && !pj_exists("$place/.gitignore")
+    }
+}
