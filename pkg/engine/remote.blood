@@ -30,8 +30,6 @@ pub enum Pushed {
 priv const NET_TIMEOUT_NS: u64 = 600_000_000_000
 priv const WHY_LFS: str = "This change holds files kept with Git LFS. Hades cannot send those yet."
 priv const WHY_BRANCH: str = "That branch name cannot be used."
-priv const WHY_SETTINGS: str = "The project's Git settings send the address somewhere else."
-priv const WHY_INCLUDE: str = "The project's Git settings include another file."
 
 /// One network command's output, with the token gone.
 priv struct NetOut {
@@ -39,11 +37,11 @@ priv struct NetOut {
     pub text: str = ""
     pub stopped: bool = false
     pub trouble: str = ""
-    pub refused: bool = false
+    pub refs: Vec<str> = []
 }
 
-priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+priv fn remove_tree_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 /// Writes the credential at mode 0600 from the start. Called for one command and removed after it.
@@ -53,16 +51,25 @@ priv fn write_credential(path: str, token: str) needs { std.sys.Fs } fails { std
     std.sys.Fs.write_all(fd, "https://x-access-token:$token@github.com\n")?
 }
 
-/// A new name in the requests folder. The clock and a counter make it unique and unpredictable
-/// enough for a file whose contents are already private.
-priv fn credential_path(r: Remote) -> str needs { std.sys.Clock } {
-    "${r.requests}/cred-${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}"
+/// One single-quoted shell word: a space stays in the word and ' closes, escapes and reopens.
+priv fn single_quoted(text: str) -> str {
+    "'${std.text.replace(text, "'", "'\\''")}'"
 }
 
-priv fn net_extra(r: Remote, path: str) -> GitExtra {
+priv fn credential_option(path: str) -> str {
+    "credential.helper=store --file=${single_quoted(path)}"
+}
+
+/// A new name in the requests folder. The clock and a counter make it unique and unpredictable
+/// enough for a file whose contents are already private.
+priv fn net_path(r: Remote) -> str needs { std.sys.Clock } {
+    "${r.requests}/net-${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}"
+}
+
+priv fn net_extra(r: Remote, path: str, objects: str) -> GitExtra {
     let config: Vec<str> = [
         "credential.helper=",
-        "credential.helper=store --file=$path",
+        credential_option(path),
         "protocol.allow=never",
         "protocol.https.allow=always",
         "protocol.http.allow=never",
@@ -77,41 +84,65 @@ priv fn net_extra(r: Remote, path: str) -> GitExtra {
         "core.askPass=/usr/bin/false",
     ]
     if r.allow_file { config.push("protocol.file.allow=always") } else { config.push("protocol.file.allow=never") }
-    // URL-specific settings win over the plain ones, also over `-c`, so close the
-    // dangerous keys for this exact address too.
-    if r.url.starts_with("https://") {
-        config.push("http.${r.url}.sslVerify=true")
-        config.push("http.${r.url}.proxy=")
-        config.push("http.${r.url}.extraHeader=")
-        config.push("http.${r.url}.followRedirects=false")
-    }
     GitExtra {
-        config, env: ["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"], timeout_ns: NET_TIMEOUT_NS
+        config
+        env: ["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_OBJECT_DIRECTORY=$objects"]
+        timeout_ns: NET_TIMEOUT_NS
         program: r.program.clone()
     }
 }
 
-/// Why the project's own Git settings are refused before a command that carries the token.
-priv fn settings_trouble(repo: str, url: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+/// A read about the project, before a network command. Nothing here carries the token.
+priv fn project_out(repo: str, args: Vec<str>) -> Option<GitOut> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let extra = GitExtra { env: ["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"] }
-    let out = try {
-        git_raw(repo_place(repo), ["config", "--local", "--no-includes", "--null", "--list"], false, "", extra)?
+    try { .Some(git_raw(repo_place(repo), args, true, "", extra)?) } catch {
+        GitError.Failed { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn project_line(repo: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match project_out(repo, args) {
+        .Some(out) => if out.code == 0 { out.text.trim().clone() } else { "" }
+        .None => ""
+    }
+}
+
+priv fn init_net_git(git_dir: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let extra = GitExtra { env: ["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"] }
+    let ran: Option<GitOut> = try {
+        .Some(git_raw(GitPlace { git_dir: "", work_tree: "" }, ["init", "-q", "--bare", "--template=", git_dir.clone()], true, "", extra)?)
     } catch {
-        GitError.Failed { .. } => return ""
-        std.sys.IoError { .. } => return ""
+        GitError.Failed { .. } => .None
+        std.sys.IoError { .. } => .None
     }
-    if out.code != 0 { return "" }
-    for entry in out.text.split("\0") {
-        if entry.is_empty() { continue }
-        let at = entry.find("\n") ?? entry.len
-        let key = std.text.lower(entry[0..at].clone())
-        let value = if at < entry.len { entry[at + 1..entry.len].clone() } else { "" }
-        if key.starts_with("include.") || key.starts_with("includeif.") { return WHY_INCLUDE.clone() }
-        if key.starts_with("url.") && (key.ends_with(".insteadof") || key.ends_with(".pushinsteadof")) {
-            if url.starts_with(value) { return WHY_SETTINGS.clone() }
-        }
+    match ran {
+        .Some(out) => out.code == 0
+        .None => false
     }
-    ""
+}
+
+/// Reads a commit named by a ref in the throwaway folder, with the project's objects.
+priv fn net_commit(git_dir: str, objects: str, rev: str) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let extra = GitExtra { env: ["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_OBJECT_DIRECTORY=$objects"] }
+    let place = GitPlace { git_dir: git_dir.clone(), work_tree: "" }
+    let ran: Option<GitOut> = try {
+        .Some(git_raw(place, ["rev-parse", "--verify", "--end-of-options", "$rev^{commit}"], true, "", extra)?)
+    } catch {
+        GitError.Failed { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+    match ran {
+        .Some(out) => if out.code == 0 && !out.text.trim().is_empty() { .Some(out.text.trim().clone()) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn net_refs(repo: str) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match project_out(repo, ["for-each-ref", "--format=%(objectname) %(refname)"]) {
+        .Some(out) => if out.code == 0 { .Some(out.text.clone()) } else { .None }
+        .None => .None
+    }
 }
 
 /// Without a scheme's address left in the text.
@@ -137,27 +168,13 @@ priv fn safe_line(text: str, token: str) -> str {
     charon.core.one_line(without_addresses(clean), 500)
 }
 
-/// Runs one command that talks to a server with its own credential file, removed on every exit.
-priv fn net_git(
-    repo: str, r: Remote, args: Vec<str>, keep_going: () -> bool
-) -> NetOut needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
-    let settings = settings_trouble(repo, r.url)
-    if !settings.is_empty() { return NetOut { code: 1, stopped: false, trouble: settings, refused: true } }
-    let ready = try { std.sys.Fs.make_dir_all(r.requests)?; true } catch { std.sys.IoError { .. } => false }
-    if !ready { return NetOut { code: 1, stopped: false, trouble: "The requests folder could not be made." } }
-    let path = credential_path(r)
-    defer { let _ = remove_quiet(path) }
-    let made = try {
-        write_credential(path, r.token)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if !made { return NetOut { code: 1, stopped: false, trouble: "The credential file could not be made." } }
-    let extra = net_extra(r, path)
+/// Runs the command itself in the throwaway folder, with the token gone from its output.
+priv fn net_exec(
+    git_dir: str, r: Remote, args: Vec<str>, extra: GitExtra, keep_going: () -> bool
+) -> NetOut needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let trouble = ""
     let ran: Option<GitOut> = try {
-        .Some(git_raw_going(repo_place(repo), args, false, "", extra, keep_going)?)
+        .Some(git_raw_going(GitPlace { git_dir: git_dir.clone(), work_tree: "" }, args, false, "", extra, keep_going)?)
     } catch {
         GitError.Failed { detail, .. } => {
             trouble = safe_line(detail, r.token)
@@ -175,6 +192,51 @@ priv fn net_git(
         }
         .None => NetOut { code: 1, stopped: false, trouble }
     }
+}
+
+/// Runs one command that talks to a server in a bare folder of its own, removed on every exit.
+/// The project lends only its objects and refs; its own settings are never read.
+priv fn net_git(
+    repo: str, r: Remote, args: Vec<str>, keep_going: () -> bool, read_refs: Vec<str>
+) -> NetOut needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let objects = project_line(repo, ["rev-parse", "--path-format=absolute", "--git-path", "objects"])
+    if objects.is_empty() { return NetOut { code: 1, trouble: "Git could not find the project's objects." } }
+    let shallow = project_line(repo, ["rev-parse", "--path-format=absolute", "--git-path", "shallow"])
+    let packed = match net_refs(repo) {
+        .Some(text) => text
+        .None => return NetOut { code: 1, trouble: "Git could not read the project's refs." }
+    }
+    let ready = try { std.sys.Fs.make_dir_all(r.requests)?; true } catch { std.sys.IoError { .. } => false }
+    if !ready { return NetOut { code: 1, trouble: "The requests folder could not be made." } }
+    let net = net_path(r)
+    let made_net = try {
+        std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(net), 0o700)?; true
+    } catch { std.sys.IoError { .. } => false }
+    if !made_net { return NetOut { code: 1, trouble: "The network folder could not be made." } }
+    defer { let _ = remove_tree_quiet(net) }
+    let path = "${net}/cred"
+    let made_cred = try { write_credential(path, r.token)?; true } catch { std.sys.IoError { .. } => false }
+    if !made_cred { return NetOut { code: 1, trouble: "The credential file could not be made." } }
+    let git_dir = "${net}/git"
+    if !init_net_git(git_dir) { return NetOut { code: 1, trouble: "Git could not make its folder for the command." } }
+    let prepared = try {
+        std.sys.write_text("${git_dir}/packed-refs", packed)?
+        if !shallow.is_empty() && std.sys.Fs.exists(shallow)? {
+            std.sys.Fs.write("${git_dir}/shallow", std.sys.Fs.read(shallow)?)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !prepared { return NetOut { code: 1, trouble: "Git could not prepare the command." } }
+    let out = net_exec(git_dir, r, args, net_extra(r, path, objects), keep_going)
+    if out.code != 0 || out.stopped || !out.trouble.is_empty() { return out }
+    let refs: Vec<str> = []
+    for wanted in read_refs {
+        match net_commit(git_dir, objects, wanted) {
+            .Some(sha) => refs.push(sha)
+            .None => return NetOut { code: 1, text: out.text.clone(), stopped: false, trouble: "The fetched commit could not be read." }
+        }
+    }
+    NetOut { refs, ..out }
 }
 
 priv fn branch_ok(repo: str, branch: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
@@ -260,13 +322,28 @@ priv fn refusal_why(text: str, token: str) -> str {
 
 priv fn push_result(out: NetOut, token: str) -> Pushed {
     if out.stopped { return .NoAnswer }
-    if out.refused { return .Refused { why: out.trouble.clone() } }
     if !out.trouble.is_empty() { return .NoAnswer }
     if out.code == 0 { return .Done }
     let text = out.text
     if text.contains("non-fast-forward") || text.contains("fetch first") { return .Behind }
     if text.contains("stale info") { return .Taken }
     .Refused { why: refusal_why(text, token) }
+}
+
+/// Writes commits into the project in one update-ref transaction.
+priv fn update_project(repo: str, updates: Vec<(str, str)>) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let lines = ""
+    for u in updates { lines = "${lines}update ${u.0.clone()} ${u.1.clone()}\n" }
+    let ran: Option<GitOut> = try {
+        .Some(git_raw(repo_place(repo), ["update-ref", "--stdin"], true, lines, GitExtra {})?)
+    } catch {
+        GitError.Failed { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+    match ran {
+        .Some(out) => out.code == 0
+        .None => false
+    }
 }
 
 priv fn fetch_failure(out: NetOut, token: str, what: str) -> RemoteError {
@@ -287,11 +364,13 @@ pub fn fetch_pull(
         "fetch", "--no-tags", "--no-recurse-submodules", r.url.clone(),
         "+refs/pull/$number/head:$head_ref", "+refs/heads/$base:$base_ref",
     ]
-    let out = net_git(repo, r, args, keep_going)
+    let out = net_git(repo, r, args, keep_going, [head_ref.clone(), base_ref.clone()])
     if out.stopped || !out.trouble.is_empty() || out.code != 0 { fail fetch_failure(out, r.token, "fetch the pull request") }
-    let p = repo_place(repo)
-    let head = try { commit_id(p, head_ref)? } catch { GitError.Failed { .. } | std.sys.IoError { .. } => fail .Failed { why: "The fetched pull request commit could not be read." } }
-    let base_commit = try { commit_id(p, base_ref)? } catch { GitError.Failed { .. } | std.sys.IoError { .. } => fail .Failed { why: "The fetched base commit could not be read." } }
+    if out.refs.len() != 2 { fail .Failed { why: "The fetched pull request commit could not be read." } }
+    let head = out.refs[0].clone()
+    let base_commit = out.refs[1].clone()
+    let updates: Vec<(str, str)> = [(head_ref.clone(), head.clone()), (base_ref.clone(), base_commit.clone())]
+    if !update_project(repo, updates) { fail .Failed { why: "The fetched pull request commits could not be saved." } }
     (head, base_commit)
 }
 
@@ -302,9 +381,13 @@ pub fn fetch_base(
     if !branch_ok(repo, base) { fail .Failed { why: WHY_BRANCH } }
     let ref = "refs/hades/base/$base"
     let args: Vec<str> = ["fetch", "--no-tags", "--no-recurse-submodules", r.url.clone(), "+refs/heads/$base:$ref"]
-    let out = net_git(repo, r, args, keep_going)
+    let out = net_git(repo, r, args, keep_going, [ref.clone()])
     if out.stopped || !out.trouble.is_empty() || out.code != 0 { fail fetch_failure(out, r.token, "fetch the base branch") }
-    try { commit_id(repo_place(repo), ref)? } catch { GitError.Failed { .. } | std.sys.IoError { .. } => fail .Failed { why: "The fetched base commit could not be read." } }
+    if out.refs.len() != 1 { fail .Failed { why: "The fetched base commit could not be read." } }
+    let commit = out.refs[0].clone()
+    let updates: Vec<(str, str)> = [(ref.clone(), commit.clone())]
+    if !update_project(repo, updates) { fail .Failed { why: "The fetched base commit could not be saved." } }
+    commit
 }
 
 /// Removes both refs of a pull request from the project.
@@ -323,20 +406,21 @@ pub fn push_new(
         "push", "--porcelain", "--no-tags", "--no-recurse-submodules",
         "--force-with-lease=refs/heads/$branch:", r.url.clone(), "$commit:refs/heads/$branch",
     ]
-    let out = net_git(repo, r, args, keep_going)
-    if out.refused { return .Refused { why: out.trouble.clone() } }
+    let out = net_git(repo, r, args, keep_going, [])
     if out.stopped || !out.trouble.is_empty() { return .NoAnswer }
     if out.code == 0 { return .Done }
     if !out.text.contains("stale info") { return push_result(out, r.token) }
-    // The branch exists. Its commit is this task's own if it is our commit or a commit on the
-    // way to it that is not already in the base branch.
-    let fetch_args: Vec<str> = ["fetch", "--no-tags", "--no-recurse-submodules", r.url.clone(), "refs/heads/$branch"]
-    let fetched = net_git(repo, r, fetch_args, keep_going)
-    if fetched.refused { return .Refused { why: fetched.trouble.clone() } }
+    // The branch exists. Read its commit in a throwaway folder; the project's FETCH_HEAD stays untouched.
+    let theirs_ref = "refs/hades/push/$branch"
+    let fetch_args: Vec<str> = [
+        "fetch", "--no-tags", "--no-recurse-submodules", r.url.clone(), "+refs/heads/$branch:$theirs_ref",
+    ]
+    let fetched = net_git(repo, r, fetch_args, keep_going, [theirs_ref.clone()])
     if fetched.stopped || !fetched.trouble.is_empty() { return .NoAnswer }
     if fetched.code != 0 { return push_result(fetched, r.token) }
+    if fetched.refs.len() != 1 { return .NoAnswer }
     let p = repo_place(repo)
-    let theirs = try { commit_id(p, "FETCH_HEAD")? } catch { GitError.Failed { .. } | std.sys.IoError { .. } => return .NoAnswer }
+    let theirs = fetched.refs[0].clone()
     let mine = try {
         if theirs == commit { true }
         else {
@@ -359,7 +443,7 @@ pub fn push_more(
     let args: Vec<str> = [
         "push", "--porcelain", "--no-tags", "--no-recurse-submodules", r.url.clone(), "$commit:refs/heads/$branch",
     ]
-    push_result(net_git(repo, r, args, keep_going), r.token)
+    push_result(net_git(repo, r, args, keep_going, []), r.token)
 }
 
 /// The three-dot change of a pull request, as `diff_text` writes one.
