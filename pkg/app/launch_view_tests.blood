@@ -54,6 +54,98 @@ test "an empty window offers the step that is missing" {
     assert press(State { places: (Workspaces {}).visit("/r", "", ""), ..ready.clone() }, next) == [Msg.ShowNewTask]
 }
 
+priv fn lv_show(x: Shown, mut v: ui.View<Msg>) { draw(x.s, mut v) }
+priv fn lv_take(mut x: Shown, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    x.sent.push(move msg)
+    cmds
+}
+priv fn lv_enter(s: State, id: ui.Id) -> Vec<Msg> {
+    let x = Shown { s: s.clone() }
+    let w = ui.Scene.open<Msg>(4096, 1360.0, 860.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, lv_show)
+    w.input_with(mut x, .Focus { id: id }, lv_show, lv_take)
+    w.input_with(mut x, .Key { key: .Enter, mods: ui.Mods {} }, lv_show, lv_take)
+    x.sent.clone()
+}
+priv fn lv_project_state(problem: str) -> State {
+    let c = Config { skip_model: true, ..lv_named() }
+    State { keys: ["p"], saved: .Some(c.clone()), problem: problem.clone(), ..in_setup(c) }
+}
+
+test "the project step offers a folder field only when no picker opens" {
+    let s = lv_project_state("")
+    assert says(s, at(["setup", "A project", "typed", "repo", "box", "input"])) == ""
+    assert press(s, at(["setup", "A project", "typed", "open_row", "open"])) == []
+    let none = State { problem: NO_PICKER, ..s.clone() }
+    assert says(none, at(["setup", "A project", "problem", "text"])).contains("Type the folder's path")
+    assert says(none, at(["setup", "A project", "typed", "repo", "box", "input"])).contains("Project folder")
+    assert says(none, at(["setup", "A project", "typed", "open_row", "open"])).contains("Open this folder")
+    assert press(none, at(["setup", "A project", "typed", "open_row", "open"])) == [Msg.OpenProject]
+}
+
+test "a typed project folder opens on the button and with Enter in the field" {
+    let base = State { new_task: TaskDraft { repo: " /picked/folder " }, ..lv_project_state(NO_PICKER) }
+    let field = at(["setup", "A project", "typed", "repo", "box", "input"])
+    assert type_in(base, field, "/x") == [Msg.DraftRepo { text: " /picked/folder /x" }]
+    assert lv_enter(base, field) == [Msg.OpenProject]
+    assert press(base, at(["setup", "A project", "typed", "open_row", "open"])) == [Msg.OpenProject]
+    let opened = base.clone()
+    assert update(mut opened, .OpenProject) == [.OpenProject { path: "/picked/folder" }]
+    assert opened.problem == ""
+    let empty = State { new_task: TaskDraft {}, ..lv_project_state(NO_PICKER) }
+    assert update(mut empty, .OpenProject).len() == 0
+    assert empty.problem == "Choose a project folder first."
+}
+
+test "the empty main page offers the folder field only when no picker opens" {
+    let p = Provider { id: "p", api: .Claude, base_url: "https://a.example" }
+    let base = State { keys: ["p"], saved: .Some(with_one(lv_named(), p, "m")), ..a_state() }
+    assert says(base, at(["main", "welcome", "heading"])).contains("Open a project")
+    assert says(base, at(["main", "welcome", "typed", "repo", "box", "input"])) == ""
+    let s = State { problem: NO_PICKER, ..base.clone() }
+    assert says(s, at(["main", "welcome", "typed", "repo", "box", "input"])).contains("Project folder")
+    assert says(s, at(["main", "welcome", "typed", "open_row", "open"])).contains("Open this folder")
+    assert press(s, at(["main", "welcome", "typed", "open_row", "open"])) == [Msg.OpenProject]
+    assert lv_enter(s, at(["main", "welcome", "typed", "repo", "box", "input"])) == [Msg.OpenProject]
+}
+
+test "a typed project folder opens, and one without Git says why" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-typed-folder")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = make_repo(tmp.path())?
+        let plain = "${tmp.path()}/plain"
+        std.sys.Fs.make_dir_all(plain)?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        save_config(dir, default_config("mac-1"))?
+        hades.engine.open_store()?
+        let w = new_wires()
+        scope {
+            let desk = fork { desk_part(dir, w) ?? false }
+            let bad = State { new_task: TaskDraft { repo: plain.clone() }, ..lv_project_state(NO_PICKER) }
+            for c in update(mut bad, .OpenProject) { w.send(c) }
+            let end = std.sys.Clock.now() + 8_000_000_000
+            while bad.problem.is_empty() && std.sys.Clock.now() < end {
+                if w.news.recv_timeout(50_000_000) is .Ok(n) { take_news(mut bad, n) }
+            }
+            assert bad.problem.contains("is not a Git project") && bad.problem.contains(plain)
+            let good = State { new_task: TaskDraft { repo: repo.clone() }, ..lv_project_state(NO_PICKER) }
+            for c in update(mut good, .OpenProject) { w.send(c) }
+            let end2 = std.sys.Clock.now() + 8_000_000_000
+            while good.places.list.is_empty() && good.problem.is_empty() && std.sys.Clock.now() < end2 {
+                if w.news.recv_timeout(50_000_000) is .Ok(n) { take_news(mut good, n) }
+            }
+            assert good.problem == "" && good.places.list.len() == 1
+            let _ = w.commands.try_send(.Quit)
+            w.news.close()
+            assert desk.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
 test "the tallest step fits the smallest window, even with a long problem" {
     let long = "The provider is not available. ".repeat(12)
     let s = State { problem: long, connecting: .Some(Connecting { service: .Own }), ..in_setup(lv_named()) }
