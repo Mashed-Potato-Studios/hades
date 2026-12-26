@@ -52,7 +52,7 @@ later, open it again. Never put this file into Git or send it to anyone.
 | What | Where |
 | --- | --- |
 | Your session | This Mac's Keychain, under "Hades sign-in" |
-| Your name, address and connected accounts | `accounts.db` in the Hades data folder. It holds fingerprints of sessions, never the sessions themselves |
+| Your name, address and connected accounts | `accounts.db` in the Hades data folder. It holds fingerprints of sessions, made with the system's own SHA-256 (CommonCrypto on the Mac, OpenSSL on Linux), never the sessions themselves |
 | The keys from Google and GitHub | `accounts-keys.env` in the same folder |
 | What your computer is called | In the list of devices on the server you sign in to. Only you see it there |
 | Your password | Nowhere. Only Google or GitHub ever sees it |

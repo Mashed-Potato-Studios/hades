@@ -43,6 +43,9 @@ On the server:
 Then every member opens **Settings** in Hades, types `https://team.example.com` under **Account server**, saves,
 and signs in. One makes the team and sends the others an invite link.
 
+The server contains OpenSSL's libcrypto, under the Apache 2.0 licence. It makes the fingerprints of secrets and compares
+them.
+
 ## Look after it
 
 | To | Do this |
