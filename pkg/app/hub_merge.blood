@@ -1,0 +1,122 @@
+/// The hub merging a pull request, and bringing the local base branch up to date.
+namespace hades.app
+
+pub fn local_base_has(repo: str, branch: str, commit: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if branch.is_empty() || commit.is_empty() { return false }
+    let place = hades.engine.repo_place(repo)
+    let tip = try {
+        hades.engine.commit_id(place.clone(), "refs/heads/$branch")?
+    } catch {
+        hades.engine.GitError.Failed { .. } => return false,
+        std.sys.IoError { .. } => return false,
+    }
+    try {
+        hades.engine.git_asks(place, ["merge-base", "--is-ancestor", commit.clone(), tip])?
+    } catch {
+        hades.engine.GitError.Failed { .. } => return false,
+        std.sys.IoError { .. } => return false,
+    }
+}
+
+pub fn hub_merge_ask(
+    places: hades.connect.Places, w: Wires, mut h: HubRun, ask: HubAsk
+) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call, ui.desktop.CredentialHost, charon.crypto.System } {
+    match ask {
+        .Merge { repo, to, number, commit, squash } => {
+            let press = merge_press(repo.clone(), to.clone(), number, squash, commit.clone())
+            let what = "merge"
+            if !answer_wait_guard(w, h, what.clone(), press.clone()) { return }
+            let .Some(rg) = hub_origin_checked(w, repo.clone(), to.clone(), what.clone(), press.clone()) else { return }
+            let .Some(token) = answer_token(places.clone(), w, mut h, what.clone(), press.clone()) else { return }
+            let g = hades.github.GitHub { api: places.github_api.clone(), token }
+            let (owner, name) = owner_name(rg.name.clone())
+            let page = match page_for_number(g.clone(), owner.clone(), name.clone(), number) {
+                .Ok(p) => p,
+                .Err(e) => { fail_answer(w, mut h, what, press, e); return }
+            }
+            if page.end is .Merged && page.line.head == commit {
+                write_done(w, what, press)
+                return
+            }
+            if page.line.head != commit {
+                hub_did_press(w, what, PULL_SOMEBODY_ADDED.clone(), press)
+                return
+            }
+            let project = match try hades.github.GitHub.list(g.clone(), owner.clone(), name.clone()) {
+                .Ok((p, _)) => p,
+                .Err(e) => { fail_answer(w, mut h, what, press, e); return }
+            }
+            if !project.may_write || !page.may_write {
+                hub_did_press(w, what, safe_pull_line("Hades may not write to ${rg.name}.", 300), press)
+                return
+            }
+            let filled = hades.github.PullPage { merge: project.merge, squash: project.squash, ..page.clone() }
+            let hold = hades.github.merge_hold(filled)
+            if !hold.is_empty() {
+                hub_did_press(w, what, hold, press)
+                return
+            }
+            if squash && !project.squash {
+                hub_did_press(w, what, "This project does not allow a squash merge.", press)
+                return
+            }
+            if !squash && !project.merge {
+                hub_did_press(w, what, "This project does not allow a merge commit.", press)
+                return
+            }
+            match try hades.github.GitHub.merge(g.clone(), page.id.clone(), commit.clone(), squash) {
+                .Ok(_) => write_done(w, what, press),
+                .Err(e) => {
+                    if e is .Unclear {
+                        match read_now(g, owner, name, number) {
+                            .Ok(after) => if after.end is .Merged && after.line.head == commit {
+                                write_done(w, what, press)
+                            } else {
+                                hub_did_press(w, what, PULL_MERGE_UNKNOWN.clone(), press)
+                            },
+                            .Err(_) => hub_did_press(w, what, PULL_MERGE_UNKNOWN.clone(), press),
+                        }
+                    } else { fail_answer(w, mut h, what, press, e) }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn hub_base_forward(
+    dir: str, places: hades.connect.Places, w: Wires, mut h: HubRun, remote: HubRemote, ask: HubAsk
+) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call, ui.desktop.CredentialHost, charon.crypto.System } {
+    match ask {
+        .BaseForward { repo, to, branch } => {
+            let press = base_press(repo.clone(), to.clone(), branch.clone())
+            let what = "base"
+            if !answer_wait_guard(w, h, what.clone(), press.clone()) { return }
+            let .Some(rg) = hub_origin_checked(w, repo.clone(), to.clone(), what.clone(), press.clone()) else { return }
+            let .Some(token) = answer_token(places.clone(), w, mut h, what.clone(), press.clone()) else { return }
+            let r = remote_of(dir, rg.url.clone(), token, remote)
+            let fetched = match try hades.engine.fetch_base(repo.clone(), r, branch.clone(), { => !w.hub.is_closed() }) {
+                .Ok(c) => c,
+                .Err(e) => {
+                    match e { hades.engine.RemoteError.Failed { why } => {
+                        hub_did_press(w, what, safe_pull_line(why, 300), press)
+                    } }
+                    return
+                }
+            }
+            let made: std.Result<hades.engine.Landed, str> = try {
+                .Ok(hades.engine.land(repo.clone(), branch.clone(), fetched)?)
+            } catch {
+                hades.engine.GitError.Failed { command, detail } => .Err("git $command: $detail"),
+                std.sys.IoError { kind, path } => .Err("$path: $kind"),
+            }
+            match made {
+                .Ok(.Done) => hub_did_press(w, what, base_done_sentence(branch.clone()), press),
+                .Ok(.Waiting { reason }) => hub_did_press(w, what, safe_pull_line(reason, 300), press),
+                .Ok(.BaseMoved) => hub_did_press(w, what, base_moved_sentence(branch.clone()), press),
+                .Err(why) => hub_did_press(w, what, safe_pull_line(why, 300), press),
+            }
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,352 @@
+/// The hub answering, resolving, judging and marking a draft ready, and looking up an unclear answer.
+namespace hades.app
+
+priv enum WriteEnd { Done, NotSent, Unknown }
+
+@derive(Eq, Show)
+priv enum OriginNow {
+    Named { url: str, name: str }
+    NoneHere
+    Unread
+}
+
+priv fn hub_did_press(w: Wires, what: str, why: str, press: str) {
+    let _ = w.news.try_send(.Hub(.Did { what: what.clone(), why: why.clone(), press: press.clone() }))
+}
+
+priv fn git_line_checked(repo: str, args: Vec<str>) -> std.Result<(u8, str), str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let got: std.Result<hades.engine.GitOut, str> = try {
+        .Ok(hades.engine.git_raw(hades.engine.repo_place(repo.clone()), args, true)?)
+    } catch {
+        hades.engine.GitError.Failed { .. } => .Err(GIT_UNREAD_HUB.clone()),
+        std.sys.IoError { .. } => .Err(GIT_UNREAD_HUB.clone()),
+    }
+    match got {
+        .Err(why) => .Err(why),
+        .Ok(out) => if out.stopped || out.timed_out {
+            .Err(GIT_UNREAD_HUB.clone())
+        } else { .Ok((out.code, out.text.trim().clone())) },
+    }
+}
+
+priv fn origin_now(repo: str) -> std.Result<OriginNow, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let origin = git_line_checked(repo.clone(), ["remote", "get-url", "origin"])?
+    if origin.0 == 0u8 && !origin.1.is_empty() {
+        match hades.core.github_name(origin.1.clone()) {
+            .Some(name) => return .Ok(OriginNow.Named { url: "https://github.com/$name.git", name }),
+            .None => return .Ok(OriginNow.NoneHere),
+        }
+    }
+    let remotes = git_line_checked(repo.clone(), ["remote"])?
+    if remotes.0 != 0u8 { return .Err(GIT_UNREAD_HUB.clone()) }
+    let found: Vec<str> = []
+    for line in remotes.1.lines() {
+        let remote = line.trim()
+        if remote.is_empty() { continue }
+        let url = git_line_checked(repo, ["remote", "get-url", remote])?
+        if url.0 != 0u8 { return .Err(GIT_UNREAD_HUB.clone()) }
+        match hades.core.github_name(url.1.clone()) {
+            .Some(name) => if !found.contains(name.clone()) { found.push(name) },
+            .None => {}
+        }
+    }
+    if found.len() == 1u64 {
+        let name = found[0].clone()
+        return .Ok(OriginNow.Named { url: "https://github.com/$name.git", name })
+    }
+    .Ok(OriginNow.NoneHere)
+}
+
+priv fn hub_origin_checked(w: Wires, repo: str, to: str, what: str, press: str) -> Option<RepoGit> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match origin_now(repo) {
+        .Err(why) => { hub_did_press(w, what, why, press); .None }
+        .Ok(OriginNow.Unread) => { hub_did_press(w, what, GIT_UNREAD_HUB.clone(), press); .None }
+        .Ok(OriginNow.NoneHere) => { hub_did_press(w, what, PULL_ADDRESS_CHANGED.clone(), press); .None }
+        .Ok(OriginNow.Named { url, name }) => {
+            if to.is_empty() || std.text.lower(name.clone()) != std.text.lower(to.clone()) {
+                hub_did_press(w, what, PULL_ADDRESS_CHANGED.clone(), press)
+                return .None
+            }
+            .Some(RepoGit { name, url })
+        }
+    }
+}
+
+priv fn answer_wait_guard(w: Wires, h: HubRun, what: str, press: str) -> bool needs { std.sys.Clock } {
+    if now_s() < h.wait_until {
+        let why = github_words(hades.github.GitHubError.WaitUntil { at_s: h.wait_until })
+        hub_did_press(w, what, why, press)
+        return false
+    }
+    true
+}
+
+priv fn answer_token(places: hades.connect.Places, w: Wires, mut h: HubRun, what: str, press: str) -> Option<str> needs { http.Call, ui.desktop.CredentialHost, std.sys.Clock, charon.crypto.System } {
+    match try hades.connect.github_token(places) {
+        .Ok(t) => .Some(t),
+        .Err(e) => {
+            let why = hades.app.github_trouble_sentence(e)
+            if e is .SignInAgain {
+                h.login = ""
+                h.stopped = true
+                let _ = w.news.try_send(.Hub(.NotConnected { why: why.clone() }))
+            }
+            hub_did_press(w, what, why, press)
+            .None
+        }
+    }
+}
+
+priv fn fail_answer(w: Wires, mut h: HubRun, what: str, press: str, e: hades.github.GitHubError) {
+    let why = github_words(e.clone())
+    match e {
+        .WaitUntil { at_s } => h.wait_until = at_s,
+        .ConnectAgain => {
+            h.login = ""
+            h.stopped = true
+            let _ = w.news.try_send(.Hub(.NotConnected { why: why.clone() }))
+        }
+        _ => {}
+    }
+    hub_did_press(w, what, why, press)
+}
+
+priv fn said_time_s(at: str) -> Option<u64> {
+    let ts = try { std.time.parse_rfc3339(at)? } catch { std.Malformed { .. } => return .None }
+    if ts.ns < 0i64 { return .None }
+    .Some((ts.ns / 1_000_000_000i64).to_u64())
+}
+
+priv fn recent_time(at: str, press_s: u64) -> bool {
+    let .Some(t) = said_time_s(at) else { return false }
+    if t >= press_s { true } else { press_s - t <= 60u64 }
+}
+
+priv fn own_recent(item: hades.github.Said, want: str, press_s: u64) -> bool {
+    item.mine && item.text == want && recent_time(item.at.clone(), press_s)
+}
+
+priv fn found_reply(page: hades.github.PullPage, place: str, want: str, press_s: u64) -> bool {
+    if place.starts_with("thread:") {
+        for s in page.said {
+            if s.id != place { continue }
+            if own_recent(s, want, press_s) { return true }
+            for r in s.more {
+                if own_recent(r, want, press_s) { return true }
+            }
+        }
+        return false
+    }
+    for s in page.said {
+        if s.id.starts_with("comment:") && own_recent(s, want, press_s) { return true }
+    }
+    false
+}
+
+priv fn found_judge(page: hades.github.PullPage, approve: bool, want: str, press_s: u64) -> bool {
+    for s in page.said {
+        if !s.id.starts_with("review:") { continue }
+        if !s.mine || s.asks == approve { continue }
+        if s.text == want && recent_time(s.at.clone(), press_s) { return true }
+    }
+    false
+}
+
+priv fn found_resolve(page: hades.github.PullPage, thread: str) -> bool {
+    for s in page.said {
+        if s.id == thread && s.resolved { return true }
+    }
+    false
+}
+
+priv fn read_now(g: hades.github.GitHub, owner: str, name: str, number: u64) -> std.Result<hades.github.PullPage, hades.github.GitHubError> needs { http.Call, std.sys.Clock } {
+    try { .Ok(hades.github.GitHub.page(g, owner, name, number)?) } catch { e => .Err(e) }
+}
+
+priv fn write_done(w: Wires, what: str, press: str) {
+    hub_did_press(w, what, "", press)
+}
+
+priv fn write_failed_end(w: Wires, what: str, press: str, end: WriteEnd) {
+    match end {
+        .Done => hub_did_press(w, what, "", press),
+        .NotSent => hub_did_press(w, what, PULL_NOT_SENT.clone(), press),
+        .Unknown => hub_did_press(w, what, PULL_MAYBE_SENT.clone(), press),
+    }
+}
+
+priv fn reply_end(g: hades.github.GitHub, owner: str, name: str, number: u64, place: str, text: str, press_s: u64) -> WriteEnd needs { http.Call, std.sys.Clock } {
+    let want = safe_pull_text(text.clone(), 20_000u64)
+    match read_now(g, owner, name, number) {
+        .Err(_) => .Unknown,
+        .Ok(after) => {
+            if after.cut { return .Unknown }
+            if found_reply(after, place, want, press_s) { .Done } else { .NotSent }
+        }
+    }
+}
+
+priv fn judge_end(g: hades.github.GitHub, owner: str, name: str, number: u64, approve: bool, text: str, press_s: u64) -> WriteEnd needs { http.Call, std.sys.Clock } {
+    let want = safe_pull_text(text.clone(), 20_000u64)
+    match read_now(g, owner, name, number) {
+        .Err(_) => .Unknown,
+        .Ok(after) => {
+            if after.cut { return .Unknown }
+            if found_judge(after, approve, want, press_s) { .Done } else { .NotSent }
+        }
+    }
+}
+
+priv fn resolve_end(g: hades.github.GitHub, owner: str, name: str, number: u64, thread: str) -> WriteEnd needs { http.Call, std.sys.Clock } {
+    match read_now(g, owner, name, number) {
+        .Err(_) => .Unknown,
+        .Ok(after) => {
+            if after.cut { return .Unknown }
+            if found_resolve(after, thread) { .Done } else { .NotSent }
+        }
+    }
+}
+
+priv fn ready_end(g: hades.github.GitHub, owner: str, name: str, number: u64) -> WriteEnd needs { http.Call, std.sys.Clock } {
+    match read_now(g, owner, name, number) {
+        .Err(_) => .Unknown,
+        .Ok(after) => {
+            if after.cut { return .Unknown }
+            if !after.line.draft { .Done } else { .NotSent }
+        }
+    }
+}
+
+priv fn page_for_number(g: hades.github.GitHub, owner: str, name: str, number: u64) -> std.Result<hades.github.PullPage, hades.github.GitHubError> needs { http.Call, std.sys.Clock } {
+    read_now(g, owner, name, number)
+}
+
+pub fn hub_answer_ask(
+    places: hades.connect.Places, w: Wires, mut h: HubRun, ask: HubAsk
+) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call, ui.desktop.CredentialHost, charon.crypto.System } {
+    match ask {
+        .Reply { repo, to, number, commit, thread, text } => {
+            let press = answer_press(repo.clone(), to.clone(), number, thread.clone(), commit.clone())
+            let what = "answer"
+            if !answer_wait_guard(w, h,  what.clone(), press.clone()) { return }
+            let .Some(rg) = hub_origin_checked(w, repo.clone(), to.clone(), what.clone(), press.clone()) else { return }
+            let .Some(token) = answer_token(places.clone(), w, mut h, what.clone(), press.clone()) else { return }
+            let g = hades.github.GitHub { api: places.github_api.clone(), token }
+            let (owner, name) = owner_name(rg.name.clone())
+            let page = match page_for_number(g.clone(), owner.clone(), name.clone(), number) {
+                .Ok(p) => p,
+                .Err(e) => { fail_answer(w, mut h, what, press, e); return }
+            }
+            let stamp = now_s()
+            let want = safe_pull_text(text.clone(), 20_000u64)
+            if found_reply(page.clone(), thread.clone(), want.clone(), stamp) {
+                write_done(w, what, press)
+                return
+            }
+            let said = if thread == PULL_EVERYBODY { "comment:" } else { thread.clone() }
+            match try hades.github.GitHub.reply(g.clone(), said, page.id.clone(), text.clone()) {
+                .Ok(_) => write_done(w, what, press),
+                .Err(e) => {
+                    if e is .Unclear {
+                        write_failed_end(w, what, press, reply_end(g, owner, name, number, thread, text, stamp))
+                    } else { fail_answer(w, mut h, what, press, e) }
+                }
+            }
+        }
+        .Judge { repo, to, number, commit, approve, text } => {
+            let press = judge_press(repo.clone(), to.clone(), number, approve, commit.clone())
+            let what = "judge"
+            if !answer_wait_guard(w, h,  what.clone(), press.clone()) { return }
+            let .Some(rg) = hub_origin_checked(w, repo.clone(), to.clone(), what.clone(), press.clone()) else { return }
+            let .Some(token) = answer_token(places.clone(), w, mut h, what.clone(), press.clone()) else { return }
+            let g = hades.github.GitHub { api: places.github_api.clone(), token }
+            let (owner, name) = owner_name(rg.name.clone())
+            let page = match page_for_number(g.clone(), owner.clone(), name.clone(), number) {
+                .Ok(p) => p,
+                .Err(e) => { fail_answer(w, mut h, what, press, e); return }
+            }
+            if page.line.head != commit {
+                hub_did_press(w, what, PULL_SOMEBODY_ADDED.clone(), press)
+                return
+            }
+            if !approve && text.trim().is_empty() {
+                hub_did_press(w, what, "Write what should change first.", press)
+                return
+            }
+            let stamp = now_s()
+            let want = safe_pull_text(text.clone(), 20_000u64)
+            if found_judge(page.clone(), approve, want.clone(), stamp) {
+                write_done(w, what, press)
+                return
+            }
+            let g2 = g.clone()
+            match try hades.github.GitHub.judge(g2, page.id.clone(), commit.clone(), approve, text.clone()) {
+                .Ok(_) => write_done(w, what, press),
+                .Err(e) => {
+                    if e is .Unclear {
+                        write_failed_end(w, what, press, judge_end(g, owner, name, number, approve, text, stamp))
+                    } else { fail_answer(w, mut h, what, press, e) }
+                }
+            }
+        }
+        .Resolve { repo, to, number, commit, thread } => {
+            let press = resolve_press(repo.clone(), to.clone(), number, thread.clone(), commit.clone())
+            let what = "resolve"
+            if !answer_wait_guard(w, h,  what.clone(), press.clone()) { return }
+            let .Some(rg) = hub_origin_checked(w, repo.clone(), to.clone(), what.clone(), press.clone()) else { return }
+            let .Some(token) = answer_token(places.clone(), w, mut h, what.clone(), press.clone()) else { return }
+            let g = hades.github.GitHub { api: places.github_api.clone(), token }
+            let (owner, name) = owner_name(rg.name.clone())
+            let page = match page_for_number(g.clone(), owner.clone(), name.clone(), number) {
+                .Ok(p) => p,
+                .Err(e) => { fail_answer(w, mut h, what, press, e); return }
+            }
+            if found_resolve(page, thread.clone()) {
+                write_done(w, what, press)
+                return
+            }
+            match try hades.github.GitHub.resolve(g.clone(), thread.clone()) {
+                .Ok(_) => write_done(w, what, press),
+                .Err(e) => {
+                    if e is .Unclear {
+                        write_failed_end(w, what, press, resolve_end(g, owner, name, number, thread))
+                    } else { fail_answer(w, mut h, what, press, e) }
+                }
+            }
+        }
+        .Ready { repo, to, number, commit } => {
+            let press = ready_press(repo.clone(), to.clone(), number, commit.clone())
+            let what = "ready"
+            if !answer_wait_guard(w, h,  what.clone(), press.clone()) { return }
+            let .Some(rg) = hub_origin_checked(w, repo.clone(), to.clone(), what.clone(), press.clone()) else { return }
+            let .Some(token) = answer_token(places.clone(), w, mut h, what.clone(), press.clone()) else { return }
+            let g = hades.github.GitHub { api: places.github_api.clone(), token }
+            let (owner, name) = owner_name(rg.name.clone())
+            let page = match page_for_number(g.clone(), owner.clone(), name.clone(), number) {
+                .Ok(p) => p,
+                .Err(e) => { fail_answer(w, mut h, what, press, e); return }
+            }
+            if page.line.head != commit {
+                hub_did_press(w, what, PULL_SOMEBODY_ADDED.clone(), press)
+                return
+            }
+            if !page.mine {
+                hub_did_press(w, what, "This pull request is not yours.", press)
+                return
+            }
+            if !page.line.draft {
+                write_done(w, what, press)
+                return
+            }
+            match try hades.github.GitHub.ready(g.clone(), page.id.clone()) {
+                .Ok(_) => write_done(w, what, press),
+                .Err(e) => {
+                    if e is .Unclear {
+                        write_failed_end(w, what, press, ready_end(g, owner, name, number))
+                    } else { fail_answer(w, mut h, what, press, e) }
+                }
+            }
+        }
+        _ => {}
+    }
+}

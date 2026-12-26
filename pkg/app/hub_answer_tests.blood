@@ -1,0 +1,613 @@
+/// The hub answering, approving, marking ready, merging and bringing the base up to date,
+/// against a small GitHub on 127.0.0.1 and real repositories in temporary folders.
+namespace hades.app
+
+@derive(Eq, Show)
+priv struct AsComment {
+    pub id: str, pub body: str, pub at: str, pub mine: bool, pub author: str,
+    pub asks: bool, pub path: str, pub line: u64,
+}
+
+@derive(Eq, Show)
+priv struct AsThread {
+    pub id: str, pub resolved: bool, pub path: str, pub line: u64,
+    pub root: AsComment, pub more: Vec<AsComment>,
+}
+
+@derive(Eq, Show)
+priv struct AsState {
+    pub mode: str = "ok",
+    pub head: str = "h1",
+    pub draft: bool = false,
+    pub mine: bool = false,
+    pub state: str = "CLEAN",
+    pub merged: bool = false,
+    pub closed: bool = false,
+    pub merge_oid: str = "",
+    pub page_cut: bool = false,
+    pub merge_allowed: bool = true,
+    pub squash_allowed: bool = true,
+    pub squash_first: bool = false,
+    pub comments: Vec<AsComment> = [],
+    pub reviews: Vec<AsComment> = [],
+    pub threads: Vec<AsThread> = [],
+    pub replies: u64 = 0u64,
+    pub merges: u64 = 0u64,
+}
+
+priv fn as_b(v: bool) -> str { if v { "true" } else { "false" } }
+
+priv fn as_jval(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn as_jstr(v: std.json.Value, key: str) -> str {
+    match as_jval(v, key) { .Str { value } => value.clone(), _ => "" }
+}
+
+priv fn as_now() -> str needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    let ts = std.time.Timestamp { ns }
+    std.time.format_civil(std.time.utc(ts), "%Y-%m-%dT%H:%M:%SZ")
+}
+
+priv fn as_comment(id: str, body: str, author: str, at: str, mine: bool) -> AsComment {
+    AsComment { id: id.clone(), body: body.clone(), at: at.clone(), mine, author: author.clone(), asks: false, path: "", line: 0u64 }
+}
+
+priv fn as_thread(id: str) -> AsThread {
+    let root = AsComment {
+        id: "PRRC_root_$id", body: "This loop can run forever.", at: "2026-12-26T13:02:00Z",
+        mine: false, author: "ines", asks: false, path: "Sources/Export.swift", line: 16u64,
+    }
+    let reply = AsComment {
+        id: "PRRC_reply_$id", body: "Fixed in the next commit.", at: "2026-12-26T13:03:00Z",
+        mine: false, author: "maya", asks: false, path: "Sources/Export.swift", line: 16u64,
+    }
+    AsThread { id: id.clone(), resolved: false, path: "Sources/Export.swift", line: 16u64, root, more: [reply] }
+}
+
+priv fn as_reset(mut st: AsState) { st = AsState {} }
+
+priv fn as_apply(mut st: AsState, cmd: str) {
+    if cmd.starts_with("mode:") { st.mode = cmd[5u64..cmd.len].clone(); return }
+    if cmd == "reset" { as_reset(mut st); return }
+    if cmd.starts_with("head:") { st.head = cmd[5u64..cmd.len].clone(); return }
+    if cmd.starts_with("state:") { st.state = cmd[6u64..cmd.len].clone(); return }
+    if cmd == "draft" { st.draft = true; return }
+    if cmd == "not-draft" { st.draft = false; return }
+    if cmd == "mine" { st.mine = true; return }
+    if cmd == "not-mine" { st.mine = false; return }
+    if cmd == "merged" { st.merged = true; st.merge_oid = "merge_seed"; st.state = "MERGED"; return }
+    if cmd.starts_with("oid:") { st.merged = true; st.merge_oid = cmd[4u64..cmd.len].clone(); st.state = "MERGED"; return }
+    if cmd == "closed" { st.closed = true; return }
+    if cmd == "cut" { st.page_cut = true; return }
+    if cmd == "no-merge" { st.merge_allowed = false; return }
+    if cmd == "no-squash" { st.squash_allowed = false; return }
+    if cmd == "squash-first" { st.squash_first = true; return }
+    if cmd == "thread" {
+        st.threads.push(as_thread("T1"));
+        return
+    }
+    if cmd == "comment" {
+        st.comments.push(as_comment("IC_seed", "A note from outside.", "stranger", "2026-12-26T13:00:00Z", false));
+    }
+}
+
+priv fn as_comment_json(a: AsComment) -> str {
+    "{\"id\":${std.json.encode(a.id.clone())},\"body\":${std.json.encode(a.body.clone())},\"createdAt\":${std.json.encode(a.at.clone())},\"authorAssociation\":\"MEMBER\",\"viewerDidAuthor\":${as_b(a.mine)},\"author\":{\"login\":${std.json.encode(a.author.clone())},\"__typename\":\"User\"}}"
+}
+
+priv fn as_review_json(a: AsComment) -> str {
+    let rev_state = if a.asks { "CHANGES_REQUESTED" } else { "APPROVED" }
+    "{\"id\":${std.json.encode(a.id.clone())},\"body\":${std.json.encode(a.body.clone())},\"state\":\"$rev_state\",\"createdAt\":${std.json.encode(a.at.clone())},\"authorAssociation\":\"MEMBER\",\"viewerDidAuthor\":${as_b(a.mine)},\"author\":{\"login\":${std.json.encode(a.author.clone())},\"__typename\":\"User\"}}"
+}
+
+priv fn as_join(items: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for item in items {
+        if !first { out.push(",") }
+        out.push(item.clone())
+        first = false
+    }
+    out
+}
+
+priv fn as_thread_json(t: AsThread) -> str {
+    let nodes: Vec<str> = [as_comment_json(t.root.clone())]
+    for c in t.more { nodes.push(as_comment_json(c.clone())) }
+    let path = std.json.encode(t.path.clone())
+    "{\"id\":${std.json.encode(t.id.clone())},\"isResolved\":${as_b(t.resolved)},\"isOutdated\":false,\"path\":$path,\"line\":${t.line},\"viewerCanReply\":true,\"viewerCanResolve\":true,\"comments\":{\"nodes\":[${as_join(nodes)}]}}"
+}
+
+priv fn as_page_json(st: AsState) -> str {
+    let comments: Vec<str> = []
+    for c in st.comments { comments.push(as_comment_json(c.clone())) }
+    if st.page_cut {
+        for i in 0..50u64 {
+            comments.push(as_comment_json(AsComment {
+                id: "IC_old_$i", body: "Old note.", at: "2020-01-01T00:00:00Z", mine: false,
+                author: "old", asks: false, path: "", line: 0u64,
+            }))
+        }
+    }
+    let reviews: Vec<str> = []
+    for r in st.reviews { reviews.push(as_review_json(r.clone())) }
+    let threads: Vec<str> = []
+    for t in st.threads { threads.push(as_thread_json(t.clone())) }
+    let raw_state = if st.merged { "MERGED" } else if st.closed { "CLOSED" } else { "OPEN" }
+    let merge = if st.merged { "{\"oid\":${std.json.encode(st.merge_oid.clone())}}" } else { "null" }
+    let mine = as_b(st.mine)
+    let draft = as_b(st.draft)
+    let state = std.json.encode(st.state.clone())
+    let head = std.json.encode(st.head.clone())
+    "{\"data\":{\"repository\":{\"pullRequest\":{\"id\":\"PR_43\",\"number\":43,\"title\":\"Add tide charts\",\"url\":\"https://github.com/you/tidepool/pull/43\",\"body\":\"\",\"state\":\"$raw_state\",\"isDraft\":$draft,\"updatedAt\":\"2026-12-26T13:00:00Z\",\"headRefOid\":$head,\"headRefName\":\"add-tide-charts\",\"baseRefName\":\"main\",\"baseRefOid\":\"base1\",\"isCrossRepository\":false,\"viewerDidAuthor\":$mine,\"viewerCanUpdate\":true,\"mergeStateStatus\":$state,\"isMergeQueueEnabled\":false,\"reviewDecision\":\"\",\"mergeCommit\":$merge,\"author\":{\"login\":\"maya\"},\"comments\":{\"nodes\":[${as_join(comments)}]},\"reviews\":{\"nodes\":[${as_join(reviews)}]},\"reviewThreads\":{\"nodes\":[${as_join(threads)}]},\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"SUCCESS\",\"contexts\":{\"totalCount\":0,\"nodes\":[]}}}}]}}}}}"
+}
+
+priv fn as_list_json(st: AsState) -> str {
+    let draft = as_b(st.draft)
+    let m = as_b(st.merge_allowed)
+    let s = as_b(st.squash_allowed)
+    let method = if st.squash_first { "SQUASH" } else { "MERGE" }
+    let head = std.json.encode(st.head.clone())
+    "{\"data\":{\"repository\":{\"id\":\"R_1\",\"nameWithOwner\":\"you/tidepool\",\"isPrivate\":true,\"viewerPermission\":\"WRITE\",\"viewerDefaultMergeMethod\":\"$method\",\"mergeCommitAllowed\":$m,\"squashMergeAllowed\":$s,\"rebaseMergeAllowed\":false,\"defaultBranchRef\":{\"name\":\"main\"},\"pullRequests\":{\"totalCount\":1,\"nodes\":[{\"id\":\"PR_43\",\"number\":43,\"title\":\"Add tide charts\",\"url\":\"https://github.com/you/tidepool/pull/43\",\"isDraft\":$draft,\"updatedAt\":\"2026-12-26T13:00:00Z\",\"headRefOid\":$head,\"headRefName\":\"add-tide-charts\",\"baseRefName\":\"main\",\"isCrossRepository\":false,\"reviewDecision\":\"\",\"author\":{\"login\":\"maya\"},\"totalCommentsCount\":0,\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"SUCCESS\"}}}]}}]}}}}"
+}
+
+priv fn as_json(status: u16, move text: str) -> http.Response {
+    http.Response.text(status, move text).with_content_type("application/json")
+}
+
+priv fn as_input(root: std.json.Value) -> std.json.Value {
+    as_jval(as_jval(root, "variables"), "input")
+}
+
+priv fn as_reply_result(st: AsState) -> http.Response {
+    if st.mode == "lose-reply" || st.mode == "lose-reply-cut" || st.mode == "lose-reply-readfail" {
+        return as_json(502, "{}")
+    }
+    as_json(200, "{\"data\":{\"addComment\":{\"clientMutationId\":null}}}")
+}
+
+priv fn as_do_reply(mut st: AsState, root: std.json.Value, thread_reply: bool, log: std.sync.Channel<str>) -> http.Response needs { std.sys.Clock } {
+    if st.mode == "fail-reply" { return as_json(500, "{}") }
+    if st.mode == "drop-reply" { return as_json(502, "{}") }
+    let input = as_input(root)
+    let body = as_jstr(input, "body")
+    let at = as_now()
+    if thread_reply {
+        let tid = as_jstr(input, "pullRequestReviewThreadId")
+        st.replies += 1u64
+        let id = "PRRC_new_${st.replies}"
+        for i in 0..st.threads.len() {
+            if st.threads[i].id == tid {
+                st.threads[i].more.push(AsComment {
+                    id: id.clone(), body: body.clone(), at: at.clone(), mine: true, author: "maya",
+                    asks: false, path: st.threads[i].path.clone(), line: st.threads[i].line,
+                })
+            }
+        }
+    } else {
+        st.replies += 1u64
+        let id = "IC_${100u64 + st.replies}"
+        st.comments.push(AsComment {
+            id, body: body.clone(), at: at.clone(), mine: true, author: "maya",
+            asks: false, path: "", line: 0u64,
+        })
+    }
+    let _ = log.try_send(if thread_reply { "MADE thread reply" } else { "MADE comment" })
+    if st.mode == "lose-reply-cut" { st.page_cut = true }
+    if st.mode == "lose-reply-readfail" { st.mode = "fail-page" }
+    as_reply_result(st)
+}
+
+priv fn as_do_review(mut st: AsState, root: std.json.Value, query: str, log: std.sync.Channel<str>) -> http.Response needs { std.sys.Clock } {
+    if query == hades.github.RESOLVE_QUERY {
+        if st.mode == "fail-resolve" { return as_json(500, "{}") }
+        if st.mode == "drop-resolve" { return as_json(502, "{}") }
+        let tid = as_jstr(as_input(root), "threadId")
+        for i in 0..st.threads.len() {
+            if st.threads[i].id == tid { st.threads[i].resolved = true }
+        }
+        let _ = log.try_send("MADE resolve")
+        if st.mode == "lose-resolve-cut" { st.page_cut = true }
+        if st.mode == "lose-resolve-readfail" { st.mode = "fail-page" }
+        if st.mode == "lose-resolve" || st.mode == "lose-resolve-cut" || st.mode == "lose-resolve-readfail" {
+            return as_json(502, "{}")
+        }
+        return as_json(200, "{\"data\":{\"resolveReviewThread\":{\"clientMutationId\":null}}}")
+    }
+    if query == hades.github.READY_QUERY {
+        if st.mode == "fail-ready" { return as_json(500, "{}") }
+        if st.mode == "drop-ready" { return as_json(502, "{}") }
+        st.draft = false
+        let _ = log.try_send("MADE ready")
+        if st.mode == "lose-ready-cut" { st.page_cut = true }
+        if st.mode == "lose-ready-readfail" { st.mode = "fail-page" }
+        if st.mode == "lose-ready" || st.mode == "lose-ready-cut" || st.mode == "lose-ready-readfail" {
+            return as_json(502, "{}")
+        }
+        return as_json(200, "{\"data\":{\"markPullRequestReadyForReview\":{\"clientMutationId\":null}}}")
+    }
+    if st.mode == "fail-review" { return as_json(500, "{}") }
+    if st.mode == "drop-review" { return as_json(502, "{}") }
+    let input = as_input(root)
+    let body = as_jstr(input, "body")
+    let event = as_jstr(input, "event")
+    st.replies += 1u64
+    let id = "PRR_${st.replies}"
+    st.reviews.push(AsComment {
+        id, body: body.clone(), at: as_now(), mine: true, author: "maya",
+        asks: event == "REQUEST_CHANGES", path: "", line: 0u64,
+    })
+    let _ = log.try_send("MADE review $event")
+    if st.mode == "lose-review-cut" { st.page_cut = true }
+    if st.mode == "lose-review-readfail" { st.mode = "fail-page" }
+    if st.mode == "lose-review" || st.mode == "lose-review-cut" || st.mode == "lose-review-readfail" {
+        return as_json(502, "{}")
+    }
+    as_json(200, "{\"data\":{\"addPullRequestReview\":{\"clientMutationId\":null}}}")
+}
+
+priv fn as_do_merge(mut st: AsState, root: std.json.Value, log: std.sync.Channel<str>) -> http.Response {
+    if st.mode == "fail-merge" { return as_json(500, "{}") }
+    if st.mode == "drop-merge" { return as_json(502, "{}") }
+    st.merges += 1u64
+    st.merged = true
+    st.state = "MERGED"
+    st.merge_oid = "merge_${st.merges}"
+    let _ = log.try_send("MADE merge ${st.merge_oid.clone()}")
+    if st.mode == "lose-merge" { return as_json(502, "{}") }
+    let oid = std.json.encode(st.merge_oid.clone())
+    as_json(200, "{\"data\":{\"mergePullRequest\":{\"pullRequest\":{\"mergeCommit\":{\"oid\":$oid}}}}}")
+}
+
+priv layer Asrv(control: std.sync.Channel<str>, log: std.sync.Channel<str>): http.App needs { std.sys.Clock } {
+    let state: std.sync.Mutex<AsState> = std.sync.Mutex.new(AsState {})
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_lossy(req.path())
+        let method = if req.method() == http.Method.Post { "POST" } else { "GET" }
+        let body = std.text.from_utf8_lossy(req.body_bytes())
+        let bearer = req.header("authorization") ?? ""
+        let _ = log.try_send("$method $path $body")
+        std.sync.Mutex.with(state, |mut st: AsState| -> http.Response {
+            while control.try_recv() is .Ok(cmd) { as_apply(mut st, cmd.clone()) }
+            if path == "/graphql" {
+                if bearer != "Bearer $HS_TOKEN" { return as_json(401, "{}") }
+                let root = std.json.Value.parse(body.clone()) ?? .Null
+                let query = as_jstr(root, "query")
+                if query == hades.github.LIST_QUERY {
+                    if st.mode == "fail-list" { return as_json(500, "{}") }
+                    return as_json(200, as_list_json(st))
+                }
+                if query == hades.github.ONE_QUERY {
+                    if st.mode == "fail-page" { return as_json(500, "{}") }
+                    return as_json(200, as_page_json(st))
+                }
+                if query == hades.github.ADD_COMMENT_QUERY { return as_do_reply(mut st, root, false, log) }
+                if query == hades.github.REPLY_THREAD_QUERY { return as_do_reply(mut st, root, true, log) }
+                if query == hades.github.REVIEW_QUERY || query == hades.github.RESOLVE_QUERY || query == hades.github.READY_QUERY {
+                    return as_do_review(mut st, root, query, log)
+                }
+                if query == hades.github.MERGE_QUERY { return as_do_merge(mut st, root, log) }
+                return as_json(200, "{\"data\":{}}")
+            }
+            http.Response.empty(404)
+        })
+    }
+}
+
+priv layer AsBrowser: charon.client.Browser {
+    fn open(url: str) fails { charon.client.BrowserError } {}
+}
+
+priv fn as_part(dir: str, places: hades.connect.Places, w: Wires, remote: HubRemote, control: std.sync.Channel<str>, log: std.sync.Channel<str>) -> bool needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost, charon.crypto.System } fails { sql.Error, hades.engine.StoreError } {
+    provide { Asrv(control, log), http.Call.Loopback, AsBrowser } { run_hub_with(dir, places, w, remote)? }
+    true
+}
+
+priv fn as_reply_ask(repo: str, text: str) -> HubAsk {
+    .Reply { repo: repo.clone(), to: "you/tidepool", number: 43u64, commit: "h1", thread: "thread:T1", text: text.clone() }
+}
+
+priv fn as_wait_did_for(w: Wires, what: str, within_ns: u64) -> str needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + within_ns
+    while std.sys.Clock.now() < end {
+        match w.news.recv_timeout(50_000_000) {
+            .Ok(.Hub(.Did { what: d, why, .. })) => if d == what { return why.clone() },
+            .Ok(_) => {}
+            .Err(.Timeout) => {}
+            .Err(.Closed) => return "",
+        }
+    }
+    ""
+}
+
+test "a reply sends one comment with the text and commit on show, a lost answer is found on the page, and nothing is sent twice" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-ans-reply")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = hs_make_repo(tmp.path(), true)?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let hr = HubRemote { url: "file://${r.bare}", allow_file: true }
+        let ask = as_reply_ask(r.repo.clone(), "The loop stops at the last row now.\nTests cover an empty chart too.")
+        let key = answer_press(r.repo.clone(), "you/tidepool", 43u64, "thread:T1", "h1")
+        scope {
+            let _ = control.try_send("thread")
+            let _ = control.try_send("mode:fail-page")
+            let hub = fork { as_part(dir.clone(), hs_places(4561), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(.Look { repo: r.repo.clone(), number: 43u64, front: true })
+            let _ = w.hub.try_send(ask.clone())
+            let why1 = as_wait_did_for(w, "answer", 5_000_000_000)
+            assert why1 == "GitHub did not answer. Check your connection and try again."
+            assert hs_count(hs_drain(log), "addPullRequestReviewThreadReply") == 0u64
+            let _ = control.try_send("mode:lose-reply")
+            let _ = w.hub.try_send(ask.clone())
+            let why2 = as_wait_did_for(w, "answer", 5_000_000_000)
+            assert why2 == ""
+            let logs = hs_drain(log)
+            assert hs_count(logs.clone(), "addPullRequestReviewThreadReply") == 1u64
+            assert hs_count(logs.clone(), HS_TOKEN) == 0u64
+            let _ = control.try_send("mode:ok")
+            let _ = w.hub.try_send(ask.clone())
+            let why3 = as_wait_did_for(w, "answer", 5_000_000_000)
+            assert why3 == ""
+            let logs2 = hs_drain(log)
+            assert hs_count(logs2.clone(), "addPullRequestReviewThreadReply") == 0u64
+            let shown = ""
+            for n in hs_take_news(w, 300_000_000) { shown.push(std.text.show(n.clone())) }
+            for c in hs_drain_cmds(w) { shown.push(std.text.show(c.clone())) }
+            assert !shown.contains(HS_TOKEN) && !shown.contains(HS_REFRESH)
+            assert !hs_tree_has(r.repo.clone(), HS_TOKEN) && !hs_tree_has(dir.clone(), HS_TOKEN)
+            assert !hs_tree_has(r.repo.clone(), HS_REFRESH) && !hs_tree_has(dir.clone(), HS_REFRESH)
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        let _ = key
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+priv fn as_judge_ask(repo: str, commit: str, approve: bool, text: str) -> HubAsk {
+    .Judge { repo: repo.clone(), to: "you/tidepool", number: 43u64, commit: commit.clone(), approve, text: text.clone() }
+}
+
+priv fn as_resolve_ask(repo: str, thread: str) -> HubAsk {
+    .Resolve { repo: repo.clone(), to: "you/tidepool", number: 43u64, commit: "h1", thread: thread.clone() }
+}
+
+priv fn as_ready_ask(repo: str) -> HubAsk {
+    .Ready { repo: repo.clone(), to: "you/tidepool", number: 43u64, commit: "h1" }
+}
+
+test "a verdict goes with the commit on show, refuses when the head moved, and is looked up after an unclear answer" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-ans-judge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = hs_make_repo(tmp.path(), true)?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let hr = HubRemote { url: "file://${r.bare}", allow_file: true }
+        scope {
+            let hub = fork { as_part(dir.clone(), hs_places(4562), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(as_judge_ask(r.repo.clone(), "h1", false, "Please rename the loop."))
+            let why1 = as_wait_did_for(w, "judge", 5_000_000_000)
+            assert why1 == ""
+            let logs = hs_drain(log)
+            assert hs_count(logs.clone(), "MADE review REQUEST_CHANGES") == 1u64
+            assert logs.any { l => l.contains("REQUEST_CHANGES") && l.contains("Please rename the loop.") && l.contains("h1") }
+            assert hs_count(logs.clone(), HS_TOKEN) == 0u64
+
+            let _ = control.try_send("head:h2")
+            let _ = w.hub.try_send(as_judge_ask(r.repo.clone(), "h1", true, "Looks good now."))
+            let why2 = as_wait_did_for(w, "judge", 5_000_000_000)
+            assert why2 == "Somebody added to it. Look again."
+            assert hs_count(hs_drain(log), "MADE review") == 0u64
+
+            let _ = control.try_send("head:h1")
+            let _ = control.try_send("mode:lose-review")
+            let _ = w.hub.try_send(as_judge_ask(r.repo.clone(), "h1", true, "Looks good now."))
+            let why3 = as_wait_did_for(w, "judge", 5_000_000_000)
+            assert why3 == ""
+            assert hs_count(hs_drain(log), "MADE review APPROVE") == 1u64
+
+            let _ = control.try_send("mode:ok")
+            let _ = w.hub.try_send(as_judge_ask(r.repo.clone(), "h1", true, "Looks good now."))
+            let why4 = as_wait_did_for(w, "judge", 5_000_000_000)
+            assert why4 == ""
+            assert hs_count(hs_drain(log), "MADE review") == 0u64
+
+            let _ = control.try_send("mode:drop-review")
+            let _ = w.hub.try_send(as_judge_ask(r.repo.clone(), "h1", false, "Never stored."))
+            let why5 = as_wait_did_for(w, "judge", 5_000_000_000)
+            assert why5 == "It was not sent. Try again."
+            assert hs_count(hs_drain(log), "MADE review") == 0u64
+
+            let _ = control.try_send("mode:lose-review-cut")
+            let _ = w.hub.try_send(as_judge_ask(r.repo.clone(), "h1", false, "Cut page verdict."))
+            let why6 = as_wait_did_for(w, "judge", 5_000_000_000)
+            assert why6 == "Hades does not know whether it was sent. Look on GitHub before you try again."
+            assert hs_count(hs_drain(log), "MADE review REQUEST_CHANGES") == 1u64
+            assert !hs_tree_has(dir.clone(), HS_TOKEN) && !hs_tree_has(r.repo.clone(), HS_TOKEN)
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "a resolve resolves one thread, is looked up after an unclear answer, and is never sent twice" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-ans-resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = hs_make_repo(tmp.path(), true)?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let hr = HubRemote { url: "file://${r.bare}", allow_file: true }
+        scope {
+            let _ = control.try_send("thread")
+            let hub = fork { as_part(dir.clone(), hs_places(4563), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(as_resolve_ask(r.repo.clone(), "thread:T1"))
+            let why1 = as_wait_did_for(w, "resolve", 5_000_000_000)
+            assert why1 == ""
+            assert hs_count(hs_drain(log), "MADE resolve") == 1u64
+            let _ = w.hub.try_send(as_resolve_ask(r.repo.clone(), "thread:T1"))
+            let why2 = as_wait_did_for(w, "resolve", 5_000_000_000)
+            assert why2 == ""
+            assert hs_count(hs_drain(log), "MADE resolve") == 0u64
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-ans-resolve-lost")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = hs_make_repo(tmp.path(), true)?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let hr = HubRemote { url: "file://${r.bare}", allow_file: true }
+        scope {
+            let _ = control.try_send("thread")
+            let _ = control.try_send("mode:drop-resolve")
+            let hub = fork { as_part(dir.clone(), hs_places(4564), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(as_resolve_ask(r.repo.clone(), "thread:T1"))
+            let why1 = as_wait_did_for(w, "resolve", 5_000_000_000)
+            assert why1 == "It was not sent. Try again."
+            assert hs_count(hs_drain(log), "MADE resolve") == 0u64
+            let _ = control.try_send("mode:lose-resolve")
+            let _ = w.hub.try_send(as_resolve_ask(r.repo.clone(), "thread:T1"))
+            let why2 = as_wait_did_for(w, "resolve", 5_000_000_000)
+            assert why2 == ""
+            assert hs_count(hs_drain(log), "MADE resolve") == 1u64
+            let _ = control.try_send("mode:ok")
+            let _ = w.hub.try_send(as_resolve_ask(r.repo.clone(), "thread:T1"))
+            let why3 = as_wait_did_for(w, "resolve", 5_000_000_000)
+            assert why3 == ""
+            assert hs_count(hs_drain(log), "MADE resolve") == 0u64
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "ready for review is an ask of its own for the person's own draft and uses the same care after an unclear answer" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-ans-ready")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = hs_make_repo(tmp.path(), true)?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let hr = HubRemote { url: "file://${r.bare}", allow_file: true }
+        scope {
+            let _ = control.try_send("draft")
+            let _ = control.try_send("mine")
+            let hub = fork { as_part(dir.clone(), hs_places(4565), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(as_ready_ask(r.repo.clone()))
+            let why1 = as_wait_did_for(w, "ready", 5_000_000_000)
+            assert why1 == ""
+            assert hs_count(hs_drain(log), "MADE ready") == 1u64
+            let _ = w.hub.try_send(as_ready_ask(r.repo.clone()))
+            let why2 = as_wait_did_for(w, "ready", 5_000_000_000)
+            assert why2 == ""
+            assert hs_count(hs_drain(log), "MADE ready") == 0u64
+
+            let _ = control.try_send("reset")
+            let _ = control.try_send("draft")
+            let _ = w.hub.try_send(as_ready_ask(r.repo.clone()))
+            let why3 = as_wait_did_for(w, "ready", 5_000_000_000)
+            assert why3 == "This pull request is not yours."
+            assert hs_count(hs_drain(log), "MADE ready") == 0u64
+
+            let _ = control.try_send("reset")
+            let _ = control.try_send("draft")
+            let _ = control.try_send("mine")
+            let _ = control.try_send("mode:lose-ready")
+            let _ = w.hub.try_send(as_ready_ask(r.repo.clone()))
+            let why4 = as_wait_did_for(w, "ready", 5_000_000_000)
+            assert why4 == ""
+            assert hs_count(hs_drain(log), "MADE ready") == 1u64
+            let _ = control.try_send("reset")
+            let _ = control.try_send("draft")
+            let _ = control.try_send("mine")
+            let _ = control.try_send("mode:drop-ready")
+            let _ = w.hub.try_send(as_ready_ask(r.repo.clone()))
+            let why5 = as_wait_did_for(w, "ready", 5_000_000_000)
+            assert why5 == "It was not sent. Try again."
+            assert hs_count(hs_drain(log), "MADE ready") == 0u64
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "a reply refuses when origin names another project or Git cannot read the origin" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-ans-origin")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = hs_make_repo(tmp.path(), true)?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let hr = HubRemote { url: "file://${r.bare}", allow_file: true }
+        scope {
+            let _ = control.try_send("thread")
+            let hub = fork { as_part(dir.clone(), hs_places(4566), w, hr.clone(), control, log) ?? false }
+            assert hs_sh("cd '${r.repo}' && git remote set-url origin https://github.com/other/project")
+            let _ = w.hub.try_send(as_reply_ask(r.repo.clone(), "Wrong place."))
+            let why1 = as_wait_did_for(w, "answer", 5_000_000_000)
+            assert why1 == "The project at GitHub has changed. Look at it again."
+            assert hs_count(hs_drain(log), "MADE") == 0u64
+            assert hs_sh("rm -rf '${r.repo}/.git'")
+            let _ = w.hub.try_send(as_reply_ask(r.repo.clone(), "Unread place."))
+            let why2 = as_wait_did_for(w, "answer", 5_000_000_000)
+            assert why2 == "Git could not read this change, so nothing was sent."
+            assert hs_count(hs_drain(log), "MADE") == 0u64
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
