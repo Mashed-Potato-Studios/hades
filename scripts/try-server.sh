@@ -1,7 +1,8 @@
 #!/bin/sh
 # Installs the packed server on a clean Debian in Docker and checks what a person would meet: signing in up to
 # the provider, limits, backup, restore and an update that fails. It asks nothing of Google or GitHub.
-#     scripts/try-server.sh FOLDER/hades-server-arm64     (x64 on an Intel computer)
+#     scripts/try-server.sh FOLDER/hades-server-arm64
+# The other chip's server works too, where Docker can run its programs. Debian itself stays this computer's own.
 set -eu
 kit="$(cd "${1:?Name the unpacked folder from scripts/build-server.sh.}" && pwd)"
 box="hades-try-$$"
@@ -9,6 +10,8 @@ trap 'docker rm -f "$box" >/dev/null 2>&1 || true' EXIT INT TERM
 docker build -q -t hades-try - >/dev/null <<'D'
 FROM debian:13-slim
 RUN apt-get update -q && apt-get install -y -q --no-install-recommends systemd systemd-sysv dbus curl ca-certificates >/dev/null
+# It would clear what lets this computer run programs for another chip, for all of Docker until it restarts.
+RUN ln -s /dev/null /etc/systemd/system/systemd-binfmt.service
 CMD ["/sbin/init"]
 D
 docker run -d --name "$box" --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock -m 1g -v "$kit:/kit:ro" hades-try >/dev/null
