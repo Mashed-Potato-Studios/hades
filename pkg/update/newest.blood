@@ -1,0 +1,238 @@
+/// The form of `newest.json`: checking its signature, its fields, what is new, and which file fits this system.
+namespace hades.update
+
+/// An update file larger than this is refused before its signature or fields are read.
+pub const MAX_TEXT_BYTES: u64 = 64u64 * 1024u64
+/// The largest file an update file may name: 200 MB.
+pub const MAX_FILE_BYTES: u64 = 200u64 * 1024u64 * 1024u64
+/// At most this many lines of news are kept from an update file.
+pub const MAX_NEWS_LINES: u64 = 20u64
+/// Each line of news is cut to at most this many bytes.
+pub const MAX_NEWS_BYTES: u64 = 200u64
+
+/// One downloadable file for a system.
+@derive(Eq, Show, std.Json)
+pub struct NewFile {
+    pub system: str
+    pub path: str
+    pub size: u64
+    pub sha256: str
+}
+
+/// The signed `newest.json`. `from` is the oldest version that can update to this one. `made` is a day and
+/// time in UTC.
+@derive(Eq, Show, std.Json)
+pub struct Newest {
+    pub format: u64 = 1
+    pub channel: str
+    pub version: str
+    pub commit: str
+    pub made: str
+    pub from: str
+    pub news: Vec<str>
+    pub files: Vec<NewFile>
+}
+
+/// What an update file means for this version, system and channel.
+@derive(Eq, Show)
+pub enum Offer {
+    Nothing
+    Update { file: NewFile, version: str, news: Vec<str> }
+    TooOld { version: str }
+    NoFile
+}
+
+/// A public RSA key for update signatures. The exponent is always 65537.
+@derive(Eq, Show)
+pub struct PublicKey {
+    pub n: Vec<u8>
+}
+
+/// Why an update file was refused. Each case has its own words for the person in `error_text`.
+@derive(Eq, Show)
+pub enum NewestError {
+    TextTooLarge { bytes: u64 }
+    NoKey
+    BadSignature
+    BadJson
+    UnsupportedFormat { format: u64 }
+    UnknownChannel { channel: str }
+    BadVersion { version: str }
+    BadFrom { oldest: str }
+    UnknownSystem { system: str }
+    DuplicateSystem { system: str }
+    ZeroSize { system: str }
+    FileTooLarge { system: str, size: u64 }
+    BadSha256 { system: str }
+    PathTraversal { system: str }
+    PathHost { system: str }
+    PathCharacters { system: str }
+}
+
+/// One sentence for a person about why an update file was refused and what to do next.
+pub fn error_text(e: NewestError) -> str {
+    match e {
+        .TextTooLarge { bytes: _ } => "The update file is larger than 64 KB. Check the link and try again later."
+        .NoKey => "Hades has no public key to check the update file with. Install a new version by hand."
+        .BadSignature => "The update file's signature does not match its text. Check the link and try again later."
+        .BadJson => "The update file cannot be read as JSON. Check the link and try again later."
+        .UnsupportedFormat { format } => "The update file uses format $format, which this Hades does not read. Update Hades by hand."
+        .UnknownChannel { channel: _ } => "The update file names a channel Hades does not know. Choose Preview or Nightly in Settings."
+        .BadVersion { version: _ } => "The update file names a version that is not a semantic version. Check the link and try again later."
+        .BadFrom { oldest: _ } => "The update file names an oldest version that is not a semantic version. Check the link and try again later."
+        .UnknownSystem { system: _ } => "The update file lists a file for a system Hades does not know. Check the link and try again later."
+        .DuplicateSystem { system: _ } => "The update file lists two files for the same system. Check the link and try again later."
+        .ZeroSize { system: _ } => "A file in the update file has a size of zero. Check the link and try again later."
+        .FileTooLarge { system: _, size: _ } => "A file in the update file is larger than 200 MB. Check the link and try again later."
+        .BadSha256 { system: _ } => "A file in the update file does not have a 64-digit SHA-256. Check the link and try again later."
+        .PathTraversal { system: _ } => "A file path in the update file has two dots in it. Hades will not use it."
+        .PathHost { system: _ } => "A file path in the update file names a host. Hades will not use it."
+        .PathCharacters { system: _ } => "A file path in the update file has characters a path cannot have. Hades will not use it."
+    }
+}
+
+/// The system name a file in `newest.json` uses, or empty for a system Hades does not offer.
+pub fn system_name(os: std.os.Os, arm: bool) -> str {
+    match os {
+        .MacOs => if arm { "mac-arm64" } else { "" }
+        .Linux => if arm { "linux-arm64" } else { "linux-x64" }
+        .Windows | .Wasm => ""
+    }
+}
+
+/// Checks the signature over the exact bytes with either key, and only then reads the update file.
+pub fn open_newest(text: [u8], signature: [u8], keys: Vec<PublicKey>) -> Newest needs { charon.crypto.System } fails { NewestError } {
+    if text.len > MAX_TEXT_BYTES { fail .TextTooLarge { bytes: text.len } }
+    if keys.is_empty() { fail .NoKey }
+    let exponent: [u8] = [1u8, 0u8, 1u8]
+    let good = for k in keys {
+        if charon.crypto.rs256_ok(k.n, exponent, text, signature) { break true }
+    } else { false }
+    if !good { fail .BadSignature }
+    let read = match try std.json.decode_bytes<Newest>(text) {
+        .Ok(n) => n,
+        .Err(_) => fail .BadJson,
+    }
+    checked_newest(read)?
+}
+
+/// Checks every field of a decoded update file and makes its news safe to show.
+priv fn checked_newest(n: Newest) -> Newest fails { NewestError } {
+    if n.format != 1u64 { fail .UnsupportedFormat { format: n.format } }
+    if n.channel != "preview" && n.channel != "nightly" { fail .UnknownChannel { channel: n.channel.clone() } }
+    if !version_ok(n.version) { fail .BadVersion { version: n.version.clone() } }
+    if !version_ok(n.from) { fail .BadFrom { oldest: n.from.clone() } }
+    let files: Vec<NewFile> = []
+    for f in n.files {
+        if !known_system(f.system) { fail .UnknownSystem { system: f.system.clone() } }
+        if (files.any { g => g.system == f.system }) { fail .DuplicateSystem { system: f.system.clone() } }
+        if f.size == 0u64 { fail .ZeroSize { system: f.system.clone() } }
+        if f.size > MAX_FILE_BYTES { fail .FileTooLarge { system: f.system.clone(), size: f.size } }
+        if !sha256_ok(f.sha256) { fail .BadSha256 { system: f.system.clone() } }
+        check_path(f.system, f.path)?
+        files.push(f.clone())
+    }
+    let news = safe_news(n.news)
+    Newest {
+        format: n.format,
+        channel: n.channel.clone(),
+        version: n.version.clone(),
+        commit: n.commit.clone(),
+        made: n.made.clone(),
+        from: n.from.clone(),
+        news,
+        files,
+    }
+}
+
+priv fn known_system(system: str) -> bool {
+    system == "mac-arm64" || system == "linux-x64" || system == "linux-arm64"
+}
+
+/// A SHA-256 is exactly 64 lowercase hexadecimal digits.
+priv fn sha256_ok(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len != 64u64 { return false }
+    for b in bs {
+        let digit = b >= 48u8 && b <= 57u8
+        let lower = b >= 97u8 && b <= 102u8
+        if !(digit || lower) { return false }
+    }
+    true
+}
+
+/// Whether a byte may stand in an update file path on the site.
+priv fn path_byte_ok(b: u8) -> bool {
+    let letter = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+    let digit = b >= 48u8 && b <= 57u8
+    letter || digit || b == 47u8 || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 || b == 43u8
+}
+
+/// A path must stay a file path on the update site: no parent folders, no scheme or host, no odd bytes.
+priv fn check_path(system: str, path: str) -> () fails { NewestError } {
+    if path.is_empty() { fail .PathCharacters { system: system.clone() } }
+    if path.contains("..") { fail .PathTraversal { system: system.clone() } }
+    if path.starts_with("//") { fail .PathHost { system: system.clone() } }
+    let bytes: [u8] = path
+    for b in bytes {
+        // A colon can start a scheme; a backslash is read as a slash by URL parsers and can name a host.
+        if b == 58u8 || b == 92u8 { fail .PathHost { system: system.clone() } }
+    }
+    for b in bytes {
+        if !path_byte_ok(b) { fail .PathCharacters { system: system.clone() } }
+    }
+}
+
+/// Marks that change the direction of text or take no space. They can make one line look like another.
+priv fn hidden(n: u32) -> bool {
+    (n >= 0x200B && n <= 0x200F) || (n >= 0x202A && n <= 0x202E) || (n >= 0x2060 && n <= 0x206F) || n == 0xFEFF || n == 0x061C
+        || n == 0x00AD || n == 0x034F || n == 0x115F || n == 0x1160 || n == 0x3164 || n == 0xFFA0 || n == 0x180E || (n >= 0xE0000 && n <= 0xE007F)
+}
+
+/// One safe line: no control characters, single spaces, at most `longest` bytes.
+priv fn safe_line(text: str, longest: u64) -> str {
+    let out = ""
+    let gap = false
+    for c in std.text.chars(text) {
+        let n: u32 = c
+        if n <= 32u32 || n == 127u32 || (n >= 128u32 && n < 160u32) || n == 0x2028u32 || n == 0x2029u32 {
+            gap = !out.is_empty()
+            continue
+        }
+        if hidden(n) { continue }
+        let piece = if gap { " ${std.text.from_scalar(n)}" } else { std.text.from_scalar(n) }
+        if out.len() + piece.len() > longest { break }
+        out.push(piece)
+        gap = false
+    }
+    out
+}
+
+/// The news lines from an update file, cut to 20 non-empty safe lines of at most 200 bytes.
+priv fn safe_news(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines {
+        if out.len() >= MAX_NEWS_LINES { break }
+        let clean = safe_line(line, MAX_NEWS_BYTES)
+        if !clean.is_empty() { out.push(clean) }
+    }
+    out
+}
+
+/// What an update file means for this version, system and channel.
+pub fn offer(now: str, system: str, channel: str, n: Newest) -> Offer {
+    if n.channel != channel { return .Nothing }
+    if !is_newer(n.version, now) { return .Nothing }
+    match compare_versions(now, n.from) {
+        .Some(.Less) => return .TooOld { version: n.version.clone() },
+        .Some(_) => ()
+        .None => return .Nothing
+    }
+    let news = safe_news(n.news)
+    for f in n.files {
+        if f.system == system {
+            return .Update { file: f.clone(), version: n.version.clone(), news: news.clone() }
+        }
+    }
+    .NoFile
+}
