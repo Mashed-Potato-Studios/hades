@@ -170,13 +170,15 @@ pub fn look_at_folder(folder: str, scratch: str, keep_going: () -> bool) -> Fold
 pub fn start_git(folder: str, files: Vec<str>, write_ignore: bool, name: str) -> str needs { … } fails { StartError }
 ```
 
-- [ ] `look_at_folder` works as under "What was tried by hand", with the scratch repository in the data folder and removed at the end. Without a `.gitignore` the list of Task 2 leaves files out; `left_out` names those of its lines that matched something at the top of the folder. With one, nothing but the folder's own rules leave files out, and `is_secret_file` marks the rest.
-- [ ] Refused before counting: the home folder, `/`, a folder that is not a folder, a folder inside another project. After 20 seconds: "This folder is very large. Choose a smaller one."
-- [ ] `start_git` commits by the list through standard input as tried. A file that has gone since is refused with its name, before the commit. After a failure the `.git` and `.gitignore` that Hades made are gone; one that was there before is untouched. Nested repositories are never entered.
-- [ ] `open_project` tells "no Git" and "no commit" apart from every other refusal, and the window then sends `Look` instead of showing the sentence, from the picker, from the typed path, from **Open it instead** and from **Choose folder** in New task. All other refusals stay as they are, with their tests.
-- [ ] The form: "Start Git in NAME?", the sentence from the drawing, "First commit 418 files, 12 MB", "Left out node_modules, .env", folders with a Git of their own as "Not included, because it has its own Git: inner". Secret files in red with a tick each, off, under "These usually hold passwords." More than 20,000 files or one over 50 MB is said, and **Start Git here** needs a tick "I want all of them" then.
-- [ ] **Show the files** opens a list that scrolls and draws only the rows on show; test it with 20,000.
-- [ ] Gallery: `start-folder`, `start-folder-secrets`, `start-folder-files`, `start-folder-large`. Commit `feat: open a folder that does not use Git yet`.
+- [x] `look_at_folder` works as under "What was tried by hand", with the scratch repository in the data folder and removed at the end. Without a `.gitignore` the list of Task 2 leaves files out; `left_out` names those of its lines that matched something at the top of the folder. With one, nothing but the folder's own rules leave files out, and `is_secret_file` marks the rest.
+- [x] Refused before counting: the home folder, `/`, a folder that is not a folder, a folder inside another project. After 20 seconds: "This folder is very large. Choose a smaller one."
+- [x] `start_git` commits by the list through standard input as tried. A file that has gone since is refused with its name, before the commit. After a failure the `.git` and `.gitignore` that Hades made are gone; one that was there before is untouched. Nested repositories are never entered.
+- [x] `open_project` tells "no Git" and "no commit" apart from every other refusal, and the window then sends `Look` instead of showing the sentence, from the picker, from the typed path, from **Open it instead** and from **Choose folder** in New task. All other refusals stay as they are, with their tests.
+- [x] The form: "Start Git in NAME?", the sentence from the drawing, "First commit 418 files, 12 MB", "Left out node_modules, .env", folders with a Git of their own as "Not included, because it has its own Git: inner". Secret files in red with a tick each, off, under "These usually hold passwords." More than 20,000 files or one over 50 MB is said, and **Start Git here** needs a tick "I want all of them" then.
+- [x] **Show the files** opens a list that scrolls and draws only the rows on show; test it with 20,000.
+- [x] Gallery: `start-folder`, `start-folder-secrets`, `start-folder-files`, `start-folder-large`. Commit `feat: open a folder that does not use Git yet`.
+
+Merged 2026-12-26 with corrections from the review: the first commit uses an index of its own, so nothing that was staged before slips in. The try with a real pointer is still open.
 
 ### Task 5: Copy one from the internet
 
