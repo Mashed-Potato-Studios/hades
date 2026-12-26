@@ -58,6 +58,11 @@ why. It never runs them unprotected without the person knowing.
   wrapper named in `BLOOD_CC` that leaves that flag out gets past it. To be reported to Blood.
 - The typeface of our headings comes with macOS. Linux fell back to a plain one, so Hades has to bring its own fonts.
 - The folder field still shows `/Users/you/code/project` on every system.
+- **On a real Linux desktop,** Omarchy on x64 with Wayland and an NVIDIA card: Hades' screens open and are drawn, seen with sample
+  data. **The icons are empty boxes,** because the 15 or so we use are Apple's own symbols. Hades has to bring its own icons, as
+  well as its own fonts. The room for the Mac's window buttons is empty there. The desktop placed the window in a column 626
+  points wide, narrower than we test. Blood finds the drawing library `wgpu-native` only in a system folder, so the package
+  has to bring it.
 - (b) **Yes, with two additions.** `bubblewrap` kept a command away from the home folder, the system, the desktop's sockets
   and the network. The network choices need `pasta` from the package `passt`. It cannot forbid a new `.git` folder, and such a
   folder made Hades' own git start a program of the agent. So Hades stages files in a way that never looks inside one, on

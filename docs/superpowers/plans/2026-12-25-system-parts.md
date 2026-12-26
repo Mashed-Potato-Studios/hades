@@ -133,4 +133,5 @@ pub fn boxed(system: std.os.Target, p: SandboxPolicy, script: str, args: Vec<str
 - [ ] In Debian, in Docker: the tests of `hades.engine`, `charon.client` and the new files of `hades.app`; `secret-tool` with a real key service; `hades.app.main.main` is built and opens under X11.
 - [ ] On the Mac, with a data folder for trials: sign-in, a key that was saved before is still found, invite link on the clipboard, folder picker, a picture of a person, a task that runs commands, a preview.
 - [ ] Later, on real Linux: Wayland, the picker, the key service's question to unlock.
-- [ ] Not in this step: the Browser tool and pictures of pages on Linux, previews that a browser outside reaches, own fonts, packages, and all of Windows.
+- [ ] Next step: own icons and fonts, because Apple's symbols are empty boxes on Linux, and a look at a window 626 points wide.
+- [ ] Not in this step: the Browser tool and pictures of pages on Linux, previews that a browser outside reaches, packages, and all of Windows.
