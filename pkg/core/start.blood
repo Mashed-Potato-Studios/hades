@@ -43,9 +43,9 @@ priv fn file_name(path: str) -> str {
     if at < path.len { path[at + 1..path.len].clone() } else { path.clone() }
 }
 
-/// Whether a file named by `path` is one of the secret files, by its base name.
+/// Whether a file named by `path` is one of the secret files, by its base name, ignoring case.
 pub fn is_secret_file(path: str) -> bool {
-    let name = file_name(path)
+    let name = std.text.lower(file_name(path))
     if name == ".env.example" { return false }
     name == ".env" || name.starts_with(".env.") || name.ends_with(".pem") || name.ends_with(".key")
         || name.starts_with("id_rsa") || name.starts_with("id_ed25519")
@@ -279,15 +279,9 @@ priv fn parse_url(text: str, prefix: u64, scheme: str) -> std.Result<CopyFrom, s
     let slash = rest.find("/") ?? rest.len
     let auth = rest[0..slash].clone()
     let raw_path = if slash < rest.len { rest[slash + 1u64..rest.len].clone() } else { "" }
-    let net = match parse_authority(auth, prefix == 6u64) {
-        .Ok(n) => n,
-        .Err(why) => return .Err(why),
-    }
+    let net = parse_authority(auth, prefix == 6u64)?
     if raw_path.is_empty() { return .Err(WHY_NO_NAME) }
-    let bits = match project_from_path(net.host, raw_path) {
-        .Ok(b) => b,
-        .Err(why) => return .Err(why),
-    }
+    let bits = project_from_path(net.host, raw_path)?
     let user = if net.user.is_empty() { "" } else { "${net.user}@" }
     let port = if net.port.is_empty() { "" } else { ":${net.port}" }
     let url = "${scheme}://${user}${net.host}${port}/${bits.path}"
@@ -319,16 +313,10 @@ priv fn parse_scp(text: str) -> std.Result<CopyFrom, str> {
         host_raw = rest[0..colon].clone()
         path = rest[colon + 1u64..rest.len].clone()
     }
-    let net = match split_host_port(host_raw) {
-        .Ok(n) => n,
-        .Err(why) => return .Err(why),
-    }
+    let net = split_host_port(host_raw)?
     let lead = path.starts_with("/")
     let bare = if lead { trim_left_slashes(path) } else { path.clone() }
-    let bits = match project_from_path(net.host, bare) {
-        .Ok(b) => b,
-        .Err(why) => return .Err(why),
-    }
+    let bits = project_from_path(net.host, bare)?
     let slash = if lead && !bits.path.is_empty() { "/" } else { "" }
     let url = "${user}@${net.host}:${slash}${bits.path}"
     .Ok(CopyFrom { url, folder: bits.folder, host: net.host, github: bits.github })
@@ -355,31 +343,55 @@ priv fn parse_owner_name(text: str) -> std.Result<CopyFrom, str> {
 
 /// What the person typed as an address, checked. `github` is "owner/name" at github.com, or empty.
 pub fn read_address(text: str) -> std.Result<CopyFrom, str> {
-    if text.len > 2000u64 { return .Err(WHY_LONG) }
-    match check_chars(text) {
-        .Ok(_) => {}
-        .Err(why) => return .Err(why),
-    }
-    if text.starts_with("-") { return .Err(WHY_DASH) }
-    if double_colon_outside_brackets(text) { return .Err(WHY_HELPER) }
-    let low = std.text.ascii_lower_str(text)
+    let clean = std.text.trim(text)
+    if clean.len > 2000u64 { return .Err(WHY_LONG) }
+    check_chars(clean)?
+    if clean.starts_with("-") { return .Err(WHY_DASH) }
+    if double_colon_outside_brackets(clean) { return .Err(WHY_HELPER) }
+    let low = std.text.ascii_lower_str(clean)
     if low.starts_with("http://") { return .Err(WHY_HTTP) }
     if low.starts_with("file://") { return .Err(WHY_FILE) }
-    if low.starts_with("https://") { return parse_url(text, 8u64, "https") }
-    if low.starts_with("ssh://") { return parse_url(text, 6u64, "ssh") }
+    if low.starts_with("https://") { return parse_url(clean, 8u64, "https") }
+    if low.starts_with("ssh://") { return parse_url(clean, 6u64, "ssh") }
     if low.contains("://") { return .Err(WHY_FORM) }
-    if text.contains("@") {
-        if text.contains(":") && std.text.count(text, "@") == 1u64 { return parse_scp(text) }
+    if clean.contains("@") {
+        if clean.contains(":") && std.text.count(clean, "@") == 1u64 { return parse_scp(clean) }
         return .Err(WHY_FORM)
     }
-    if low.starts_with("github.com/") { return parse_url("https://${text}", 8u64, "https") }
-    parse_owner_name(text)
+    if low.starts_with("github.com/") { return parse_url("https://${clean}", 8u64, "https") }
+    parse_owner_name(clean)
+}
+
+/// Turns an address Git saved into one `read_address` takes, dropping any user name and password.
+priv fn remote_address(url: str) -> Option<str> {
+    let main = strip_query(url)
+    let low = std.text.ascii_lower_str(main)
+    if low.starts_with("https://") || low.starts_with("http://") || low.starts_with("ssh://") {
+        let scheme = if low.starts_with("ssh://") { "ssh" } else { "https" }
+        let prefix = if low.starts_with("https://") { 8u64 } else if low.starts_with("http://") { 7u64 } else { 6u64 }
+        let rest = main[prefix..main.len].clone()
+        let slash = rest.find("/") ?? rest.len
+        let auth = rest[0..slash].clone()
+        let at = auth.rfind("@") ?? auth.len
+        let host = if at < auth.len { auth[at + 1u64..auth.len].clone() } else { auth.clone() }
+        return Option<str>.Some("${scheme}://${host}${rest[slash..rest.len]}")
+    }
+    if low.contains("://") { return Option<str>.None }
+    let head = main[0..(main.find("/") ?? main.len)].clone()
+    let at = head.rfind("@") ?? head.len
+    if at >= head.len { return Option<str>.None }
+    let rest = main[at + 1u64..main.len].clone()
+    if !rest.contains(":") { return Option<str>.None }
+    Option<str>.Some("git@${rest}")
 }
 
 /// The owner and name in any address of a project at github.com, or `None`.
 pub fn github_name(url: str) -> Option<str> {
-    match read_address(url) {
-        .Ok(c) => if c.github.is_empty() { Option<str>.None } else { Option<str>.Some(c.github.clone()) },
-        .Err(_) => Option<str>.None,
+    match remote_address(std.text.trim(url)) {
+        .None => Option<str>.None,
+        .Some(address) => match read_address(address) {
+            .Ok(c) => if c.github.is_empty() { Option<str>.None } else { Option<str>.Some(c.github.clone()) },
+            .Err(_) => Option<str>.None,
+        },
     }
 }
