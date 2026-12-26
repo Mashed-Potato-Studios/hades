@@ -29,6 +29,9 @@
 - That program asks for `libcrypto.so.4` on Arch. Debian, Ubuntu and Fedora may have only `libcrypto.so.3`. Task 6 solves it.
 - A program needs at least the C library it was built with. Built on Arch it needs glibc 2.44, which hardly any other system has.
 
+- The whole way to a finished download, by hand on 2026-12-26: signed with the certificate that ends in 2031, accepted by Apple in under 90 seconds without one complaint, answer attached to the app, image made, signed, accepted, answer attached. `spctl` says "Notarized Developer ID" for the app and for the image, also for the app inside a downloaded image. Both files are 6.8 MB.
+- `notarytool submit --wait --output-format json` prints one line on standard output: `{"id":"…","status":"Accepted","message":"Processing complete"}`, with the keys in any order. The progress goes to standard error.
+
 ## Files
 
 | File | Holds |
