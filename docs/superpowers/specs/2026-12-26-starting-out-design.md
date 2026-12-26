@@ -25,6 +25,7 @@ The approved words and order: **Create a project**, **Open a folder**, **Copy on
 - Hades makes `README.md` with the name, `.gitignore` with the list of section 3, starts Git with the branch `main`, and makes the first commit "Start NAME" with the person's own Git name, or with Hades' where there is none, as today.
 - If a step fails, what Hades made is taken away again, and only that. The sentence names the folder and the reason.
 - Then the project is on show with **New task**, whose hint reads "For example: a page that shows today's tides".
+- On a computer without Git, Hades says so before anything else, with the way to get it: on the Mac Apple's own installer window, on Linux one line for the system's packages.
 
 ## 3. Open a folder
 
@@ -49,7 +50,7 @@ The approved words and order: **Create a project**, **Open a folder**, **Copy on
 
 - Hades keeps its entries in the key storage under two names today: `hades`, and the account's `Hades sign-in`.
 - Opened with the folder it always uses, nothing changes, so nobody has to connect anything again.
-- Opened with any other folder, both names get an ending made from that folder's real path: `hades test 3f9a1c2b7d10`. One function makes the name, and everything that reads or writes a key gets it from there. Nothing falls back to the real entries.
+- Opened with any other folder, both names get an ending made from that folder's real path: `hades test 3f9a1c2b7d10`. The ending is added in one place around the key storage itself, so no part of Hades can forget it. Nothing falls back to the real entries.
 - The top of the window shows "Test folder" beside the tabs, so nobody mistakes one for the other.
 - **Remove test keys** in About of such a window deletes its entries. They cannot be found by hand easily, so closing the window offers it once.
 
@@ -69,7 +70,7 @@ Both are in Settings, in a part of its own called **Start over**.
 | `hades.engine`, `new_project.blood` | Makes a project, looks at a folder, starts Git, copies from an address | Windows and settings |
 | `hades.core`, plain functions | Folder name from a project's name, checks of an address, what is left out | Files and Git |
 | `hades.app`, start screens | The three choices, the forms, the offer | How Git is run |
-| One function for the key storage's names | `hades`, or the name of a test folder | What is stored |
+| A layer around the key storage | Adds the ending of a test folder to every name | What is stored |
 
 All Git runs through `hades.engine.git`, so hooks stay off. Copying is the first command that uses the network and gets a time limit of 30 minutes.
 
