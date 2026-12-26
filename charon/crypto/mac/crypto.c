@@ -6,6 +6,9 @@
 #include <stdint.h>
 #include <string.h>
 
+// The Mac always has what this file needs.
+int32_t charon_crypto_ready(void) { return 0; }
+
 int32_t charon_crypto_sha256(const uint8_t *data, uint64_t len, uint8_t *out, uint64_t out_len) {
     static const uint8_t none = 0;
     if (out_len != CC_SHA256_DIGEST_LENGTH || len > UINT32_MAX) return -1;
