@@ -1,0 +1,379 @@
+/// Copying a project from an address into a place beside it, with progress and safe failure words.
+namespace hades.engine
+
+@derive(Eq, Show)
+pub enum CopyEnd {
+    Copied { repo: str, submodules: bool }
+    Empty { repo: str }
+    Stopped
+}
+
+/// The longest a copy may run: thirty minutes.
+pub const COPY_TIMEOUT_NS: u64 = 1_800_000_000_000
+/// How much of the end of Git's output is kept for the failure sentence.
+priv const COPY_TAIL_BYTES: u64 = 16_384
+priv const PROGRESS_GAP_NS: u64 = 250_000_000
+
+priv fn copy_lstat(path: str) -> std.Result<Option<std.sys.Stat>, std.sys.IoError> needs { std.sys.Fs } {
+    try { .Ok(.Some(std.sys.Fs.lstat(path)?)) } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { .Ok(.None) } else { .Err(std.sys.IoError { kind, path: path.clone() }) },
+    }
+}
+priv fn copy_place_free(target: str) -> bool needs { std.sys.Fs } {
+    match copy_lstat(target.clone()) {
+        .Ok(.None) => true,
+        .Ok(.Some(st)) => if st.kind is .Dir {
+            let listed: std.Result<Vec<std.sys.DirEntry>, bool> = try { .Ok(std.sys.Fs.list(target)?) } catch { std.sys.IoError { .. } => .Err(false) }
+            match listed { .Ok(entries) => entries.len() == 0u64, .Err(_) => false }
+        } else { false },
+        .Err(_) => false,
+    }
+}
+priv fn copy_place_why(target: str) -> str { "The place ${target} is taken. Choose another place." }
+/// Makes a folder of its own beside `target`, trying numbers until one is free. Returns its path
+/// and the first earlier copy seen there, which is left as it is.
+priv fn copy_claim(target: str) -> std.Result<(str, str), str> needs { std.sys.Fs } {
+    let number = 1u64
+    let stale = ""
+    let claimed = ""
+    while claimed.is_empty() {
+        let candidate = "${target}.hades-copy-${number}"
+        let res: std.Result<(), std.sys.IoError> = try { std.sys.Fs.create_dir_mode(candidate.clone(), 0o755)?; .Ok(()) } catch { e => .Err(e) }
+        match res {
+            .Ok(_) => claimed = candidate,
+            .Err(e) => if e.kind is .Exists {
+                if stale.is_empty() { stale = candidate.clone() }
+                number += 1u64
+            } else {
+                return .Err("Hades could not make a folder beside ${target}: ${e.kind}.")
+            },
+        }
+    }
+    .Ok((claimed, stale))
+}
+/// The first earlier `PLACE.hades-copy-NUMBER` beside `target`, or empty. It is never removed.
+priv fn copy_leftover(target: str) -> str needs { std.sys.Fs } {
+    let parent = std.path.parent(target.clone()) ?? ""
+    if parent.is_empty() { return "" }
+    let listed: std.Result<Vec<std.sys.DirEntry>, bool> = try { .Ok(std.sys.Fs.list(parent)?) } catch { std.sys.IoError { .. } => .Err(false) }
+    let entries = match listed { .Ok(es) => es, .Err(_) => return "" }
+    let prefix = "${target}.hades-copy-"
+    let slash = if parent.ends_with("/") { "" } else { "/" }
+    let best = ""
+    let best_n = 0u64
+    for e in entries {
+        let full = "${parent}${slash}${e.name}"
+        if !full.starts_with(prefix) { continue }
+        let rest = full[prefix.len..full.len].clone()
+        if rest.is_empty() { continue }
+        let b: [u8] = rest
+        let digits = true
+        for c in b { if c < 48u8 || c > 57u8 { digits = false } }
+        if !digits { continue }
+        let n: u64 = std.text.parse_u64(rest) ?? 0u64
+        if n > 0u64 && (best.is_empty() || n < best_n) { best = full; best_n = n }
+    }
+    best
+}
+/// Removes only `path`, only when this run claimed it, and only when it is a real folder and no link.
+priv fn copy_remove_owned(path: str, claimed: bool) needs { std.sys.Fs } {
+    if !claimed || path.is_empty() { return }
+    match copy_lstat(path.clone()) {
+        .Ok(.Some(st)) => if st.kind is .Dir {
+            let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+        },
+        _ => {}
+    }
+}
+priv fn copy_with_stale(why: str, stale: str) -> str {
+    if stale.is_empty() { why.clone() } else { "${why} An earlier copy is still at ${stale}." }
+}
+priv fn copy_host_name(host: str) -> str {
+    if std.text.ascii_lower_str(host.clone()) == "github.com" { "GitHub" } else { host.clone() }
+}
+/// Without a scheme's address, or a scp-like address, left in the text.
+priv fn copy_strip_addresses(text: str) -> str {
+    let cur = text.clone()
+    loop {
+        let b: [u8] = cur
+        let at = cur.find("://") ?? break
+        let start = at
+        while start > 0u64 && b[start - 1u64] > 32u8 && b[start - 1u64] != 39u8 && b[start - 1u64] != 34u8 && b[start - 1u64] != 60u8 && b[start - 1u64] != 40u8 && b[start - 1u64] != 91u8 { start -= 1u64 }
+        let end = at + 3u64
+        while end < b.len && b[end] > 32u8 && b[end] != 39u8 && b[end] != 34u8 && b[end] != 62u8 && b[end] != 41u8 && b[end] != 93u8 { end += 1u64 }
+        let next = ""
+        next.push(cur[0..start].clone())
+        next.push(cur[end..cur.len].clone())
+        if next == cur { break }
+        cur = next
+    }
+    loop {
+        let b: [u8] = cur
+        let at = cur.find("@") ?? break
+        let start = at
+        while start > 0u64 && b[start - 1u64] > 32u8 && b[start - 1u64] != 39u8 && b[start - 1u64] != 34u8 && b[start - 1u64] != 40u8 && b[start - 1u64] != 91u8 { start -= 1u64 }
+        let end = at + 1u64
+        while end < b.len && b[end] > 32u8 && b[end] != 39u8 && b[end] != 34u8 && b[end] != 41u8 && b[end] != 93u8 { end += 1u64 }
+        let next = ""
+        next.push(cur[0..start].clone())
+        next.push(cur[end..cur.len].clone())
+        if next == cur { break }
+        cur = next
+    }
+    cur
+}
+priv fn copy_is_ssh_tail(line: str) -> bool {
+    let low = std.text.ascii_lower_str(line.clone())
+    low == "fatal: could not read from remote repository."
+        || low == "please make sure you have the correct access rights"
+        || low == "and the repository exists."
+        || low == "please make sure you have the correct access rights and the repository exists."
+}
+/// The last line that is not one of the four lines every ssh failure ends with.
+priv fn copy_last_line(output: str) -> str {
+    let best = ""
+    let norm = std.text.replace(output, "\r", "\n")
+    for raw in norm.split("\n") {
+        let line = raw.trim().clone()
+        if line.is_empty() || copy_is_ssh_tail(line.clone()) { continue }
+        best = line
+    }
+    best
+}
+
+/// What Git's output, `host` and exit code say to the person. One of the known sentences, or
+/// "Copying did not work." with Git's last line made one safe line without any address.
+pub fn copy_failure(output: str, host: str, code: u8) -> str {
+    let all = std.text.lower(output.clone())
+    if all.contains("no space left on device") { return "There is not enough space on this computer to copy the project." }
+    let line = copy_last_line(output.clone())
+    let low = std.text.lower(line.clone())
+    let shown = copy_host_name(host.clone())
+    if low.contains("could not resolve host") || low.contains("could not resolve hostname")
+        || low.contains("failed to connect to") || low.contains("connection refused")
+        || low.contains("connection timed out") || low.contains("operation timed out")
+        || low.contains("network is unreachable") || low.contains("no route to host") {
+        return "${shown} could not be reached. Check the address and your connection."
+    }
+    if all.contains("remote host identification has changed") {
+        return "${host} has a different key than last time. Somebody may be in between. Ask whoever runs ${host} before you go on."
+    }
+    if low.contains("host key verification failed") {
+        return "This computer has never connected to ${host}. Run ssh ${host} once in a terminal, then try again."
+    }
+    if low.contains("could not read username") || low.contains("authentication failed")
+        || low.contains("terminal prompts disabled") || low.contains("permission denied (")
+        || low.contains("repository not found") || low.contains("access denied")
+        || (std.text.ascii_lower_str(host.clone()) == "github.com" && low.contains("not found")) {
+        return "${shown} did not let Hades in. Check the address. If the project is private, sign in to ${shown} first."
+    }
+    if (low.contains("repository") && (low.contains("not found") || low.contains("does not exist")))
+        || low.contains("does not appear to be a git repository") {
+        return "There is no project at that address on ${shown}. Check the address."
+    }
+    let safe = charon.core.one_line(copy_strip_addresses(line), 500)
+    if safe.is_empty() { "Copying did not work. Git ended with code ${code}." } else { "Copying did not work. ${safe}" }
+}
+
+priv struct CopyProgress { carry: str = "", shown: u64 = 101, when: u64 = 0, any: bool = false }
+priv fn copy_percent_after(line: str, label: str) -> Option<u64> {
+    let at = line.find(label) ?? return .None
+    let pct = line.find("%") ?? return .None
+    if pct <= at { return .None }
+    let text = line[at + label.len..pct].clone()
+    let b: [u8] = text
+    let i = b.len
+    while i > 0u64 && (b[i - 1u64] == 32u8 || b[i - 1u64] == 9u8) { i -= 1u64 }
+    let stop = i
+    while i > 0u64 && b[i - 1u64] >= 48u8 && b[i - 1u64] <= 57u8 { i -= 1u64 }
+    if i == stop { return .None }
+    let n: u64 = std.text.parse_u64(text[i..stop].clone()) ?? 101u64
+    if n <= 100u64 { .Some(n) } else { .None }
+}
+
+priv fn copy_percent_line(line: str) -> Option<u64> {
+    match copy_percent_after(line.clone(), "Receiving objects:") {
+        .Some(n) => .Some(n),
+        .None => copy_percent_after(line, "Updating files:"),
+    }
+}
+
+priv fn copy_progress_line(mut p: CopyProgress, line: str, say: str -> ()) needs { std.sys.Clock } {
+    let got = match copy_percent_line(line) { .Some(n) => n, .None => return }
+    if got == p.shown { return }
+    let now = std.sys.Clock.now()
+    if p.any && now - p.when < PROGRESS_GAP_NS { return }
+    p.any = true
+    p.when = now
+    p.shown = got
+    say("Copying, ${got} %")
+}
+
+priv fn copy_progress_feed(mut p: CopyProgress, bytes: [u8], say: str -> ()) needs { std.sys.Clock } {
+    if bytes.len() == 0u64 { return }
+    let text = std.text.from_utf8_lossy(bytes)
+    let norm = std.text.replace("${p.carry}${text}", "\r", "\n")
+    let at = norm.rfind("\n") ?? norm.len
+    if at < norm.len {
+        let done = norm[0..at].clone()
+        for raw in done.split("\n") { copy_progress_line(mut p, raw.clone(), say) }
+        p.carry = norm[at + 1u64..norm.len].clone()
+    } else {
+        p.carry = norm.clone()
+    }
+    if p.carry.len > 512u64 { p.carry = p.carry[p.carry.len - 512u64..p.carry.len].clone() }
+}
+priv fn copy_progress_end(mut p: CopyProgress, say: str -> ()) needs { std.sys.Clock } {
+    let left = p.carry.clone()
+    p.carry = ""
+    if !left.is_empty() { copy_progress_line(mut p, left, say) }
+}
+
+priv fn copy_has_submodules(repo: str) -> bool needs { std.sys.Fs } {
+    match copy_lstat("${repo}/.gitmodules") {
+        .Ok(.Some(st)) => !(st.kind is .Dir),
+        _ => false,
+    }
+}
+
+priv struct CopyPrep { target: str = "", copy: str = "", stale: str = "", dirs: Vec<str> = [] }
+
+priv fn copy_prepare(place: str) -> std.Result<CopyPrep, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let raw = full_place(place.clone())?
+    match copy_lstat(raw.clone()) {
+        .Ok(.Some(st)) => if st.kind is .Symlink { return .Err(copy_place_why(raw.clone())) },
+        _ => {}
+    }
+    let target = target_of(place)?
+    let earlier = copy_leftover(target.clone())
+    if !copy_place_free(target.clone()) { return .Err(copy_with_stale(copy_place_why(target.clone()), earlier)) }
+    if holding_project(target.clone()) is .Some(repo) {
+        return .Err(copy_with_stale("${target} is inside the project ${repo}. Choose that folder if you mean the whole project.", earlier))
+    }
+    let parent = std.path.parent(target.clone()) ?? ""
+    if parent.is_empty() || parent == target {
+        return .Err(copy_with_stale("The place ${target} cannot be used.", earlier))
+    }
+    let dirs = match make_missing_dirs(target.clone(), parent) {
+        .Ok(d) => d,
+        .Err(why) => return .Err(copy_with_stale(why, earlier)),
+    }
+    let claimed = match copy_claim(target.clone()) {
+        .Ok(pair) => pair,
+        .Err(why) => {
+            remove_dirs(dirs.clone())
+            return .Err(copy_with_stale(why, earlier))
+        },
+    }
+    let stale = if earlier.is_empty() { claimed.1 } else { earlier }
+    .Ok(CopyPrep { target: target.clone(), copy: claimed.0, stale, dirs })
+}
+
+priv fn copy_limit_ns(timeout_ns: u64) -> u64 {
+    if timeout_ns > 0u64 && timeout_ns < COPY_TIMEOUT_NS { timeout_ns } else { COPY_TIMEOUT_NS }
+}
+
+/// What a copy that ran into `limit_ns` says. The minutes come from the limit itself.
+priv fn copy_timeout_words(limit_ns: u64) -> str {
+    let minute = 60_000_000_000u64
+    let minutes = if limit_ns < minute { 1u64 } else { (limit_ns + minute - 1u64) / minute }
+    if minutes == 1u64 { "Copying took longer than 1 minute and was stopped." }
+    else { "Copying took longer than ${minutes} minutes and was stopped." }
+}
+
+priv fn copy_run(
+    url: str, copy_path: str, extra: GitExtra, on_progress: str -> (), keep_going: () -> bool
+) -> std.Result<GitOut, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let args: Vec<str> = ["clone", "--progress", "--no-recurse-submodules", "--template=", "--", url.clone(), copy_path.clone()]
+    let config: Vec<str> = ["protocol.ext.allow=never", "protocol.file.allow=never"]
+    for c in extra.config { config.push(c.clone()) }
+    let env: Vec<str> = ["GIT_SSH_COMMAND=/usr/bin/ssh -o BatchMode=yes", "GIT_ASKPASS=/usr/bin/false", "SSH_ASKPASS=/usr/bin/false"]
+    let sock = std.sys.Env.var("SSH_AUTH_SOCK") ?? ""
+    if !sock.is_empty() { env.push("SSH_AUTH_SOCK=${sock}") }
+    for e in extra.env { env.push(e.clone()) }
+    let timeout_ns = copy_limit_ns(extra.timeout_ns)
+    let used = GitExtra { config, env, timeout_ns, program: extra.program.clone() }
+    let progress = CopyProgress {}
+    let ran: std.Result<GitOut, str> = try {
+        .Ok(git_raw_going_tail(
+            GitPlace { git_dir: "", work_tree: "" }, args, false, "", used, keep_going,
+            { b => copy_progress_feed(mut progress, b, on_progress) }, COPY_TAIL_BYTES,
+        )?)
+    } catch {
+        GitError.Failed { detail, .. } => .Err(detail.clone()),
+        std.sys.IoError { kind, .. } => .Err("${kind}"),
+    }
+    copy_progress_end(mut progress, on_progress)
+    ran
+}
+
+priv fn copy_finish(prep: CopyPrep, extra: GitExtra, host: str) -> CopyEnd needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { StartError } {
+    let target = prep.target.clone()
+    let copy_path = prep.copy.clone()
+    let dirs = prep.dirs.clone()
+    let stale = prep.stale.clone()
+    if !copy_place_free(target.clone()) {
+        copy_remove_owned(copy_path.clone(), true)
+        remove_dirs(dirs.clone())
+        fail .Refused { why: copy_with_stale(copy_place_why(target.clone()), stale) }
+    }
+    let moved: std.Result<(), std.sys.IoError> = try { std.sys.Fs.rename(copy_path.clone(), target.clone())?; .Ok(()) } catch { e => .Err(e) }
+    match moved {
+        .Ok(_) => {}
+        .Err(e) => {
+            copy_remove_owned(copy_path.clone(), true)
+            remove_dirs(dirs.clone())
+            let why = if !copy_place_free(target.clone()) { copy_place_why(target.clone()) } else { "Hades could not move the project to ${target}: ${e.kind}." }
+            fail .Refused { why: copy_with_stale(why, stale) }
+        },
+    }
+    let check = GitPlace { git_dir: "", work_tree: target.clone() }
+    let has_head = try {
+        let head = git_raw(check, ["rev-parse", "--verify", "--quiet", "HEAD"], true, "", GitExtra { program: extra.program.clone() })?;
+        head.code == 0u8
+    } catch {
+        GitError.Failed { .. } => true,
+        std.sys.IoError { .. } => true,
+    }
+    if !has_head { return .Empty { repo: target.clone() } }
+    .Copied { repo: target.clone(), submodules: copy_has_submodules(target.clone()) }
+}
+
+/// Copies `from` into a folder of its own beside `place`, then renames it to `place`.
+/// `extra` is for tests and for the token of part 2.
+pub fn copy_project(
+    from: hades.core.CopyFrom, place: str, extra: GitExtra,
+    on_progress: str -> (), keep_going: () -> bool
+) -> CopyEnd needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { StartError } {
+    if !keep_going() { return .Stopped }
+    let prep = match copy_prepare(place) {
+        .Ok(p) => p,
+        .Err(why) => fail .Refused { why },
+    }
+    let ran = copy_run(from.url.clone(), prep.copy.clone(), extra, on_progress, keep_going)
+    match ran {
+        .Err(detail) => {
+            copy_remove_owned(prep.copy.clone(), true)
+            remove_dirs(prep.dirs.clone())
+            fail .Refused { why: copy_with_stale(copy_failure(detail, from.host.clone(), 1u8), prep.stale.clone()) }
+        },
+        .Ok(out) => {
+            if out.stopped {
+                copy_remove_owned(prep.copy.clone(), true)
+                remove_dirs(prep.dirs.clone())
+                return .Stopped
+            }
+            if out.timed_out {
+                copy_remove_owned(prep.copy.clone(), true)
+                remove_dirs(prep.dirs.clone())
+                fail .Refused { why: copy_with_stale(copy_timeout_words(copy_limit_ns(extra.timeout_ns)), prep.stale.clone()) }
+            }
+            if out.code != 0u8 {
+                copy_remove_owned(prep.copy.clone(), true)
+                remove_dirs(prep.dirs.clone())
+                fail .Refused { why: copy_with_stale(copy_failure(out.text.clone(), from.host.clone(), out.code), prep.stale.clone()) }
+            }
+            copy_finish(prep, extra, from.host.clone())?
+        },
+    }
+}
