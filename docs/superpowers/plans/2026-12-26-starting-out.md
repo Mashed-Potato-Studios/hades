@@ -116,11 +116,11 @@ pub const SECRET_FILES: [str; 7]
 pub fn is_secret_file(path: str) -> bool
 ```
 
-- [ ] `LEFT_OUT`, in this order: `node_modules/`, `.venv/`, `target/`, `build/`, `dist/`, `.env`, `.env.*`, `!.env.example`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `.DS_Store`, and the comment lines `# Installed and built`, `# Secrets`, `# System` with one empty last line. `SECRET_FILES` is `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `!.env.example`.
-- [ ] `project_folder`: small letters, digits and single dashes, none at the ends, at most 64. Letters with marks lose the mark ("Café Zürich" gives `cafe-zurich`); look in `std.text` for a way before writing a table. Emoji and other scripts fall away; a name of only those gives nothing. `..`, `con` and a name with slashes are harmless afterwards; test it.
-- [ ] `read_address` takes `https://HOST/PATH`, `ssh://…`, `git@HOST:PATH`, `github.com/owner/name` and `owner/name`. It refuses, each with its own sentence that says what to type instead: a user name with a password or any `user@` in `https`, `http://`, `file://`, `ext::` and every other `::` form, a leading dash, spaces, control characters, more than 2,000 bytes, and a path without a name. `folder` is the last part without `.git`, passed through `project_folder`. A page inside a project, such as `github.com/owner/name/tree/main`, gives the project.
-- [ ] `github_name("git@github.com:You/tide-shop.git")` is `You/tide-shop`; `github.com.evil.example` and `evil.example/github.com/a/b` are `None`.
-- [ ] Commit `feat: rules for names and addresses of projects`.
+- [x] `LEFT_OUT`, in this order: `node_modules/`, `.venv/`, `target/`, `build/`, `dist/`, `.env`, `.env.*`, `!.env.example`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `.DS_Store`, and the comment lines `# Installed and built`, `# Secrets`, `# System` with one empty last line. `SECRET_FILES` is `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `!.env.example`.
+- [x] `project_folder`: small letters, digits and single dashes, none at the ends, at most 64. Letters with marks lose the mark ("Café Zürich" gives `cafe-zurich`); look in `std.text` for a way before writing a table. Emoji and other scripts fall away; a name of only those gives nothing. `..`, `con` and a name with slashes are harmless afterwards; test it.
+- [x] `read_address` takes `https://HOST/PATH`, `ssh://…`, `git@HOST:PATH`, `github.com/owner/name` and `owner/name`. It refuses, each with its own sentence that says what to type instead: a user name with a password or any `user@` in `https`, `http://`, `file://`, `ext::` and every other `::` form, a leading dash, spaces, control characters, more than 2,000 bytes, and a path without a name. `folder` is the last part without `.git`, passed through `project_folder`. A page inside a project, such as `github.com/owner/name/tree/main`, gives the project.
+- [x] `github_name("git@github.com:You/tide-shop.git")` is `You/tide-shop`; `github.com.evil.example` and `evil.example/github.com/a/b` are `None`.
+- [x] Commit `feat: rules for names and addresses of projects`.
 
 ### Task 3: Create a project, and the three choices
 
