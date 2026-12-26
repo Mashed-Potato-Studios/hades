@@ -1,0 +1,112 @@
+/// Renewing GitHub's token, reading who is signed in, and forgetting the connection.
+namespace hades.connect
+
+/// A token is renewed this long before its end.
+priv const GITHUB_RENEW_EARLY_S: u64 = 600
+/// No answer should keep a token longer than this.
+priv const GITHUB_LONGEST_LIFE_S: u64 = 31_536_000
+
+/// One connection. It has no `Show`, so a token cannot end up in a log.
+@derive(Eq, std.Json)
+priv struct GithubRecord { login: str, access_token: str, refresh_token: str, ends_s: u64 }
+
+priv struct GithubTokens { access: str, refresh: str, ends_s: u64 }
+
+/// The tokens in an answer, or `None` when any part of it cannot be used.
+priv fn github_tokens_in(body: std.json.Value, now_s: u64) -> Option<GithubTokens> {
+    let life = number_of(body, "expires_in")
+    let access = text_of(body, "access_token")
+    let refresh = text_of(body, "refresh_token")
+    let kind = std.text.lower(text_of(body, "token_type"))
+    let good = life > 0 && kind == "bearer" && fits(access) && access.starts_with("ghu_") && fits(refresh) && refresh.starts_with("ghr_")
+    if !good { return .None }
+    let capped = std.num.min<u64>(life, GITHUB_LONGEST_LIFE_S)
+    .Some(GithubTokens { access, refresh, ends_s: now_s + capped })
+}
+
+priv fn github_record_in(text: str) -> Option<GithubRecord> {
+    try {
+        let r = std.json.decode<GithubRecord>(text)?
+        let good = fits(r.login) && fits(r.access_token) && fits(r.refresh_token) && r.access_token.starts_with("ghu_") && r.refresh_token.starts_with("ghr_")
+        if good { .Some(r.clone()) } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// What plain words a GitHub error code stands for.
+priv fn github_error_trouble(code: str) -> Trouble {
+    match code {
+        "expired_token" => .CodeExpired
+        "access_denied" => .AccessDenied
+        "device_flow_disabled" => .DeviceFlowOff
+        "incorrect_client_credentials" => .BadClient
+        "bad_refresh_token" => .SignInAgain
+        _ => .Refused
+    }
+}
+
+priv fn github_signed_in() -> GithubRecord needs { ui.desktop.CredentialHost } fails { Trouble } {
+    let text = entry(GITHUB_ENTRY) catch { _ => fail .NotKept }
+    let .Some(t) = text else { fail .SignInAgain }
+    let .Some(r) = github_record_in(t) else { fail .SignInAgain }
+    r
+}
+
+/// Whether someone signed out or in while GitHub answered.
+priv fn github_changed_since(sent: GithubRecord) -> Option<Option<GithubRecord>> needs { ui.desktop.CredentialHost, charon.crypto.System } fails { Trouble } {
+    let text = entry(GITHUB_ENTRY) catch { _ => fail .NotKept }
+    let now: Option<GithubRecord> = if text is .Some(t) { github_record_in(t) } else { .None }
+    if now is .Some(n) && charon.core.same(n.refresh_token, sent.refresh_token) { .None } else { .Some(now) }
+}
+
+/// The token of the connection that took over, if it is still good.
+priv fn github_successor_token(now: Option<GithubRecord>) -> str needs { std.sys.Clock } fails { Trouble } {
+    if now is .Some(n) && fits(n.access_token) && n.ends_s > now_s() + GITHUB_RENEW_EARLY_S { return n.access_token.clone() }
+    fail .SignInAgain
+}
+
+/// The new pair is kept before anyone uses it: the old renewal token is spent.
+priv fn github_renew(p: Places, r: GithubRecord, client_id: str) -> str needs { http.Call, ui.desktop.CredentialHost, std.sys.Clock, charon.crypto.System } fails { Trouble } {
+    let answer = post("${p.github}/login/oauth/access_token", FORM, form([
+        ("client_id", client_id.clone()),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", r.refresh_token.clone())
+    ]))?
+    let err = text_of(answer.body, "error")
+    if err == "bad_refresh_token" {
+        if github_changed_since(r)? is .Some(now) { return github_successor_token(now)? }
+        forget(GITHUB_ENTRY) catch { _ => fail .NotKept }
+        fail .SignInAgain
+    }
+    if !err.is_empty() { fail github_error_trouble(err) }
+    if answer.status != 200 { fail .Refused }
+    let .Some(tokens) = github_tokens_in(answer.body, now_s()) else { fail .NotTrusted }
+    if github_changed_since(r)? is .Some(now) { return github_successor_token(now)? }
+    keep(GITHUB_ENTRY, std.json.encode(GithubRecord {
+        login: r.login.clone(), access_token: tokens.access.clone(), refresh_token: tokens.refresh.clone(), ends_s: tokens.ends_s
+    }))?
+    tokens.access.clone()
+}
+
+/// The token, renewed first if it ends within ten minutes. Only one thread may call this.
+pub fn github_token(p: Places) -> str needs { http.Call, ui.desktop.CredentialHost, std.sys.Clock, charon.crypto.System } fails { Trouble } {
+    github_token_with(p, GITHUB_CLIENT.clone())?
+}
+
+/// The same, with the app's number given as a value so tests can set one.
+priv fn github_token_with(p: Places, client_id: str) -> str needs { http.Call, ui.desktop.CredentialHost, std.sys.Clock, charon.crypto.System } fails { Trouble } {
+    let r = github_signed_in()?
+    if r.ends_s > now_s() + GITHUB_RENEW_EARLY_S { return r.access_token.clone() }
+    if client_id.is_empty() { fail .NoGitHubApp }
+    github_renew(p, r, client_id)?
+}
+
+/// Who is connected, from the key storage alone.
+pub fn github_login() -> Option<str> needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    let .Some(text) = entry(GITHUB_ENTRY)? else { return .None }
+    let .Some(r) = github_record_in(text) else { return .None }
+    .Some(r.login.clone())
+}
+
+pub fn github_forget() needs { ui.desktop.CredentialHost } fails { ui.desktop.CredentialError } {
+    forget(GITHUB_ENTRY)?
+}
