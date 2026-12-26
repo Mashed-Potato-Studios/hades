@@ -1,0 +1,415 @@
+/// Reaching an app that runs on Linux in its own network, from this computer only.
+namespace hades.app
+
+/// What listens on an app's port in its own network.
+@derive(Copy, Eq, Show)
+pub enum Listening { Nobody, Four, SixOnly }
+
+/// Where an unfinished reach is: its printed address, how it was heard and the forwarder that carries it.
+pub struct ReachState {
+    pub address: str = "",
+    pub port: u64 = 0,
+    pub started: u64 = 0,
+    pub listening: bool = false,
+    pub six: bool = false,
+    pub kid: u64 = 0,
+    pub host_port: u64 = 0,
+    pub free_tries: u64 = 0,
+}
+
+/// A pasta process that carries an app's port to this computer's localhost.
+pub struct Forwarder {
+    pub child: std.sys.IoChild,
+    pub host_port: u64,
+    pub spawned: u64,
+    pub output: str,
+    pub counted: bool,
+    pub restart: bool,
+}
+
+/// What one turn of the reach work says.
+pub enum ReachStep {
+    Wait
+    Ready { address: str }
+    Failed { why: str }
+}
+
+priv fn reach_hex_val(c: u8) -> Option<u64> {
+    if c >= 48u8 && c <= 57u8 { return .Some((c - 48u8).to_u64()) }
+    if c >= 65u8 && c <= 70u8 { return .Some((c - 55u8).to_u64()) }
+    if c >= 97u8 && c <= 102u8 { return .Some((c - 87u8).to_u64()) }
+    .None
+}
+
+priv fn reach_hex_value(s: str) -> Option<u64> {
+    if s.len == 0 { return .None }
+    let n: u64 = 0
+    let bytes: [u8] = s
+    for c in bytes { let .Some(v) = reach_hex_val(c) else { return .None }; n = n * 16u64 + v }
+    .Some(n)
+}
+
+priv fn reach_all_hex(s: str) -> bool {
+    if s.len == 0 { return false }
+    let bytes: [u8] = s
+    for c in bytes { if reach_hex_val(c) is .None { return false } }
+    true
+}
+
+priv fn reach_hex_same(s: str, want: str) -> bool {
+    if s.len != want.len { return false }
+    let a: [u8] = s
+    let b: [u8] = want
+    for i in 0..a.len {
+        let .Some(av) = reach_hex_val(a[i]) else { return false }
+        let .Some(bv) = reach_hex_val(b[i]) else { return false }
+        if av != bv { return false }
+    }
+    true
+}
+
+priv fn reach_starts_ci(s: str, word: str) -> bool {
+    let a: [u8] = s
+    let w: [u8] = word
+    if a.len < w.len { return false }
+    for i in 0..w.len {
+        let c = if a[i] >= 65u8 && a[i] <= 90u8 { a[i] + 32u8 } else { a[i] }
+        if c != w[i] { return false }
+    }
+    true
+}
+
+/// The port of a printed address, or the scheme's own port when it names none.
+pub fn address_port(address: str) -> Option<u64> {
+    let https = reach_starts_ci(address, "https://")
+    if !https && !reach_starts_ci(address, "http://") { return .None }
+    let auth = address_authority(address)
+    if auth.is_empty() { return .None }
+    let b: [u8] = auth
+    let port_text: Option<str> = if b[0] == 91u8 {
+        let close = auth.find("]") ?? b.len
+        if close == b.len { return .None }
+        if close + 1u64 == b.len { .None }
+        else if b[close + 1u64] == 58u8 { .Some(auth[close + 2u64..b.len].clone()) }
+        else { return .None }
+    } else {
+        let colon = auth.find(":") ?? b.len
+        if colon == b.len { .None }
+        else if colon == 0u64 { return .None }
+        else { .Some(auth[colon + 1u64..b.len].clone()) }
+    }
+    match port_text {
+        .Some(text) => reach_decimal(text),
+        .None => if https { .Some(443) } else { .Some(80) },
+    }
+}
+
+priv fn reach_decimal(s: str) -> Option<u64> {
+    if s.len == 0 || s.len > 5 { return .None }
+    let n: u64 = 0
+    let bytes: [u8] = s
+    for c in bytes {
+        if c < 48u8 || c > 57u8 { return .None }
+        n = n * 10u64 + (c - 48u8).to_u64()
+    }
+    if n == 0 || n > 65535 { return .None }
+    .Some(n)
+}
+
+/// Whether the two `/proc` net files name a listener this computer can use on `port`.
+pub fn listens(tcp: str, tcp6: str, port: u64) -> Listening {
+    if port == 0u64 || port > 65535u64 { return .Nobody }
+    let four = false
+    let six = false
+    for line in std.text.lines(tcp) {
+        let fields: Vec<str> = []
+        for part in std.text.split_whitespace(line) { fields.push(part.clone()) }
+        if fields.len() < 4u64 { continue }
+        let state = fields[3].clone()
+        if state.len != 2u64 || reach_hex_value(state) != .Some(10u64) { continue }
+        let local = fields[1].clone()
+        let colon = local.find(":") ?? local.len
+        if colon != 8u64 || local.len != 13u64 { continue }
+        let addr = local[0..colon].clone()
+        let port_hex = local[colon + 1u64..local.len].clone()
+        if addr.len != 8u64 || port_hex.len != 4u64 { continue }
+        if !reach_all_hex(addr) || !reach_all_hex(port_hex) { continue }
+        if reach_hex_value(port_hex) != .Some(port) { continue }
+        if reach_hex_same(addr, "0100007F") || reach_hex_same(addr, "00000000") { four = true }
+    }
+    for line in std.text.lines(tcp6) {
+        let fields: Vec<str> = []
+        for part in std.text.split_whitespace(line) { fields.push(part.clone()) }
+        if fields.len() < 4u64 { continue }
+        let state = fields[3].clone()
+        if state.len != 2u64 || reach_hex_value(state) != .Some(10u64) { continue }
+        let local = fields[1].clone()
+        let colon = local.find(":") ?? local.len
+        if colon != 32u64 || local.len != 37u64 { continue }
+        let addr = local[0..colon].clone()
+        let port_hex = local[colon + 1u64..local.len].clone()
+        if addr.len != 32u64 || port_hex.len != 4u64 { continue }
+        if !reach_all_hex(addr) || !reach_all_hex(port_hex) { continue }
+        if reach_hex_value(port_hex) != .Some(port) { continue }
+        if reach_hex_same(addr, "00000000000000000000000000000000") { four = true }
+        else if reach_hex_same(addr, "00000000000000000000000001000000") { six = true }
+    }
+    if four { .Four } else if six { .SixOnly } else { .Nobody }
+}
+
+/// The arguments after the forwarder program that let this computer reach `app_port` at `host_port`.
+pub fn forward_args_in(proc: str, kid: u64, host_port: u64, app_port: u64, six: bool) -> Vec<str> {
+    let target = if six { "::1/${host_port}:${app_port}" } else { "127.0.0.1/${host_port}:${app_port}" }
+    let xs: Vec<str> = [
+        "-f", "--quiet", "-I", "hades1", "--host-lo-to-ns-lo",
+        "-t", target.clone(), "-T", "none", "-u", "none", "-U", "none",
+        "--userns", "${proc}/${kid}/ns/user", "--netns", "${proc}/${kid}/ns/net",
+    ]
+    xs
+}
+
+/// The plan's pasta line for the usual `/proc`.
+pub fn forward_args(kid: u64, host_port: u64, app_port: u64, six: bool) -> Vec<str> {
+    forward_args_in("/proc", kid, host_port, app_port, six)
+}
+
+/// The printed address with the port outside and the host form the forwarder reaches.
+pub fn reached_address(address: str, host_port: u64, six: bool) -> str {
+    let https = reach_starts_ci(address, "https://")
+    if !https && !reach_starts_ci(address, "http://") { return address.clone() }
+    let sep = address.find("://") ?? address.len
+    let start = sep + 3u64
+    let b: [u8] = address
+    let end = start
+    while end < b.len && b[end] != 47u8 && b[end] != 63u8 && b[end] != 35u8 { end += 1 }
+    let auth = address[start..end].clone()
+    if auth.is_empty() { return address.clone() }
+    let host = ""
+    let port_text: Option<str> = .None
+    if auth[0..1] == "[" {
+        let close = auth.find("]") ?? auth.len
+        if close == auth.len { return address.clone() }
+        host = auth[0..close + 1u64].clone()
+        if close + 1u64 == auth.len {}
+        else if auth[close + 1u64..close + 2u64] == ":" { port_text = .Some(auth[close + 2u64..auth.len].clone()) }
+        else { return address.clone() }
+    } else {
+        let colon = auth.find(":") ?? auth.len
+        if colon == 0u64 { return address.clone() }
+        if colon == auth.len { host = auth.clone() }
+        else {
+            host = auth[0..colon].clone()
+            port_text = .Some(auth[colon + 1u64..auth.len].clone())
+        }
+    }
+    let default: u64 = if https { 443 } else { 80 }
+    let orig_port: u64 = match port_text.clone() {
+        .Some(text) => match reach_decimal(text) { .Some(p) => p, .None => return address.clone() },
+        .None => default,
+    }
+    let new_host = if host == "127.0.0.1" && six { "[::1]" }
+        else if host == "[::1]" && !six { "127.0.0.1" }
+        else { host.clone() }
+    if new_host == host && host_port == orig_port { return address.clone() }
+    let out = address[0..start].clone()
+    out.push(new_host)
+    let has_port = port_text is .Some(_)
+    if has_port {
+        out.push(":")
+        if host_port == orig_port { out.push(port_text ?? "") } else { out.push("$host_port") }
+    } else if host_port != default {
+        out.push(":$host_port")
+    }
+    out.push(address[end..address.len].clone())
+    out
+}
+
+/// Starts the reach work once an app has printed its address.
+pub fn start_reach(address: str, now: u64) -> ReachState {
+    ReachState { address: address.clone(), port: address_port(address) ?? 0u64, started: now }
+}
+
+priv fn reach_quiet(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+/// The PID of the outer bwrap in the pasta's children file, or none yet.
+pub fn read_kid(proc: str, pid: u64) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(text) = reach_quiet("${proc}/${pid}/task/${pid}/children") else { return .None }
+    for part in std.text.split_whitespace(text) {
+        let .Some(n) = reach_pid(part) else { continue }
+        if n > 0u64 { return .Some(n) }
+    }
+    .None
+}
+
+priv fn reach_pid(s: str) -> Option<u64> {
+    if s.len == 0 || s.len > 10u64 { return .None }
+    let n: u64 = 0
+    let bytes: [u8] = s
+    for c in bytes {
+        if c < 48u8 || c > 57u8 { return .None }
+        n = n * 10u64 + (c - 48u8).to_u64()
+    }
+    if n > 4_294_967_295u64 { return .None }
+    .Some(n)
+}
+
+/// What listens in the app's network on `port`, read from the stand-in or real `/proc`.
+pub fn read_listens(proc: str, kid: u64, port: u64) -> Listening needs { std.sys.Fs } {
+    let tcp = reach_quiet("${proc}/${kid}/net/tcp") ?? ""
+    let tcp6 = reach_quiet("${proc}/${kid}/net/tcp6") ?? ""
+    listens(tcp, tcp6, port)
+}
+
+priv fn reach_host_is_six(address: str) -> bool {
+    address_host(address_authority(address)) == "[::1]"
+}
+
+priv fn reach_first_line(text: str) -> str {
+    for line in std.text.lines(text) {
+        let clean = charon.core.one_line(line, 200u64)
+        if !clean.is_empty() { return clean }
+    }
+    ""
+}
+
+priv fn reach_failed(output: str, detail: str) -> ReachStep {
+    let line = reach_first_line(output)
+    let reason = if !line.is_empty() { line }
+        else if !detail.is_empty() { detail.clone() }
+        else { "it ended without a message." }
+    .Failed { why: "The app runs, but Hades could not open a way to it: $reason" }
+}
+
+priv fn reach_spawn(program: str, args: Vec<str>) -> std.Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("$path: $kind")
+    }
+    .Ok(child)
+}
+
+priv fn reach_drain(mut child: std.sys.IoChild) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let reads: u64 = 0
+    while reads < 64u64 {
+        let n = child.read_stdout_within(mut bytes, 0u64) catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0u64 { break }
+        reads += 1
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn reach_random_port(tries: u64) -> u64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => return 49152u64 + (tries % 16384u64) }
+    if bytes.len() < 8u64 { return 49152u64 + (tries % 16384u64) }
+    let n: u64 = 0
+    for i in 0..8u64 { n = n | (bytes[i].to_u64() << (i * 8u64)) }
+    49152u64 + (n % 16384u64)
+}
+
+/// One non-waiting turn of the reach work: hear the app, start the forwarder, or report its end.
+pub fn step_reach(
+    proc: str, program: str, app_pid: u64, now: u64,
+    mut reach: ReachState, mut forwarders: Vec<Forwarder>,
+) -> ReachStep needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if reach.port == 0u64 || reach.port > 65535u64 {
+        return reach_failed("", "the printed address has no port.")
+    }
+    if !reach.listening {
+        if reach.kid == 0u64 {
+            match read_kid(proc, app_pid) {
+                .Some(k) => reach.kid = k,
+                .None => {}
+            }
+        }
+        if reach.kid != 0u64 {
+            let heard = read_listens(proc, reach.kid, reach.port)
+            if !(heard is .Nobody) {
+                reach.listening = true
+                reach.six = heard is .SixOnly
+            }
+        }
+        if !reach.listening && now >= reach.started + 10_000_000_000u64 {
+            reach.listening = true
+            reach.six = reach_host_is_six(reach.address)
+        }
+        if !reach.listening { return .Wait }
+    }
+    if forwarders.len() == 0u64 {
+        let port = reach.port
+        reach.host_port = port
+        let args = forward_args_in(proc, reach.kid, port, reach.port, reach.six)
+        match reach_spawn(program, args) {
+            .Ok(child) => {
+                forwarders.push(Forwarder { child, host_port: port, spawned: now, output: "", counted: false, restart: false })
+                return .Wait
+            }
+            .Err(detail) => return reach_failed("", detail),
+        }
+    }
+    let got = forwarders.remove(0u64) catch { std.NotFound { .. } => return .Wait }
+    let Forwarder { child, host_port, spawned, output, counted, restart } = move got
+    let waited = child.try_wait() catch {
+        std.sys.IoError { kind, path } => {
+            child.abort()
+            return reach_failed(output, "$path: $kind")
+        }
+    }
+    match waited {
+        .None => {
+            if restart || counted {
+                forwarders.push(Forwarder { child, host_port, spawned, output, counted: true, restart })
+                return .Wait
+            }
+            if now >= spawned + 300_000_000u64 {
+                let addr = reached_address(reach.address, host_port, reach.six)
+                forwarders.push(Forwarder { child, host_port, spawned, output, counted: true, restart: false })
+                return .Ready { address: addr }
+            }
+            forwarders.push(Forwarder { child, host_port, spawned, output, counted: false, restart: false })
+            .Wait
+        }
+        .Some(_exit) => {
+            let said = output
+            said.push(reach_drain(mut child))
+            child.abort()
+            if restart {
+                return reach_failed(said, "")
+            }
+            if counted {
+                let args = forward_args_in(proc, reach.kid, host_port, reach.port, reach.six)
+                match reach_spawn(program, args) {
+                    .Ok(next) => {
+                        forwarders.push(Forwarder { child: next, host_port, spawned: now, output: "", counted: true, restart: true })
+                        .Wait
+                    }
+                    .Err(detail) => reach_failed(said, detail),
+                }
+            } else if reach.free_tries < 5u64 {
+                let port = reach_random_port(reach.free_tries)
+                reach.free_tries += 1u64
+                reach.host_port = port
+                let args = forward_args_in(proc, reach.kid, port, reach.port, reach.six)
+                match reach_spawn(program, args) {
+                    .Ok(next) => {
+                        forwarders.push(Forwarder { child: next, host_port: port, spawned: now, output: "", counted: false, restart: false })
+                        .Wait
+                    }
+                    .Err(detail) => reach_failed(said, detail),
+                }
+            } else {
+                reach_failed(said, "")
+            }
+        }
+    }
+}
