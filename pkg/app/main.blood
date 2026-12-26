@@ -8,7 +8,7 @@ bundle Shells = { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.F
 
 bundle System = { Computer, hades.app.WebLook, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Random, charon.crypto.System }
 
-priv enum Part { Desk { config: hades.app.Config }, Line, Errands, Services, Work, Preview }
+priv enum Part { Desk { config: hades.app.Config }, Line, Errands, Services, Work, Preview, Starts }
 
 priv fn run_part(part: Part, dir: str, w: hades.app.Wires) needs { System } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, ui.desktop.CredentialError } {
     match part {
@@ -48,6 +48,7 @@ priv fn run_part(part: Part, dir: str, w: hades.app.Wires) needs { System } fail
         }
         .Work => hades.app.run_work(dir, w)
         .Preview => hades.app.run_previews(dir, w)
+        .Starts => hades.app.run_starts(dir, w)
     }
 }
 
@@ -127,12 +128,35 @@ priv fn keep_account(a: Account, first: str) needs { ui.desktop.CredentialHost, 
 priv fn take_outside(mut s: hades.app.State, w: hades.app.Wires, account: charon.client.Wires) -> bool needs { ui.desktop.CredentialHost } {
     let any = false
     while w.news.try_recv() is .Ok(n) {
+        let done_repo = match n.clone() {
+            .Start(hades.app.StartNews.Done { repo, .. }) => repo.clone(),
+            _ => "",
+        }
+        let was_done = !done_repo.is_empty()
+        let before = s.settings.config.projects_folder.clone()
         hades.app.take_news(mut s, n)
+        if was_done {
+            // The desk stays the only one that keeps the list of projects, and the settings remember the place.
+            if s.settings.config.projects_folder != before {
+                w.send(.SaveConfig { config: s.settings.config.clone() })
+            }
+            w.send(.OpenProject { path: done_repo.clone() })
+        }
         any = true
     }
     if s.take_auth(account) { any = true }
     if hades.app.finish_key_removal(mut s, account) { any = true }
     any
+}
+
+/// Opens Apple's Git installer on the Mac. On Linux the sentence tells the person which package to install.
+priv fn install_git() needs { std.sys.Process } {
+    let (program, args) = hades.app.install_git_command()
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
 }
 
 /// Opens ChatGPT's own page for limits and usage in the person's browser.
@@ -146,7 +170,7 @@ priv fn open_outside(mut s: hades.app.State) needs { ui.desktop.Host } {
     try { ui.desktop.open_url(s.browser.address)? } catch { e => s.problem = "The browser did not open: $e" }
 }
 
-priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, avatars: hades.app.Avatars, fonts_dir: str) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, hades.app.FolderDialog, hades.app.TitleBar, hades.app.WebPane, Shells, charon.client.Clipboard } {
+priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, avatars: hades.app.Avatars, fonts_dir: str) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, hades.app.FolderDialog, hades.app.TitleBar, hades.app.WebPane, Shells, charon.client.Clipboard, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let still = s.still
     let account = a.wires
     let server = hades.app.server_of(s.settings.config)
@@ -190,9 +214,45 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
                 }
                 if go is .Browser(.FocusAddress) { cmds.focus(hades.app.browser_address_id(s)) }
                 if go is .Browser(.OpenInBrowser) { open_outside(mut s) }
+                // Git is asked for before a project is made, and before Git or a copy is started.
+                let blocked = false
+                let wants_name = hades.app.asks_for_git(go)
+                if wants_name {
+                    let got = hades.engine.git_there()
+                    if got is .Yes {
+                        let _ = s.learn_git(got)
+                    } else {
+                        if go is .Start(.Open { form: .Create }) { let _ = hades.app.update(mut s, go.clone()) }
+                        let _ = s.learn_git(got)
+                        blocked = true
+                    }
+                }
+                if go is .Start(.TryGit) {
+                    let got = hades.engine.git_there()
+                    let _ = s.learn_git(got)
+                    blocked = true
+                    if got is .Yes && s.starting.form is .Create {
+                        cmds.focus(hades.app.starting_name_id(s.clone()))
+                    }
+                }
+                if go is .Start(.InstallGit) {
+                    install_git()
+                    blocked = true
+                }
+                if go is .Start(.PickPlace) {
+                    let _ = hades.app.update(mut s, go.clone())
+                    hades.app.choose_folder(mut picker, mut s, w)
+                    blocked = true
+                }
                 let msg_focus = go is .MessageMate && s.can_message_mate()
-                for c in hades.app.update(mut s, go) { w.send(c) }
+                let open_create = (go is .Start(.Open { form: .Create })) || (go is .Start(.Create))
+                if !blocked {
+                    for c in hades.app.update(mut s, go) { w.send(c) }
+                }
                 if msg_focus && s.peek is .None && s.files.ask is .None && s.screen is .Line { cmds.focus(hades.app.message_field_id()) }
+                if open_create && s.starting.form is .Create && s.starting.git is .None {
+                    cmds.focus(hades.app.starting_name_id(s.clone()))
+                }
                 if s.take_quit() && s.ask_to_quit_keys() { cmds.quit() }
             }
             for j in hades.app.take_file_jobs(mut s) { let _ = w.work.try_send(j.clone()) }
@@ -304,11 +364,15 @@ priv fn run_app(dir: str, test_folder: bool) needs { Computer, hades.app.WebLook
             let services = fork { part_thread(.Services, dir, w) }
             let work = fork { part_thread(.Work, dir, w) }
             let preview = fork { part_thread(.Preview, dir, w) }
+            let starts = fork { part_thread(.Starts, dir, w) }
             let accounts = fork { serve_accounts(dir, a, w) }
             let account = fork { keep_account(a, hades.app.server_of(config)) }
+            let home = std.sys.Env.var("HOME") ?? ""
             provide { charon.client.SystemClipboard(std.sys.Env.var("WAYLAND_DISPLAY") is .Some(display) && !display.is_empty()) } {
-                open_window(hades.app.State { screen: .Splash, settings: hades.app.draft_of(config), still, keys_file_there, test_folder, terminal: hades.app.TerminalState { root: dir.clone() } }, w, a, avatars, fonts_dir)
+                open_window(hades.app.State { screen: .Splash, settings: hades.app.draft_of(config), still, keys_file_there, test_folder, terminal: hades.app.TerminalState { root: dir.clone() }, starting: hades.app.Starting { home } }, w, a, avatars, fonts_dir)
             }
+            let _ = w.start_stop.try_send(true)
+            w.starts.close()
             avatars.requests.close()
             hades.app.close_services(w)
             charon.client.stop(a.wires)
@@ -321,6 +385,7 @@ priv fn run_app(dir: str, test_folder: bool) needs { Computer, hades.app.WebLook
             services.join_ok()
             work.join_ok()
             preview.join_ok()
+            starts.join_ok()
             accounts.join_ok()
             account.join_ok()
             avatar.join_ok()
