@@ -1,0 +1,198 @@
+/// Rules for a task with a pull request at GitHub.
+namespace hades.core
+
+/// Failed rounds the switch may send back before a person has to look.
+pub const MAX_TRIES: u64 = 3
+priv const MAX_ITEMS: u64 = 50
+priv const MAX_TEXT: u64 = 60_000
+priv const MAX_ANSWER: u64 = 4_000
+
+/// Whether GitHub has the task's newest commit.
+pub fn Task.is_sent(t: Task) -> bool {
+    match t.pull {
+        .Some(p) => !p.sent.is_empty() && p.sent == t.head
+        .None => false
+    }
+}
+
+priv fn need_pull(t: Task) -> Pull fails { RuleError } {
+    match t.pull.clone() {
+        .Some(p) => p
+        .None => fail .NotReady
+    }
+}
+
+priv fn shared_text_fits(text: str) -> bool { text.len <= MAX_TEXT }
+
+priv fn check_items(items: Vec<SentItem>) fails { RuleError } {
+    require(items.len() <= MAX_ITEMS, .NotReady)?
+    let seen: Vec<str> = []
+    for it in items {
+        require(!it.id.is_empty(), .EmptyValue)?
+        let id = it.id.clone()
+        require(id.starts_with("comment:") || id.starts_with("review:") || id.starts_with("thread:") || id.starts_with("check:"), .EmptyValue)?
+        require(shared_text_fits(it.text), .NotReady)?
+        require(!seen.contains(it.id.clone()), .NotReady)?
+        seen.push(it.id.clone())
+    }
+}
+
+priv fn item_ids(items: Vec<SentItem>) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in items { out.push(it.id.clone()) }
+    out
+}
+
+priv fn handled_with(handled: Vec<str>, items: Vec<SentItem>) -> Vec<str> {
+    let out = handled.clone()
+    for it in items {
+        if !out.contains(it.id.clone()) { out.push(it.id.clone()) }
+    }
+    out
+}
+
+/// A person starts a task from somebody else's pull request, like a new task with items to work on.
+priv fn create_pull_task(e: Event) -> Task fails { RuleError } {
+    match e.body {
+        .PullTaskCreated { title, repo, base_branch, base_commit, local_network, number, url, branch, items } => {
+            require(e.actor.kind is .Person, .WrongActor)?
+            require(!title.trim().is_empty() && !repo.is_empty() && !base_branch.is_empty() && !base_commit.is_empty(), .EmptyValue)?
+            require(number > 0u64 && !url.is_empty() && !branch.is_empty(), .EmptyValue)?
+            check_items(items)?
+            Task {
+                id: e.task_id.clone(), title: title.clone(), repo: repo.clone(), local_network
+                base_branch: base_branch.clone(), base_commit: base_commit.clone()
+                pull: .Some(Pull {
+                    number, url: url.clone(), branch: branch.clone(), sent: ""
+                    handled: item_ids(items), asked: items.clone()
+                })
+            }
+        }
+        _ => fail .NotCreated
+    }
+}
+
+priv fn open_pull(t: Task, by: Actor, number: u64, url: str, branch: str, commit: str) -> Task fails { RuleError } {
+    require(by.kind is .Person, .WrongActor)?
+    require(t.station is .Merge, .WrongStation)?
+    require(t.status is .WaitingForPerson && t.merge_commit.is_empty(), .NotReady)?
+    require(t.pull is .None, .NotReady)?
+    require(number > 0u64 && !url.is_empty() && !branch.is_empty() && !commit.is_empty(), .EmptyValue)?
+    require(commit == t.head && commit == t.reviewed_commit, .StaleCommit)?
+    Task {
+        status: .OnGitHub
+        pull: .Some(Pull { number, url: url.clone(), branch: branch.clone(), sent: commit.clone() })
+        ..t.clone()
+    }
+}
+
+priv fn update_pull(t: Task, by: Actor, commit: str) -> Task fails { RuleError } {
+    require(by.kind is .Person, .WrongActor)?
+    require(t.station is .Merge, .WrongStation)?
+    require(t.status is .WaitingForPerson, .NotReady)?
+    let p = need_pull(t)?
+    require(commit == t.head && commit == t.reviewed_commit, .StaleCommit)?
+    Task {
+        status: .OnGitHub
+        pull: .Some(Pull { sent: commit.clone(), asked: [], answers: [], ..p.clone() })
+        ..t.clone()
+    }
+}
+
+priv fn sent_back_person(t: Task, text: str, items: Vec<SentItem>) -> Task fails { RuleError } {
+    let p = need_pull(t)?
+    let allowed = t.status is .OnGitHub || (t.station is .Merge && t.status is .WaitingForPerson)
+    require(allowed, .WrongStation)?
+    require(shared_text_fits(text), .NotReady)?
+    check_items(items)?
+    if items.len() > 0u64 || !text.trim().is_empty() {
+        let notes = t.notes.clone()
+        if !text.trim().is_empty() { notes.push(text.clone()) }
+        let pull = Pull {
+            asked: items.clone(), handled: handled_with(p.handled, items)
+            answers: [], tries: 0, ..p.clone()
+        }
+        Task {
+            station: .Build, status: .Queued, rounds: 0, reviewed_commit: "", merge_commit: ""
+            notes, pull: .Some(pull), ..t.clone()
+        }
+    } else {
+        Task { station: .Merge, status: .WaitingForPerson, ..t.clone() }
+    }
+}
+
+priv fn sent_back_engine(t: Task, text: str, items: Vec<SentItem>) -> Task fails { RuleError } {
+    require(t.status is .OnGitHub, .WrongStation)?
+    let p = need_pull(t)?
+    require(p.watched, .NotReady)?
+    require(p.tries < MAX_TRIES, .NotReady)?
+    require(shared_text_fits(text), .NotReady)?
+    check_items(items)?
+    require(items.len() > 0u64, .EmptyValue)?
+    for it in items {
+        require(!p.handled.contains(it.id.clone()), .NotReady)?
+    }
+    let pull = Pull {
+        asked: items.clone(), handled: handled_with(p.handled, items)
+        answers: [], tries: p.tries + 1, ..p.clone()
+    }
+    Task {
+        station: .Build, status: .Queued, rounds: 0, reviewed_commit: "", merge_commit: ""
+        pull: .Some(pull), ..t.clone()
+    }
+}
+
+priv fn draft_answers(t: Task, by: Actor, answers: Vec<Answer>) -> Task fails { RuleError } {
+    require(by.kind is .Agent && is_author(t, by), .WrongActor)?
+    require(t.station is .Test | .Review | .Merge, .WrongStation)?
+    let p = need_pull(t)?
+    for a in answers {
+        require(a.text.len <= MAX_ANSWER, .NotReady)?
+        require(p.asked.any { it => it.id == a.item }, .NotReady)?
+        require(a.item.starts_with("comment:") || a.item.starts_with("thread:"), .NotReady)?
+    }
+    Task { pull: .Some(Pull { answers: answers.clone(), ..p.clone() }), ..t.clone() }
+}
+
+priv fn watch_pull(t: Task, by: Actor, on: bool) -> Task fails { RuleError } {
+    require(by.kind is .Person, .WrongActor)?
+    let p = need_pull(t)?
+    let tries = if on { 0u64 } else { p.tries }
+    Task { pull: .Some(Pull { watched: on, tries, ..p.clone() }), ..t.clone() }
+}
+
+priv fn merge_pull(t: Task, by: Actor, commit: str) -> Task fails { RuleError } {
+    require(by.kind is .Engine, .WrongActor)?
+    let p = need_pull(t)?
+    require(!commit.is_empty(), .EmptyValue)?
+    require(!(t.status is .Merged), .Finished)?
+    Task { status: .Merged, pull: .Some(Pull { merged: commit.clone(), ..p.clone() }), ..t.clone() }
+}
+
+priv fn close_pull(t: Task, by: Actor) -> Task fails { RuleError } {
+    require(by.kind is .Engine, .WrongActor)?
+    let _ = need_pull(t)?
+    if t.status is .OnGitHub {
+        Task { pull: .None, station: .Merge, status: .WaitingForPerson, ..t.clone() }
+    } else {
+        Task { pull: .None, ..t.clone() }
+    }
+}
+
+/// Folds one pull request event into a task that already exists.
+priv fn pull_step(t: Task, by: Actor, body: Body) -> Task fails { RuleError } {
+    match body {
+        .PullOpened { number, url, branch, commit } => open_pull(t, by, number, url, branch, commit)?
+        .PullUpdated { commit } => update_pull(t, by, commit)?
+        .SentBack { text, items } => match by.kind {
+            .Person => sent_back_person(t, text, items)?
+            .Engine => sent_back_engine(t, text, items)?
+            .Agent => fail .WrongActor
+        }
+        .AnswersDrafted { answers } => draft_answers(t, by, answers)?
+        .PullWatched { on } => watch_pull(t, by, on)?
+        .PullMerged { commit } => merge_pull(t, by, commit)?
+        .PullClosed => close_pull(t, by)?
+        _ => fail .WrongStation
+    }
+}
