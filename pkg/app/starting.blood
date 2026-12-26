@@ -9,7 +9,7 @@ pub const START_FOLDER_LINE: str = "Git keeps the history of this folder. Hades 
 pub const START_PLACE_WHY: str = "Type a full path for the place, such as /Users/you/Projects or ~/Projects."
 
 @derive(Copy, Eq, Show)
-pub enum StartForm { Closed, Menu, Create, Folder }
+pub enum StartForm { Closed, Menu, Create, Copy, Folder }
 
 /// What waits for Git to be there again after Try again.
 @derive(Eq, Show)
@@ -23,6 +23,7 @@ pub enum AfterGit {
 pub struct Starting {
     pub form: StartForm = .Closed
     pub name: str = ""
+    pub address: str = ""
     pub place: str = ""
     /// The person changed the place, so it no longer follows the name.
     pub place_typed: bool = false
@@ -57,9 +58,11 @@ pub enum StartMsg {
     Close
     Cancel
     Name { text: str }
+    Address { text: str }
     Place { text: str }
     PickPlace
     Create
+    Copy
     OpenInstead
     Step { down: bool }
     InstallGit
@@ -75,11 +78,12 @@ pub enum StartMsg {
 @derive(Eq, Show)
 pub struct StartChoice { pub key: str, pub title: str, pub line: str, pub msg: Msg }
 
-/// The choices, in order. Later tasks add copying one from the internet as one entry more.
+/// The choices, in order: create, open, copy.
 pub fn start_choices() -> Vec<StartChoice> {
     [
         StartChoice { key: "create", title: "Create a project", line: "Start something new in an empty folder", msg: .Start(.Open { form: .Create }) },
         StartChoice { key: "open", title: "Open a folder", line: "Something you already have on this computer", msg: .ChooseFolder },
+        StartChoice { key: "copy", title: "Copy one from the internet", line: "Paste its address, such as github.com/you/shop", msg: .Start(.Open { form: .Copy }) },
     ]
 }
 
@@ -87,7 +91,9 @@ pub fn start_choices() -> Vec<StartChoice> {
 pub fn asks_for_git(m: Msg) -> bool {
     match m {
         .Start(.Open { form: .Create }) => true,
+        .Start(.Open { form: .Copy }) => true,
         .Start(.Create) => true,
+        .Start(.Copy) => true,
         .Start(.StartGit) => true,
         .Start(.OpenInstead) => true,
         .OpenProject => true,
@@ -241,6 +247,10 @@ pub fn State.starting_msg(mut s: State, msg: StartMsg) -> Vec<Command> {
             s.starting = Starting { home: home.clone(), form: .Create, place: starting_place(home, s.settings.config.projects_folder.clone()) }
             []
         }
+        .Open { form: .Copy } => {
+            s.open_copy_form()
+            []
+        }
         .Open { form: .Folder } => {
             let home = s.starting.home.clone()
             s.starting = Starting { home, form: .Folder }
@@ -272,6 +282,10 @@ pub fn State.starting_msg(mut s: State, msg: StartMsg) -> Vec<Command> {
             s.starting.open_instead = false
             []
         }
+        .Address { text } => {
+            s.copy_address_changed(text)
+            []
+        }
         .PickPlace => {
             s.starting.picking_place = true
             s.starting.problem = ""
@@ -279,6 +293,7 @@ pub fn State.starting_msg(mut s: State, msg: StartMsg) -> Vec<Command> {
             []
         }
         .Create => s.create_project_cmd(),
+        .Copy => s.copy_project_cmd(),
         .OpenInstead => s.open_instead_cmd(),
         .Step { down } => {
             let n = start_choices().len()
@@ -313,6 +328,7 @@ pub fn State.starting_msg(mut s: State, msg: StartMsg) -> Vec<Command> {
 }
 
 priv fn State.close_starting(mut s: State) -> Vec<Command> {
+    if s.starting.form is .Copy { return s.close_copy_starting() }
     if s.starting.form is .Folder && !s.starting.busy.is_empty() {
         let home = s.starting.home.clone()
         s.starting = Starting { home }
@@ -404,6 +420,7 @@ priv fn State.open_instead_cmd(mut s: State) -> Vec<Command> {
 /// Whether a `Done` for `repo` belongs to the job the form is waiting for.
 pub fn State.start_done_fits(s: State, repo: str) -> bool {
     if s.starting.form is .Create { return true }
+    if s.starting.form is .Copy { return s.copy_done_fits(repo) }
     if s.starting.form is .Folder && s.starting.busy == START_GIT_BUSY {
         return match s.starting.found {
             .Some(l) => l.folder == repo,
@@ -419,6 +436,8 @@ pub fn State.take_start_news(mut s: State, news: StartNews) {
         .Busy { text } => {
             if s.starting.form is .Folder {
                 if !s.starting.busy.is_empty() { s.starting.busy = text.clone() }
+            } else if s.starting.form is .Copy {
+                s.copy_busy(text)
             } else if !(s.starting.form is .Closed) {
                 s.starting.busy = text.clone()
             }
@@ -448,7 +467,12 @@ pub fn State.take_start_news(mut s: State, news: StartNews) {
             s.problem = ""
             s.folder_field = false
         }
+        .Copied { repo, submodules } => s.take_copy_copied(repo, submodules),
         .Failed { why } => {
+            if s.starting.form is .Copy {
+                s.take_copy_failed(why)
+                return
+            }
             if s.starting.form is .Closed { return }
             if s.starting.form is .Folder {
                 if s.starting.busy != START_GIT_BUSY {
