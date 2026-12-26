@@ -19,6 +19,9 @@ it stays out of requests, logs and any program that holds the port.
 The example has made-up people, so there is nothing to register. The app keeps its session in your Keychain
 under "Fernway sign-in".
 
+On Linux the app needs `libsecret` with a key service such as `gnome-keyring` or `KeePassXC`, `xdg-utils`
+for opening addresses and showing folders, and `wl-clipboard` on Wayland or `xclip` on X11 for the clipboard.
+
 ## Use it in your project
 
 There is no package registry for Blood yet, so take it from Git:
