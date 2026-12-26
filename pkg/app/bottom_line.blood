@@ -1,0 +1,393 @@
+/// The line at the bottom of the window: the branch, the six stations and the day's tokens.
+namespace hades.app
+
+/// How high the line is, taken off the surface under it.
+pub const BOTTOM_LINE_H: f32 = 44.0
+/// Under this width the station's words go and the rings stay.
+pub const LINE_NARROW_AT: f32 = 900.0
+/// Under this width the right part shows only the number.
+pub const LINE_TIGHT_AT: f32 = 700.0
+priv const LINE_PAD: f32 = 14.0
+priv const LINE_CELL_WIDE: f32 = 88.0
+priv const LINE_CELL_NARROW: f32 = 38.0
+
+/// The counts the line keeps, so line_counts runs when the tasks change, not each frame.
+@derive(Eq, Show)
+pub struct LineState {
+    pub counts: Vec<StationCount> = []
+    pub rev: u64 = 0
+    pub panel_ctx: str = ""
+}
+
+/// Where the parts of the line sit in a window.
+@derive(Copy, Eq, Show)
+pub struct LineGeom {
+    pub vw: f32
+    pub vh: f32
+    pub top: f32
+    pub pad: f32
+    pub side_w: f32
+    pub mid_w: f32
+    pub cell_w: f32
+    pub narrow: bool
+    pub tight: bool
+}
+
+pub fn line_geom(vw: f32, vh: f32) -> LineGeom {
+    let narrow = vw < LINE_NARROW_AT
+    let tight = vw < LINE_TIGHT_AT
+    let cell_w = if narrow { LINE_CELL_NARROW } else { LINE_CELL_WIDE }
+    let mid_w = cell_w * 6.0
+    let side_w = std.num.max(0.0, (vw - LINE_PAD * 2.0 - mid_w) * 0.5)
+    let top = std.num.max(0.0, vh - BOTTOM_LINE_H)
+    LineGeom { vw, vh, top, pad: LINE_PAD, side_w, mid_w, cell_w, narrow, tight }
+}
+
+/// Whether the line belongs to the screen on show.
+pub fn bottom_line_shown(s: State) -> bool {
+    if s.screen is .NewTask { return !s.places.open.is_empty() || !s.new_task.repo.is_empty() }
+    s.screen is .Line && (!s.places.open.is_empty() || s.task() is .Some(_) || s.pulls.open is .Some(_))
+}
+
+priv fn line_hash_str(h: u64, text: str) -> u64 {
+    let n = std.num.min(text.len, 64u64)
+    let x = ui.stamp_mix(h, text.len)
+    for i in 0..n {
+        x = (x ^ text.byte(i).to_u64()).wrapping_mul(1099511628211u64)
+    }
+    x
+}
+
+priv fn line_actor_hash(h: u64, a: hades.core.Actor) -> u64 {
+    let kind: u64 = match a.kind { .Person => 1u64, .Agent => 2u64, .Engine => 3u64 }
+    line_hash_str(ui.stamp_mix(h, kind), a.id)
+}
+
+priv fn line_status_num(st: hades.core.Status) -> u64 {
+    match st {
+        .Queued => 1u64, .Running => 2u64, .WaitingForPerson => 3u64, .Paused => 4u64
+        .OnGitHub => 5u64, .Merged => 6u64, .Cancelled => 7u64
+    }
+}
+
+priv fn line_rev(s: State) -> u64 {
+    let h = line_hash_str(0x4c494e45u64, s.places.open)
+    let narrowed = s.places.now() is .Some(_)
+    h = ui.stamp_mix(h, if narrowed { 1u64 } else { 0u64 })
+    for t in s.tasks {
+        if narrowed && t.repo != s.places.open { continue }
+        h = line_hash_str(h, t.id)
+        h = ui.stamp_mix(h, line_status_num(t.status))
+        h = ui.stamp_mix(h, station_index(t.station))
+        h = ui.stamp_mix(h, if t.is_goal { 1u64 } else { 0u64 })
+        h = line_hash_str(h, t.part_of)
+        h = ui.stamp_mix(h, if t.network_asked.is_empty() { 0u64 } else { 1u64 })
+        h = ui.stamp_mix(h, t.parts.len())
+        for p in t.parts {
+            h = ui.stamp_mix(h, p.after.len())
+            for a in p.after { h = ui.stamp_mix(h, a) }
+        }
+        for o in t.owners {
+            h = ui.stamp_mix(h, station_index(o.station))
+            h = line_actor_hash(h, o.owner)
+        }
+    }
+    h
+}
+
+pub fn State.line_refresh(mut s: State) {
+    let rev = line_rev(s)
+    if rev != s.line.rev || s.line.counts.len() != 6u64 {
+        s.line.counts = line_counts(s.shown_tasks())
+        s.line.rev = rev
+    }
+}
+
+pub fn State.line_stations(s: State) -> Vec<StationCount> {
+    if s.line.counts.len() == 6u64 { return s.line.counts.clone() }
+    line_counts(s.shown_tasks())
+}
+
+pub fn State.line_stations_at(s: State, rev: u64) -> Vec<StationCount> {
+    if s.line.counts.len() == 6u64 && s.line.rev == rev { return s.line.counts.clone() }
+    line_counts(s.shown_tasks())
+}
+
+priv fn line_screen_key(s: hades.app.Screen) -> str {
+    match s {
+        .Splash => "splash", .Setup => "setup", .Stopped => "stopped"
+        .Line => "line", .NewTask => "new", .Settings => "settings"
+    }
+}
+
+priv fn line_panel_context(s: State) -> str {
+    let pull = match s.pulls.open {
+        .Some(o) => "${o.repo}#${o.number}",
+        .None => "",
+    }
+    "${s.places.open}\n${line_screen_key(s.screen)}\n${s.open}\n${pull}"
+}
+
+/// Closes an open panel when the project, screen or task changes, and keeps counts in step.
+pub fn State.line_settle(mut s: State) {
+    if !bottom_line_shown(s) {
+        s.project.panel = .None
+        s.line.panel_ctx = ""
+        s.line_refresh()
+        return
+    }
+    let ctx = line_panel_context(s)
+    if !s.line.panel_ctx.is_empty() && s.line.panel_ctx != ctx { s.project.panel = .None }
+    s.line.panel_ctx = ctx
+    s.line_refresh()
+}
+
+/// The bar part that opens `panel`, for the keyboard focus.
+pub fn line_part_id(panel: ProjectPanel) -> ui.Id {
+    let base = ui.key("root").child("layer").child("window").child("bottom").child("line").child("bar")
+    match panel {
+        .Files => base.child("branch").child("action"),
+        .Station { station } => base.child("stations").child("parts").child("st_${line_station_key(station)}").child("action"),
+        .Tokens => base.child("tokens").child("action"),
+    }
+}
+
+/// Where the focus goes after a message changed which panel is open.
+pub fn line_focus_id_after(before: Option<ProjectPanel>, s: State) -> ui.Id {
+    if !bottom_line_shown(s) { return ui.Id.none() }
+    match (before, s.project.panel) {
+        (.Some(old), .None) => line_part_id(old),
+        (.Some(old), .Some(new)) => if old != new { line_part_id(new) } else { ui.Id.none() },
+        (.None, .Some(new)) => line_part_id(new),
+        (.None, .None) => ui.Id.none(),
+    }
+}
+
+pub fn line_focus(mut cmds: ui.Cmds<Msg>, before: Option<ProjectPanel>, s: State) {
+    let id = line_focus_id_after(before, s)
+    if !ui.Id.is_none(id) { cmds.focus(id) }
+}
+
+fn line_station_key(st: hades.core.Station) -> str {
+    match st { .Spec => "spec", .Plan => "plan", .Build => "build", .Test => "test", .Review => "review", .Merge => "merge" }
+}
+
+priv fn line_part_button_style(mut v: ui.View<Msg>, id: ui.Id) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(0.0, 0u8)
+        bg: .Some(side().with_alpha(0.0))
+        hover_bg: .Some(raised().with_alpha(0.45))
+        pressed_bg: .Some(raised().with_alpha(0.7))
+        radius: 6.0
+        pad: ui.Insets.zero()
+        focus_for: id
+        animate: true
+    })
+}
+
+priv fn line_number(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, pt: f32, face: u8, still: bool) {
+    let st = v.style(ui.Style { fade_enter: !still, color: .Some(color), font: ui.Font.sized(pt, face) })
+    v.text("${key}_${text}", text, st)
+}
+
+/// Draws the line and, when one is open, its panel above it.
+pub fn draw_bottom(s: State, su: Surface, mut v: ui.View<Msg>) {
+    let _ = su
+    if !bottom_line_shown(s) { return }
+    let (vw, vh) = (v.width(), v.height())
+    let g = line_geom(vw, vh)
+    if s.project.panel is .Some(panel) { draw_bottom_panel(s, g, panel, mut v) }
+    let clear = v.style(ui.Style { blocks_input: false })
+    v.col("bottom", ui.Box { w: .Fixed { pt: vw }, h: .Fixed { pt: vh }, justify: .End, style: clear }) { mut v =>
+        draw_line(s, g, mut v)
+    }
+    if g.narrow {
+        for i in 0..6u64 {
+            let st = STATIONS[i]
+            if v.is_hovered(line_part_id(.Station { station: st })) {
+                draw_line_tip(g, st, i, mut v)
+                break
+            }
+        }
+    }
+}
+
+priv fn draw_line_tip(g: LineGeom, st: hades.core.Station, i: u64, mut v: ui.View<Msg>) {
+    let cx = g.pad + g.side_w + i.to_f32() * g.cell_w + g.cell_w * 0.5
+    let x = std.num.min(std.num.max(8.0, cx - 26.0), std.num.max(8.0, g.vw - 74.0))
+    let place_pad = ui.Insets { left: x, top: std.num.max(2.0, g.top - 27.0), right: 0.0, bottom: 0.0 }
+    let place_st = v.style(ui.Style { overlay: true, blocks_input: false, pad: place_pad })
+    let chip_st = v.style(ui.Style {
+        overlay: true, blocks_input: false, bg: .Some(side()), border_w: 1.0, border: .Some(edge()), radius: 5.0, pad: ui.Insets.xy(8.0, 4.0)
+    })
+    v.col("line_tip", ui.Box { w: .Fill, h: .Fill, style: place_st }) { mut v =>
+        v.row("chip", ui.Box { w: .Hug, h: .Hug, style: chip_st }) { mut v =>
+            v.text("words", station_name(st), ink(mut v, text(), 11.0, ui.FACE_MEDIUM))
+        }
+        v.decorative()
+    }
+}
+
+priv fn draw_line(s: State, g: LineGeom, mut v: ui.View<Msg>) {
+    let bar_st = v.style(ui.Style { bg: .Some(ground()) })
+    let rule_st = v.style(ui.Style { bg: .Some(edge()) })
+    let row_pad = ui.Insets { left: g.pad, top: 0.0, right: g.pad, bottom: 0.0 }
+    let row_st = v.style(ui.Style { pad: row_pad })
+    v.col("line", ui.Box { w: .Fixed { pt: g.vw }, h: .Fixed { pt: BOTTOM_LINE_H }, style: bar_st }) { mut v =>
+        v.rect("edge", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+        v.row("bar", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center, style: row_st }) { mut v =>
+            draw_line_left(s, g, mut v)
+            draw_line_stations(s, g, mut v)
+            draw_line_tokens(s, g, mut v)
+        }
+    }
+}
+
+priv fn draw_line_left(s: State, g: LineGeom, mut v: ui.View<Msg>) {
+    let entry = s.project_entry()
+    let has = match entry {
+        .Some(e) => e.trouble is .None && e.now is .Some(_),
+        .None => false,
+    }
+    if !has {
+        v.spacer("branch_space", .Fixed { pt: g.side_w }, .Fill)
+        return
+    }
+    let .Some(e) = entry else { return }
+    let now = match e.now { .Some(n) => n.clone(), .None => return }
+    let branch_full = if now.branch.is_empty() { "No branch" } else { now.branch.clone() }
+    let changed_n = now.changed_total
+    let changed_text = if changed_n > 0u64 { "${grouped(changed_n)} not committed" } else { "" }
+    let branch_font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let changed_font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    let changed_w = if changed_text.is_empty() { 0.0 } else { v.measure_text(changed_text.clone(), changed_font) }
+    let gap = if changed_text.is_empty() { 0.0 } else { 8.0 }
+    let max_w = std.num.max(0.0, g.side_w - changed_w - gap)
+    let branch_shown = fit_title(mut v, branch_full.clone(), max_w, branch_font)
+    let label = if changed_text.is_empty() { branch_full.clone() } else { "${branch_full}, ${changed_text}" }
+    let msg = if s.project.panel == .Some(.Files) { Msg.Project(.ClosePanel) } else { Msg.Project(.ShowPanel(.Files)) }
+    v.stack("branch", ui.Box { w: .Fixed { pt: g.side_w }, h: .Fill }) { mut v =>
+        let action_id = v.scope_id().child("action")
+        let hit = line_part_button_style(mut v, action_id)
+        v.button_box("action", label, .Fill, .Fill, hit, msg)
+        let face = v.style(ui.Style { blocks_input: false })
+        v.row("face", ui.Box { w: .Fill, h: .Fill, gap: gap, align: .Center, style: face }) { mut v =>
+            if !branch_shown.is_empty() {
+                v.text("branch", branch_shown.clone(), ink(mut v, muted(), 12.0, ui.FACE_REGULAR))
+            }
+            if !changed_text.is_empty() {
+                line_number(mut v, "changed", changed_text.clone(), bright(), 12.0, ui.FACE_MEDIUM, s.still)
+            }
+        }
+    }
+}
+
+priv fn line_ring(mut v: ui.View<Msg>, count: StationCount) {
+    let waiting = count.waiting
+    let working = count.working
+    let ring_color = if waiting { blood() } else if working { text() } else { edge() }
+    let fill = if waiting { blood() } else { ground() }
+    let st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(fill)
+        border_w: 2.0
+        border: .Some(ring_color)
+    })
+    v.rect("ring", ui.Box { w: .Fixed { pt: 11.0 }, h: .Fixed { pt: 11.0 }, style: st })
+}
+
+priv fn line_station_label(st: hades.core.Station, count: StationCount) -> str {
+    let n = count.tasks.len()
+    let word = if n == 1u64 { "1 task" } else { "${n} tasks" }
+    let base = "${station_name(st)}, ${word}"
+    if count.waiting { "${base}, waiting for you" } else { base }
+}
+
+priv fn draw_line_station(s: State, g: LineGeom, st: hades.core.Station, i: u64, count: StationCount, mut v: ui.View<Msg>) {
+    let key = line_station_key(st)
+    let n = count.tasks.len()
+    let waiting = count.waiting
+    let working = count.working
+    let number_color = if waiting || working { text() } else { muted() }
+    let msg = match s.project.panel {
+        .Some(.Station { station }) => if station == st { Msg.Project(.ClosePanel) } else { Msg.Project(.ShowPanel(.Station { station: st })) },
+        _ => Msg.Project(.ShowPanel(.Station { station: st })),
+    }
+    let pad_l = if g.narrow { 3.0 } else { 6.0 }
+    let face_gap = if g.narrow { 2.0 } else { 4.0 }
+    let face_pad = ui.Insets { left: pad_l, top: 0.0, right: 2.0, bottom: 0.0 }
+    let face = v.style(ui.Style { blocks_input: false, pad: face_pad })
+    v.stack("st_${key}", ui.Box { w: .Fixed { pt: g.cell_w }, h: .Fill }) { mut v =>
+        let action_id = v.scope_id().child("action")
+        let hit = line_part_button_style(mut v, action_id)
+        v.button_box("action", line_station_label(st, count.clone()), .Fill, .Fill, hit, msg)
+        v.row("face", ui.Box { w: .Fill, h: .Fill, gap: face_gap, align: .Center, style: face }) { mut v =>
+            line_ring(mut v, count.clone())
+            if !g.narrow {
+                v.text("word", station_name(st), ink(mut v, muted(), 12.0, ui.FACE_REGULAR))
+            }
+            line_number(mut v, "n", "${n}", number_color, 11.0, ui.FACE_SEMIBOLD, s.still)
+            // The line goes from the number to the next ring, never through the words.
+            if i < 5u64 {
+                let join = v.style(ui.Style { bg: .Some(edge()) })
+                v.rect("join", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: join })
+                v.decorative()
+            }
+        }
+    }
+}
+
+priv fn draw_line_stations(s: State, g: LineGeom, mut v: ui.View<Msg>) {
+    let rev = line_rev(s)
+    let open: u64 = match s.project.panel {
+        .Some(.Station { station }) => station_index(station) + 1u64,
+        _ => 0u64,
+    }
+    let key_rev = ui.stamp_mix(ui.stamp_mix(rev, open), if s.still { 1u64 } else { 0u64 })
+    let key_rev = ui.stamp_mix(key_rev, g.cell_w.to_bits().to_u64())
+    if v.begin_memo("line_stations", key_rev) is .Some(gm) {
+        let counts = s.line_stations_at(rev)
+        v.stack("stations", ui.Box { w: .Fixed { pt: g.mid_w }, h: .Fill }) { mut v =>
+            v.row("parts", ui.Box { w: .Fixed { pt: g.mid_w }, h: .Fill, gap: 0.0, align: .Center }) { mut v =>
+                for i in 0..6u64 {
+                    let st = STATIONS[i]
+                    let count = if i < counts.len() { counts[i].clone() } else { StationCount { station: st, tasks: [], waiting: false, working: false } }
+                    draw_line_station(s, g, st, i, count, mut v)
+                }
+            }
+        }
+        v.end_memo(move gm)
+    }
+}
+
+priv fn draw_line_tokens(s: State, g: LineGeom, mut v: ui.View<Msg>) {
+    let c = s.saved ?? s.settings.config
+    let used = s.day_used
+    let limit = c.day_tokens
+    let text = if g.tight {
+        grouped(used)
+    } else if used == 0u64 {
+        "0 tokens today"
+    } else if limit > 0u64 {
+        "${grouped(used)} of ${grouped(limit)}"
+    } else {
+        "${grouped(used)} tokens today"
+    }
+    let label = if used == 0u64 {
+        "0 tokens today"
+    } else if limit > 0u64 {
+        "${grouped(used)} of ${grouped(limit)} tokens today"
+    } else {
+        "${grouped(used)} tokens today"
+    }
+    let msg = if s.project.panel == .Some(.Tokens) { Msg.Project(.ClosePanel) } else { Msg.Project(.ShowPanel(.Tokens)) }
+    v.stack("tokens", ui.Box { w: .Fixed { pt: g.side_w }, h: .Fill }) { mut v =>
+        let action_id = v.scope_id().child("action")
+        let hit = line_part_button_style(mut v, action_id)
+        v.button_box("action", label, .Fill, .Fill, hit, msg)
+        let face = v.style(ui.Style { blocks_input: false })
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: face }) { mut v =>
+            line_number(mut v, "n", text.clone(), muted(), 12.0, ui.FACE_REGULAR, s.still)
+        }
+    }
+}
