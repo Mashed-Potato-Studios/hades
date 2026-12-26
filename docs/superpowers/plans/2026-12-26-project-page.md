@@ -128,12 +128,14 @@ Done on 2026-12-26. Tried on real projects: 40 ms on Hades, 95 ms with 60,000 fi
 
 **Files:** create `pkg/app/project_page.blood`, `project_page_tests.blood`; modify `view.blood`, `welcome_view.blood` (only what is left for a window without a project), `titlebar.blood`, `gallery.blood`.
 
-- [ ] **Step 1: Failing tests** with a pointer: the page is there when a project is open and neither a task nor a pull request is; a press on the open project's tab leads from a task to the page and the task goes on; **New task**, **Show them**, **Connect a model**, **Show all**, a commit, **Connect GitHub** and **Look now** each do their thing, also with the keyboard.
-- [ ] **Step 2:** draw section 3 of the design, in its order, at most 720 wide. Before the first answer the name, **New task** and nothing else are there; no spinner, and nothing jumps when the rest comes in below.
-- [ ] **Step 3:** the red box with the exact sentences. "1 changed file is not committed." and "1 new file is not in Git." for one. The branch in the sentence about merging is the project's own.
-- [ ] **Step 4:** two columns, one below 560 points. "5 minutes ago" comes from the words that exist already.
-- [ ] **Step 5:** what goes wrong (section 7), with **Open another project**.
-- [ ] **Step 6: Scenes** `page`, `page-dirty`, `page-new` (no commit yet), `page-large`, `page-gone`, `page-narrow`, `page-long` (long names everywhere). Check, lint, build, tests, commit `feat: a page for the open project`.
+- [x] **Step 1: Failing tests** with a pointer: the page is there when a project is open and neither a task nor a pull request is; a press on the open project's tab leads from a task to the page and the task goes on; **New task**, **Show them**, **Connect a model**, **Show all**, a commit, **Connect GitHub** and **Look now** each do their thing, also with the keyboard.
+- [x] **Step 2:** draw section 3 of the design, in its order, at most 720 wide. Before the first answer the name, **New task** and nothing else are there; no spinner, and nothing jumps when the rest comes in below.
+- [x] **Step 3:** the red box with the exact sentences. "1 changed file is not committed." and "1 new file is not in Git." for one. The branch in the sentence about merging is the project's own.
+- [x] **Step 4:** two columns, one below 560 points. "5 minutes ago" comes from the words that exist already.
+- [x] **Step 5:** what goes wrong (section 7), with **Open another project**.
+- [x] **Step 6: Scenes** `page`, `page-dirty`, `page-new` (no commit yet), `page-large`, `page-gone`, `page-narrow`, `page-long` (long names everywhere). Check, lint, build, tests, commit `feat: a page for the open project`.
+
+Done on 2026-12-26. The try with a real pointer in the real window is Task 6.
 
 ### Task 4: The line at the bottom
 
