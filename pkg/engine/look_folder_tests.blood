@@ -305,6 +305,89 @@ test "start_git keeps an unborn Git, commits a ticked secret, never follows link
     }
 }
 
+test "start_git uses its own index, keeps an already staged file out, and replaces the person's index" {
+    provide { LookHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-start-git-index")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = lf_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let folder = "$root/folder"
+        std.sys.Fs.make_dir_all(folder.clone())?
+        std.sys.write_text("$folder/.env", "SECRET=1")?
+        std.sys.write_text("$folder/keep.txt", "kept")?
+        lf_sh(root, folder.clone(), "git init -q --template= -b main && git add .env")?
+        let index_path = "$folder/.git/index"
+        assert lf_exists(index_path.clone())
+        let repo = lf_start(folder.clone(), ["keep.txt"], false, "Own Index")
+        assert lf_exists(index_path.clone())
+        assert !lf_exists("$folder/.git/hades-index")
+        assert lf_git_files(repo.clone()) == ["keep.txt"]
+        let status = git_read(GitPlace { git_dir: "$repo/.git", work_tree: repo.clone() }, ["status", "--porcelain"]) ?? ""
+        assert status.trim() == "?? .env"
+    }
+}
+
+test "start_git removes its own index after a failure and leaves the person's index as it was" {
+    provide { LookHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-start-git-index-fail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = lf_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let folder = "$root/folder"
+        std.sys.Fs.make_dir_all(folder.clone())?
+        std.sys.write_text("$folder/.env", "SECRET=1")?
+        std.sys.write_text("$folder/keep.txt", "kept")?
+        lf_sh(root, folder.clone(), "git init -q --template= -b main && git add .env")?
+        let index_path = "$folder/.git/index"
+        let before = std.sys.Fs.read(index_path.clone())?
+        lf_sh(root, folder.clone(), "chmod 500 .git/refs/heads")?
+        let why = lf_fail_start(folder.clone(), ["keep.txt"], false, "Fail")
+        let after = std.sys.Fs.read(index_path.clone())?
+        lf_sh(root, folder.clone(), "chmod 700 .git/refs/heads")?
+        assert !why.is_empty()
+        assert !lf_exists("$folder/.git/hades-index")
+        assert after == before
+        assert lf_git_files(folder.clone()) == [".env"]
+    }
+}
+
+test "start_git commits a listed file that the person's own ignore list names" {
+    provide { LookHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-start-git-ignore")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = lf_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        std.sys.Fs.make_dir_all("$root/home/.config/git")?
+        std.sys.write_text("$root/home/.config/git/ignore", ".vscode/\n")?
+        let folder = "$root/folder"
+        std.sys.Fs.make_dir_all("$folder/.vscode")?
+        std.sys.write_text("$folder/.vscode/settings.json", "{}")?
+        std.sys.write_text("$folder/.vscode/other.json", "{}")?
+        let look = lf_look(folder.clone(), "$root/data")
+        assert lf_names(look).contains(".vscode/settings.json")
+        let repo = lf_start(folder.clone(), [".vscode/settings.json"], false, "Own Ignore")
+        assert lf_git_files(repo) == [".vscode/settings.json"]
+    }
+}
+
+test "start_git refuses a folder whose Git has a commit on another branch only" {
+    provide { LookHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-start-git-other-branch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = lf_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let folder = "$root/folder"
+        std.sys.Fs.make_dir_all(folder.clone())?
+        lf_sh(root, folder.clone(), "git init -q --template= -b main && printf one > a.txt && git add a.txt && git -c user.name=t -c user.email=t@t.invalid commit -qm start && git checkout -q --orphan empty && git rm -q -rf --cached . && rm -f a.txt")?
+        std.sys.write_text("$folder/b.txt", "b")?
+        let why = lf_fail_start(folder.clone(), ["b.txt"], false, "Nope")
+        assert why == "$folder has no commit on the branch that is checked out. Check out another branch, then choose it again."
+        assert (git_read(repo_place(folder.clone()), ["show-ref", "--heads"]) ?? "").contains("refs/heads/main")
+        let raw = git_raw(repo_place(folder), ["rev-parse", "--verify", "--quiet", "HEAD"], true)?
+        assert raw.code != 0u8
+    }
+}
+
 test "a look can be stopped, and a stopped start leaves nothing it made" {
     provide { LookHost, std.sys.Env.Test } {
         let tmp = std.r#test.TempDir.with_prefix("hades-start-stop")?

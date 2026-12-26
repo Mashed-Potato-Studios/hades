@@ -301,15 +301,15 @@ priv fn open_project(path: str) -> OpenOutcome needs { std.sys.Process, std.sys.
         std.sys.IoError { kind, .. } => if kind is .NotFound { .Ok(false) } else { .Err(std.sys.IoError { kind, path: real.clone() }) },
     }
     if !(as_dir?) { fail BadConfig.Field("$path is not a Git project. Choose a folder that has its own .git folder.") }
-    let found: std.Result<str, ()> = try {
-        .Ok(hades.engine.find_repo(real.clone())?)
+    let repo = try {
+        hades.engine.find_repo(real.clone())?
     } catch {
-        hades.engine.GitError.Failed { .. } => .Err(()),
-        std.sys.IoError { .. } => .Err(()),
-    }
-    let repo = match found {
-        .Ok(r) => r,
-        .Err(_) => return .NoGit { folder: real.clone() },
+        hades.engine.GitError.Failed { .. } => if std.sys.Fs.exists("$real/.git")? {
+            fail BadConfig.Field("$path has a .git that Git cannot read. Repair it, or choose another folder.")
+        } else {
+            return .NoGit { folder: real.clone() }
+        },
+        _ => ?,
     }
     // A home folder kept in Git would otherwise be opened whole, for any folder inside it.
     if real.starts_with("$repo/") { fail BadConfig.Field("$path is inside the project $repo. Choose that folder if you mean the whole project.") }
@@ -319,11 +319,34 @@ priv fn open_project(path: str) -> OpenOutcome needs { std.sys.Process, std.sys.
         .Ok(hades.engine.git_read(place.clone(), ["rev-parse", "--abbrev-ref", "HEAD"])?.trim().clone())
     } catch {
         hades.engine.GitError.Failed { .. } => .Err(()),
-        std.sys.IoError { .. } => .Err(()),
+        _ => ?,
     }
     let branch = match branch_got {
         .Ok(b) => b,
-        .Err(_) => return .NoCommit { folder: repo.clone() },
+        .Err(_) => {
+            let refs: std.Result<hades.engine.GitOut, ()> = try {
+                .Ok(hades.engine.git_raw(place.clone(), ["for-each-ref", "--count=1"], true)?)
+            } catch {
+                hades.engine.GitError.Failed { .. } => .Err(()),
+                _ => ?,
+            }
+            let any_ref = match refs {
+                .Ok(out) => out.code == 0u8 && !out.text.trim().is_empty(),
+                .Err(_) => false,
+            }
+            let sym: std.Result<hades.engine.GitOut, ()> = try {
+                .Ok(hades.engine.git_raw(place.clone(), ["symbolic-ref", "--quiet", "HEAD"], true)?)
+            } catch {
+                hades.engine.GitError.Failed { .. } => .Err(()),
+                _ => ?,
+            }
+            let unborn = match sym {
+                .Ok(out) => out.code == 0u8 && !out.text.trim().is_empty(),
+                .Err(_) => false,
+            }
+            if !any_ref && unborn { return .NoCommit { folder: repo.clone() } }
+            fail BadConfig.Field("$repo has no commit on the branch that is checked out. Check out another branch, then choose it again.")
+        }
     }
     // Between branches git answers "HEAD". The branch can be typed in the task then.
     .Opened { repo: repo.clone(), branch: if branch == "HEAD" { "" } else { branch.clone() } }

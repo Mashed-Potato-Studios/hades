@@ -125,7 +125,7 @@ priv fn keep_account(a: Account, first: str) needs { ui.desktop.CredentialHost, 
 }
 
 /// Takes in what the other threads have told since the last turn. Returns whether there was anything.
-priv fn take_outside(mut s: hades.app.State, w: hades.app.Wires, account: charon.client.Wires) -> bool needs { ui.desktop.CredentialHost } {
+priv fn take_outside(mut s: hades.app.State, w: hades.app.Wires, account: charon.client.Wires) -> bool needs { ui.desktop.CredentialHost, std.sys.Process, std.sys.Clock } {
     let any = false
     while w.news.try_recv() is .Ok(n) {
         let done_repo = match n.clone() {
@@ -140,7 +140,7 @@ priv fn take_outside(mut s: hades.app.State, w: hades.app.Wires, account: charon
         let was_create = was_done && s.starting.form is .Create
         let takes_done = was_done && s.start_done_fits(done_repo.clone())
         if !need_folder.is_empty() {
-            for c in s.start_look(need_folder.clone()) { w.send(c) }
+            for c in s.take_needs_git(need_folder.clone()) { w.send(c) }
         } else {
             hades.app.take_news(mut s, n)
         }
@@ -227,7 +227,30 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
                 if go is .Browser(.OpenInBrowser) { open_outside(mut s) }
                 // Git is asked for before a project is made, and before Git or a copy is started.
                 let blocked = false
-                let wants_name = hades.app.asks_for_git(go)
+                // A folder that is opened waits here for Git, so `/usr/bin/git` is never started without it.
+                let opens_folder = (go is .OpenProject) || (go is .Start(.OpenInstead))
+                if opens_folder {
+                    let produced = hades.app.update(mut s, go)
+                    let open_path = ""
+                    for c in produced {
+                        match c {
+                            .OpenProject { path } => open_path = path.clone(),
+                            _ => w.send(c),
+                        }
+                    }
+                    if !open_path.is_empty() {
+                        let got = hades.engine.git_there()
+                        if got is .Yes {
+                            let _ = s.learn_git(got)
+                            w.send(.OpenProject { path: open_path.clone() })
+                        } else {
+                            let _ = s.learn_git(got)
+                            s.starting.after_git = hades.app.AfterGit.Open { folder: open_path.clone() }
+                        }
+                    }
+                    blocked = true
+                }
+                let wants_name = !opens_folder && hades.app.asks_for_git(go)
                 if wants_name {
                     let got = hades.engine.git_there()
                     if got is .Yes {
@@ -242,8 +265,11 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
                     let got = hades.engine.git_there()
                     let _ = s.learn_git(got)
                     blocked = true
-                    if got is .Yes && s.starting.form is .Create {
-                        cmds.focus(hades.app.starting_name_id(s.clone()))
+                    if got is .Yes {
+                        for c in s.after_git_ready(got) { w.send(c) }
+                        if s.starting.form is .Create {
+                            cmds.focus(hades.app.starting_name_id(s.clone()))
+                        }
                     }
                 }
                 if go is .Start(.InstallGit) {

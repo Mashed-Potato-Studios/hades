@@ -288,19 +288,11 @@ pub fn look_at_folder(folder: str, scratch: str, keep_going: () -> bool) -> Fold
 }
 
 @derive(Copy)
-priv struct StartMade { git: bool = false, ignore: bool = false, index: bool = false }
+priv struct StartMade { git: bool = false, ignore: bool = false }
 
 priv fn start_rollback(real: str, made: StartMade) needs { std.sys.Fs } {
     if made.ignore {
         let _ = try { std.sys.Fs.remove("$real/.gitignore")?; true } catch { std.sys.IoError { .. } => false }
-    }
-    if made.index {
-        let path = "$real/.git/index"
-        let plain = match stat_at(path.clone()) {
-            .Ok(.Some(st)) => st.kind is .File,
-            _ => false,
-        }
-        if plain { let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false } }
     }
     if made.git {
         let _ = try { std.sys.Fs.remove_tree("$real/.git")?; true } catch { std.sys.IoError { .. } => false }
@@ -381,6 +373,18 @@ priv fn start_git_try(
             },
             .Err(_) => {},
         }
+        let refs: std.Result<GitOut, ()> = try {
+            .Ok(git_raw(place.clone(), ["for-each-ref", "--count=1"], true)?)
+        } catch {
+            GitError.Failed { .. } => .Err(()),
+            std.sys.IoError { .. } => .Err(()),
+        }
+        match refs {
+            .Ok(out) => if out.code == 0u8 && !out.text.trim().is_empty() {
+                return .Err("${real} has no commit on the branch that is checked out. Check out another branch, then choose it again.")
+            },
+            .Err(_) => {},
+        }
     } else {
         made.git = true
         let ran: std.Result<GitOut, str> = try {
@@ -402,13 +406,19 @@ priv fn start_git_try(
         }
     }
     if !keep_going() { return .Err(LOOK_STOPPED.clone()) }
-    let index_existed = match stat_at("$real/.git/index") { .Ok(.Some(_)) => true, _ => false }
-    if has_git && !index_existed { made.index = true }
+    let git_dir = start_git_dir(real.clone())?
+    let own_index = "$git_dir/hades-index"
+    // A crash can leave an index of ours behind; a fresh one is what keeps a staged file out.
+    let _ = try { std.sys.Fs.remove(own_index.clone())?; true } catch { std.sys.IoError { .. } => false }
+    defer {
+        let _ = try { std.sys.Fs.remove(own_index.clone())?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let own_place = GitPlace { git_dir: "", work_tree: real.clone(), index: own_index.clone() }
     let stdin = start_nul_names(paths)
-    let add_args: Vec<str> = ["--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"]
+    let add_args: Vec<str> = ["--literal-pathspecs", "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"]
     let add_extra = GitExtra { env: ["GIT_LITERAL_PATHSPECS=1"] }
     let added: std.Result<GitOut, str> = try {
-        .Ok(git_raw_going(place.clone(), add_args, false, stdin, add_extra.clone(), keep_going)?)
+        .Ok(git_raw_going(own_place.clone(), add_args, false, stdin, add_extra.clone(), keep_going)?)
     } catch {
         GitError.Failed { detail, .. } => .Err(detail.clone()),
         std.sys.IoError { kind, .. } => .Err("${kind}"),
@@ -423,7 +433,7 @@ priv fn start_git_try(
     if !keep_going() { return .Err(LOOK_STOPPED.clone()) }
     let message = "Start ${name}"
     let commit_base: Vec<str> = ["commit", "-m", message]
-    let ident: std.Result<Vec<str>, str> = try { .Ok(with_identity(place.clone(), commit_base)?) } catch {
+    let ident: std.Result<Vec<str>, str> = try { .Ok(with_identity(own_place.clone(), commit_base)?) } catch {
         GitError.Failed { detail, .. } => .Err(detail.clone()),
         std.sys.IoError { kind, .. } => .Err("${kind}"),
     }
@@ -432,7 +442,7 @@ priv fn start_git_try(
         .Err(why) => return .Err("Hades could not make the first commit in ${real}: ${why}."),
     }
     let committed: std.Result<GitOut, str> = try {
-        .Ok(git_raw_going(place, commit_args, false, "", add_extra, keep_going)?)
+        .Ok(git_raw_going(own_place, commit_args, false, "", add_extra, keep_going)?)
     } catch {
         GitError.Failed { detail, .. } => .Err(detail.clone()),
         std.sys.IoError { kind, .. } => .Err("${kind}"),
@@ -444,7 +454,33 @@ priv fn start_git_try(
         }
         .Err(why) => return .Err("Hades could not make the first commit in ${real}: ${why}."),
     }
+    let placed: std.Result<(), str> = try {
+        std.sys.Fs.rename(own_index.clone(), "$git_dir/index")?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("${kind}"),
+    }
+    match placed {
+        .Ok(_) => {},
+        .Err(why) => return .Err("Hades could not keep the files in Git in ${real}: ${why}."),
+    }
     .Ok(real.clone())
+}
+
+priv fn start_git_dir(real: str) -> std.Result<str, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out: std.Result<str, str> = try {
+        .Ok(git_read(GitPlace { git_dir: "", work_tree: real.clone() }, ["rev-parse", "--path-format=absolute", "--git-dir"])?)
+    } catch {
+        GitError.Failed { detail, .. } => .Err(detail.clone()),
+        std.sys.IoError { kind, .. } => .Err("${kind}"),
+    }
+    match out {
+        .Ok(text) => {
+            let path = text.trim().clone()
+            if path.is_empty() { .Err("Hades could not find the Git folder in ${real}.") } else { .Ok(path) }
+        }
+        .Err(why) => .Err("Hades could not find the Git folder in ${real}: ${why}."),
+    }
 }
 
 /// Starts Git and commits exactly `files`. A folder whose Git has no commit yet keeps its Git.
