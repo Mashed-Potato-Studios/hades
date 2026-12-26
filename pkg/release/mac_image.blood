@@ -15,9 +15,18 @@ priv struct NotaryIssue { message: Option<str> = .None, path: Option<str> = .Non
 @derive(std.Json)
 priv struct NotaryAnswer { status: Option<str> = .None, id: Option<str> = .None, message: Option<str> = .None, issues: Vec<NotaryIssue> = [] }
 
+/// The JSON part of a program's output, between its first `{` and its last `}`.
+priv fn mi_json_part(text: str) -> Option<str> {
+    let start = std.text.find_sub_in(text, 0, text.len, "{") ?? return .None
+    let end = text.rfind("}") ?? return .None
+    if end < start { return .None }
+    .Some(text[start..end + 1u64].clone())
+}
+
 /// Decodes what Apple printed, or nothing when it printed something else.
 priv fn mi_answer(json: str) -> Option<NotaryAnswer> {
-    try { .Some(std.json.decode<NotaryAnswer>(json)?) } catch { std.json.Bad { .. } => .None }
+    let part = mi_json_part(json) ?? return .None
+    try { .Some(std.json.decode<NotaryAnswer>(part)?) } catch { std.json.Bad { .. } => .None }
 }
 
 /// One safe line of untrusted text, with control bytes gone and no web address left in it.
@@ -45,6 +54,18 @@ priv fn mi_safe_line(s: str) -> str {
         return joined[0..cut].trim().clone()
     }
     joined.trim().clone()
+}
+
+/// The last line a program printed, made safe, or empty when it printed nothing.
+priv fn mi_last_said(text: str) -> str {
+    let parts = std.text.split(text, "\n")
+    let i = parts.len()
+    while i > 0u64 {
+        i -= 1u64
+        let line = parts[i].trim()
+        if !line.is_empty() { return mi_safe_line(line) }
+    }
+    ""
 }
 
 /// Names the issues from Apple's log, one safe line each.
@@ -140,12 +161,67 @@ priv fn mi_wait_before_retry(attempt: u64) needs { std.sys.Clock } {
     else { std.sys.Clock.sleep(std.time.seconds(900)) }
 }
 
+/// The sentence for a notary login that is missing or refused.
+priv fn mi_login_why(profile: str) -> str {
+    "The Apple notary login for profile \"$profile\" is missing or was refused. Store it again with xcrun notarytool store-credentials $profile."
+}
+
+/// Whether Apple's program or its text says the notary login is missing or refused.
+priv fn mi_login_problem(code: Option<u8>, text: str) -> bool {
+    let bad_code = match code {
+        .Some(c) => c == 64u8 || c == 69u8,
+        .None => false,
+    }
+    bad_code || text.contains("HTTP status code: 401") || text.contains("HTTP status code: 403")
+}
+
+/// One submission's answer, before deciding whether to send it again.
+priv enum SubmitRead {
+    Accepted,
+    Refused { why: str, text: str },
+    NoAnswer { why: str, text: str, login: bool },
+    Stop { why: str, text: str }
+}
+
+/// Reads a submission's text whatever its exit code.
+priv fn mi_read_submit(result: StepResult) -> SubmitRead {
+    match result {
+        .Exited { code, text } => match read_verdict(text) {
+            .Accepted => if code == 0u8 {
+                SubmitRead.Accepted
+            } else {
+                let why = "Apple said Accepted, but the program ended with exit code ${code}."
+                SubmitRead.NoAnswer {
+                    why,
+                    login: mi_login_problem(.Some(code), text),
+                    text: text.clone(),
+                }
+            },
+            .Refused { why } => SubmitRead.Refused { why: why.clone(), text: text.clone() },
+            .NoAnswer { why } => SubmitRead.NoAnswer {
+                why: why.clone(),
+                login: mi_login_problem(.Some(code), text),
+                text: text.clone(),
+            },
+        },
+        .TimedOut { why, text } => SubmitRead.NoAnswer {
+            why: why.clone(),
+            login: mi_login_problem(.None, text),
+            text: text.clone(),
+        },
+        .Stopped { why, text } => SubmitRead.Stop { why: why.clone(), text: text.clone() },
+    }
+}
+
 /// Runs `notarytool log ID` and turns its issues into a sentence, or keeps the first reason.
-priv fn mi_refusal_detail(step: str, submit_json: str, s: ReleaseSettings, out: str, logs: str, t: Tools, fallback: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+priv fn mi_refusal_detail(step: str, submit_json: str, s: ReleaseSettings, out: str, logs: str, t: Tools, fallback: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let id = mi_answer_id(submit_json)
     if id.is_empty() { return fallback.clone() }
     let args: Vec<str> = ["notarytool", "log", id.clone(), "--keychain-profile", s.notary_profile.clone()]
-    let log_text = run_step_limit("notary log", t.xcrun, args, out, logs, NOTARY_TIME_LIMIT_NS)?
+    let log_text = match try run_step_limit("notary log", t.xcrun, args, out, logs, NOTARY_TIME_LIMIT_NS) {
+        .Ok(text) => text,
+        .Err(_) => return fallback.clone(),
+    }
     match read_verdict(log_text) {
         .Refused { why } => "Its log says:\n$why",
         .NoAnswer { why } => "${fallback} The log could not be read: $why",
@@ -156,21 +232,36 @@ priv fn mi_refusal_detail(step: str, submit_json: str, s: ReleaseSettings, out: 
 /// Sends one file to Apple and waits, trying only a missing answer again.
 priv fn mi_submit(step: str, file: str, s: ReleaseSettings, out: str, logs: str, t: Tools) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
     let attempt: u64 = 0u64
+    let last_said = ""
     loop {
         let args: Vec<str> = ["notarytool", "submit", file.clone(), "--keychain-profile", s.notary_profile.clone(), "--wait", "--timeout", "30m", "--output-format", "json"]
-        let answer = run_step_limit(step, t.xcrun, args, out, logs, NOTARY_TIME_LIMIT_NS)?
-        match read_verdict(answer) {
+        let result = run_step_result(step, t.xcrun, args, out, logs, NOTARY_TIME_LIMIT_NS)?
+        match mi_read_submit(result) {
             .Accepted => return,
-            .NoAnswer { why } => {
+            .Refused { why, text } => {
+                let detail = mi_refusal_detail(step, text, s, out, logs, t, why)
+                fail .Refused { why: "Apple refused $file. $detail" }
+            }
+            .Stop { why, text } => {
+                let tail = mi_last_said(text)
+                fail .Stopped { step: step.clone(), program: t.xcrun.clone(), why, tail }
+            }
+            .NoAnswer { why, text, login } => {
+                let said = mi_last_said(text)
+                if !said.is_empty() { last_said = said }
+                if login {
+                    fail .Refused { why: mi_login_why(s.notary_profile) }
+                }
                 if attempt >= 3u64 {
-                    fail .Stopped { step: step.clone(), program: t.xcrun.clone(), why: "Apple did not answer after four tries: $why", tail: "" }
+                    fail .Stopped {
+                        step: step.clone(),
+                        program: t.xcrun.clone(),
+                        why: "Apple did not answer after four tries: $why",
+                        tail: last_said,
+                    }
                 }
                 mi_wait_before_retry(attempt)
                 attempt += 1u64
-            }
-            .Refused { why } => {
-                let detail = mi_refusal_detail(step, answer, s, out, logs, t, why)?
-                fail .Refused { why: "Apple refused $file. $detail" }
             }
         }
     }

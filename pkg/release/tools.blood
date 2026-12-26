@@ -121,8 +121,20 @@ pub fn run_step_env(step: str, program: str, args: Vec<str>, cwd: str, log_dir: 
     run_step_full(step, program, args, cwd, log_dir, STEP_TIME_LIMIT_NS, extra_env)?
 }
 
-/// Runs one step with its own time limit and environment entries.
-priv fn run_step_full(step: str, program: str, args: Vec<str>, cwd: str, log_dir: str, timeout_ns: u64, extra_env: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+/// How one step ended and the text it printed, for a caller that reads the output whatever its exit code.
+@derive(Eq, Show)
+pub enum StepResult {
+    Exited { code: u8, text: str }
+    TimedOut { why: str, text: str }
+    Stopped { why: str, text: str }
+}
+
+/// The end of one step, its output, whether its log was written and whether our own clock cut it off.
+priv struct StepRaw { end: hades.engine.RunEnd, text: str, logged: bool, over: bool }
+
+/// Runs one step to its end without turning a non-zero exit code into an error.
+/// A program that cannot be started still fails.
+priv fn run_step_raw(step: str, program: str, args: Vec<str>, cwd: str, log_dir: str, timeout_ns: u64, extra_env: Vec<str>) -> StepRaw needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
     let out = std.bytes.Bytes.new()
     let spec = hades.engine.RunSpec {
         program: program.clone(),
@@ -152,19 +164,48 @@ priv fn run_step_full(step: str, program: str, args: Vec<str>, cwd: str, log_dir
     }
     let text = std.text.from_utf8_lossy(out.view_of())
     let logged = write_log(log_dir, step, text)
-    let tail = last_lines(text, 20)
-    match end {
-        .Exited { code: 0 } => {
-            if !logged {
+    StepRaw { end, text, logged, over }
+}
+
+/// Runs one step with a given time limit and gives how it ended and its text, whatever its exit code.
+/// A program that cannot start, and a successful step whose log was not written, still fail.
+pub fn run_step_result(step: str, program: str, args: Vec<str>, cwd: str, log_dir: str, timeout_ns: u64) -> StepResult needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    let raw = run_step_raw(step, program, args, cwd, log_dir, timeout_ns, [])?
+    let why = time_limit_why(step, timeout_ns)
+    match raw.end {
+        .Exited { code } => {
+            if code == 0u8 && !raw.logged {
                 fail .Refused { why: "The log for step \"$step\" could not be written in $log_dir. Check that the disk has free space." }
             }
-            text
+            StepResult.Exited { code, text: raw.text }
+        }
+        .TimedOut => StepResult.TimedOut { why, text: raw.text }
+        .Signaled { number } => StepResult.Stopped { why: "it was ended by signal ${number}", text: raw.text }
+        .Stopped => if raw.over {
+            StepResult.TimedOut { why, text: raw.text }
+        } else {
+            StepResult.Stopped { why: "it was stopped", text: raw.text }
+        }
+        .Lost => StepResult.Stopped { why: "it ended in an unknown way", text: raw.text }
+    }
+}
+
+/// Runs one step with its own time limit and environment entries.
+priv fn run_step_full(step: str, program: str, args: Vec<str>, cwd: str, log_dir: str, timeout_ns: u64, extra_env: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    let raw = run_step_raw(step, program, args, cwd, log_dir, timeout_ns, extra_env)?
+    let tail = last_lines(raw.text, 20)
+    match raw.end {
+        .Exited { code: 0 } => {
+            if !raw.logged {
+                fail .Refused { why: "The log for step \"$step\" could not be written in $log_dir. Check that the disk has free space." }
+            }
+            raw.text
         }
         .Exited { code } => fail .Failed { step: step.clone(), program: program.clone(), code, tail }
         .TimedOut => fail .Stopped { step: step.clone(), program: program.clone(), why: time_limit_why(step, timeout_ns), tail }
         .Signaled { number } => fail .Stopped { step: step.clone(), program: program.clone(), why: "it was ended by signal ${number}", tail }
         .Stopped => {
-            if over {
+            if raw.over {
                 fail .Stopped { step: step.clone(), program: program.clone(), why: time_limit_why(step, timeout_ns), tail }
             }
             fail .Stopped { step: step.clone(), program: program.clone(), why: "it was stopped", tail }

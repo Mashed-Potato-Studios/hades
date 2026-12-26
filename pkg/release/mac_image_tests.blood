@@ -46,12 +46,42 @@ priv fn mi_calls(l: ImgLab) -> str needs { std.sys.Fs } fails { std.sys.IoError,
     if std.sys.Fs.exists(l.log)? { std.sys.Fs.read_text(l.log)? } else { "" }
 }
 
-priv fn mi_xcrun_body(root: str, log: str, zip_answers: Vec<str>, dmg_answers: Vec<str>, log_json: str) -> str {
+struct FakeAnswer { code: u8, out: str, err: str }
+
+priv fn mi_ok_answer(out: str) -> FakeAnswer {
+    FakeAnswer { code: 0u8, out: out.clone(), err: "" }
+}
+
+priv fn mi_err_answer(code: u8, err: str) -> FakeAnswer {
+    FakeAnswer { code: code, out: "", err: err.clone() }
+}
+
+priv fn mi_mixed_answer(code: u8, out: str, err: str) -> FakeAnswer {
+    FakeAnswer { code: code, out: out.clone(), err: err.clone() }
+}
+
+priv fn mi_sh_quote(s: str) -> str {
+    std.text.replace(s, "'", "'\\''")
+}
+
+priv fn mi_reply_cmd(a: FakeAnswer) -> str {
+    let parts: Vec<str> = []
+    if !a.err.is_empty() {
+        parts.push("printf '%s' '${mi_sh_quote(a.err)}' >&2")
+    }
+    if !a.out.is_empty() {
+        parts.push("printf '%s' '${mi_sh_quote(a.out)}'")
+    }
+    parts.push("exit ${a.code}")
+    std.text.join(parts, "; ")
+}
+
+priv fn mi_xcrun_body(root: str, log: str, zip_answers: Vec<FakeAnswer>, dmg_answers: Vec<FakeAnswer>, log_answer: FakeAnswer) -> str {
     let lines: Vec<str> = [
         "printf 'xcrun %s\\n' \"$$*\" >> '$log'",
         "if [ \"$$1\" = \"stapler\" ]; then exit 0; fi",
         "if [ \"$$1\" != \"notarytool\" ]; then exit 0; fi",
-        "if [ \"$$2\" = \"log\" ]; then printf '%s' '$log_json'; exit 0; fi",
+        "if [ \"$$2\" = \"log\" ]; then ${mi_reply_cmd(log_answer)}; fi",
         "if [ \"$$2\" != \"submit\" ]; then exit 0; fi",
         "case \"$$3\" in",
         "  *.zip) kind='zip' ;;",
@@ -66,24 +96,24 @@ priv fn mi_xcrun_body(root: str, log: str, zip_answers: Vec<str>, dmg_answers: V
     let zi: u64 = 0u64
     while zi < zip_answers.len() {
         let label = "${zi + 1u64}"
-        let answer = zip_answers[zi].clone()
-        lines.push("    $label) printf '%s' '$answer' ;;".clone())
+        let reply = mi_reply_cmd(zip_answers[zi].clone())
+        lines.push("    ${label}) ${reply} ;;".clone())
         zi += 1u64
     }
-    let zip_last = zip_answers[zip_answers.len() - 1u64].clone()
-    lines.push("    *) printf '%s' '$zip_last' ;;".clone())
+    let zip_last = mi_reply_cmd(zip_answers[zip_answers.len() - 1u64].clone())
+    lines.push("    *) ${zip_last} ;;".clone())
     lines.push("  esac")
     lines.push("else")
     lines.push("  case $$n in")
     let di: u64 = 0u64
     while di < dmg_answers.len() {
         let label = "${di + 1u64}"
-        let answer = dmg_answers[di].clone()
-        lines.push("    $label) printf '%s' '$answer' ;;".clone())
+        let reply = mi_reply_cmd(dmg_answers[di].clone())
+        lines.push("    ${label}) ${reply} ;;".clone())
         di += 1u64
     }
-    let dmg_last = dmg_answers[dmg_answers.len() - 1u64].clone()
-    lines.push("    *) printf '%s' '$dmg_last' ;;".clone())
+    let dmg_last = mi_reply_cmd(dmg_answers[dmg_answers.len() - 1u64].clone())
+    lines.push("    *) ${dmg_last} ;;".clone())
     lines.push("  esac")
     lines.push("fi")
     lines.push("exit 0")
@@ -94,13 +124,13 @@ priv fn mi_hdiutil_body(log: str) -> str {
     "printf 'hdiutil %s\\n' \"$$*\" >> '$log'\nprev=\"\"\nfor a in \"$$@\"; do\n  if [ \"$$prev\" = \"-srcfolder\" ]; then\n    if [ -L \"$$a/Applications\" ]; then printf 'image-link %s\\n' \"$$(readlink \"$$a/Applications\")\" >> '$log'; fi\n  fi\n  prev=\"$$a\"\ndone\nfor last; do :; done\nprintf 'dmg-bytes' > \"$$last\"\nexit 0\n"
 }
 
-priv fn mi_scripts(l: ImgLab, zip_answers: Vec<str>, dmg_answers: Vec<str>, log_json: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn mi_scripts(l: ImgLab, zip_answers: Vec<FakeAnswer>, dmg_answers: Vec<FakeAnswer>, log_answer: FakeAnswer) needs { std.sys.Fs } fails { std.sys.IoError } {
     mi_script(l.root, "ditto", "printf 'ditto %s\\n' \"$$*\" >> '${l.log}'\nif [ \"$$1\" = \"-c\" ]; then\n  for last; do :; done\n  printf 'zip-bytes' > \"$$last\"\nelse\n  for last; do :; done\n  mkdir -p \"$$last\"\n  printf 'copied' > \"$$last/marker\"\nfi\nexit 0\n")?
     mi_script(l.root, "codesign", "printf 'codesign %s\\n' \"$$*\" >> '${l.log}'\nexit 0\n")?
     mi_script(l.root, "tar", "printf 'tar COPYFILE_DISABLE=%s %s\\n' \"$$COPYFILE_DISABLE\" \"$$*\" >> '${l.log}'\nout=\"$$2\"\nprintf 'tar-bytes' > \"$$out\"\nexit 0\n")?
     mi_script(l.root, "spctl", "printf 'spctl %s\\n' \"$$*\" >> '${l.log}'\nexit 0\n")?
     mi_script(l.root, "hdiutil", mi_hdiutil_body(l.log))?
-    mi_script(l.root, "xcrun", mi_xcrun_body(l.root, l.log, zip_answers, dmg_answers, log_json))?
+    mi_script(l.root, "xcrun", mi_xcrun_body(l.root, l.log, zip_answers, dmg_answers, log_answer))?
 }
 
 priv const ACCEPTED: str = r#"{"status":"Accepted","id":"job-1","message":"Processing complete"}"#
@@ -161,7 +191,7 @@ test "make_mac_files zips, sends the app, staples, packs, makes and signs the im
         let l = mi_lab(tmp.path())?
         let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
         let big_body = "printf 'hdiutil %s\\n' \"$$*\" >> '${l.log}'\nprev=\"\"\nfor a in \"$$@\"; do\n  if [ \"$$prev\" = \"-srcfolder\" ]; then\n    if [ -L \"$$a/Applications\" ]; then printf 'image-link %s\\n' \"$$(readlink \"$$a/Applications\")\" >> '${l.log}'; fi\n  fi\n  prev=\"$$a\"\ndone\nfor last; do :; done\n: > \"$$last\"\ni=0\nwhile [ $$i -lt 2000 ]; do printf '0123456789abcdef0123456789abcdef\\n' >> \"$$last\"; i=$$((i+1)); done\nexit 0\n"
-        mi_scripts(l, [ACCEPTED.clone()], [ACCEPTED.clone()], "{}")?
+        mi_scripts(l, [mi_ok_answer(ACCEPTED.clone())], [mi_ok_answer(ACCEPTED.clone())], mi_ok_answer("{}"))?
         mi_script(l.root, "hdiutil", big_body)?
         let s = ReleaseSettings { signer: l.signer.clone(), notary_profile: "hades" }
         let made = make_mac_files(l.app, l.out, b, s, l.tools)?
@@ -217,7 +247,7 @@ test "a refusal fetches the submission log, names both issues and leaves no imag
         let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
         let refused = r#"{"status":"Invalid","id":"job-7","message":"Processing complete"}"#
         let log_json = r#"{"status":"Invalid","id":"job-7","issues":[{"severity":"error","path":"Hades.app/Contents/MacOS/Hades","message":"The executable does not have the hardened runtime enabled.","docUrl":"https://developer.apple.com/documentation/security/x"},{"severity":"error","path":"Hades.app/Contents/Resources/bad","message":"A file is not signed.","docUrl":"https://example.test/help"}]}"#
-        mi_scripts(l, [refused], [ACCEPTED.clone()], log_json)?
+        mi_scripts(l, [mi_ok_answer(refused)], [mi_ok_answer(ACCEPTED.clone())], mi_ok_answer(log_json))?
         let s = ReleaseSettings { signer: l.signer.clone(), notary_profile: "hades" }
         let words = mi_fail_text(try make_mac_files(l.app, l.out, b, s, l.tools))
         assert words.contains("Apple refused")
@@ -243,7 +273,7 @@ test "a refusal of the image leaves no finished image" {
         let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
         let refused = r#"{"status":"Invalid","id":"job-8","message":"Processing complete"}"#
         let log_json = r#"{"status":"Invalid","id":"job-8","issues":[{"path":"Hades-0.1.0.dmg","message":"The disk image is not signed correctly."}]}"#
-        mi_scripts(l, [ACCEPTED.clone()], [refused], log_json)?
+        mi_scripts(l, [mi_ok_answer(ACCEPTED.clone())], [mi_ok_answer(refused)], mi_ok_answer(log_json))?
         let s = ReleaseSettings { signer: l.signer.clone(), notary_profile: "hades" }
         let words = mi_fail_text(try make_mac_files(l.app, l.out, b, s, l.tools))
         assert words.contains("The disk image is not signed correctly.")
@@ -262,7 +292,7 @@ test "no answer three times is retried after 1, 5 and 15 minutes and then accept
         defer std.r#test.TempDir.close_quiet(move tmp)
         let l = mi_lab(tmp.path())?
         let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
-        mi_scripts(l, [IN_PROGRESS.clone(), IN_PROGRESS.clone(), IN_PROGRESS.clone(), ACCEPTED.clone()], [ACCEPTED.clone()], "{}")?
+        mi_scripts(l, [mi_ok_answer(IN_PROGRESS.clone()), mi_ok_answer(IN_PROGRESS.clone()), mi_ok_answer(IN_PROGRESS.clone()), mi_ok_answer(ACCEPTED.clone())], [mi_ok_answer(ACCEPTED.clone())], mi_ok_answer("{}"))?
         let s = ReleaseSettings { signer: l.signer.clone(), notary_profile: "hades" }
         let made = make_mac_files(l.app, l.out, b, s, l.tools)?
         assert made.len() == 2u64
@@ -278,7 +308,7 @@ test "no answer then accepted waits one minute and succeeds" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let l = mi_lab(tmp.path())?
         let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
-        mi_scripts(l, [IN_PROGRESS.clone(), ACCEPTED.clone()], [ACCEPTED.clone()], "{}")?
+        mi_scripts(l, [mi_ok_answer(IN_PROGRESS.clone()), mi_ok_answer(ACCEPTED.clone())], [mi_ok_answer(ACCEPTED.clone())], mi_ok_answer("{}"))?
         let s = ReleaseSettings { signer: l.signer.clone(), notary_profile: "hades" }
         let made = make_mac_files(l.app, l.out, b, s, l.tools)?
         assert made.len() == 2u64
@@ -294,7 +324,7 @@ test "no answer on every try stops after three retries and names the step" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let l = mi_lab(tmp.path())?
         let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
-        mi_scripts(l, [IN_PROGRESS.clone()], [ACCEPTED.clone()], "{}")?
+        mi_scripts(l, [mi_ok_answer(IN_PROGRESS.clone())], [mi_ok_answer(ACCEPTED.clone())], mi_ok_answer("{}"))?
         let s = ReleaseSettings { signer: l.signer.clone(), notary_profile: "hades" }
         let words = mi_fail_text(try make_mac_files(l.app, l.out, b, s, l.tools))
         assert words.contains("submit app")
@@ -312,7 +342,7 @@ test "a full disk stops at hdiutil with its output and leaves no files" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let l = mi_lab(tmp.path())?
         let b = Build { version: "0.1.0", commit: "9d9ac87ac076", built: "2026-12-27", number: "20261227" }
-        mi_scripts(l, [ACCEPTED.clone()], [ACCEPTED.clone()], "{}")?
+        mi_scripts(l, [mi_ok_answer(ACCEPTED.clone())], [mi_ok_answer(ACCEPTED.clone())], mi_ok_answer("{}"))?
         mi_script(l.root, "hdiutil", "printf 'hdiutil %s\\n' \"$$*\" >> '${l.log}'\necho 'No space left on device' >&2\nexit 3\n")?
         let s = ReleaseSettings { signer: l.signer.clone(), notary_profile: "hades" }
         let words = mi_fail_text(try make_mac_files(l.app, l.out, b, s, l.tools))
