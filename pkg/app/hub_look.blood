@@ -7,10 +7,13 @@ priv fn now_s() -> u64 needs { std.sys.Clock } {
 }
 
 priv fn git_line(repo: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
-    try { hades.engine.git_read(hades.engine.repo_place(repo), args)?.trim().clone() } catch {
-        hades.engine.GitError.Failed { .. } => "",
-        std.sys.IoError { .. } => "",
+    let got: std.Result<str, str> = try {
+        .Ok(hades.engine.git_read(hades.engine.repo_place(repo), args)?)
+    } catch {
+        hades.engine.GitError.Failed { .. } => .Err("git"),
+        std.sys.IoError { .. } => .Err("io"),
     }
+    match got { .Ok(text) => text.trim().clone(), .Err(_) => "" }
 }
 
 /// The GitHub name and clean address of a project, from origin or its only GitHub remote.
@@ -120,6 +123,29 @@ priv fn send_no_connection(w: Wires, mut h: HubRun, now: u64) {
 }
 
 /// Sends a sentence about something that went wrong, once while looks keep failing the same way.
+priv fn hub_base_here(mut h: HubRun, repo: str, branch: str, commit: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    for pair in h.base_here {
+        if pair.0 == repo && pair.1 == branch && pair.2 == commit { return true }
+    }
+    let here = local_base_has(repo.clone(), branch.clone(), commit.clone())
+    if here { h.base_here.push((repo.clone(), branch.clone(), commit.clone())) }
+    here
+}
+
+priv fn hub_send_base(w: Wires, mut h: HubRun, repo: str, branch: str, commit: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let here = hub_base_here(mut h, repo.clone(), branch.clone(), commit.clone())
+    for i in 0..h.base_sent.len() {
+        if h.base_sent[i].0 == repo && h.base_sent[i].1 == branch && h.base_sent[i].2 == commit {
+            if h.base_sent[i].3 == here { return }
+            h.base_sent[i].3 = here
+            let _ = w.news.try_send(.Hub(.Base { repo: repo.clone(), branch: branch.clone(), commit: commit.clone(), here }))
+            return
+        }
+    }
+    h.base_sent.push((repo.clone(), branch.clone(), commit.clone(), here))
+    let _ = w.news.try_send(.Hub(.Base { repo: repo.clone(), branch: branch.clone(), commit: commit.clone(), here }))
+}
+
 priv fn send_problem(w: Wires, mut h: HubRun, text: str) {
     if text.is_empty() || h.last_problem == text { return }
     h.last_problem = text.clone()
@@ -301,6 +327,14 @@ priv fn look_one(
     match try hades.github.GitHub.page(g, owner, name, number) {
         .Ok(page) => {
             let page = hades.github.PullPage { merge: project.merge, squash: project.squash, ..page }
+            match page.end {
+                .Merged { commit } => {
+                    let base = if !page.line.base.is_empty() { page.line.base.clone() }
+                        else if !project.main.is_empty() { project.main.clone() } else { "main" }
+                    hub_send_base(w, mut h, repo.clone(), base, commit.clone())
+                },
+                _ => {}
+            }
             handle_page(dir, w, mut h, repo, number, page, task, rg.url, token, remote, now)
         }
         .Err(e) => handle_look_error(w, mut h, repo, number, task, rg.name, e, now, repo == h.look.repo),
@@ -320,6 +354,14 @@ priv fn hub_look(dir: str, places: hades.connect.Places, w: Wires, mut h: HubRun
     }
     let g = hades.github.GitHub { api: places.github_api.clone(), token: token.clone() }
     let tasks = read_tasks()?
+    for t in tasks.clone() {
+        match t.pull {
+            .Some(p) => if !p.merged.is_empty() {
+                hub_send_base(w, mut h, t.repo.clone(), t.base_branch.clone(), p.merged.clone())
+            },
+            .None => {}
+        }
+    }
     let asks = look_asks(tasks, h.look)
     let projects: Vec<(str, hades.github.Project)> = []
     let failed: Vec<str> = []
@@ -346,4 +388,7 @@ priv fn forget_run(mut h: HubRun) {
     h.diff_of = .None
     h.not_found = []
     h.last_problem = ""
+    h.base_here = []
+    h.base_sent = []
+    h.unclear = []
 }
