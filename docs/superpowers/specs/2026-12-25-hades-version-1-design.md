@@ -60,8 +60,16 @@ why. It never runs them unprotected without the person knowing.
 - The folder field still shows `/Users/you/code/project` on every system.
 - (b) **Promising.** In `bubblewrap` a command could write in its folder, and could not read a file in the home folder,
   write to the system or reach the network. The Mac's full list of escapes is still to be tried.
-- (c) The Blood code of a small window compiles for Windows from this Mac. Its native files need Windows' own headers, so
-  the answer needs a Windows computer.
+- (c) **Partly**, on Windows 11 x64 with Blood 0.0.21, clang 22 and SDK 10.0.26100. The whole workspace passes `blood check`,
+  and small programs run. Of the 670 tests that reach `hades.core`, 68 passed, 71 failed and 531 could not be built.
+  - The 531 need window code, and nearly all stop at Blood's issue 214, open since 2026-12-22: clang's `intrin.h` holds
+    assembly, which Blood refuses. A private clang with a smaller `intrin.h` gets past it, for trials only. Then Blood stops
+    while it verifies `wayland_stubs.c`, with errno 11. That one is not understood yet.
+  - A few use `ioctl` and `usleep`, which Windows does not have.
+  - All 71 failures are file or program errors. The likely cause is the fixed paths, such as `/usr/bin/git`.
+  - The Linux fault with inline assembly is Blood's issue 229, also open. A patch is in its comments.
+- **ChatGPT plan,** 2026-12-25 on the Mac: a real sign-in, with OpenAI's signature checked by the system, and a real task from
+  Spec to Merge with 12,149 tokens. Renewing the sign-in is still only tried with the stand-in.
 
 ## 4. A team's server on one's own computer
 
