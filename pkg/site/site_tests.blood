@@ -1,0 +1,373 @@
+/// The front page, the frame, the style sheet and the links between them.
+namespace hades.site
+
+priv fn asset(path: str, text: str) -> (str, Vec<u8>) { (path.clone(), std.bytes.of_str(text)) }
+
+priv fn test_assets() -> Vec<(str, Vec<u8>)> {
+    [
+        asset("style.css", "body{margin:0}"),
+        asset("icon.svg", "<svg></svg>"),
+        asset("fonts/hades-headings.ttf", "h"),
+        asset("fonts/hades-text-regular.ttf", "r"),
+        asset("fonts/hades-text-semibold.ttf", "s"),
+        asset("fonts/hades-mono.ttf", "m"),
+        asset("site-nadia.jpg", "n"),
+        asset("site-theo.jpg", "t"),
+        asset("site-ines.jpg", "i"),
+        asset("site-kofi.jpg", "k"),
+        asset("site-mira.jpg", "m"),
+        asset("site-window.png", "w"),
+    ]
+}
+
+priv fn test_input() -> SiteInput {
+    SiteInput {
+        home: "https://hades.example",
+        contact: "hello@hades.example",
+        version: "0.1.0",
+        date: "2026-12-27",
+        nightly: .None,
+        downloads: [],
+        nightly_downloads: [],
+        nightly_news: [],
+        invites: [],
+        pages: [],
+        news: [],
+        assets: test_assets(),
+    }
+}
+
+priv fn test_input_no_window() -> SiteInput {
+    let assets: Vec<(str, Vec<u8>)> = []
+    let all = test_assets()
+    for idx in 0..all.len() {
+        if all[idx].0 != "site-window.png" {
+            assets.push((all[idx].0.clone(), all[idx].1.clone()))
+        }
+    }
+    SiteInput { assets: assets, ..test_input() }
+}
+
+priv fn file_bytes(files: Vec<SiteFile>, path: str) -> Vec<u8> {
+    for idx in 0..files.len() {
+        if files[idx].path == path { return files[idx].bytes.clone() }
+    }
+    []
+}
+
+priv fn file_text(files: Vec<SiteFile>, path: str) -> str {
+    let bytes = file_bytes(files, path)
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn has_file(files: Vec<SiteFile>, path: str) -> bool {
+    for idx in 0..files.len() {
+        if files[idx].path == path { return true }
+    }
+    false
+}
+
+priv fn decoded(html: str) -> str {
+    let s = std.text.replace(html, "&#39;", "'")
+    s = std.text.replace(s, "&quot;", "\"")
+    s = std.text.replace(s, "&lt;", "<")
+    s = std.text.replace(s, "&gt;", ">")
+    std.text.replace(s, "&amp;", "&")
+}
+
+priv fn plain_text(html: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < html.len {
+        if html.byte(i) == 60u8 {
+            let end = std.text.find_byte_in(html, i, html.len, 62u8)
+            if end >= html.len { break }
+            i = end + 1u64
+        } else {
+            out.push_byte(html.byte(i))
+            i += 1u64
+        }
+    }
+    decoded(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn count_of(s: str, needle: str) -> u64 {
+    let n: u64 = 0
+    let from: u64 = 0
+    while from <= s.len {
+        match std.text.find_sub_in(s, from, s.len, needle) {
+            .Some(at) => { n += 1; from = at + needle.len },
+            .None => break,
+        }
+    }
+    n
+}
+
+priv fn in_order(html: str, needles: [str]) -> bool {
+    let from: u64 = 0
+    for needle in needles {
+        let at = match std.text.find_sub_in(html, from, html.len, needle) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        from = at + needle.len
+    }
+    true
+}
+
+priv fn attr_values(html: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let needle = "$name=\""
+    let from: u64 = 0
+    while from < html.len {
+        match std.text.find_sub_in(html, from, html.len, needle) {
+            .Some(at) => {
+                let start = at + needle.len
+                let end = std.text.find_byte_in(html, start, html.len, 34u8)
+                if end >= html.len { break }
+                out.push(html[start..end].clone())
+                from = end + 1
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn resolve_path(path: str) -> str {
+    let p = if path.starts_with("/") { path[1..path.len].clone() } else { path.clone() }
+    if p.is_empty() || p.ends_with("/") { return "${p}index.html" }
+    p
+}
+
+priv fn scripts_have_src(html: str) -> bool {
+    let from: u64 = 0
+    while from < html.len {
+        match std.text.find_sub_in(html, from, html.len, "<script") {
+            .Some(start) => {
+                let end = std.text.find_byte_in(html, start, html.len, 62u8)
+                if end >= html.len { return false }
+                if !html[start..end].contains("src=") { return false }
+                from = end + 1
+            },
+            .None => break,
+        }
+    }
+    true
+}
+
+priv fn fails_no_contact(contact: str) -> bool {
+    let input = SiteInput { contact: contact.clone(), ..test_input() }
+    try {
+        let _ = site_files(input)?
+        false
+    } catch {
+        SiteError.NoContact => true
+        SiteError.BadInput { .. } => false,
+    }
+}
+
+test "the front page has one h1, h2 in order, one main" {
+    let files = site_files(test_input())?
+    let html = file_text(files, "index.html")
+    assert count_of(html, "<h1") == 1u64
+    assert count_of(html, "<main") == 1u64
+    assert count_of(html, "</main>") == 1u64
+    assert html.contains("<h1>Nothing merges without you")
+    let order = [
+        "Spec", "Plan", "Build", "Test", "Review", "Merge",
+        "The whole line in one window", "Five teammates, and you lead",
+        "What an agent cannot do", "Bring your own model",
+    ]
+    let from: u64 = 0
+    for title in order {
+        let needle = "<h2>$title</h2>"
+        let at = match std.text.find_sub_in(html, from, html.len, needle) {
+            .Some(v) => v,
+            .None => { assert false; return },
+        }
+        from = at + needle.len
+    }
+}
+
+test "the six stations are in order with the drawing's words" {
+    let files = site_files(test_input())?
+    let text = plain_text(file_text(files, "index.html"))
+    assert in_order(text, [
+        "Nadia reads your project and writes down what finished means. You approve it before anyone writes code.",
+        "She splits the work into steps. Every point of the spec must belong to a step, or the plan is not accepted.",
+        "Theo works in a copy of your project, so your own files stay as they are. Watch, send a message, or take over yourself.",
+        "Hades runs your project's own tests. No agent can say they passed. When they fail, the task goes back to Build.",
+        "Mira reads the change and sends it back if something is wrong. An agent never reviews its own work.",
+        "You see every changed line, and a warning when tests were edited. Then you decide.",
+    ])
+}
+
+test "the model line is the one from the design" {
+    let files = site_files(test_input())?
+    let text = plain_text(file_text(files, "index.html"))
+    assert text.contains("Connect OpenRouter, a ChatGPT plan, OpenCode, Claude with an API key, or a server of your own. You pay them, not us.")
+    assert !text.contains("Claude, or a server")
+}
+
+test "Ask for an invite opens an email with the subject" {
+    let files = site_files(test_input())?
+    let html = file_text(files, "index.html")
+    let mailto = "mailto:hello@hades.example?subject=An%20invite%20to%20Hades"
+    assert count_of(html, "href=\"$mailto\"") == 3u64
+    assert count_of(html, "Ask for an invite") == 3u64
+}
+
+test "no style= and no script without src" {
+    let files = site_files(test_input())?
+    for idx in 0..files.len() {
+        if !files[idx].path.ends_with(".html") { continue }
+        let html = std.text.from_utf8_lossy(files[idx].bytes.view_of())
+        assert !html.contains("style=")
+        assert scripts_have_src(html)
+    }
+}
+
+test "an empty or malformed contact fails with NoContact" {
+    for bad in [
+        "", "   ", "not an address", "a@b", "a@@b.com", "a b@c.com",
+        "@hades.example", "a@.example", "a@hades..example", "a@hades.example.",
+        "a@hades", "a@hades.example\n",
+    ] {
+        assert fails_no_contact(bad)
+    }
+    assert !fails_no_contact("hello@hades.example")
+}
+
+test "a name with markup is escaped wherever text goes in" {
+    let b = http.HtmlBuf.new()
+    head(mut b, "<b>&\"", "in no-container", false)
+    let html = http.SafeHtml.into_str(b.finish())
+    assert html.contains("&lt;b&gt;&amp;&quot;")
+    assert !html.contains("<b>&\"")
+
+    let input = SiteInput {
+        version: "<b>&\"",
+        invites: [Invite { secret: "s", name: "<b>&\"", channel: "preview" }],
+        ..test_input()
+    }
+    let files = site_files(input)?
+    for idx in 0..files.len() {
+        let text = std.text.from_utf8_lossy(files[idx].bytes.view_of())
+        assert !text.contains("<b>&\"")
+    }
+    let index = file_text(files, "index.html")
+    assert index.contains("Hades &lt;b&gt;&amp;&quot;, preview")
+}
+
+test "the same input twice gives the same bytes" {
+    let a = site_files(test_input())?
+    let b = site_files(test_input())?
+    assert a.len() == b.len()
+    for idx in 0..a.len() {
+        assert a[idx].path == b[idx].path
+        assert a[idx].bytes == b[idx].bytes
+    }
+}
+
+test "every internal link leads to a file or an id, and every other address is on the short list" {
+    let files = site_files(test_input())?
+    let mailto = "mailto:hello@hades.example?subject=An%20invite%20to%20Hades"
+    for idx in 0..files.len() {
+        if !files[idx].path.ends_with(".html") { continue }
+        let html = std.text.from_utf8_lossy(files[idx].bytes.view_of())
+        let refs: Vec<str> = []
+        for v in attr_values(html, "href") { refs.push(v.clone()) }
+        for v in attr_values(html, "src") { refs.push(v.clone()) }
+        for ref in refs {
+            if ref.starts_with("#") {
+                let id = ref[1..ref.len]
+                assert html.contains("id=\"$id\"")
+            } else if ref.starts_with("/") {
+                let hash = std.text.find_byte_in(ref, 0, ref.len, 35u8)
+                let path = if hash < ref.len { ref[0..hash].clone() } else { ref.clone() }
+                let target = resolve_path(path)
+                assert has_file(files, target)
+                if hash < ref.len {
+                    let id = ref[hash + 1..ref.len]
+                    let target_html = file_text(files, target)
+                    assert target_html.contains("id=\"$id\"")
+                }
+            } else {
+                assert ref == mailto
+            }
+        }
+    }
+}
+
+test "the mark is drawn and /icon.svg is the icon" {
+    let files = site_files(test_input())?
+    let html = file_text(files, "index.html")
+    assert html.contains("viewBox=\"0 0 16 28\"")
+    assert html.contains("stroke=\"#dc2626\"")
+    assert html.contains("rel=\"icon\"")
+    assert html.contains("href=\"/icon.svg\"")
+    assert has_file(files, "icon.svg")
+    assert file_bytes(files, "icon.svg") == std.bytes.of_str("<svg></svg>")
+}
+
+test "404 says the page does not exist and what to do about an ended invite" {
+    let files = site_files(test_input())?
+    let html = file_text(files, "404.html")
+    let text = plain_text(html)
+    assert text.contains("This page does not exist")
+    assert text.contains("Did you follow an invite? It may have ended. Ask for a new one.")
+    assert html.contains("href=\"/\"")
+}
+
+test "the window picture is left out when it is not there" {
+    let with = file_text(site_files(test_input())?, "index.html")
+    assert with.contains("src=\"/site-window.png\"")
+    let without = file_text(site_files(test_input_no_window())?, "index.html")
+    assert !without.contains("site-window.png")
+    assert without.contains("The whole line in one window")
+}
+
+test "files are sorted by path" {
+    let files = site_files(test_input())?
+    for idx in 1..files.len() {
+        assert std.text.cmp(files[idx - 1u64].path, files[idx].path) != .Greater
+    }
+}
+
+test "the front page names no download" {
+    let files = site_files(test_input())?
+    let text = plain_text(file_text(files, "index.html"))
+    assert !text.contains(".dmg")
+    assert !text.contains(".tar.gz")
+    assert !text.contains("Download")
+}
+
+test "bad input is refused" {
+    let bad_home = SiteInput { home: "https://hades.example/", ..test_input() }
+    assert try { let _ = site_files(bad_home)?; false } catch { SiteError.BadInput { what } => what == "home", SiteError.NoContact => false }
+    let bad_version = SiteInput { version: "", ..test_input() }
+    assert try { let _ = site_files(bad_version)?; false } catch { SiteError.BadInput { what } => what == "version", SiteError.NoContact => false }
+    let bad_asset = SiteInput { assets: [asset("/style.css", "x")], ..test_input() }
+    assert try { let _ = site_files(bad_asset)?; false } catch { SiteError.BadInput { what } => what == "asset path", SiteError.NoContact => false }
+}
+
+test "the style sheet has the fonts, the fallback sizes and the container query" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let css = std.sys.Fs.read_text("site/style.css")?
+        assert css.contains("@font-face")
+        assert css.contains("font-display: swap")
+        assert css.contains("size-adjust:")
+        assert css.contains("@container (max-width:680px)")
+        assert css.contains("url('/fonts/hades-headings.ttf')")
+        assert css.contains("url('/fonts/hades-text-regular.ttf')")
+        assert css.contains("url('/fonts/hades-text-semibold.ttf')")
+        assert css.contains("url('/fonts/hades-mono.ttf')")
+        assert css.contains(".hi{")
+        assert css.contains(".dl{")
+        assert css.contains(".link{")
+        assert css.contains(".news{")
+        assert css.contains(".in.go{")
+        assert !css.contains("style=")
+    }
+}

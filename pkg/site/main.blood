@@ -1,0 +1,211 @@
+/// Reads the repository's version, texts, faces, fonts and icon, and writes the site to a folder.
+namespace hades.site
+
+@derive(std.Json)
+priv struct Settings { pub contact: str = "" }
+
+/// The version in the text of `pkg/app/version.blood`.
+pub fn read_version(text: str) -> Option<str> {
+    let marker = "pub const VERSION: str = \""
+    let at = match std.text.find_sub_in(text, 0, text.len, marker) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let start = at + marker.len
+    let end = std.text.find_byte_in(text, start, text.len, 34u8)
+    if end >= text.len { return .None }
+    .Some(text[start..end].clone())
+}
+
+/// The base64 pictures in the text of `pkg/app/face_pictures.blood`.
+pub fn face_pictures(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let marker = "pub const FACE_PICTURES"
+    let at = match std.text.find_sub_in(text, 0, text.len, marker) {
+        .Some(v) => v,
+        .None => return out,
+    }
+    let open = match std.text.find_sub_in(text, at, text.len, "[") {
+        .Some(v) => v,
+        .None => return out,
+    }
+    let pos = open + 1u64
+    while pos < text.len {
+        let q = std.text.find_byte_in(text, pos, text.len, 34u8)
+        if q >= text.len { break }
+        let e = std.text.find_byte_in(text, q + 1u64, text.len, 34u8)
+        if e >= text.len { break }
+        out.push(text[q + 1u64..e].clone())
+        pos = e + 1u64
+        let nextq = std.text.find_byte_in(text, pos, text.len, 34u8)
+        let close = std.text.find_byte_in(text, pos, text.len, 93u8)
+        if close < nextq { break }
+    }
+    out
+}
+
+/// The contact address in `site/settings.json`, trimmed.
+pub fn settings_contact(text: str) -> str fails { std.json.Bad } {
+    let s = std.json.decode<Settings>(text)?
+    s.contact.trim()
+}
+
+priv fn read_contact(root: str, mut warnings: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.path.join(root, "site/settings.json")
+    if !(std.sys.Fs.exists(path)?) {
+        warnings.push("site/settings.json is missing; using hello@hades.example.")
+        return "hello@hades.example"
+    }
+    let text = std.sys.Fs.read_text(path)?
+    let contact = settings_contact(text)?
+    if contact.is_empty() {
+        warnings.push("site/settings.json has no contact address; using hello@hades.example.")
+        return "hello@hades.example"
+    }
+    contact
+}
+
+priv fn read_pages(root: str) -> Vec<hades.site.Page> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let pages: Vec<hades.site.Page> = []
+    let specs = [("help", "Help"), ("safety", "Safety"), ("privacy", "Privacy"), ("licences", "Licences")]
+    for spec in specs {
+        let path = std.path.join(root, "site/${spec.0}.md")
+        if std.sys.Fs.exists(path)? {
+            let markdown = std.sys.Fs.read_text(path)?
+            pages.push(hades.site.Page { address: spec.0.clone(), title: spec.1.clone(), markdown: markdown })
+        }
+    }
+    pages
+}
+
+priv fn read_news(root: str, date: str) -> Vec<hades.site.NewsPage> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let news: Vec<hades.site.NewsPage> = []
+    let dir = std.path.join(root, "site/new")
+    if !(std.sys.Fs.exists(dir)?) { return news }
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        if entry.kind is .File && entry.name.ends_with(".md") {
+            let version = entry.name[0..entry.name.len - 3u64].clone()
+            let markdown = std.sys.Fs.read_text(std.path.join(dir, entry.name))?
+            news.push(hades.site.NewsPage { version: version, date: date.clone(), markdown: markdown })
+        }
+    }
+    news
+}
+
+priv fn parent_dir(path: str) -> str {
+    let at = path.len
+    while at > 0u64 {
+        at -= 1u64
+        if path.byte(at) == 47u8 { return path[0..at].clone() }
+    }
+    ""
+}
+
+priv fn read_assets(root: str, window: Option<str>, mut warnings: Vec<str>) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, hades.site.SiteError } {
+    let assets: Vec<(str, Vec<u8>)> = []
+    assets.push(("style.css", std.sys.Fs.read(std.path.join(root, "site/style.css"))?))
+    if std.sys.Fs.exists(std.path.join(root, "site/site.js"))? {
+        assets.push(("site.js", std.sys.Fs.read(std.path.join(root, "site/site.js"))?))
+    }
+    assets.push(("icon.svg", std.sys.Fs.read(std.path.join(root, "pkg/app/icon/hades.svg"))?))
+    for name in ["hades-headings.ttf", "hades-text-regular.ttf", "hades-text-semibold.ttf", "hades-mono.ttf"] {
+        assets.push(("fonts/$name", std.sys.Fs.read(std.path.join(root, "pkg/app/fonts/$name"))?))
+    }
+    let faces_text = std.sys.Fs.read_text(std.path.join(root, "pkg/app/face_pictures.blood"))?
+    let faces = face_pictures(faces_text)
+    if faces.len() < 5u64 { fail hades.site.SiteError.BadInput { what: "face_pictures.blood" } }
+    let names = ["nadia", "theo", "ines", "kofi", "mira"]
+    for idx in 0..5u64 {
+        let bytes = std.enc.base64_decode_vec(faces[idx], .Standard) ?? []
+        if bytes.is_empty() { fail hades.site.SiteError.BadInput { what: "face_pictures.blood" } }
+        assets.push(("site-${names[idx]}.jpg", bytes))
+    }
+    match window {
+        .Some(path) => assets.push(("site-window.png", std.sys.Fs.read(path)?)),
+        .None => warnings.push("No window picture given; leaving it out."),
+    }
+    assets
+}
+
+priv fn sample_input(version: str, contact: str, pages: Vec<hades.site.Page>, news: Vec<hades.site.NewsPage>, assets: Vec<(str, Vec<u8>)>) -> hades.site.SiteInput {
+    hades.site.SiteInput {
+        home: "https://hades.example",
+        contact: contact.clone(),
+        version: version.clone(),
+        date: "2026-12-27",
+        nightly: .None,
+        downloads: [
+            hades.site.Download { system: "mac-arm64", path: "Hades-${version}.dmg", size: 7_100_000u64 },
+            hades.site.Download { system: "linux-x64", path: "hades-${version}-linux-x64.tar.gz", size: 13_400_000u64 },
+            hades.site.Download { system: "linux-arm64", path: "hades-${version}-linux-arm64.tar.gz", size: 13_400_000u64 },
+        ],
+        nightly_downloads: [],
+        nightly_news: [],
+        invites: [
+            hades.site.Invite { secret: "samplepreview", name: "Ada", channel: "preview" },
+            hades.site.Invite { secret: "samplenightly", name: "", channel: "nightly" },
+        ],
+        pages: pages.clone(),
+        news: news.clone(),
+        assets: assets.clone(),
+    }
+}
+
+priv fn write_files(out: str, files: Vec<hades.site.SiteFile>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out)?
+    for idx in 0..files.len() {
+        let path = std.path.join(out, files[idx].path)
+        let parent = parent_dir(path)
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        std.sys.Fs.write_atomic(path, files[idx].bytes.view_of())?
+    }
+}
+
+/// Builds the site from the repository at `root` and writes it to `out`. Returns the warnings and the file count.
+pub fn build_site(root: str, out: str, window: Option<str>) -> (Vec<str>, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, hades.site.SiteError } {
+    let warnings: Vec<str> = []
+    let version_text = std.sys.Fs.read_text(std.path.join(root, "pkg/app/version.blood"))?
+    let version = match read_version(version_text) {
+        .Some(v) => v,
+        .None => fail hades.site.SiteError.BadInput { what: "version" },
+    }
+    let contact = read_contact(root, mut warnings)?
+    let assets = read_assets(root, window, mut warnings)?
+    let pages = read_pages(root)?
+    let news = read_news(root, "2026-12-27")?
+    let input = sample_input(version, contact, pages, news, assets)
+    let files = hades.site.site_files(input)?
+    write_files(out, files)?
+    (warnings, files.len())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() < 1u64 {
+            std.sys.Stdio.eprintln("Say a folder for the site: blood run hades.site.main -- FOLDER [WINDOW_PICTURE]")
+            return 2
+        }
+        let out = args[0].clone()
+        let window: Option<str> = if args.len() >= 2u64 { Option.Some(args[1].clone()) } else { Option.None }
+        let why = try {
+            let (warnings, count) = build_site("", out, window)?
+            for w in warnings { std.sys.Stdio.eprintln(w) }
+            let line = "Wrote $count files to $out.\n"
+            std.sys.Stdio.write_out(line) ?? ()
+            ""
+        } catch {
+            std.sys.IoError { path, .. } => "Cannot read or write $path.",
+            std.Malformed { at } => "A text file is not valid UTF-8 (at byte $at).",
+            std.json.Bad { .. } => "site/settings.json is not valid JSON.",
+            hades.site.SiteError.NoContact => "The contact address is empty or not an email address.",
+            hades.site.SiteError.BadInput { what } => "The site input is wrong: $what.",
+        }
+        if !why.is_empty() {
+            std.sys.Stdio.eprintln("The site was not written: $why")
+            return 1
+        }
+        0
+    }
+}
