@@ -137,6 +137,8 @@ test "an entry that cannot be removed stops everything after it and is named in 
             assert s.start_over.stage is .Failed
             assert s.start_over.failed.contains("OpenRouter") && !s.start_over.failed.contains("p1")
             assert s.start_over.failed.contains("could not be removed")
+            assert s.start_over.failed == "The OpenRouter key could not be removed, so Hades did not start fresh. Your settings and tasks are as they were, but you are signed out and some keys may be gone."
+            assert s.screen is .Settings
             assert ui.desktop.MemoryCredentialCtrl.contains("hades", "p1")
             match w.commands.try_recv() { .Ok(.Fresh(.Stop)) => {}, _ => assert false }
             assert w.commands.try_recv() is .Err(_)
@@ -267,7 +269,7 @@ test "after Keep the tasks the projects come back from the tasks and setup still
         let dir = tmp.path()
         std.sys.Fs.make_dir_all(dir.clone())?
         fr_write_so(dir, "settings.json", "S")?
-        fr_write_so(dir, "fresh.json", std.json.encode<Fresh>(Fresh { tasks: false }))?
+        fr_write_so(dir, "fresh.json", std.json.encode<Fresh>(Fresh { tasks: false, into: "before-fresh" }))?
         let (said, kept) = carry_out_fresh_noted(dir)?
         assert said.is_empty() && kept
         let p = Provider { id: "p", api: .Claude, base_url: "https://api.anthropic.com" }
@@ -313,7 +315,7 @@ test "the desk writes fresh.json after the keys are gone and says it is written"
         d.look(w)?
         d.begin_fresh(w, true)?
         d.try_act(w, .Fresh(.Write))?
-        assert std.sys.Fs.read_text("$dir/fresh.json")? == r#"{"tasks":true}"#
+        assert std.sys.Fs.read_text("$dir/fresh.json")? == r#"{"tasks":true,"into":"before-fresh"}"#
         let written = false
         while w.news.try_recv() is .Ok(n) {
             match n {
@@ -323,4 +325,47 @@ test "the desk writes fresh.json after the keys are gone and says it is written"
         }
         assert written && d.fresh
     }
+}
+
+test "a second fresh start writes the next free before-fresh name" {
+    provide { SoDeskRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-so-write2")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        save_config(dir, default_config("mac-1"))?
+        hades.engine.open_store()?
+        std.sys.Fs.make_dir_all("$dir/before-fresh")?
+        let w = new_wires()
+        defer drop_wires(move w)
+        let d = new_desk(dir, load_config(dir)?)
+        d.look(w)?
+        d.begin_fresh(w, false)?
+        d.try_act(w, .Fresh(.Write))?
+        assert std.sys.Fs.read_text("$dir/fresh.json")? == r#"{"tasks":false,"into":"before-fresh-2"}"#
+    }
+}
+
+test "after a failure the two choices and Start fresh are accepted again" {
+    let base = State { start_over: StartOver { open: true, stage: .Failed, failed: "old", delete_tasks: true }, ..so_state(so_config()) }
+    let keep = base.clone()
+    assert update(mut keep, .StartOver(.KeepTasks)).is_empty() && !keep.start_over.delete_tasks && keep.start_over.stage is .Failed
+    let del = base.clone()
+    assert update(mut del, .StartOver(.DeleteTasks)).is_empty() && del.start_over.delete_tasks
+    let again = base.clone()
+    assert update(mut again, .StartOver(.BeginFresh)) == [.Fresh(.Begin { tasks: true })]
+    assert again.start_over.stage is .AskingDesk
+    assert again.start_over.failed.is_empty() && again.problem.is_empty() && again.screen is .Stopped
+}
+
+test "the account server is said with its the, and cancelled tasks are not unmerged" {
+    assert fresh_late_words(["OpenAI"]) == "The sign-out at OpenAI did not answer. That sign-in may still be open."
+    assert fresh_late_words(["account server"]) == "The sign-out at the account server did not answer. That sign-in may still be open."
+    let both = fresh_late_words(["OpenAI", "account server"])
+    assert both.contains("OpenAI and the account server") && both.contains("Those sign-ins may still be open.")
+    let merged = hades.core.Task { id: "m", title: "Merged", repo: "/r", base_branch: "main", base_commit: "b", status: .Merged }
+    let cancelled = hades.core.Task { id: "c", title: "Cancelled", repo: "/r", base_branch: "main", base_commit: "b", status: .Cancelled }
+    let queued = hades.core.Task { id: "q", title: "Queued", repo: "/r", base_branch: "main", base_commit: "b", status: .Queued }
+    let s = State { tasks: [merged, cancelled, queued.clone()], ..a_state() }
+    let list = unmerged_tasks(s)
+    assert list.len() == 1u64 && list[0].id == "q"
 }

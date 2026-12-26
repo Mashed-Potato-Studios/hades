@@ -4,7 +4,7 @@ namespace hades.app
 /// Written when the person chose Start fresh, carried out at the next start before anything is opened.
 @derive(Eq, Show, std.Json)
 @std.Json(deny_unknown_fields: true)
-pub struct Fresh { pub tasks: bool }
+pub struct Fresh { pub tasks: bool, pub into: str = "" }
 
 priv const FRESH_FILE: str = "fresh.json"
 priv const BEFORE_FRESH: str = "before-fresh"
@@ -18,7 +18,8 @@ priv const FRESH_SHM: str = "hades.db-shm"
 pub fn write_fresh(dir: str, fresh: Fresh) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
     let path = "$dir/$FRESH_FILE"
-    let text = std.json.encode<Fresh>(fresh)
+    let chosen = if fresh.into.is_empty() { fresh_into(dir.clone())? } else { fresh.into.clone() }
+    let text = std.json.encode<Fresh>(Fresh { tasks: fresh.tasks, into: chosen })
     let staged = std.sys.AtomicFile.create(path, 0o600)?
     let bytes = std.bytes.of_str(text)
     let failed: Option<std.sys.IoError> = try {
@@ -50,6 +51,34 @@ pub fn carry_out_fresh_noted(dir: str) -> (str, bool) needs { std.sys.Process, s
     (told, kept)
 }
 
+/// Carries out the fresh start while holding the data folder's lock, and lets it go before the
+/// window takes it. When another Hades holds the lock nothing is done.
+pub fn carry_out_fresh_locked(dir: str) -> (str, bool) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let lock: std.Result<std.os.Fd, std.sys.IoError> = try { .Ok(open_home(dir.clone())?) } catch { e => .Err(e) }
+    match lock {
+        .Err(_) => ("", false),
+        .Ok(fd) => {
+            let got: std.Result<(str, bool), std.sys.IoError> = try { .Ok(carry_out_fresh_noted(dir)?) } catch { e => .Err(e) }
+            std.sys.Fs.close_quiet(move fd)
+            match got {
+                .Ok(out) => out,
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+/// The first folder name not yet used for what a fresh start puts aside.
+pub fn fresh_into(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists("$dir/$BEFORE_FRESH")?) { return BEFORE_FRESH.clone() }
+    let n: u64 = 2u64
+    loop {
+        let name = "$BEFORE_FRESH-$n"
+        if !(std.sys.Fs.exists("$dir/$name")?) { return name }
+        n += 1u64
+    }
+}
+
 /// The same, for the person's choice only; the return value is not used.
 pub fn carry_out_fresh(dir: str) -> () needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let _ = fresh_carry(dir, 0u64)?
@@ -68,6 +97,21 @@ struct Walk { steps: u64 = 0u64, stop_after: u64 = 0u64, stopped: bool = false }
 fn Walk.after(mut w: Walk) -> () {
     w.steps += 1u64
     if w.stop_after > 0u64 && w.steps >= w.stop_after { w.stopped = true }
+}
+
+priv fn before_name_ok(name: str) -> bool {
+    if name == BEFORE_FRESH { return true }
+    let prefix = "$BEFORE_FRESH-"
+    if !name.starts_with(prefix) { return false }
+    let rest = name[prefix.len..name.len].clone()
+    if rest.is_empty() || rest.len > 18u64 { return false }
+    let b: [u8] = rest
+    if b[0] < 49u8 || b[0] > 57u8 { return false }
+    if b.len == 1u64 && b[0] == 49u8 { return false }
+    for i in 1..b.len {
+        if b[i] < 48u8 || b[i] > 57u8 { return false }
+    }
+    true
 }
 
 priv fn path_inside(root: str, path: str) -> bool needs { std.sys.Fs } {
@@ -94,13 +138,15 @@ priv fn dir_inside(root: str, path: str) -> bool needs { std.sys.Fs } {
     path_inside(root, path)
 }
 
-priv fn before_ready(root: str, mut w: Walk) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let before = "$root/$BEFORE_FRESH"
-    if quiet_exists(before) { return dir_inside(root, before) }
-    if !path_inside(root, before) { return false }
+priv fn before_ready(root: str, into: str, mut w: Walk) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = "$root/$into"
+    if quiet_exists(before.clone()) {
+        if !dir_inside(root, before.clone()) { fail std.sys.IoError { kind: .NotDir, path: before.clone() } }
+        return
+    }
+    if !path_inside(root, before.clone()) { fail std.sys.IoError { kind: .Invalid, path: before.clone() } }
     std.sys.Fs.create_dir_mode(before, 0o700)?
     w.after()
-    true
 }
 
 priv fn take_aside(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -150,46 +196,43 @@ priv fn worktree_repo(path: str) -> Option<str> needs { std.sys.Fs } {
     .Some(repo)
 }
 
-priv fn remove_worktrees(root: str, mut w: Walk) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+priv fn remove_worktrees(root: str, mut w: Walk) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let unremoved: Vec<str> = []
     let trees = "$root/worktrees"
-    if !dir_inside(root, trees) { return }
+    if !dir_inside(root, trees.clone()) { return unremoved }
     let entries = std.sys.Fs.list(trees)?
     for e in entries {
-        if w.stopped { return }
+        if w.stopped { return unremoved }
         let path = "$trees/${e.name}"
-        if !dir_inside(root, path) { continue }
-        let repo = match worktree_repo(path.clone()) { .Some(found) => found, .None => continue }
+        if !dir_inside(root, path.clone()) { continue }
+        let repo = match worktree_repo(path.clone()) {
+            .Some(found) => found,
+            .None => { unremoved.push(e.name.clone()); continue }
+        }
         let place = hades.engine.Workspace {
             task_id: e.name.clone(), branch: "hades/${e.name}", worktree: path.clone(),
             private_dir: "$root/private/${e.name}", git_dir: "$repo/.git/worktrees/${e.name}",
         }
-        try { place.remove(repo, true)? } catch {
-            hades.engine.GitError.Failed { .. } => fail std.sys.IoError { kind: .Other { code: 1 }, path: path.clone() },
-            std.sys.IoError { kind, path: failed } => fail std.sys.IoError { kind, path: failed.clone() },
+        let removed = try {
+            place.remove(repo, true)?
+            true
+        } catch {
+            hades.engine.GitError.Failed { .. } => false,
+            std.sys.IoError { .. } => false,
         }
+        if !removed { unremoved.push(e.name.clone()); continue }
         w.after()
     }
+    unremoved
 }
 
-priv fn remove_old_db_before(root: str, mut w: Walk) needs { std.sys.Fs } fails { std.sys.IoError } {
-    for name in [FRESH_DB, FRESH_WAL, FRESH_SHM] {
-        if w.stopped { return }
-        let path = "$root/$BEFORE_FRESH/$name"
-        if !regular_inside(root, path) { continue }
-        std.sys.Fs.remove(path)?
-        w.after()
-    }
-}
-
-priv fn move_into_before(root: str, name: str, mut w: Walk) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn move_into_before(root: str, into: str, name: str, mut w: Walk) needs { std.sys.Fs } fails { std.sys.IoError } {
     let src = "$root/$name"
-    if !regular_inside(root, src) { return }
-    let dest = "$root/$BEFORE_FRESH/$name"
-    if quiet_exists(dest) {
-        if !regular_inside(root, dest) { return }
-        std.sys.Fs.remove(dest)?
-        w.after()
-        if w.stopped { return }
+    let dest = "$root/$into/$name"
+    if quiet_exists(dest.clone()) {
+        if !regular_inside(root, dest.clone()) { fail std.sys.IoError { kind: .Invalid, path: dest.clone() } }
+        if regular_inside(root, src) { fail std.sys.IoError { kind: .Exists, path: dest.clone() } }
+        return
     }
     if !regular_inside(root, src) { return }
     std.sys.Fs.rename(src, dest)?
@@ -203,42 +246,69 @@ priv fn remove_fresh_file(root: str, mut w: Walk) needs { std.sys.Fs } fails { s
     w.after()
 }
 
-priv fn fresh_carry(dir: str, stop_after: u64) -> (bool, str, bool) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let root = std.path.resolve(dir)?
+priv fn fresh_failed_words(e: std.sys.IoError) -> str {
+    "Starting fresh could not be finished: ${e.path} (${e.kind}). What was not reached is as it was. Choose Start fresh in Settings to try again."
+}
+
+priv fn fresh_carry_here(root: str, stop_after: u64) -> (bool, str, bool) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let path = "$root/$FRESH_FILE"
-    if !quiet_exists(path) { return (true, "", false) }
-    if !regular_inside(root, path) { return (false, "", false) }
-    let read = read_fresh(root)?
-    let fresh = match read {
+    if !regular_inside(root, path.clone()) {
+        let st = std.sys.Fs.lstat(path.clone())?
+        let kind: std.sys.IoKind = if st.kind is .Dir { .IsDir } else { .Invalid }
+        fail std.sys.IoError { kind, path: path.clone() }
+    }
+    let fresh = match read_fresh(root.clone())? {
         .Err(told) => return (false, told, false),
         .Ok(.None) => return (true, "", false),
         .Ok(.Some(one)) => one,
     }
+    if !before_name_ok(fresh.into.clone()) {
+        let told = take_aside(root.clone())?
+        return (false, told, false)
+    }
     let kept = !fresh.tasks
     let w = Walk { stop_after, ..Walk {} }
-    if !before_ready(root, mut w)? { return (false, "", false) }
+    before_ready(root.clone(), fresh.into.clone(), mut w)?
+    if w.stopped { return (false, "", false) }
+    let unremoved: Vec<str> = if fresh.tasks {
+        let found = remove_worktrees(root.clone(), mut w)?
+        if w.stopped { return (false, "", false) }
+        found
+    } else { [] }
+    let into = fresh.into.clone()
+    move_into_before(root.clone(), into.clone(), FRESH_SETTINGS, mut w)?
+    if w.stopped { return (false, "", false) }
+    move_into_before(root.clone(), into.clone(), FRESH_WORKSPACES, mut w)?
     if w.stopped { return (false, "", false) }
     if fresh.tasks {
-        remove_worktrees(root, mut w)?
+        move_into_before(root.clone(), into.clone(), FRESH_WAL, mut w)?
         if w.stopped { return (false, "", false) }
-    } else {
-        remove_old_db_before(root, mut w)?
+        move_into_before(root.clone(), into.clone(), FRESH_SHM, mut w)?
         if w.stopped { return (false, "", false) }
-    }
-    move_into_before(root, FRESH_SETTINGS, mut w)?
-    if w.stopped { return (false, "", false) }
-    move_into_before(root, FRESH_WORKSPACES, mut w)?
-    if w.stopped { return (false, "", false) }
-    if fresh.tasks {
-        move_into_before(root, FRESH_WAL, mut w)?
-        if w.stopped { return (false, "", false) }
-        move_into_before(root, FRESH_SHM, mut w)?
-        if w.stopped { return (false, "", false) }
-        move_into_before(root, FRESH_DB, mut w)?
+        move_into_before(root.clone(), into.clone(), FRESH_DB, mut w)?
         if w.stopped { return (false, "", false) }
     }
-    remove_fresh_file(root, mut w)?
-    (true, "", kept)
+    remove_fresh_file(root.clone(), mut w)?
+    let said = if unremoved.len() == 0u64 { "" } else { "These task folders could not be removed and are still there: ${std.text.join(unremoved, ", ")}." }
+    (true, said, kept)
+}
+
+priv fn fresh_carry(dir: str, stop_after: u64) -> (bool, str, bool) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.resolve(dir)?
+    let path = "$root/$FRESH_FILE"
+    if !quiet_exists(path) { return (true, "", false) }
+    let tried: std.Result<(bool, str, bool), std.sys.IoError> = try {
+        .Ok(fresh_carry_here(root.clone(), stop_after)?)
+    } catch {
+        e => .Err(e),
+    }
+    match tried {
+        .Ok(out) => out,
+        .Err(e) => {
+            let _ = take_aside(root)?;
+            (false, fresh_failed_words(e), false)
+        }
+    }
 }
 
 /// The desk's side of Start fresh: it is the one that decides whether any agent is at work.
