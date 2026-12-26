@@ -18,10 +18,14 @@ priv fn day_noon_ns() -> i64 {
     (day_start_ms() + 7i64 * 3600i64 * 1000i64) * 1_000_000i64
 }
 
-priv fn add_tokens(at_ms: i64, n: u64, seq: i64) needs { sql.Db } fails { sql.Error } {
+priv fn add_tokens_for(at_ms: i64, n: u64, seq: i64, kind: str, id: str) needs { sql.Db } fails { sql.Error } {
     let payload = "{\"TokensUsed\":{\"input\":${n - 1},\"output\":1}}"
     let _ = sql"INSERT INTO events(device, seq, task_id, actor_kind, actor_id, at_ms, kind, version, payload)
-        VALUES('dev', $seq, 't1', 'agent', 'builder', $at_ms, 'tokens_used', 1, $payload)".exec()?
+        VALUES('dev', $seq, 't1', $kind, $id, $at_ms, 'tokens_used', 1, $payload)".exec()?
+}
+
+priv fn add_tokens(at_ms: i64, n: u64, seq: i64) needs { sql.Db } fails { sql.Error } {
+    add_tokens_for(at_ms, n, seq, "agent", "builder")?
 }
 
 test "the count sums tokens since local midnight and leaves earlier days out" {
@@ -49,5 +53,26 @@ test "a clock on UTC counts from UTC midnight" {
         add_tokens(day - 1i64, 7u64, 1i64)?
         add_tokens(day, 9u64, 2i64)?
         assert used_today()? == 9u64
+    }
+}
+
+test "today's tokens come back by teammate, most first, and add up to the total" {
+    provide { DayClock(day_noon_ns(), -18000i64), sql.sqlite.Memory } {
+        open_store()?
+        assert used_today_by()?.is_empty() && used_today()? == 0u64
+        let start = day_start_ms()
+        add_tokens_for(start - 1i64, 100u64, 1i64, "agent", "builder")?
+        add_tokens_for(start, 10u64, 2i64, "agent", "builder")?
+        add_tokens_for(start + 1i64, 6u64, 3i64, "agent", "builder")?
+        add_tokens_for(start + 2i64, 20u64, 4i64, "agent", "designer")?
+        add_tokens_for(start + 3i64, 5u64, 5i64, "person", "pat")?
+        let by = used_today_by()?
+        assert by.len() == 3u64
+        assert by[0].actor == hades.core.agent("designer") && by[0].tokens == 20u64
+        assert by[1].actor == hades.core.agent("builder") && by[1].tokens == 16u64
+        assert by[2].actor == hades.core.person("pat") && by[2].tokens == 5u64
+        let total = 0u64
+        for u in by { total += u.tokens }
+        assert total == 41u64 && total == used_today()?
     }
 }
