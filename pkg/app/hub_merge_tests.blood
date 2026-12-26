@@ -2,7 +2,11 @@
 namespace hades.app
 
 priv fn hm_merge_ask(repo: str, commit: str, squash: bool) -> HubAsk {
-    .Merge { repo: repo.clone(), to: "you/tidepool", number: 43u64, commit: commit.clone(), squash }
+    hm_merge_ask_base(repo, commit, "main", squash)
+}
+
+priv fn hm_merge_ask_base(repo: str, commit: str, base: str, squash: bool) -> HubAsk {
+    .Merge { repo: repo.clone(), to: "you/tidepool", number: 43u64, commit: commit.clone(), base: base.clone(), squash }
 }
 
 priv fn hm_base_ask(repo: str, to: str, branch: str) -> HubAsk {
@@ -130,7 +134,7 @@ test "a merge refuses when origin names another project" {
         let hr = HubRemote { url: "file://${r.bare}", allow_file: true }
         scope {
             let hub = fork { as_part(dir.clone(), hs_places(4568), w, hr.clone(), control, log) ?? false }
-            let _ = w.hub.try_send(HubAsk.Merge { repo: r.repo.clone(), to: "other/project", number: 43u64, commit: "h1", squash: false })
+            let _ = w.hub.try_send(HubAsk.Merge { repo: r.repo.clone(), to: "other/project", number: 43u64, commit: "h1", base: "main", squash: false })
             let why1 = hm_wait_did(w, "merge")
             assert why1 == "The project at GitHub has changed. Look at it again."
             assert hs_count(hs_drain(log), "MADE merge") == 0u64
@@ -169,6 +173,8 @@ test "Bring main up to date lands a remote commit, waits for changed files, and 
             let why = hm_wait_did(w, "base")
             assert why == "main is up to date."
             assert hm_commit(r.repo.clone(), "main") == remote
+            let cmds = hub_commands(w)
+            assert cmds.any { c => c is .BaseMoved }
             assert !hs_tree_has(r.repo.clone(), HS_TOKEN) && !hs_tree_has(dir.clone(), HS_TOKEN)
             close_hub(w)
             assert hub.join_ok()
@@ -261,7 +267,9 @@ test "Bring the base up to date leaves another branch checked out and changed fi
             let _ = w.hub.try_send(hm_base_ask(r.repo.clone(), "you/tidepool", "main"))
             let why = hm_wait_did(w, "base")
             assert why == "main is up to date."
-            assert hm_commit(r.repo.clone(), "main") == remote && before != remote
+            assert hm_commit(r.repo.clone(), "main") == remote
+            let cmds = hub_commands(w)
+            assert cmds.any { c => c is .BaseMoved } && before != remote
             assert hs_sh("cd '${r.repo}' && test \"$(git rev-parse --abbrev-ref HEAD)\" = 'other'")
             assert hs_sh("cd '${r.repo}' && grep -q dirty base.txt")
             assert hs_sh("test -f '${r.repo}/other.txt'")
@@ -338,6 +346,14 @@ test "a merged page on show tells the window whether the local base already has 
                 }
             }
             assert got
+            let _ = w.hub.try_send(.Refresh)
+            let again = std.sys.Clock.now() + 1_000_000_000
+            while std.sys.Clock.now() < again {
+                match w.news.recv_timeout(50_000_000) {
+                    .Ok(.Hub(.Base { .. })) => assert false,
+                    _ => {}
+                }
+            }
             let _ = control.try_send("reset")
             let _ = control.try_send("oid:0000000000000000")
             let _ = w.hub.try_send(.Refresh)
@@ -352,6 +368,101 @@ test "a merged page on show tells the window whether the local base already has 
                 }
             }
             assert saw
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "a merge carries its base and refuses when the pull request now goes into another branch" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-merge-base")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = hs_make_repo(tmp.path(), true)?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let hr = HubRemote { url: "file://${r.bare}", allow_file: true }
+        scope {
+            let _ = control.try_send("base:develop")
+            let hub = fork { as_part(dir.clone(), hs_places(4581), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(hm_merge_ask_base(r.repo.clone(), "h1", "main", false))
+            let why = hm_wait_did(w, "merge")
+            assert why == "The project at GitHub has changed. Look at it again."
+            assert hs_count(hs_drain(log), "MADE merge") == 0u64
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+priv fn hm_seed_merged(repo: str, commit: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    let me = hades.core.person("dev")
+    let _ = hades.engine.append("dev", "t1", me, .PullTaskCreated {
+        title: "Add tide charts", repo: repo.clone(), base_branch: "main", base_commit: "base0", local_network: false,
+        number: 43u64, url: "https://github.com/you/tidepool/pull/43", branch: "add-tide-charts", items: []
+    })?
+    let t = hades.core.replay(hades.engine.load("t1")?)?
+    let _ = hades.engine.record("dev", t, hades.core.engine(), .PullMerged { commit: commit.clone() })?
+}
+
+test "the hub remembers a merged commit is in the local base and sends Base news only once" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-base-cache")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = hs_make_repo(tmp.path(), true)?
+        let base = hm_commit(r.repo.clone(), "main")
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        hm_seed_merged(r.repo.clone(), base.clone())?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let hr = HubRemote { url: "file://${r.bare}", allow_file: true }
+        scope {
+            let hub = fork { as_part(dir.clone(), hs_places(4582), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(.Refresh)
+            let end = std.sys.Clock.now() + 5_000_000_000
+            let got = false
+            while !got && std.sys.Clock.now() < end {
+                match w.news.recv_timeout(50_000_000) {
+                    .Ok(.Hub(.Base { repo, branch, commit, here })) => {
+                        assert repo == r.repo && branch == "main" && commit == base && here
+                        got = true
+                    }
+                    _ => {}
+                }
+            }
+            assert got
+            let _ = w.hub.try_send(.Refresh)
+            let end2 = std.sys.Clock.now() + 1_000_000_000
+            while std.sys.Clock.now() < end2 {
+                match w.news.recv_timeout(50_000_000) {
+                    .Ok(.Hub(.Base { .. })) => assert false,
+                    _ => {}
+                }
+            }
+            assert hs_sh("rm -rf '${r.repo}/.git'")
+            let _ = w.hub.try_send(.Refresh)
+            let end3 = std.sys.Clock.now() + 1_000_000_000
+            while std.sys.Clock.now() < end3 {
+                match w.news.recv_timeout(50_000_000) {
+                    .Ok(.Hub(.Base { .. })) => assert false,
+                    _ => {}
+                }
+            }
             close_hub(w)
             assert hub.join_ok()
         }

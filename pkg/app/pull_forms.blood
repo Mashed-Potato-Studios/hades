@@ -8,7 +8,15 @@ pub const PULL_NOT_SENT: str = "It was not sent. Try again."
 pub const PULL_MAYBE_SENT: str = "Hades does not know whether it was sent. Look on GitHub before you try again."
 pub const PULL_DRAFT_MAX_H: f32 = 108.0
 pub const PULL_ACTION_H: f32 = 20.0
+
+pub fn State.take_pull_focus(mut s: State) -> bool {
+    let had = s.pull_forms.focus_wanted
+    s.pull_forms.focus_wanted = false
+    had
+}
+
 pub fn base_done_sentence(branch: str) -> str { "$branch is up to date." }
+
 pub fn base_moved_sentence(branch: str) -> str {
     "$branch on this computer has commits that GitHub does not have. Hades leaves it as it is."
 }
@@ -57,6 +65,9 @@ pub struct PullPending {
 pub struct PullNote { pub repo: str, pub number: u64, pub place: str, pub text: str, pub ok: bool }
 @derive(Eq, Show)
 pub struct PullBaseHere { pub repo: str, pub branch: str, pub commit: str, pub here: bool }
+/// One press that is done until the page is read again: ready, merge, verdict or resolved.
+@derive(Eq, Show)
+pub struct PullDone { pub kind: str, pub repo: str, pub number: u64, pub key: str }
 @derive(Eq, Show)
 pub struct PullForms {
     pub drafts: Vec<PullDraft> = [],
@@ -64,12 +75,14 @@ pub struct PullForms {
     pub pending: Option<PullPending> = .None,
     pub notes: Vec<PullNote> = [],
     pub bases: Vec<PullBaseHere> = [],
-    pub synced: Vec<(str, str)> = [],
-    pub ready_done: Vec<(str, u64, str)> = [],
-    pub merge_done: Vec<(str, u64, str)> = [],
-    pub verdict_done: Vec<(str, u64, str)> = [],
-    pub resolved_done: Vec<(str, u64, str)> = [],
+    pub done: Vec<PullDone> = [],
+    pub focus_wanted: bool = false,
 }
+/// Only threads have places of their own; everything else is the one place for everybody.
+pub fn pull_place(place: str) -> str {
+    if place.starts_with("thread:") { place.clone() } else { PULL_EVERYBODY.clone() }
+}
+
 pub fn new_pull_doc(repo: str, number: u64, place: str, move text: str) -> Option<FilesDoc> {
     let key_name = "pull-doc:$repo:$number:$place"
     let made = ui.SharedDocument.new(ui.key(key_name.clone()), move text, ui.doc.HistoryLimit {}, 1)
@@ -78,6 +91,7 @@ pub fn new_pull_doc(repo: str, number: u64, place: str, move text: str) -> Optio
     let .Some(owner) = mounted else { return .None }
     .Some(FilesDoc { doc, owner, path: "$repo#$number#$place", gen: 1u64 })
 }
+
 pub fn pull_draft_text(f: PullForms, repo: str, number: u64, place: str) -> str {
     for d in f.drafts {
         if d.repo == repo && d.number == number && d.place == place {
@@ -89,18 +103,22 @@ pub fn pull_draft_text(f: PullForms, repo: str, number: u64, place: str) -> str 
     }
     ""
 }
+
 pub fn pull_target(f: PullForms, repo: str, number: u64) -> PullTarget {
     for t in f.targets {
         if t.repo == repo && t.number == number { return t.clone() }
     }
     PullTarget { repo: repo.clone(), number, place: PULL_EVERYBODY, who: "", path: "", line: 0u64 }
 }
+
 pub fn pull_target_place(f: PullForms, repo: str, number: u64) -> str {
     pull_target(f, repo, number).place
 }
+
 pub fn pull_target_answers_everybody(target: PullTarget) -> bool {
     !target.place.starts_with("thread:")
 }
+
 pub fn pull_target_words(target: PullTarget) -> str {
     if !target.place.starts_with("thread:") { return "Answer to everybody" }
     let who = safe_pull_line(target.who.clone(), 120)
@@ -109,6 +127,7 @@ pub fn pull_target_words(target: PullTarget) -> str {
     let where = if target.line > 0u64 { "$path:${target.line}" } else { path }
     "Answer to $who at $where"
 }
+
 pub fn pull_to(s: State, repo: str) -> str {
     if !s.hub.repo.is_empty() && s.hub.repo != repo { return "" }
     match s.hub.project {
@@ -116,6 +135,7 @@ pub fn pull_to(s: State, repo: str) -> str {
         .None => "",
     }
 }
+
 pub fn pull_base_branch(s: State, page: hades.github.PullPage) -> str {
     if !page.line.base.is_empty() { return page.line.base.clone() }
     match s.hub.project {
@@ -123,38 +143,53 @@ pub fn pull_base_branch(s: State, page: hades.github.PullPage) -> str {
         .None => "main",
     }
 }
+
 pub fn pull_squash_first(s: State, repo: str) -> bool {
     if !s.hub.repo.is_empty() && s.hub.repo != repo { return false }
     match s.hub.project { .Some(p) => p.squash_first, .None => false }
 }
+
+pub fn pull_project_may_write(s: State, repo: str) -> bool {
+    if repo.is_empty() || s.hub.repo != repo { return false }
+    if !s.places.open.is_empty() && s.places.open != repo { return false }
+    match s.hub.project { .Some(p) => p.may_write, .None => false }
+}
+
 fn pull_press_key(what: str, repo: str, to: str, number: u64, place: str, commit: str) -> str {
     "$what\n$repo\n$to\n$number\n$place\n$commit"
 }
+
 pub fn answer_press(repo: str, to: str, number: u64, place: str, commit: str) -> str {
     pull_press_key("answer", repo, to, number, place, commit)
 }
+
 pub fn resolve_press(repo: str, to: str, number: u64, thread: str, commit: str) -> str {
     pull_press_key("resolve", repo, to, number, thread, commit)
 }
+
 pub fn judge_press(repo: str, to: str, number: u64, approve: bool, commit: str) -> str {
     pull_press_key("judge", repo, to, number, if approve { "approve" } else { "ask_changes" }, commit)
 }
+
 pub fn merge_press(repo: str, to: str, number: u64, squash: bool, commit: str) -> str {
     pull_press_key("merge", repo, to, number, if squash { "squash" } else { "merge" }, commit)
 }
+
 pub fn ready_press(repo: str, to: str, number: u64, commit: str) -> str {
     pull_press_key("ready", repo, to, number, "", commit)
 }
+
 pub fn base_press(repo: str, to: str, branch: str) -> str {
     pull_press_key("base", repo, to, 0u64, branch, "")
 }
+
 pub fn pull_base_here(f: PullForms, repo: str, branch: str, commit: str) -> bool {
-    for pair in f.synced { if pair.0 == repo && pair.1 == branch { return true } }
     for b in f.bases {
         if b.repo == repo && b.branch == branch && b.commit == commit && b.here { return true }
     }
     false
 }
+
 pub fn pull_note_for(s: State, repo: str, number: u64, place: str) -> str {
     let found = ""
     for n in s.pull_forms.notes {
@@ -162,9 +197,11 @@ pub fn pull_note_for(s: State, repo: str, number: u64, place: str) -> str {
     }
     found
 }
+
 pub fn pull_base_note(s: State, repo: str, branch: str) -> str {
     pull_note_for(s, repo, 0u64, "@base:$branch")
 }
+
 pub fn pull_problem_text(s: State, repo: str, number: u64) -> str {
     let found = ""
     for n in s.pull_forms.notes {
@@ -172,20 +209,25 @@ pub fn pull_problem_text(s: State, repo: str, number: u64) -> str {
     }
     found
 }
+
 fn pull_draft_index(f: PullForms, repo: str, number: u64, place: str) -> Option<u64> {
     for i in 0..f.drafts.len() {
         if f.drafts[i].repo == repo && f.drafts[i].number == number && f.drafts[i].place == place { return .Some(i) }
     }
     .None
 }
+
 pub fn State.pull_ensure_draft(mut s: State, repo: str, number: u64, place: str) {
+    let place = pull_place(place)
     if pull_draft_index(s.pull_forms, repo.clone(), number, place.clone()) is .Some(_) { return }
     s.pull_forms.drafts.push(PullDraft {
         repo: repo.clone(), number, place: place.clone(), text: "",
         doc: new_pull_doc(repo, number, place, "")
     })
 }
+
 pub fn State.pull_set_draft(mut s: State, repo: str, number: u64, place: str, text: str) {
+    let place = pull_place(place)
     let doc = new_pull_doc(repo.clone(), number, place.clone(), text.clone())
     match pull_draft_index(s.pull_forms, repo.clone(), number, place.clone()) {
         .Some(i) => {
@@ -195,10 +237,16 @@ pub fn State.pull_set_draft(mut s: State, repo: str, number: u64, place: str, te
         .None => s.pull_forms.drafts.push(PullDraft { repo: repo.clone(), number, place: place.clone(), text: text.clone(), doc }),
     }
 }
+
 fn State.pull_clear_draft(mut s: State, repo: str, number: u64, place: str) {
     s.pull_set_draft(repo, number, place, "")
 }
+
 fn State.pull_set_target(mut s: State, repo: str, number: u64, place: str, who: str, path: str, line: u64) {
+    let place = pull_place(place.clone())
+    let who = if place == PULL_EVERYBODY { "" } else { who }
+    let path = if place == PULL_EVERYBODY { "" } else { path }
+    let line = if place == PULL_EVERYBODY { 0u64 } else { line }
     let out: Vec<PullTarget> = []
     let found = false
     for t in s.pull_forms.targets {
@@ -215,6 +263,7 @@ fn State.pull_set_target(mut s: State, repo: str, number: u64, place: str, who: 
     s.pull_forms.targets = out
     s.pull_ensure_draft(repo, number, place)
 }
+
 fn State.pull_set_note(mut s: State, repo: str, number: u64, place: str, text: str, ok: bool) {
     let out: Vec<PullNote> = []
     for n in s.pull_forms.notes {
@@ -223,36 +272,29 @@ fn State.pull_set_note(mut s: State, repo: str, number: u64, place: str, text: s
     if !text.is_empty() { out.push(PullNote { repo: repo.clone(), number, place: place.clone(), text: text.clone(), ok }) }
     s.pull_forms.notes = out
 }
+
 fn State.pull_clear_note(mut s: State, repo: str, number: u64, place: str) {
     s.pull_set_note(repo, number, place, "", false)
 }
+
 fn State.pull_drop_done(mut s: State, repo: str, number: u64) {
-    let ready: Vec<(str, u64, str)> = []
-    for r in s.pull_forms.ready_done {
-        if !(r.0 == repo && r.1 == number) { ready.push(r.clone()) }
+    let kept: Vec<PullDone> = []
+    for d in s.pull_forms.done {
+        if !(d.repo == repo && d.number == number) { kept.push(d.clone()) }
     }
-    s.pull_forms.ready_done = ready
-    let merged: Vec<(str, u64, str)> = []
-    for r in s.pull_forms.merge_done {
-        if !(r.0 == repo && r.1 == number) { merged.push(r.clone()) }
-    }
-    s.pull_forms.merge_done = merged
-    let verdict: Vec<(str, u64, str)> = []
-    for r in s.pull_forms.verdict_done {
-        if !(r.0 == repo && r.1 == number) { verdict.push(r.clone()) }
-    }
-    s.pull_forms.verdict_done = verdict
-    let resolved: Vec<(str, u64, str)> = []
-    for r in s.pull_forms.resolved_done {
-        if !(r.0 == repo && r.1 == number) { resolved.push(r.clone()) }
-    }
-    s.pull_forms.resolved_done = resolved
+    s.pull_forms.done = kept
 }
+
+fn State.pull_mark_done(mut s: State, kind: str, repo: str, number: u64, key: str) {
+    s.pull_forms.done.push(PullDone { kind: kind.clone(), repo: repo.clone(), number, key: key.clone() })
+}
+
 pub fn State.take_pull_page_ready(mut s: State, repo: str, number: u64) {
     let place = pull_target_place(s.pull_forms, repo.clone(), number)
     s.pull_ensure_draft(repo.clone(), number, place)
     s.pull_drop_done(repo, number)
 }
+
 pub fn State.take_pull_base(mut s: State, repo: str, branch: str, commit: str, here: bool) {
     let out: Vec<PullBaseHere> = []
     let found = false
@@ -266,28 +308,19 @@ pub fn State.take_pull_base(mut s: State, repo: str, branch: str, commit: str, h
     s.pull_forms.bases = out
     if here { s.pull_clear_note(repo, 0u64, "@base:$branch") }
 }
-fn pull_ready_done(f: PullForms, repo: str, number: u64, commit: str) -> bool {
-    for r in f.ready_done { if r.0 == repo && r.1 == number && r.2 == commit { return true } }
+
+pub fn pull_done(f: PullForms, kind: str, repo: str, number: u64, key: str) -> bool {
+    for d in f.done { if d.kind == kind && d.repo == repo && d.number == number && d.key == key { return true } }
     false
 }
-fn pull_merge_done(f: PullForms, repo: str, number: u64, commit: str) -> bool {
-    for r in f.merge_done { if r.0 == repo && r.1 == number && r.2 == commit { return true } }
-    false
-}
-fn pull_verdict_done(f: PullForms, repo: str, number: u64, commit: str) -> bool {
-    for r in f.verdict_done { if r.0 == repo && r.1 == number && r.2 == commit { return true } }
-    false
-}
-fn pull_resolved_done(f: PullForms, repo: str, number: u64, thread: str) -> bool {
-    for r in f.resolved_done { if r.0 == repo && r.1 == number && r.2 == thread { return true } }
-    false
-}
+
 pub fn pull_shows_ready(s: State, page: hades.github.PullPage, repo: str) -> bool {
     if page.end is .Open && page.mine && page.line.draft {
-        return !pull_ready_done(s.pull_forms, repo.clone(), page.line.number, page.line.head.clone())
+        return !pull_done(s.pull_forms, "ready", repo.clone(), page.line.number, page.line.head.clone())
     }
     false
 }
+
 fn State.pull_page_ok(mut s: State, repo: str, number: u64) -> Option<(hades.github.PullPage, str)> {
     let open = OpenPull { repo: repo.clone(), number }
     if !pull_page_matches(s, open) {
@@ -309,10 +342,13 @@ fn State.pull_page_ok(mut s: State, repo: str, number: u64) -> Option<(hades.git
     }
     .Some((page, to))
 }
+
 fn State.pull_busy(s: State) -> bool { s.pull_forms.pending is .Some(_) }
+
 pub fn State.pull_form_msg(mut s: State, msg: PullFormMsg) -> Vec<Command> {
     match msg {
         .Draft { repo, number, place, text } => {
+            let place = pull_place(place)
             s.pull_ensure_draft(repo.clone(), number, place.clone())
             s.pull_set_draft(repo.clone(), number, place.clone(), text)
             s.pull_clear_note(repo, number, place)
@@ -320,13 +356,18 @@ pub fn State.pull_form_msg(mut s: State, msg: PullFormMsg) -> Vec<Command> {
         }
         .Choose { repo, number, place, who, path, line } => {
             s.pull_set_target(repo, number, place, who, path, line)
+            s.pull_forms.focus_wanted = true
             []
         }
         .Everybody { repo, number } => {
             s.pull_set_target(repo, number, PULL_EVERYBODY.clone(), "", "", 0u64)
+            s.pull_forms.focus_wanted = true
             []
         }
-        .Answer { repo, number } => s.pull_answer(repo, number),
+        .Answer { repo, number } => {
+            s.pull_forms.focus_wanted = true
+            s.pull_answer(repo, number)
+        }
         .Resolve { repo, number, thread } => s.pull_resolve(repo, number, thread),
         .Approve { repo, number } => s.pull_judge(repo, number, true),
         .AskChanges { repo, number } => s.pull_judge(repo, number, false),
@@ -335,6 +376,7 @@ pub fn State.pull_form_msg(mut s: State, msg: PullFormMsg) -> Vec<Command> {
         .BaseForward { repo, number, branch } => s.pull_base_forward(repo, number, branch),
     }
 }
+
 fn State.pull_answer(mut s: State, repo: str, number: u64) -> Vec<Command> {
     if s.pull_busy() { return [] }
     let .Some((page, to)) = s.pull_page_ok(repo.clone(), number) else { return [] }
@@ -351,10 +393,11 @@ fn State.pull_answer(mut s: State, repo: str, number: u64) -> Vec<Command> {
     })
     [.Hub(.Reply { repo: repo.clone(), to, number, commit: page.line.head, thread: place, text })]
 }
+
 fn State.pull_resolve(mut s: State, repo: str, number: u64, thread: str) -> Vec<Command> {
     if s.pull_busy() { return [] }
     let .Some((page, to)) = s.pull_page_ok(repo.clone(), number) else { return [] }
-    if pull_resolved_done(s.pull_forms, repo.clone(), number, thread.clone()) { return [] }
+    if pull_done(s.pull_forms, "resolve", repo.clone(), number, thread.clone()) { return [] }
     let press = resolve_press(repo.clone(), to.clone(), number, thread.clone(), page.line.head.clone())
     s.pull_clear_note(repo.clone(), number, thread.clone())
     s.pull_forms.pending = .Some(PullPending {
@@ -363,13 +406,14 @@ fn State.pull_resolve(mut s: State, repo: str, number: u64, thread: str) -> Vec<
     })
     [.Hub(.Resolve { repo: repo.clone(), to, number, commit: page.line.head, thread: thread.clone() })]
 }
+
 fn State.pull_judge(mut s: State, repo: str, number: u64, approve: bool) -> Vec<Command> {
     if s.pull_busy() { return [] }
     let .Some((page, to)) = s.pull_page_ok(repo.clone(), number) else { return [] }
     if !(page.end is .Open) || page.mine { return [] }
     let target = pull_target(s.pull_forms, repo.clone(), number)
     if !pull_target_answers_everybody(target.clone()) { return [] }
-    if pull_verdict_done(s.pull_forms, repo.clone(), number, page.line.head.clone()) { return [] }
+    if pull_done(s.pull_forms, "verdict", repo.clone(), number, page.line.head.clone()) { return [] }
     let draft_place = target.place.clone()
     let text = pull_draft_text(s.pull_forms, repo.clone(), number, draft_place.clone())
     if !approve && text.trim().is_empty() { return [] }
@@ -382,6 +426,7 @@ fn State.pull_judge(mut s: State, repo: str, number: u64, approve: bool) -> Vec<
     })
     [.Hub(.Judge { repo: repo.clone(), to, number, commit: page.line.head, approve, text })]
 }
+
 fn State.pull_ready(mut s: State, repo: str, number: u64) -> Vec<Command> {
     if s.pull_busy() { return [] }
     let .Some((page, to)) = s.pull_page_ok(repo.clone(), number) else { return [] }
@@ -394,23 +439,26 @@ fn State.pull_ready(mut s: State, repo: str, number: u64) -> Vec<Command> {
     })
     [.Hub(.Ready { repo: repo.clone(), to, number, commit: page.line.head })]
 }
+
 fn State.pull_merge(mut s: State, repo: str, number: u64, squash: bool) -> Vec<Command> {
     if s.pull_busy() { return [] }
     let .Some((page, to)) = s.pull_page_ok(repo.clone(), number) else { return [] }
-    if !(page.end is .Open) || !page.may_write { return [] }
+    if !(page.end is .Open) || !page.may_write || !pull_project_may_write(s, repo.clone()) { return [] }
     if squash && !page.squash { return [] }
     if !squash && !page.merge { return [] }
     if !hades.github.merge_hold(page).is_empty() { return [] }
-    if pull_merge_done(s.pull_forms, repo.clone(), number, page.line.head.clone()) { return [] }
+    if pull_done(s.pull_forms, "merge", repo.clone(), number, page.line.head.clone()) { return [] }
     let place = if squash { "squash" } else { "merge" }
+    let base = pull_base_branch(s, page.clone())
     let press = merge_press(repo.clone(), to.clone(), number, squash, page.line.head.clone())
     s.pull_clear_note(repo.clone(), number, place.clone())
     s.pull_forms.pending = .Some(PullPending {
         press, what: "merge", repo: repo.clone(), number, place: place.clone(),
         draft_place: "", branch: "", commit: page.line.head.clone()
     })
-    [.Hub(.Merge { repo: repo.clone(), to, number, commit: page.line.head, squash })]
+    [.Hub(.Merge { repo: repo.clone(), to, number, commit: page.line.head, base, squash })]
 }
+
 fn State.pull_base_forward(mut s: State, repo: str, number: u64, branch: str) -> Vec<Command> {
     if s.pull_busy() { return [] }
     let to = pull_to(s, repo.clone())
@@ -426,6 +474,7 @@ fn State.pull_base_forward(mut s: State, repo: str, number: u64, branch: str) ->
     })
     [.Hub(.BaseForward { repo: repo.clone(), to, branch: branch.clone() })]
 }
+
 pub fn State.take_pull_did(mut s: State, what: str, why: str, press: str) {
     let .Some(p) = s.pull_forms.pending.clone() else { return }
     if p.what != what || p.press != press { return }
@@ -437,7 +486,7 @@ pub fn State.take_pull_did(mut s: State, what: str, why: str, press: str) {
                 s.pull_set_target(p.repo.clone(), p.number, PULL_EVERYBODY.clone(), "", "", 0u64)
             }
             if what == "judge" {
-                s.pull_forms.verdict_done.push((p.repo.clone(), p.number, p.commit.clone()))
+                s.pull_mark_done("verdict", p.repo.clone(), p.number, p.commit.clone())
             }
             s.pull_clear_note(p.repo.clone(), p.number, p.draft_place.clone())
             s.send_cmds.push(.Hub(.Refresh))
@@ -448,7 +497,7 @@ pub fn State.take_pull_did(mut s: State, what: str, why: str, press: str) {
     }
     if what == "resolve" {
         if why.is_empty() {
-            s.pull_forms.resolved_done.push((p.repo.clone(), p.number, p.place.clone()))
+            s.pull_mark_done("resolve", p.repo.clone(), p.number, p.place.clone())
             s.pull_clear_note(p.repo, p.number, p.place)
             s.send_cmds.push(.Hub(.Refresh))
         } else { s.pull_set_note(p.repo, p.number, p.place, why, false) }
@@ -456,7 +505,7 @@ pub fn State.take_pull_did(mut s: State, what: str, why: str, press: str) {
     }
     if what == "ready" {
         if why.is_empty() {
-            s.pull_forms.ready_done.push((p.repo.clone(), p.number, p.commit.clone()))
+            s.pull_mark_done("ready", p.repo.clone(), p.number, p.commit.clone())
             s.pull_clear_note(p.repo, p.number, "ready")
             s.send_cmds.push(.Hub(.Refresh))
         } else { s.pull_set_note(p.repo, p.number, "ready", why, false) }
@@ -464,7 +513,7 @@ pub fn State.take_pull_did(mut s: State, what: str, why: str, press: str) {
     }
     if what == "merge" {
         if why.is_empty() {
-            s.pull_forms.merge_done.push((p.repo.clone(), p.number, p.commit.clone()))
+            s.pull_mark_done("merge", p.repo.clone(), p.number, p.commit.clone())
             s.pull_clear_note(p.repo, p.number, p.place.clone())
             s.send_cmds.push(.Hub(.Refresh))
         } else { s.pull_set_note(p.repo, p.number, p.place, why, false) }
@@ -474,16 +523,10 @@ pub fn State.take_pull_did(mut s: State, what: str, why: str, press: str) {
         let done = why == base_done_sentence(p.branch.clone())
         let note_place = "@base:${p.branch.clone()}"
         s.pull_set_note(p.repo.clone(), p.number, note_place, why.clone(), done)
-        if done {
-            let found = false
-            for pair in s.pull_forms.synced {
-                if pair.0 == p.repo && pair.1 == p.branch { found = true }
-            }
-            if !found { s.pull_forms.synced.push((p.repo.clone(), p.branch.clone())) }
-            s.send_cmds.push(.Hub(.Refresh))
-        }
+        if done { s.send_cmds.push(.Hub(.Refresh)) }
     }
 }
+
 pub fn pull_goal_waits_base(s: State, goal: hades.core.Task, at: u64) -> bool {
     if !goal.is_goal || !(goal.status is .Merged) || at >= goal.parts.len() { return false }
     let stands = hades.core.part_stands(goal.clone(), s.tasks.clone())
@@ -505,293 +548,11 @@ pub fn pull_goal_waits_base(s: State, goal: hades.core.Task, at: u64) -> bool {
     }
     false
 }
+
 pub fn pull_goal_base_note(s: State, goal: hades.core.Task) -> str {
     pull_note_for(s, goal.repo.clone(), 0u64, "@base:${goal.base_branch.clone()}")
 }
 
 pub fn pull_goal_base_problem(s: State, goal: hades.core.Task) -> str {
     pull_problem_text(s, goal.repo.clone(), 0u64)
-}
-
-fn pull_pending_is(s: State, what: str, press: str, repo: str, number: u64) -> bool {
-    match s.pull_forms.pending {
-        .Some(p) => p.what == what && p.press == press && p.repo == repo && p.number == number,
-        .None => false,
-    }
-}
-
-fn pull_pending_base(s: State, press: str, repo: str) -> bool {
-    match s.pull_forms.pending {
-        .Some(p) => p.what == "base" && p.press == press && p.repo == repo,
-        .None => false,
-    }
-}
-
-fn pull_link_style(mut v: ui.View<Msg>, key: str) -> ui.StyleId {
-    v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(muted())
-        bg: .Some(raised().with_alpha(0.0)), hover_bg: .Some(raised()), hover_color: .Some(text())
-        pressed_bg: .Some(raised().with_alpha(0.7)), radius: 4.0, pad: ui.Insets.xy(4.0, 1.0)
-        text_align: .Some(.Left), focus_for: v.scope_id().child(key), animate: true
-    })
-}
-
-fn pull_link(mut v: ui.View<Msg>, key: str, label: str, can: bool, move msg: Msg) {
-    let st = pull_link_style(mut v, key)
-    v.button_box(key, label, .Hug, .Hug, st, move msg)
-    if !can { v.describe(ui.DISABLED, "") }
-}
-
-fn pull_button(mut v: ui.View<Msg>, key: str, label: str, tone: Tone, can: bool, move msg: Msg) {
-    let use_tone = if can { tone } else { Tone.Plain }
-    action(mut v, key, label, use_tone, move msg)
-    if !can { v.describe(ui.DISABLED, "") }
-}
-
-fn pull_action_visible(root: hades.github.Said, item: hades.github.Said, is_thread: bool, last: bool, resolved: bool) -> bool {
-    if resolved { return false }
-    if is_thread { return last && root.may_reply }
-    item.may_reply
-}
-
-fn pull_resolve_visible(root: hades.github.Said, is_thread: bool, last: bool, resolved: bool) -> bool {
-    if resolved || !is_thread { return false }
-    last && root.may_resolve
-}
-
-pub fn pull_said_actions_h(root: hades.github.Said, item: hades.github.Said, is_thread: bool, last: bool, resolved: bool) -> f32 {
-    let a = pull_action_visible(root, item, is_thread, last, resolved)
-    let r = pull_resolve_visible(root, is_thread, last, resolved)
-    if a || r { PULL_ROW_GAP + PULL_ACTION_H } else { 0.0 }
-}
-
-pub fn draw_said_actions(s: State, repo: str, page: hades.github.PullPage, root: hades.github.Said, item: hades.github.Said, is_thread: bool, last: bool, resolved: bool, mut v: ui.View<Msg>) {
-    if pull_resolved_done(s.pull_forms, repo.clone(), page.line.number, root.id.clone()) { return }
-    let show_answer = pull_action_visible(root, item, is_thread, last, resolved)
-    let show_resolve = pull_resolve_visible(root, is_thread, last, resolved)
-    if !show_answer && !show_resolve { return }
-    let number = page.line.number
-    let to = pull_to(s, repo.clone())
-    let any_pending = s.pull_busy()
-    v.row("actions", ui.Box { w: .Hug, h: .Fixed { pt: PULL_ACTION_H }, gap: 10.0, align: .Center }) { mut v =>
-        if show_answer {
-            let place = hades.github.answer_place(page, item.id.clone())
-            let p = if item.path.is_empty() { root.path.clone() } else { item.path.clone() }
-            let ln = if item.path.is_empty() { root.line } else { item.line }
-            pull_link(mut v, "answer", "Answer", true, Msg.PullForm(.Choose {
-                repo: repo.clone(), number, place, who: item.who.clone(), path: p, line: ln
-            }))
-        }
-        if show_resolve {
-            let press = if to.is_empty() { "" } else { resolve_press(repo.clone(), to.clone(), number, root.id.clone(), page.line.head.clone()) }
-            let sending = pull_pending_is(s, "resolve", press, repo.clone(), number)
-            let can = !any_pending && !to.is_empty()
-            pull_link(mut v, "resolve", if sending { "Sending" } else { "Resolve" }, can, Msg.PullForm(.Resolve {
-                repo: repo.clone(), number, thread: root.id.clone()
-            }))
-        }
-    }
-}
-
-fn pull_field_height(s: State, repo: str, number: u64, place: str, width: f32, mut v: ui.View<Msg>) -> f32 {
-    let text = pull_draft_text(s.pull_forms, repo.clone(), number, place.clone())
-    if text.is_empty() { return 34.0 }
-    let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
-    let h = wrapped_height(mut v, text, font, width - 16.0, 18.0, 0.0) + 16.0
-    if h > PULL_DRAFT_MAX_H { PULL_DRAFT_MAX_H } else if h < 34.0 { 34.0 } else { h }
-}
-
-pub fn pull_forms_height(s: State, page: hades.github.PullPage, width: f32, mut v: ui.View<Msg>) -> f32 {
-    let repo = match s.pulls.open { .Some(o) => o.repo.clone(), .None => github_repo(s) }
-    let number = page.line.number
-    let target = pull_target(s.pull_forms, repo.clone(), number)
-    let h = 20.0 + 8.0 + pull_field_height(s, repo.clone(), number, target.place, width, mut v) + 8.0 + 32.0
-    let problem = pull_problem_text(s, repo.clone(), number)
-    if !problem.is_empty() {
-        h += 8.0 + wrapped_height(mut v, problem, ui.Font.sized(12.0, ui.FACE_REGULAR), width, 16.0, 0.0)
-    }
-    if page.end is .Open && page.may_write {
-        let hold = hades.github.merge_hold(page)
-        let narrow = width < 520.0
-        if narrow {
-            let n = (if page.merge { 1u64 } else { 0u64 }) + (if page.squash { 1u64 } else { 0u64 })
-            h += 8.0 + n.to_f32() * 32.0 + 8.0 + 32.0
-        } else { h += 8.0 + 32.0 }
-        if !hold.is_empty() {
-            h += 8.0 + wrapped_height(mut v, hold, ui.Font.sized(12.0, ui.FACE_REGULAR), width, 16.0, 0.0)
-        }
-    }
-    if page.end is .Merged { h += 8.0 + 32.0 }
-    h
-}
-
-fn pull_merge_row(s: State, repo: str, page: hades.github.PullPage, to: str, width: f32, mut v: ui.View<Msg>) {
-    let number = page.line.number
-    let hold = hades.github.merge_hold(page)
-    let any_pending = s.pull_busy()
-    let sent = pull_merge_done(s.pull_forms, repo.clone(), number, page.line.head.clone())
-    let can = hold.is_empty() && !any_pending && !to.is_empty() && !sent
-    let squash_first = pull_squash_first(s, repo.clone())
-    let merge_allowed = page.merge
-    let squash_allowed = page.squash
-    let base = safe_pull_line(pull_base_branch(s, page), 120)
-    let merge_label = "Merge #$number into $base on GitHub"
-    let merge_key = if to.is_empty() { "" } else { merge_press(repo.clone(), to.clone(), number, false, page.line.head.clone()) }
-    let squash_key = if to.is_empty() { "" } else { merge_press(repo.clone(), to.clone(), number, true, page.line.head.clone()) }
-    let merge_sending = pull_pending_is(s, "merge", merge_key, repo.clone(), number)
-    let squash_sending = pull_pending_is(s, "merge", squash_key, repo.clone(), number)
-    let first_squash = (squash_first && squash_allowed) || !merge_allowed
-    let short = if page.line.head.len > 12u64 { page.line.head[0..12u64].clone() } else { page.line.head.clone() }
-    if width < 520.0 {
-        v.col("merge_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-            if first_squash {
-                if squash_allowed && !sent {
-                    pull_button(mut v, "squash", if squash_sending { "Sending" } else { "Squash into one commit" },
-                        .Main, can, Msg.PullForm(.Merge { repo: repo.clone(), number, squash: true }))
-                }
-                if merge_allowed && !sent {
-                    pull_button(mut v, "merge", if merge_sending { "Sending" } else { merge_label },
-                        .Plain, can, Msg.PullForm(.Merge { repo: repo.clone(), number, squash: false }))
-                }
-            } else {
-                if merge_allowed && !sent {
-                    pull_button(mut v, "merge", if merge_sending { "Sending" } else { merge_label },
-                        .Main, can, Msg.PullForm(.Merge { repo: repo.clone(), number, squash: false }))
-                }
-                if squash_allowed && !sent {
-                    pull_button(mut v, "squash", if squash_sending { "Sending" } else { "Squash into one commit" },
-                        .Plain, can, Msg.PullForm(.Merge { repo: repo.clone(), number, squash: true }))
-                }
-            }
-            if !short.is_empty() { v.text_box("commit", short.clone(), .Hug, .Hug, ink(mut v, muted(), 12.0, ui.FACE_TABULAR_MONO)) }
-        }
-        if !hold.is_empty() {
-            v.text_box("hold", hold.clone(), .Fill, .Hug, ink(mut v, bright(), 12.0, ui.FACE_REGULAR))
-        }
-        return
-    }
-    v.row("merge_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-        if squash_first && squash_allowed && !sent {
-            pull_button(mut v, "squash", if squash_sending { "Sending" } else { "Squash into one commit" },
-                .Main, can, Msg.PullForm(.Merge { repo: repo.clone(), number, squash: true }))
-        }
-        if merge_allowed && !sent {
-            let tone: Tone = if !squash_first || !squash_allowed { .Main } else { .Plain }
-            pull_button(mut v, "merge", if merge_sending { "Sending" } else { merge_label },
-                tone, can, Msg.PullForm(.Merge { repo: repo.clone(), number, squash: false }))
-        }
-        if squash_allowed && !squash_first && !sent {
-            pull_button(mut v, "squash", if squash_sending { "Sending" } else { "Squash into one commit" },
-                .Plain, can, Msg.PullForm(.Merge { repo: repo.clone(), number, squash: true }))
-        }
-        if !short.is_empty() { v.text_box("commit", short.clone(), .Hug, .Hug, ink(mut v, muted(), 12.0, ui.FACE_TABULAR_MONO)) }
-    }
-    if !hold.is_empty() {
-        v.text_box("hold", hold.clone(), .Fill, .Hug, ink(mut v, bright(), 12.0, ui.FACE_REGULAR))
-    }
-}
-
-pub fn draw_pull_bottom(s: State, open: OpenPull, page: hades.github.PullPage, width: f32, mut v: ui.View<Msg>) {
-    let repo = open.repo.clone()
-    let number = open.number
-    let target = pull_target(s.pull_forms, repo.clone(), number)
-    let place = target.place.clone()
-    let to = pull_to(s, repo.clone())
-    let text = pull_draft_text(s.pull_forms, repo.clone(), number, place.clone())
-    let any_pending = s.pull_busy()
-    v.col("forms", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-        v.row("target", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.text_box("answers", pull_target_words(target.clone()), .Fill, .Hug, body_ink(mut v))
-            if place != PULL_EVERYBODY {
-                pull_link(mut v, "not_this", "Not this one", true, Msg.PullForm(.Everybody { repo: repo.clone(), number }))
-            }
-        }
-        let box_st = v.style(ui.Style {
-            bg: .Some(side()), border_w: 1.0, border: .Some(edge()), radius: 7.0, pad: ui.Insets.all(8.0)
-        })
-        v.scroll("field", ui.Box { w: .Fill, h: .Hug, max_h: PULL_DRAFT_MAX_H, style: box_st }) { mut v =>
-            let shown = false
-            for d in s.pull_forms.drafts {
-                if d.repo == repo && d.number == number && d.place == place {
-                    match d.doc {
-                        .Some(doc) => {
-                            v.editor_in("input", "Answer", .Fill, .Hug, ui.Font.sized(13.0, ui.FACE_REGULAR), doc.doc, doc.owner)
-                            shown = true
-                        }
-                        .None => {}
-                    }
-                }
-            }
-            if !shown { v.text_box("input", text.clone(), .Fill, .Hug, body_ink(mut v)) }
-        }
-        v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            let answer_key = if to.is_empty() { "" } else { answer_press(repo.clone(), to.clone(), number, place.clone(), page.line.head.clone()) }
-            let answering = pull_pending_is(s, "answer", answer_key, repo.clone(), number)
-            let can_answer = !any_pending && !to.is_empty() && !text.trim().is_empty()
-            pull_button(mut v, "answer", if answering { "Sending" } else { "Answer" }, .Plain, can_answer,
-                Msg.PullForm(.Answer { repo: repo.clone(), number }))
-            if page.end is .Open && !page.mine && pull_target_answers_everybody(target.clone())
-                && !pull_verdict_done(s.pull_forms, repo.clone(), number, page.line.head.clone()) {
-                let approve_key = if to.is_empty() { "" } else { judge_press(repo.clone(), to.clone(), number, true, page.line.head.clone()) }
-                let ask_key = if to.is_empty() { "" } else { judge_press(repo.clone(), to.clone(), number, false, page.line.head.clone()) }
-                let approving = pull_pending_is(s, "judge", approve_key, repo.clone(), number)
-                let asking = pull_pending_is(s, "judge", ask_key, repo.clone(), number)
-                let can_approve = !any_pending && !to.is_empty()
-                let can_ask = can_approve && !text.trim().is_empty()
-                pull_button(mut v, "approve", if approving { "Sending" } else { "Approve" }, .Plain, can_approve,
-                    Msg.PullForm(.Approve { repo: repo.clone(), number }))
-                pull_button(mut v, "ask_changes", if asking { "Sending" } else { "Ask for changes" }, .Plain, can_ask,
-                    Msg.PullForm(.AskChanges { repo: repo.clone(), number }))
-            }
-            if pull_shows_ready(s, page, repo.clone()) {
-                let ready_key = if to.is_empty() { "" } else { ready_press(repo.clone(), to.clone(), number, page.line.head.clone()) }
-                let ready_sending = pull_pending_is(s, "ready", ready_key, repo.clone(), number)
-                pull_button(mut v, "ready", if ready_sending { "Sending" } else { "Ready for review" }, .Plain,
-                    !any_pending && !to.is_empty(), Msg.PullForm(.Ready { repo: repo.clone(), number }))
-            }
-        }
-        let problem = pull_problem_text(s, repo.clone(), number)
-        if !problem.is_empty() {
-            v.text_box("problem", safe_pull_line(problem, 300), .Fill, .Hug, ink(mut v, bright(), 13.0, ui.FACE_REGULAR))
-        }
-        if page.end is .Open && page.may_write {
-            pull_merge_row(s, repo.clone(), page, to.clone(), width, mut v)
-        }
-        if page.end is .Merged {
-            let branch = pull_base_branch(s, page)
-            let commit = match page.end { .Merged { commit } => commit.clone(), _ => "" }
-            let here = pull_base_here(s.pull_forms, repo.clone(), branch.clone(), commit.clone())
-            let note = pull_note_for(s, repo.clone(), number, "@base:$branch")
-            let key = if to.is_empty() { "" } else { base_press(repo.clone(), to.clone(), branch.clone()) }
-            let sending = pull_pending_base(s, key, repo.clone())
-            if !here || !note.is_empty() {
-                v.row("base_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    if !here {
-                        let safe_branch = safe_pull_line(branch.clone(), 120)
-                        let can = !any_pending && !to.is_empty()
-                        pull_button(mut v, "base_forward", if sending { "Sending" } else { "Bring $safe_branch up to date" },
-                            .Plain, can, Msg.PullForm(.BaseForward { repo: repo.clone(), number, branch: branch.clone() }))
-                    }
-                    if !note.is_empty() {
-                        v.text_box("base_note", safe_pull_line(note.clone(), 300), .Fill, .Hug, ink(mut v, muted(), 12.0, ui.FACE_REGULAR))
-                    }
-                }
-            }
-        }
-    }
-}
-
-pub fn draw_goal_base_wait(s: State, goal: hades.core.Task, at: u64, mut v: ui.View<Msg>) {
-    let branch = safe_pull_line(goal.base_branch.clone(), 120)
-    let to = pull_to(s, goal.repo.clone())
-    let key = if to.is_empty() { "" } else { base_press(goal.repo.clone(), to.clone(), goal.base_branch.clone()) }
-    let sending = pull_pending_base(s, key, goal.repo.clone())
-    let can = !s.pull_busy() && !to.is_empty()
-    pull_button(mut v, "base_forward", if sending { "Sending" } else { "Bring $branch up to date" }, .Plain, can,
-        Msg.PullForm(.BaseForward { repo: goal.repo.clone(), number: 0u64, branch: goal.base_branch.clone() }))
-    let note = pull_goal_base_note(s, goal.clone())
-    if !note.is_empty() {
-        v.text_box("base_note", safe_pull_line(note, 300), .Fill, .Hug, ink(mut v, muted(), 12.0, ui.FACE_REGULAR))
-    }
-    let _ = at
 }

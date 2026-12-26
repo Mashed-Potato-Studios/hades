@@ -88,11 +88,13 @@ test "a draft is kept for each pull request and each place, across a page read a
         repo: "/r", number: 43u64, place: "comment:1", who: "stranger", path: "", line: 0u64
     }))
     assert says(reread, pfm_forms(["target", "answers"])).contains("Answer to everybody")
+    assert pull_target_place(reread.pull_forms, "/r", 43u64) == PULL_EVERYBODY
     let _ = update(mut reread, .PullForm(.Draft { repo: "/r", number: 43u64, place: "comment:1", text: "A reply to everybody." }))
+    assert pull_draft_text(reread.pull_forms, "/r", 43u64, PULL_EVERYBODY) == "A reply to everybody."
     let _ = update(mut reread, .PullForm(.Everybody { repo: "/r", number: 43u64 }))
     let _ = update(mut reread, .PullForm(.Draft { repo: "/r", number: 43u64, place: "everybody", text: "For the whole conversation." }))
     assert pull_draft_text(reread.pull_forms, "/r", 43u64, "thread:1") == "The loop stops at the last row now.\nTests cover an empty chart too."
-    assert pull_draft_text(reread.pull_forms, "/r", 43u64, "comment:1") == "A reply to everybody."
+    assert pull_draft_text(reread.pull_forms, "/r", 43u64, "comment:1") == ""
     assert pull_draft_text(reread.pull_forms, "/r", 43u64, "everybody") == "For the whole conversation."
 
     let _ = update(mut reread, .ClosePull)
@@ -211,9 +213,11 @@ test "the buttons for somebody else's pull request, a draft of your own, and mer
     let merge_state = pfm_state(43u64, "abcdef1234567890")
     let merge_cmds = update(mut merge_state, .PullForm(.Merge { repo: "/r", number: 43u64, squash: false }))
     assert merge_cmds == [.Hub(.Merge {
-        repo: "/r", to: "tidepool/hades-practice", number: 43u64, commit: "abcdef1234567890", squash: false
+        repo: "/r", to: "tidepool/hades-practice", number: 43u64, commit: "abcdef1234567890", base: "main", squash: false
     })]
-    assert says(merge_state, pfm_forms(["merge_row", "commit"])).contains("abcdef123456")
+    assert says(merge_state, pfm_forms(["merge_row", "commit"])).contains("of abcdef123456")
+    let merge_spoken = says(pfm_state(43u64, "abcdef1234567890"), pfm_forms(["merge_row", "merge"]))
+    assert merge_spoken.contains("Merge #43 into main on GitHub") && merge_spoken.contains("commit abcdef123456")
 
     let squash_first = pfm_state(43u64, "abcdef1234567890")
     squash_first.hub.project = .Some(pfm_project(true))
@@ -234,6 +238,17 @@ test "the buttons for somebody else's pull request, a draft of your own, and mer
     let no_write = pfm_state(43u64, "abcdef1234567890")
     no_write.hub.page = .Some(hades.github.PullPage { may_write: false, ..pfm_page(43u64, "abcdef1234567890") })
     assert says(no_write, pfm_forms(["merge_row", "merge"])).is_empty()
+    assert update(mut no_write, .PullForm(.Merge { repo: "/r", number: 43u64, squash: false })).is_empty()
+
+    let no_project_write = pfm_state(43u64, "abcdef1234567890")
+    no_project_write.hub.project = .Some(hades.github.Project { may_write: false, ..pfm_project(false) })
+    assert says(no_project_write, pfm_forms(["merge_row", "merge"])).is_empty()
+    assert update(mut no_project_write, .PullForm(.Merge { repo: "/r", number: 43u64, squash: false })).is_empty()
+
+    let other_project = pfm_state(43u64, "abcdef1234567890")
+    other_project.hub.repo = "/other"
+    assert says(other_project, pfm_forms(["merge_row", "merge"])).is_empty()
+    assert update(mut other_project, .PullForm(.Merge { repo: "/r", number: 43u64, squash: false })).is_empty()
 
     let mine_draft = pfm_state(43u64, "abcdef1234567890")
     let draft_page = hades.github.PullPage { line: pfm_line(43u64, true), mine: true, ..pfm_page(43u64, "abcdef1234567890") }
@@ -258,11 +273,32 @@ test "the merged page offers Bring main up to date only while the local branch d
     let key = base_press("/r", "tidepool/hades-practice", "main")
     take_news(mut s, .Hub(.Did { what: "base", why: "main is up to date.", press: key }))
     assert says(s, pfm_forms(["base_row", "base_note"])).contains("main is up to date.")
+    assert says(s, pfm_forms(["base_row", "base_forward"])).contains("Bring")
+    take_news(mut s, .Hub(.Base { repo: "/r", branch: "main", commit: "merge1", here: true }))
     assert says(s, pfm_forms(["base_row", "base_forward"])).is_empty()
     let here = pfm_state(43u64, "abcdef1234567890")
     here.hub.page = .Some(merged.clone())
     take_news(mut here, .Hub(.Base { repo: "/r", branch: "main", commit: "merge1", here: true }))
     assert says(here, pfm_forms(["base_row", "base_forward"])).is_empty()
+}
+
+test "two merges after one another each need their own Base news" {
+    let s = pfm_state(43u64, "abcdef1234567890")
+    let merged1 = hades.github.PullPage { end: .Merged { commit: "merge1" }, ..pfm_page(43u64, "abcdef1234567890") }
+    s.hub.page = .Some(merged1)
+    let _ = update(mut s, .PullForm(.BaseForward { repo: "/r", number: 43u64, branch: "main" }))
+    let key = base_press("/r", "tidepool/hades-practice", "main")
+    take_news(mut s, .Hub(.Did { what: "base", why: "main is up to date.", press: key }))
+    assert !pull_base_here(s.pull_forms, "/r", "main", "merge1")
+    take_news(mut s, .Hub(.Base { repo: "/r", branch: "main", commit: "merge1", here: true }))
+    assert pull_base_here(s.pull_forms, "/r", "main", "merge1")
+    assert says(s, pfm_forms(["base_row", "base_forward"])).is_empty()
+    let second = s.clone()
+    second.hub.page = .Some(hades.github.PullPage { end: .Merged { commit: "merge2" }, ..pfm_page(43u64, "abcdef1234567890") })
+    assert !pull_base_here(second.pull_forms, "/r", "main", "merge2")
+    assert says(second, pfm_forms(["base_row", "base_forward"])).contains("Bring")
+    take_news(mut second, .Hub(.Base { repo: "/r", branch: "main", commit: "merge2", here: true }))
+    assert says(second, pfm_forms(["base_row", "base_forward"])).is_empty()
 }
 
 test "the page's list keeps at least a third of the height at the smallest window" {
@@ -306,4 +342,168 @@ test "after a verdict or resolve the hub says sent, the form closes until the pa
     assert update(mut j, .PullForm(.Approve { repo: "/r", number: 43u64 })).is_empty()
     take_news(mut j, .Hub(.Page { repo: "/r", pull: pfm_page(43u64, "abcdef1234567890"), diff: .Some(""), seen_s: 2u64 }))
     assert says(j, pfm_forms(["buttons", "approve"])).contains("Approve")
+}
+
+
+priv fn pfm_scene(s: State) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(8192, 1360.0, 860.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(Shown { s: s.clone() }, mut sh, ui.OutlineText {}, pfm_show_pull)
+    w
+}
+
+priv fn pfm_show_pull(x: Shown, mut v: ui.View<Msg>) { draw(x.s, mut v) }
+
+priv fn pfm_take_msg(mut x: Shown, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    x.sent.push(move m)
+    cmds
+}
+
+test "only threads have Answer and every comment outside a thread is one place for everybody" {
+    let s = pfm_state(43u64, "abcdef1234567890")
+    assert says(s, pfm_row_action(4u64, "answer")).is_empty()
+    let _ = update(mut s, .PullForm(.Choose {
+        repo: "/r", number: 43u64, place: "comment:1", who: "stranger", path: "", line: 0u64
+    }))
+    assert pull_target_place(s.pull_forms, "/r", 43u64) == PULL_EVERYBODY
+    let _ = update(mut s, .PullForm(.Draft {
+        repo: "/r", number: 43u64, place: "comment:1", text: "For the whole conversation."
+    }))
+    assert pull_draft_text(s.pull_forms, "/r", 43u64, PULL_EVERYBODY) == "For the whole conversation."
+    assert says(s, pfm_forms(["target", "answers"])).contains("Answer to everybody")
+    assert says(s, pfm_forms(["field", "input"])).contains("For the whole conversation.")
+    let _ = update(mut s, .PullForm(.Choose {
+        repo: "/r", number: 43u64, place: "thread:1", who: "ines", path: "Sources/Export.swift", line: 16u64
+    }))
+    assert says(s, pfm_row_action(6u64, "answer")) == "Answer, button"
+}
+
+priv fn pfm_huge_thread() -> hades.github.PullPage {
+    let base = pfm_page(43u64, "abcdef1234567890")
+    let huge = hades.github.Said {
+        id: "thread:big", who: "ines", at: "2026-12-26T13:02:00Z",
+        text: "a".repeat(20_000u64), member: true, mine: false, program: false,
+        path: "Sources/Export.swift", line: 16u64, resolved: false, outdated: false,
+        may_reply: true, may_resolve: true, asks: false, more: []
+    }
+    hades.github.PullPage { said: [huge], ..base.clone() }
+}
+
+test "a comment taller than the list still shows Answer and Resolve when its action line is scrolled into view, and a real press works" {
+    let s = pfm_state(43u64, "abcdef1234567890")
+    s.hub.page = .Some(pfm_huge_thread())
+    s.hub.page_rev = 2u64
+    s.pulls.scroll = 1_000_000.0
+    let x = Shown { s: s.clone() }
+    let w2 = ui.Scene.open<Msg>(16384, 1360.0, 860.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w2.step_with(x, mut sh, ui.OutlineText {}, pfm_show_pull)
+    let answer = pfm_row_action(4u64, "answer")
+    let resolve = pfm_row_action(4u64, "resolve")
+    let .Some(ar) = w2.rect_of(answer) else { assert false; return }
+    let .Some(rr) = w2.rect_of(resolve) else { assert false; return }
+    assert ar.h > 0.0 && ar.w > 0.0 && rr.h > 0.0 && rr.w > 0.0
+    let (cx, cy) = (ar.x + ar.w * 0.5, ar.y + ar.h * 0.5)
+    w2.input_with(mut x, .Move { x: cx, y: cy }, pfm_show_pull, pfm_take_msg)
+    w2.input_with(mut x, .Down { x: cx, y: cy }, pfm_show_pull, pfm_take_msg)
+    w2.input_with(mut x, .Up { x: cx, y: cy }, pfm_show_pull, pfm_take_msg)
+    assert x.sent == [Msg.PullForm(.Choose {
+        repo: "/r", number: 43u64, place: "thread:big", who: "ines",
+        path: "Sources/Export.swift", line: 16u64
+    })]
+}
+
+priv struct PfFocus { pub s: State, pub took: Vec<bool> = [] }
+priv fn pf_fshow(x: PfFocus, mut v: ui.View<Msg>) { draw(x.s, mut v) }
+priv fn pf_ftake(mut x: PfFocus, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if x.s.gate(m) is .Some(go) { let _ = update(mut x.s, go) }
+    let took = x.s.take_pull_focus()
+    x.took.push(took)
+    if took { cmds.focus(pull_field_id()) }
+    cmds
+}
+
+test "Answer in a thread, Not this one and sending put the cursor into the field and leave it there" {
+    let s = pfm_state(43u64, "abcdef1234567890")
+    s.pull_ensure_draft("/r", 43u64, PULL_EVERYBODY)
+    let x = PfFocus { s: s.clone() }
+    let w = ui.Scene.open<Msg>(16384, 1360.0, 860.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pf_fshow)
+    assert w.control(pull_field_id()) is .Some(_)
+    let .Some(r) = w.rect_of(pfm_row_action(6u64, "answer")) else { assert false; return }
+    let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    w.input_with(mut x, .Move { x: cx, y: cy }, pf_fshow, pf_ftake)
+    w.input_with(mut x, .Down { x: cx, y: cy }, pf_fshow, pf_ftake)
+    w.input_with(mut x, .Up { x: cx, y: cy }, pf_fshow, pf_ftake)
+    assert pull_target_place(x.s.pull_forms, "/r", 43u64) == "thread:1"
+    assert x.took.contains(true)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pf_fshow)
+    assert w.focused() == pull_field_id()
+
+    let _ = update(mut x.s, .PullForm(.Draft { repo: "/r", number: 43u64, place: "thread:1", text: "Hello" }))
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pf_fshow)
+    let .Some(nt) = w.rect_of(pfm_forms(["target", "not_this"])) else { assert false; return }
+    let (nx, ny) = (nt.x + nt.w * 0.5, nt.y + nt.h * 0.5)
+    w.input_with(mut x, .Move { x: nx, y: ny }, pf_fshow, pf_ftake)
+    w.input_with(mut x, .Down { x: nx, y: ny }, pf_fshow, pf_ftake)
+    w.input_with(mut x, .Up { x: nx, y: ny }, pf_fshow, pf_ftake)
+    assert pull_target_place(x.s.pull_forms, "/r", 43u64) == PULL_EVERYBODY
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, pf_fshow)
+    assert w.focused() == pull_field_id()
+
+    let thread_state = pfm_state(43u64, "abcdef1234567890")
+    let _ = update(mut thread_state, .PullForm(.Choose {
+        repo: "/r", number: 43u64, place: "thread:1", who: "maya", path: "Sources/Export.swift", line: 16u64
+    }))
+    let _ = update(mut thread_state, .PullForm(.Draft {
+        repo: "/r", number: 43u64, place: "thread:1", text: "Hello"
+    }))
+    let y = PfFocus { s: thread_state.clone() }
+    let w2 = ui.Scene.open<Msg>(16384, 1360.0, 860.0)
+    let _ = w2.step_with(y, mut sh, ui.OutlineText {}, pf_fshow)
+    let .Some(ans) = w2.rect_of(pfm_forms(["buttons", "answer"])) else { assert false; return }
+    let (ax, ay) = (ans.x + ans.w * 0.5, ans.y + ans.h * 0.5)
+    w2.input_with(mut y, .Move { x: ax, y: ay }, pf_fshow, pf_ftake)
+    w2.input_with(mut y, .Down { x: ax, y: ay }, pf_fshow, pf_ftake)
+    w2.input_with(mut y, .Up { x: ax, y: ay }, pf_fshow, pf_ftake)
+    let _ = w2.step_with(y, mut sh, ui.OutlineText {}, pf_fshow)
+    assert w2.focused() == pull_field_id()
+    let key = answer_press("/r", "tidepool/hades-practice", 43u64, "thread:1", "abcdef1234567890")
+    take_news(mut y.s, .Hub(.Did { what: "answer", why: "", press: key }))
+    let _ = w2.step_with(y, mut sh, ui.OutlineText {}, pf_fshow)
+    assert pull_draft_text(y.s.pull_forms, "/r", 43u64, "thread:1") == ""
+    assert w2.focused() == pull_field_id()
+}
+
+test "an edge line with twelve points above and below parts the conversation from the place to write" {
+    let s = pfm_state(43u64, "abcdef1234567890")
+    let w = pfm_scene(s)
+    let rows = w.rect_of(at(["main", "pull_page", "rows"])) ?? ui.Rect.zero()
+    let line = w.rect_of(pfm_forms(["part", "edge"])) ?? ui.Rect.zero()
+    let target = w.rect_of(pfm_forms(["target"])) ?? ui.Rect.zero()
+    assert line.h > 0.99 && line.h < 1.01
+    assert line.w > 0.0 && line.w == rows.w
+    assert ((line.y - (rows.y + rows.h)) - 12.0).abs() < 0.6
+    assert ((target.y - (line.y + line.h)) - 12.0).abs() < 0.6
+    let ix = w.slab.shown.find(pfm_forms(["part", "edge"])) ?? 9999u64
+    assert ix < 9999u64 && w.slab.shown.style[ix].bg == .Some(edge())
+}
+
+test "the answer field is one surface, not a box in a box" {
+    let s = pfm_state(43u64, "abcdef1234567890")
+    let _ = update(mut s, .PullForm(.Choose {
+        repo: "/r", number: 43u64, place: "thread:1", who: "maya", path: "Sources/Export.swift", line: 16u64
+    }))
+    let _ = update(mut s, .PullForm(.Draft { repo: "/r", number: 43u64, place: "thread:1", text: "Hello" }))
+    let w = pfm_scene(s)
+    let outer = w.slab.shown.find(pfm_forms(["field"])) ?? 9999u64
+    let inner = w.slab.shown.find(pfm_forms(["field", "input"])) ?? 9999u64
+    assert outer < 9999u64 && inner < 9999u64
+    assert w.slab.shown.style[outer].border_w == 1.0
+    assert w.slab.shown.style[inner].border_w == 0.0
+    match w.slab.shown.style[inner].bg {
+        .Some(c) => assert c.a == 0.0,
+        .None => assert false,
+    }
 }

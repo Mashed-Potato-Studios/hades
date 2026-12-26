@@ -36,6 +36,11 @@ struct Desk {
     fresh: bool
     /// Whether Start fresh also takes the tasks away.
     fresh_tasks: bool
+    /// Counts attempts to start a due part, so a test sees waiting parts are not tried every look.
+    part_tries: u64
+    part_checked_ns: u64
+    part_waiting: bool
+    base_moved: bool
 }
 
 pub struct Wires {
@@ -539,6 +544,7 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
         .SubmitParts { task, parts } => desk_submit_parts(d, task, parts)?
         .ApproveSpecs { specs } => desk_approve_specs(d, w, specs)?
         .RecordPull { task, person, body, why } => d.record_pull(w, task, person, body, why)?
+        .BaseMoved => d.base_moved = true
         .Fresh(cmd) => match cmd {
             .Begin { tasks } => d.begin_fresh(w, tasks)?,
             .Write => d.write_fresh_plan(w),
@@ -607,14 +613,14 @@ priv fn say_day(mut d: Desk, w: Wires) needs { sql.Db, std.sys.Clock } fails { s
 
 /// Passes on everything recorded since the last look, by either thread, and starts due parts.
 fn Desk.look(mut d: Desk, w: Wires) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
-    let _changed = false
+    let changed = false
     for id in hades.engine.task_ids()? {
         let known: Option<hades.core.Task> = .None
         for t in d.tasks { if t.id == id { known = .Some(t.clone()) } }
         let since: u64 = if known is .Some(k) { k.events } else { 0 }
         let added = hades.engine.load_after(id, since)?
         if added.len() == 0 { continue }
-        _changed = true
+        changed = true
         let tool_done = added.any { e => e.body is .ToolFinished { .. } }
         for e in added { known = .Some(hades.core.apply(known, e)?) }
         if known is .Some(t) {
@@ -626,7 +632,15 @@ fn Desk.look(mut d: Desk, w: Wires) needs { Desking } fails { sql.Error, hades.e
             }
         }
     }
-    if !d.fresh { start_due_parts(mut d, w)? }
+    if !d.fresh {
+        let now_ns = std.sys.Clock.now()
+        let retry = d.part_waiting && now_ns >= d.part_checked_ns + 10_000_000_000u64
+        if changed || d.base_moved || retry {
+            d.base_moved = false
+            d.part_checked_ns = now_ns
+            start_due_parts(mut d, w)?
+        }
+    }
     say_day(mut d, w)?
 }
 
@@ -707,7 +721,7 @@ priv fn Desk.pause_all(d: Desk) needs { sql.Db, std.sys.Clock } fails { sql.Erro
 }
 
 priv fn new_desk(dir: str, config: Config) -> Desk {
-    Desk { dir: dir.clone(), config: config.clone(), places: Workspaces {}, places_locked: false, tasks: [], open: "", shown: "", day_used: 0, day_by: [], day_asked: 0, day_any: false, told: [], fresh: false, fresh_tasks: false }
+    Desk { dir: dir.clone(), config: config.clone(), places: Workspaces {}, places_locked: false, tasks: [], open: "", shown: "", day_used: 0, day_by: [], day_asked: 0, day_any: false, told: [], fresh: false, fresh_tasks: false, part_tries: 0u64, part_checked_ns: 0u64, part_waiting: false, base_moved: false }
 }
 
 /// Runs until `Quit`, or until the log cannot be used.

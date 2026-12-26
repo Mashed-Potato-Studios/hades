@@ -59,32 +59,34 @@ priv fn part_waits_for_base(g: hades.core.Task, at: u64, tasks: Vec<hades.core.T
 }
 
 /// Starts one due part from the newest commit of the base branch, unless its task already exists.
-priv fn desk_start_part(mut d: Desk, w: Wires, g: hades.core.Task, at: u64, id: str) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+priv fn desk_start_part(mut d: Desk, w: Wires, g: hades.core.Task, at: u64, id: str) -> bool needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    d.part_tries += 1u64
+    if part_waits_for_base(g.clone(), at, d.tasks.clone()) { return true }
     let base = try {
         hades.engine.commit_id(hades.engine.repo_place(g.repo), "refs/heads/${g.base_branch}")?
     } catch {
         hades.engine.GitError.Failed { command, detail } => {
             tell_once(mut d, w, id, "A part of the goal could not start: git $command: $detail")
-            return
+            return false
         }
         std.sys.IoError { kind, path } => {
             tell_once(mut d, w, id, "A part of the goal could not start: $path: $kind")
-            return
+            return false
         }
     }
-    if part_waits_for_base(g.clone(), at, d.tasks.clone()) { return }
     let part = g.parts[at].clone()
     let body: hades.core.Body = .PartCreated {
         title: part.title.clone(), repo: g.repo.clone(), base_branch: g.base_branch.clone(), base_commit: base
         local_network: g.local_network, goal: g.id.clone(), brief: part.brief.clone(), builder: part.builder.clone()
     }
-    if !hades.engine.append_after(0u64, d.config.device, id, hades.core.engine(), body)? { return }
+    if !hades.engine.append_after(0u64, d.config.device, id, hades.core.engine(), body)? { return false }
     let made = hades.engine.load(id)?
-    if made.is_empty() { return }
+    if made.is_empty() { return false }
     let t = hades.core.replay(made)?
     d.tasks.push(t.clone())
     go_on(w, t)
     tell(w, .TaskChanged { task: t, added: made })
+    false
 }
 
 /// Whether any part of the approved goal has no task yet.
@@ -100,12 +102,14 @@ priv fn has_missing_part(d: Desk, g: hades.core.Task) -> bool {
 priv fn start_due_parts(mut d: Desk, w: Wires) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
     let goals: Vec<hades.core.Task> = []
     for t in d.tasks { if t.is_goal && t.status is .Merged && t.parts.len() > 0u64 { goals.push(t.clone()) } }
+    let waiting = false
     for g in goals {
         if !has_missing_part(d, g) { continue }
         let due = hades.core.due_parts(g, d.tasks)
         for at in due {
             let id = hades.core.part_id(g.id, at)
-            desk_start_part(mut d, w, g, at, id)?
+            if desk_start_part(mut d, w, g, at, id)? { waiting = true }
         }
     }
+    d.part_waiting = waiting
 }
