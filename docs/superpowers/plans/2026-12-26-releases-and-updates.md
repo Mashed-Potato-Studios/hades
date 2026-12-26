@@ -231,6 +231,7 @@ pub fn system_name(os: std.os.Os, arm: bool) -> str    // "mac-arm64", "linux-x6
 - [ ] `sign_newest(bytes) -> signature` through `SecKeyCreateSignature`. After signing, the program checks the signature with `rs256_ok` and the public key in `pkg/app/update_keys.blood`. When that fails nothing is uploaded.
 - [ ] macOS ties a key to the program that made it. The release program is therefore itself signed with the person's certificate by `release install`, so that a newly built one is not asked about at three in the morning.
 - [ ] The spare: the person puts in a USB stick and types `openssl genrsa -aes256 -out /Volumes/STICK/hades-spare.pem 3072` and `openssl rsa -in … -pubout`. The program takes only the public half. `release status` reminds until `spare_put_away` is true in the settings. How to sign with it later stands in `docs/releases.md`.
+- [ ] `newest.json` names only the update archive (`.tar.gz`) of each system, never the disk image: `release mac` gives both with the system `mac-arm64`, and `open_newest` refuses two files for one system. The disk image is for the download page. Before signing, the program reads its own file back with the same checks.
 - [ ] Commit `feat: a key that signs what is new`.
 
 ### Task 9: Invites and upload
