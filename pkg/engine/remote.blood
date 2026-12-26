@@ -3,7 +3,15 @@
 namespace hades.engine
 
 /// Where and with what Git talks to GitHub. `url` has no name and no password in it. No Show.
-pub struct Remote { pub url: str, pub token: str, pub requests: str }
+pub struct Remote {
+    pub url: str
+    pub token: str
+    pub requests: str
+    /// Tests may use another program; the app keeps the usual one.
+    pub program: str = GIT_PROGRAM
+    /// Tests may allow file addresses in their scratch repositories; the app does not.
+    pub allow_file: bool = false
+}
 
 @derive(Eq, Show)
 pub enum RemoteError {
@@ -22,6 +30,8 @@ pub enum Pushed {
 priv const NET_TIMEOUT_NS: u64 = 600_000_000_000
 priv const WHY_LFS: str = "This change holds files kept with Git LFS. Hades cannot send those yet."
 priv const WHY_BRANCH: str = "That branch name cannot be used."
+priv const WHY_SETTINGS: str = "The project's Git settings send the address somewhere else."
+priv const WHY_INCLUDE: str = "The project's Git settings include another file."
 
 /// One network command's output, with the token gone.
 priv struct NetOut {
@@ -29,6 +39,7 @@ priv struct NetOut {
     pub text: str = ""
     pub stopped: bool = false
     pub trouble: str = ""
+    pub refused: bool = false
 }
 
 priv fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
@@ -48,26 +59,59 @@ priv fn credential_path(r: Remote) -> str needs { std.sys.Clock } {
     "${r.requests}/cred-${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}"
 }
 
-/// The test-only value lets file addresses work in the scratch repositories of tests.
-priv fn test_file_allowed() -> bool needs { std.sys.Env } {
-    match std.sys.Env.var("HADES_TEST_GIT_FILE") {
-        .Some(v) => v == "1"
-        .None => false
-    }
-}
-
-priv fn net_extra(path: str) -> GitExtra needs { std.sys.Env } {
+priv fn net_extra(r: Remote, path: str) -> GitExtra {
     let config: Vec<str> = [
         "credential.helper=",
         "credential.helper=store --file=$path",
         "protocol.allow=never",
         "protocol.https.allow=always",
+        "protocol.http.allow=never",
+        "protocol.ssh.allow=never",
+        "protocol.git.allow=never",
+        "protocol.ext.allow=never",
         "http.followRedirects=false",
+        "http.sslVerify=true",
+        "http.proxy=",
+        "http.extraHeader=",
+        "core.sshCommand=/usr/bin/false",
+        "core.askPass=/usr/bin/false",
     ]
-    if test_file_allowed() { config.push("protocol.file.allow=always") }
+    if r.allow_file { config.push("protocol.file.allow=always") } else { config.push("protocol.file.allow=never") }
+    // URL-specific settings win over the plain ones, also over `-c`, so close the
+    // dangerous keys for this exact address too.
+    if r.url.starts_with("https://") {
+        config.push("http.${r.url}.sslVerify=true")
+        config.push("http.${r.url}.proxy=")
+        config.push("http.${r.url}.extraHeader=")
+        config.push("http.${r.url}.followRedirects=false")
+    }
     GitExtra {
         config, env: ["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"], timeout_ns: NET_TIMEOUT_NS
+        program: r.program.clone()
     }
+}
+
+/// Why the project's own Git settings are refused before a command that carries the token.
+priv fn settings_trouble(repo: str, url: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let extra = GitExtra { env: ["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"] }
+    let out = try {
+        git_raw(repo_place(repo), ["config", "--local", "--no-includes", "--null", "--list"], false, "", extra)?
+    } catch {
+        GitError.Failed { .. } => return ""
+        std.sys.IoError { .. } => return ""
+    }
+    if out.code != 0 { return "" }
+    for entry in out.text.split("\0") {
+        if entry.is_empty() { continue }
+        let at = entry.find("\n") ?? entry.len
+        let key = std.text.lower(entry[0..at].clone())
+        let value = if at < entry.len { entry[at + 1..entry.len].clone() } else { "" }
+        if key.starts_with("include.") || key.starts_with("includeif.") { return WHY_INCLUDE.clone() }
+        if key.starts_with("url.") && (key.ends_with(".insteadof") || key.ends_with(".pushinsteadof")) {
+            if url.starts_with(value) { return WHY_SETTINGS.clone() }
+        }
+    }
+    ""
 }
 
 /// Without a scheme's address left in the text.
@@ -97,6 +141,8 @@ priv fn safe_line(text: str, token: str) -> str {
 priv fn net_git(
     repo: str, r: Remote, args: Vec<str>, keep_going: () -> bool
 ) -> NetOut needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let settings = settings_trouble(repo, r.url)
+    if !settings.is_empty() { return NetOut { code: 1, stopped: false, trouble: settings, refused: true } }
     let ready = try { std.sys.Fs.make_dir_all(r.requests)?; true } catch { std.sys.IoError { .. } => false }
     if !ready { return NetOut { code: 1, stopped: false, trouble: "The requests folder could not be made." } }
     let path = credential_path(r)
@@ -108,7 +154,7 @@ priv fn net_git(
         std.sys.IoError { .. } => false
     }
     if !made { return NetOut { code: 1, stopped: false, trouble: "The credential file could not be made." } }
-    let extra = net_extra(path)
+    let extra = net_extra(r, path)
     let trouble = ""
     let ran: Option<GitOut> = try {
         .Some(git_raw_going(repo_place(repo), args, false, "", extra, keep_going)?)
@@ -213,7 +259,9 @@ priv fn refusal_why(text: str, token: str) -> str {
 }
 
 priv fn push_result(out: NetOut, token: str) -> Pushed {
-    if out.stopped || !out.trouble.is_empty() { return .NoAnswer }
+    if out.stopped { return .NoAnswer }
+    if out.refused { return .Refused { why: out.trouble.clone() } }
+    if !out.trouble.is_empty() { return .NoAnswer }
     if out.code == 0 { return .Done }
     let text = out.text
     if text.contains("non-fast-forward") || text.contains("fetch first") { return .Behind }
@@ -235,11 +283,9 @@ pub fn fetch_pull(
     if !branch_ok(repo, base) { fail .Failed { why: WHY_BRANCH } }
     let head_ref = "refs/hades/pull/$number/head"
     let base_ref = "refs/hades/pull/$number/base"
-    delete_ref(repo, head_ref)
-    delete_ref(repo, base_ref)
     let args: Vec<str> = [
         "fetch", "--no-tags", "--no-recurse-submodules", r.url.clone(),
-        "refs/pull/$number/head:$head_ref", "refs/heads/$base:$base_ref",
+        "+refs/pull/$number/head:$head_ref", "+refs/heads/$base:$base_ref",
     ]
     let out = net_git(repo, r, args, keep_going)
     if out.stopped || !out.trouble.is_empty() || out.code != 0 { fail fetch_failure(out, r.token, "fetch the pull request") }
@@ -255,8 +301,7 @@ pub fn fetch_base(
 ) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { RemoteError } {
     if !branch_ok(repo, base) { fail .Failed { why: WHY_BRANCH } }
     let ref = "refs/hades/base/$base"
-    delete_ref(repo, ref)
-    let args: Vec<str> = ["fetch", "--no-tags", "--no-recurse-submodules", r.url.clone(), "refs/heads/$base:$ref"]
+    let args: Vec<str> = ["fetch", "--no-tags", "--no-recurse-submodules", r.url.clone(), "+refs/heads/$base:$ref"]
     let out = net_git(repo, r, args, keep_going)
     if out.stopped || !out.trouble.is_empty() || out.code != 0 { fail fetch_failure(out, r.token, "fetch the base branch") }
     try { commit_id(repo_place(repo), ref)? } catch { GitError.Failed { .. } | std.sys.IoError { .. } => fail .Failed { why: "The fetched base commit could not be read." } }
@@ -279,6 +324,7 @@ pub fn push_new(
         "--force-with-lease=refs/heads/$branch:", r.url.clone(), "$commit:refs/heads/$branch",
     ]
     let out = net_git(repo, r, args, keep_going)
+    if out.refused { return .Refused { why: out.trouble.clone() } }
     if out.stopped || !out.trouble.is_empty() { return .NoAnswer }
     if out.code == 0 { return .Done }
     if !out.text.contains("stale info") { return push_result(out, r.token) }
@@ -286,6 +332,7 @@ pub fn push_new(
     // way to it that is not already in the base branch.
     let fetch_args: Vec<str> = ["fetch", "--no-tags", "--no-recurse-submodules", r.url.clone(), "refs/heads/$branch"]
     let fetched = net_git(repo, r, fetch_args, keep_going)
+    if fetched.refused { return .Refused { why: fetched.trouble.clone() } }
     if fetched.stopped || !fetched.trouble.is_empty() { return .NoAnswer }
     if fetched.code != 0 { return push_result(fetched, r.token) }
     let p = repo_place(repo)

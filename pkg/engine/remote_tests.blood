@@ -20,13 +20,20 @@ priv fn make_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !std.sys.Fs.exists(path)? { std.sys.Fs.make_dir_all(path)? }
 }
 
-/// The test's own HOME and the test-only value that lets Git use file addresses.
+/// The test's own HOME.
 priv fn use_web(w: Web) needs { std.sys.Env.TestControl } {
     std.sys.Env.Test.set("HOME", "${w.l.root}/home")
-    std.sys.Env.Test.set("HADES_TEST_GIT_FILE", "1")
 }
 
-priv fn remote_of(w: Web) -> Remote { Remote { url: w.url.clone(), token: w.token.clone(), requests: w.requests.clone() } }
+priv fn remote_of(w: Web) -> Remote {
+    Remote { url: w.url.clone(), token: w.token.clone(), requests: w.requests.clone(), allow_file: true }
+}
+
+priv fn remote_with_program(w: Web, program: str) -> Remote {
+    Remote {
+        url: w.url.clone(), token: w.token.clone(), requests: w.requests.clone(), allow_file: true, program: program.clone()
+    }
+}
 
 priv fn web_write(w: Web, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let at = std.path.OsPath.from_str(path)
@@ -183,7 +190,6 @@ test "the token is in no argument or environment, and the credential file is pri
         defer std.r#test.TempDir.close_quiet(move tmp)
         let w = make_web(tmp.path())?
         use_web(w)
-        let r = remote_of(w)
         let base = head_of(w.l, "main")?
         let (ws, t) = task_work(w, base)?
         let c1 = add_commit(ws, base, "b.txt", "b\n", "Add b")?
@@ -191,7 +197,7 @@ test "the token is in no argument or environment, and the credential file is pri
         let program = "${w.l.root}/git-stand-in"
         let script = "#!/bin/sh\ncred=\"\"\nfor a in \"$$@\"; do\n  case \"$$a\" in\n    credential.helper=store*) cred=\"$${a#*--file=}\" ;;\n  esac\ndone\n{\n  printf 'ARGS:%s\\n' \"$$*\"\n  env\n  if [ -n \"$$cred\" ] && [ -f \"$$cred\" ]; then\n    printf 'MODE:%s\\n' \"$$(if [ \"$$(uname)\" = Darwin ]; then stat -f %Lp \"$$cred\"; else stat -c %a \"$$cred\"; fi)\"\n    printf 'LEN:%s\\n' \"$$(wc -c < \"$$cred\" | tr -d ' ')\"\n  fi\n} >> '$log'\nexec /usr/bin/git \"$$@\"\n"
         web_write(w, program, script)?
-        std.sys.Env.Test.set("HADES_TEST_GIT_PROGRAM", program)
+        let r = remote_with_program(w, program)
         assert push_new(w.l.repo, r, t, "show-tides", c1, { => true }) == .Done
         let _ = fetch_base(w.l.repo, r, "main", { => true })?
         let text = std.sys.Fs.read_text(log)?
@@ -200,6 +206,10 @@ test "the token is in no argument or environment, and the credential file is pri
         assert text.contains("GIT_CONFIG_GLOBAL=/dev/null")
         assert text.contains("GIT_CONFIG_NOSYSTEM=1")
         assert text.contains("GIT_TERMINAL_PROMPT=0")
+        assert text.contains("http.sslVerify=true")
+        assert text.contains("http.followRedirects=false")
+        assert text.contains("http.proxy=")
+        assert text.contains("core.sshCommand=/usr/bin/false")
         assert text.contains("MODE:600")
         assert text.contains("LEN:${"https://x-access-token:${w.token}@github.com\n".len}")
         assert requests_clean(w)
@@ -312,5 +322,121 @@ test "a conflict in both moves is handled after fetching from the second reposit
         let done = commit_work(ws, merged, "Merge main", builder())? ?? ""
         assert sync_base(ws, "main", refs)? == .UpToDate && commit_id(ws.place(), "HEAD")? == done
         forget_pull(w.l.repo, 43)
+    }
+}
+
+priv fn pull_and_moved(w: Web) -> (str, str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let base = head_of(w.l, "main")?
+    w.l.run("git checkout -q -b pr-work '$base' && echo pr > pr.txt && git add . && git commit -qm pr && git push -q origin pr-work:refs/pull/43/head && git checkout -q -b moved-work '$base' && echo moved > moved.txt && git add . && git commit -qm moved && git push -q origin moved-work:refs/heads/main && git checkout -q main")?
+    let p = repo_place(w.l.repo)
+    (commit_id(p, "refs/heads/pr-work")?, commit_id(p, "refs/heads/moved-work")?)
+}
+
+test "a failed or stopped fetch leaves the hidden refs as they were" {
+    provide { WebHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-remote")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = make_web(tmp.path())?
+        use_web(w)
+        let r = remote_of(w)
+        let (pr, moved) = pull_and_moved(w)?
+        assert fetch_pull(w.l.repo, r, 43, "main", { => true })? == (pr.clone(), moved.clone())
+        assert fetch_base(w.l.repo, r, "main", { => true })? == moved
+        let p = repo_place(w.l.repo)
+        let bad = Remote {
+            url: "file://${w.l.root}/gone.git", token: w.token.clone(), requests: w.requests.clone(), allow_file: true
+        }
+        let failed = try { let _ = fetch_pull(w.l.repo, bad, 43, "main", { => true })?; false } catch { RemoteError.Failed { .. } => true }
+        assert failed
+        assert commit_id(p, "refs/hades/pull/43/head")? == pr
+        assert commit_id(p, "refs/hades/pull/43/base")? == moved
+        let base_failed = try { let _ = fetch_base(w.l.repo, bad, "main", { => true })?; false } catch { RemoteError.Failed { .. } => true }
+        assert base_failed && commit_id(p, "refs/hades/base/main")? == moved
+        let slow = "${w.l.root}/slow-git"
+        web_write(w, slow, "#!/bin/sh\nfor a in \"$$@\"; do\n  if [ \"$$a\" = fetch ]; then sleep 5; fi\ndone\nexec /usr/bin/git \"$$@\"\n")?
+        let rs = remote_with_program(w, slow)
+        let start = std.sys.Clock.now()
+        let stopped = try { let _ = fetch_pull(w.l.repo, rs, 43, "main", { => std.sys.Clock.now() - start < 300_000_000 })?; false } catch { RemoteError.Failed { .. } => true }
+        assert stopped && std.sys.Clock.now() - start < 4_000_000_000
+        assert commit_id(p, "refs/hades/pull/43/head")? == pr
+        assert commit_id(p, "refs/hades/pull/43/base")? == moved
+        let start_base = std.sys.Clock.now()
+        let stopped_base = try { let _ = fetch_base(w.l.repo, rs, "main", { => std.sys.Clock.now() - start_base < 300_000_000 })?; false } catch { RemoteError.Failed { .. } => true }
+        assert stopped_base && commit_id(p, "refs/hades/base/main")? == moved
+        assert requests_clean(w)
+    }
+}
+
+test "a history written anew at the server is taken over by fetch_pull and fetch_base" {
+    provide { WebHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-remote")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = make_web(tmp.path())?
+        use_web(w)
+        let r = remote_of(w)
+        let (pr1, main1) = pull_and_moved(w)?
+        assert fetch_pull(w.l.repo, r, 43, "main", { => true })? == (pr1.clone(), main1.clone())
+        assert fetch_base(w.l.repo, r, "main", { => true })? == main1
+        w.l.run("git checkout -q --orphan pr-new && git commit -q --allow-empty -m new-pr && git push -q --force origin pr-new:refs/pull/43/head && git checkout -q --orphan main-new && git commit -q --allow-empty -m new-main && git push -q --force origin main-new:refs/heads/main && git checkout -q main && git branch -D pr-new main-new")?
+        let bare = GitPlace { git_dir: w.remote.clone(), work_tree: "" }
+        let new_pr = commit_id(bare, "refs/pull/43/head")?
+        let new_main = commit_id(bare, "refs/heads/main")?
+        assert new_pr != pr1 && new_main != main1
+        assert fetch_pull(w.l.repo, r, 43, "main", { => true })? == (new_pr.clone(), new_main.clone())
+        let p = repo_place(w.l.repo)
+        assert commit_id(p, "refs/hades/pull/43/head")? == new_pr
+        assert commit_id(p, "refs/hades/pull/43/base")? == new_main
+        assert fetch_base(w.l.repo, r, "main", { => true })? == new_main
+        assert commit_id(p, "refs/hades/base/main")? == new_main
+    }
+}
+
+test "the program and file addresses come from values, not the environment" {
+    provide { WebHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-remote")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = make_web(tmp.path())?
+        use_web(w)
+        let base = head_of(w.l, "main")?
+        let (ws, t) = task_work(w, base)?
+        let c1 = add_commit(ws, base, "b.txt", "b\n", "Add b")?
+        std.sys.Env.Test.set("HADES_TEST_GIT_PROGRAM", "/nonexistent/git")
+        std.sys.Env.Test.set("HADES_TEST_GIT_FILE", "1")
+        let r = remote_of(w)
+        assert push_new(w.l.repo, r, t, "env-free", c1, { => true }) == .Done
+        std.sys.Env.Test.unset("HADES_TEST_GIT_PROGRAM")
+        let strict = Remote { url: w.url.clone(), token: w.token.clone(), requests: w.requests.clone() }
+        let allowed = try { let _ = fetch_base(w.l.repo, strict, "main", { => true })?; true } catch { RemoteError.Failed { .. } => false }
+        assert !allowed && requests_clean(w)
+    }
+}
+
+test "a project setting that rewrites the address or includes a file is refused" {
+    provide { WebHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-remote")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = make_web(tmp.path())?
+        use_web(w)
+        let r = remote_of(w)
+        let base = head_of(w.l, "main")?
+        w.l.run("git checkout -q -b pr-work '$base' && echo pr > pr.txt && git add . && git commit -qm pr && git push -q origin pr-work:refs/pull/43/head && git checkout -q main")?
+        let p = repo_place(w.l.repo)
+        let pr = commit_id(p, "refs/heads/pr-work")?
+        let _ = fetch_pull(w.l.repo, r, 43, "main", { => true })?
+        let other = "${w.l.root}/other.git"
+        w.l.run("git init -q --bare -b main '$other' && git config 'url.file://$other/.insteadOf' '${w.url}'")?
+        let why = try { let _ = fetch_pull(w.l.repo, r, 43, "main", { => true })?; "" } catch { RemoteError.Failed { why } => why }
+        assert why == "The project's Git settings send the address somewhere else."
+        assert commit_id(p, "refs/hades/pull/43/head")? == pr
+        w.l.run("git config --unset 'url.file://$other/.insteadOf' && git config include.path '../other-config'")?
+        let included = try { let _ = fetch_base(w.l.repo, r, "main", { => true })?; "" } catch { RemoteError.Failed { why } => why }
+        assert included == "The project's Git settings include another file."
+        w.l.run("git config --unset include.path")?
+        let (ws, t) = task_work(w, base)?
+        let c1 = add_commit(ws, base, "b.txt", "b\n", "Add b")?
+        w.l.run("git config 'url.file://$other/.insteadOf' '${w.url}'")?
+        let pushed = push_new(w.l.repo, r, t, "refused-push", c1, { => true })
+        assert pushed == .Refused { why: "The project's Git settings send the address somewhere else." }
+        assert requests_clean(w)
     }
 }
