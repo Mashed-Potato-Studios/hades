@@ -7,21 +7,43 @@ pub enum BrowserError { Failed }
 /// Where a web address is shown to the person.
 pub service Browser { fn open(url: str) fails { BrowserError }; }
 
-/// The Mac's default browser. The address holds the secret of one attempt, so it goes through standard
-/// input. As an argument of `/usr/bin/open` every program on this Mac could read it.
-pub layer MacBrowser: Browser needs { std.sys.Process } {
+/// What one program is given: where it is, its arguments and its standard input.
+@derive(Eq, Show)
+pub struct Launch { pub program: str, pub args: Vec<str>, pub input: str }
+
+/// The command that opens `url`, or `None` on a system Hades does not open addresses on yet.
+pub fn browser_launch(system: std.os.Os, url: str) -> Option<Launch> {
+    if system is .MacOs {
+        // The address holds the secret of one attempt, so it goes through standard input. As an
+        // argument of `/usr/bin/open` every program on this computer could read it.
+        .Some(Launch { program: "/usr/bin/osascript", args: ["-"], input: "open location \"$url\"" })
+    } else if system is .Linux {
+        // The address is an argument here, but a browser on Linux gets it as one anyway. Who answers
+        // is checked with PKCE and the state, so it does not depend on the address staying unseen.
+        .Some(Launch { program: "/usr/bin/xdg-open", args: [url.clone()], input: "" })
+    } else { .None }
+}
+
+/// Opens the browser's command line and waits for it to finish, with its output thrown away so that
+/// a program that outlives its parent cannot hold a pipe open.
+priv fn run_launch(launch: Launch, timeout_ns: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(launch.program)
+    for a in launch.args { std.sys.arg(mut cmd, a) }
+    try {
+        let opts = std.sys.SpawnOptions { stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
+        let child = std.sys.spawn_io(cmd, opts)?
+        defer child.abort()
+        child.write_all(launch.input)?
+        child.close_stdin()
+        child.wait_within(timeout_ns)? is .Some(.Code { code: 0 })
+    } catch { std.sys.IoError { kind: _, path: _ } => false }
+}
+
+pub layer SystemBrowser: Browser needs { std.sys.Process } {
     fn open(url: str) fails { BrowserError } {
         if !charon.core.is_plain(url) || !(url.starts_with("https://") || url.starts_with("http://")) { fail .Failed }
-        let cmd = std.sys.command("/usr/bin/osascript")
-        std.sys.arg(mut cmd, "-")
-        try {
-            let opts = std.sys.SpawnOptions { stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
-            let child = std.sys.spawn_io(cmd, opts)?
-            defer child.abort()
-            child.write_all("open location \"$url\"")?
-            child.close_stdin()
-            if !(child.wait_within(10_000_000_000)? is .Some(.Code { code: 0 })) { fail BrowserError.Failed }
-        } catch { _ => fail BrowserError.Failed }
+        let .Some(launch) = browser_launch(std.os.target(), url) else { fail .Failed }
+        if !run_launch(launch, 10_000_000_000) { fail .Failed }
     }
 }
 
@@ -31,17 +53,23 @@ pub enum ClipboardError { Failed }
 /// Where an invite link is put for the person to paste it.
 pub service Clipboard { fn put(text: str) fails { ClipboardError }; }
 
-/// The Mac's clipboard. The link holds a secret, so it goes through standard input, as in `MacBrowser`.
-pub layer MacClipboard: Clipboard needs { std.sys.Process } {
+/// The clipboard command, or `None` on a system Hades has no clipboard tool for yet. The link holds
+/// a secret, so it always goes through standard input.
+pub fn clipboard_launch(system: std.os.Os, text: str, wayland: bool) -> Option<Launch> {
+    if system is .MacOs {
+        .Some(Launch { program: "/usr/bin/pbcopy", args: [], input: text.clone() })
+    } else if system is .Linux {
+        if wayland {
+            .Some(Launch { program: "/usr/bin/wl-copy", args: [], input: text.clone() })
+        } else {
+            .Some(Launch { program: "/usr/bin/xclip", args: ["-selection", "clipboard"], input: text.clone() })
+        }
+    } else { .None }
+}
+
+pub layer SystemClipboard(wayland: bool): Clipboard needs { std.sys.Process } {
     fn put(text: str) fails { ClipboardError } {
-        let cmd = std.sys.command("/usr/bin/pbcopy")
-        try {
-            let opts = std.sys.SpawnOptions { stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
-            let child = std.sys.spawn_io(cmd, opts)?
-            defer child.abort()
-            child.write_all(text)?
-            child.close_stdin()
-            if !(child.wait_within(10_000_000_000)? is .Some(.Code { code: 0 })) { fail ClipboardError.Failed }
-        } catch { _ => fail ClipboardError.Failed }
+        let .Some(launch) = clipboard_launch(std.os.target(), text, wayland) else { fail .Failed }
+        if !run_launch(launch, 10_000_000_000) { fail .Failed }
     }
 }

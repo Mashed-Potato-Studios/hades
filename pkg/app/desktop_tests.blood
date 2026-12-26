@@ -1,0 +1,121 @@
+/// Opening addresses, showing files and choosing a folder on each system.
+namespace hades.app
+
+priv fn dc(program: str, args: Vec<str>) -> DesktopCommand { DesktopCommand { program: program.clone(), args: args.clone() } }
+
+priv fn dk_file(dir: str, name: str, script: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/$name.sh"
+    std.sys.Fs.write_atomic(path, script)?
+    path
+}
+
+priv fn dk_drain(w: Wires) -> Vec<Command> {
+    let out: Vec<Command> = []
+    while w.commands.try_recv() is .Ok(c) { out.push(c) }
+    out
+}
+
+test "Linux opens only web addresses and shows a file's folder with xdg-open" {
+    assert open_url_command(.Linux, "https://accounts.example.com/x") == .Some(dc("/usr/bin/xdg-open", ["https://accounts.example.com/x"]))
+    assert open_url_command(.Linux, "http://127.0.0.1:4400/x") == .Some(dc("/usr/bin/xdg-open", ["http://127.0.0.1:4400/x"]))
+    assert open_url_command(.Linux, "mailto:a@example.com") is .None
+    assert open_url_command(.Linux, "file:///tmp/x") is .None
+    assert open_url_command(.MacOs, "https://accounts.example.com/x") is .None
+    assert reveal_command(.Linux, "/home/ada/app/file.txt") == .Some(dc("/usr/bin/xdg-open", ["/home/ada/app"]))
+    assert reveal_command(.Linux, "/file") == .Some(dc("/usr/bin/xdg-open", ["/"]))
+    assert reveal_command(.Linux, "/") == .Some(dc("/usr/bin/xdg-open", ["/"]))
+    assert reveal_command(.MacOs, "/home/ada/app/file.txt") is .None
+    assert zenity_command("Choose") == .Some(dc("/usr/bin/zenity", ["--file-selection", "--directory", "--title=Choose"]))
+    assert kdialog_command() == .Some(dc("/usr/bin/kdialog", ["--getexistingdirectory"]))
+}
+
+test "on the Mac the desktop host is used as before" {
+    provide { ui.desktop.Host.Memory, hades.app.Desktop, std.sys.SystemProcess } {
+        ui.desktop.open_url("https://example.com/page")?
+        ui.desktop.reveal_file("/home/ada/app/file.txt")?
+        assert ui.desktop.MemoryDesktopCtrl.opened_urls() == ["https://example.com/page"]
+        assert ui.desktop.MemoryDesktopCtrl.revealed_files() == ["/home/ada/app/file.txt"]
+    }
+}
+
+test "on the Mac choosing a folder uses the system picker and a choice opens the project" {
+    provide { ui.desktop.Host.Memory, hades.app.Desktop, std.sys.SystemProcess } {
+        let w = new_wires()
+        defer drop_wires(move w)
+        let s = State { problem: "Old problem", ..a_state() }
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/picked/repo"]))
+        let picker = new_folder_picker()
+        choose_folder(mut picker, mut s, w)
+        close_folder_picker(move picker)
+        assert s.problem.is_empty() && s.window.menu is .Closed
+        let sent = dk_drain(w)
+        let opened = false
+        for c in sent { if c is .OpenProject { path } && path == "/picked/repo" { opened = true } }
+        assert opened
+    }
+}
+
+test "the Linux picker takes a path, cancels on exit 1, and falls back to kdialog" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SleepSys } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-desktop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let good = dk_file(tmp.path(), "good", "printf '/tmp/a folder\\n'\n")?
+        let cancel = dk_file(tmp.path(), "cancel", "exit 1\n")?
+        let s = a_state()
+        let picker = new_folder_picker()
+        let started = start_picker(mut picker, DesktopCommand { program: "/bin/sh", args: [good.clone()] }, DesktopCommand { program: "/does/not/exist/kdialog", args: [] })
+        assert started is .Started
+        let turn = dk_wait(mut picker, mut s)
+        assert turn.finished && turn.changed && turn.picked == .Some("/tmp/a folder")
+        let started2 = start_picker(mut picker, DesktopCommand { program: "/does/not/exist/zenity", args: [] }, DesktopCommand { program: "/bin/sh", args: [cancel.clone()] })
+        assert started2 is .Started
+        let turn2 = dk_wait(mut picker, mut s)
+        assert turn2.finished && !turn2.changed && turn2.picked is .None
+        let started3 = start_picker(mut picker, DesktopCommand { program: "/does/not/exist/zenity", args: [] }, DesktopCommand { program: "/bin/sh", args: [good.clone()] })
+        assert started3 is .Started
+        let turn3 = dk_wait(mut picker, mut s)
+        assert turn3.picked == .Some("/tmp/a folder")
+        close_folder_picker(move picker)
+    }
+}
+
+priv fn dk_wait(mut picker: FolderPicker, mut s: State) -> PickTurn needs { std.sys.Process, std.sys.SleepSys } {
+    let turn = PickTurn {}
+    for _ in 0..500u64 {
+        turn = keep_folder_picker(mut picker, mut s)
+        if turn.finished { break }
+        std.sys.SleepSys.usleep(5_000i32)
+    }
+    turn
+}
+
+test "no picker program tells the person to type the folder, and only one picker runs at a time" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SleepSys } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-desktop-one")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s = State { problem: "Old", ..a_state() }
+        let picker = new_folder_picker()
+        choose_folder_linux(mut picker, mut s, DesktopCommand { program: "/does/not/exist/zenity", args: [] }, DesktopCommand { program: "/does/not/exist/kdialog", args: [] })
+        assert s.problem == "This computer has no folder picker. Type the folder's path instead."
+        close_folder_picker(move picker)
+        let sleeper = dk_file(tmp.path(), "sleeper", "sleep 10\n")?
+        let second = dk_file(tmp.path(), "second", "printf '/tmp/second\\n'\n")?
+        let picker2 = new_folder_picker()
+        choose_folder_linux(mut picker2, mut s, DesktopCommand { program: "/bin/sh", args: [sleeper.clone()] }, DesktopCommand { program: "/does/not/exist/kdialog", args: [] })
+        choose_folder_linux(mut picker2, mut s, DesktopCommand { program: "/bin/sh", args: [second.clone()] }, DesktopCommand { program: "/does/not/exist/kdialog", args: [] })
+        assert picker2.runs.len() == 1u64
+        let pid = picker2.runs[0].child.pid()
+        assert pid > 0u32
+        close_folder_picker(move picker2)
+        let gone = false
+        for _ in 0..200u64 {
+            if dk_pid_gone(pid.to_u64()) { gone = true; break }
+            std.sys.SleepSys.usleep(5_000i32)
+        }
+        assert gone
+    }
+}
+
+priv fn dk_pid_gone(pid: u64) -> bool needs { std.sys.Process } {
+    try { std.sys.Process.kill(pid, 0)?; false } catch { std.os.Errno { .. } => true }
+}

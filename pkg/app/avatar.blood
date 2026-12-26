@@ -3,11 +3,11 @@ namespace hades.app
 
 priv const AVATAR_SIZE: u64 = 96
 priv const MAX_PHOTO_BYTES: u64 = 262_144
+priv const MAX_PHOTO_SIDE: u64 = 2_048
+priv const AVATAR_PIXELS: u64 = MAX_PHOTO_SIDE * MAX_PHOTO_SIDE
+/// 0.16 of 255 is 41, the grey the old picture decoder flattened transparency onto.
+priv const AVATAR_GREY: u32 = 0x0029_2929
 priv const GITHUB_AVATARS: str = "https://avatars.githubusercontent.com/u/"
-
-pub shareable extern service AvatarDecoder {
-    fn decode(bytes: [u8], mut rgba: [u8]) -> i32 = "hades_decode_avatar"
-}
 
 priv fn avatar_address(source: str) -> str {
     if !source.starts_with(GITHUB_AVATARS) { return "" }
@@ -17,6 +17,38 @@ priv fn avatar_address(source: str) -> str {
     let digits: [u8] = id
     for n in digits { if n < '0' || n > '9' { return "" } }
     "$GITHUB_AVATARS$id?s=$AVATAR_SIZE"
+}
+
+/// Turns a picture into 96 by 96 straight RGBA, or `.None` when it is not one Hades will show.
+pub fn decode_avatar(bytes: [u8]) -> Option<Vec<u8>> {
+    if bytes.is_empty() || bytes.len() > MAX_PHOTO_BYTES { return .None }
+    let caps = image.Caps { max_pixels: AVATAR_PIXELS }
+    let .Some(header) = image.probe(bytes, caps) else { return .None }
+    if header.w == 0u32 || header.h == 0u32 || header.w.to_u64() > MAX_PHOTO_SIDE || header.h.to_u64() > MAX_PHOTO_SIDE { return .None }
+    let img = try { image.decode(bytes, caps)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { w: _, h: _ } => return .None
+    }
+    if img.w == 0u32 || img.h == 0u32 { return .None }
+    let side = if img.w < img.h { img.w } else { img.h }
+    let x0 = (img.w - side) / 2u32
+    let y0 = (img.h - side) / 2u32
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(side.to_u64() * side.to_u64() * 4u64)
+    let src: [u8] = img.pixels.view_of()
+    let row_bytes = side.to_u64() * 4u64
+    for y in 0..side {
+        let start = ((y0 + y).to_u64() * img.w.to_u64() + x0.to_u64()) * 4u64
+        let stop = start + row_bytes
+        pixels.push_bytes(src[start..stop])
+    }
+    let square = image.Image { w: side, h: side, pixels }
+    let scaled = try { image.resize(square, AVATAR_SIZE.to_u32(), AVATAR_SIZE.to_u32())? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { w: _, h: _ } => return .None
+    }
+    let flat = try { image.flatten_rgba(scaled, AVATAR_GREY)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { w: _, h: _ } => return .None
+    }
+    if flat.pixels.len() != AVATAR_SIZE * AVATAR_SIZE * 4u64 { return .None }
+    .Some(flat.pixels)
 }
 
 pub struct AvatarPhoto { pub source: str, pub rgba: Vec<u8> }
@@ -36,7 +68,7 @@ pub fn drop_avatars(move a: Avatars) {
     std.sync.Channel.release(move results)
 }
 
-priv fn avatar_pixels(url: str) -> Option<Vec<u8>> needs { http.Call, AvatarDecoder } {
+priv fn avatar_pixels(url: str) -> Option<Vec<u8>> needs { http.Call } {
     let request = http.ClientRequest.get(url)
         .with_timeout(http.ClientTimeout { connect_ms: 2_000, total_ms: 4_000 })
         .with_max_response_bytes(MAX_PHOTO_BYTES)
@@ -44,14 +76,10 @@ priv fn avatar_pixels(url: str) -> Option<Vec<u8>> needs { http.Call, AvatarDeco
         http.ClientError.Request { .. } | http.ClientError.Response { .. } => return .None
     }
     if reply.status != 200 { return .None }
-    provide { std.mem.Arena } {
-        let pixels: [u8] = std.slice.new<u8>(AVATAR_SIZE * AVATAR_SIZE * 4, 0u8)
-        if AvatarDecoder.decode(reply.body, mut pixels) != 1 { return .None }
-        .Some([b for b in pixels])
-    }
+    decode_avatar(reply.body)
 }
 
-pub fn Avatars.work(a: Avatars) needs { std.sys.Process, std.sys.Clock, AvatarDecoder } {
+pub fn Avatars.work(a: Avatars) needs { std.sys.Process, std.sys.Clock } {
     provide { charon.curl.Curl } {
         loop {
             let source = a.requests.recv() ?? return

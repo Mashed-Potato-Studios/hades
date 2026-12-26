@@ -1,12 +1,12 @@
 /// Opens the window and starts the two threads behind it.
 namespace hades.app.main
 
-bundle Mac = { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost }
+bundle Computer = { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost }
 
 /// What the terminal's shells need.
 bundle Shells = { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs }
 
-bundle System = { Mac, hades.app.WebLook, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Random, charon.crypto.System }
+bundle System = { Computer, hades.app.WebLook, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Random, charon.crypto.System }
 
 priv enum Part { Desk { config: hades.app.Config }, Line, Errands, Services, Work, Preview }
 
@@ -40,7 +40,7 @@ priv fn run_part(part: Part, dir: str, w: hades.app.Wires) needs { System } fail
         .Services => {
             let pass = hades.app.share_pass_lock(w.pass)
             defer hades.app.drop_pass_lock(move pass)
-            provide { charon.curl.Curl, charon.client.MacBrowser } {
+            provide { charon.curl.Curl, charon.client.SystemBrowser } {
                 provide { hades.connect.LivePass(hades.connect.real_places()) } {
                     provide { hades.app.OnePass(pass) } { hades.app.run_services(dir, hades.connect.real_places(), w) }
                 }
@@ -58,8 +58,10 @@ priv fn part_thread(part: Part, dir: str, w: hades.app.Wires) needs { System } {
         ""
     } catch {
         hades.engine.StoreError.Unreadable(id) => "The log holds an entry this version cannot read: $id."
-        ui.desktop.CredentialError.NotFound | ui.desktop.CredentialError.AccessDenied | ui.desktop.CredentialError.InvalidKey
-        | ui.desktop.CredentialError.InvalidSecret | ui.desktop.CredentialError.Unsupported | ui.desktop.CredentialError.Failed => "The stored keys cannot be used."
+        ui.desktop.CredentialError.Unsupported | ui.desktop.CredentialError.AccessDenied =>
+            if std.os.target() is .Linux { "Hades keeps keys in your system's password store, and none is running. Install gnome-keyring or KeePassXC and libsecret, then open Hades again." } else { "The stored keys cannot be used." }
+        ui.desktop.CredentialError.NotFound | ui.desktop.CredentialError.InvalidKey
+        | ui.desktop.CredentialError.InvalidSecret | ui.desktop.CredentialError.Failed => "The stored keys cannot be used."
         hades.core.RuleError.NotCreated | hades.core.RuleError.AlreadyCreated | hades.core.RuleError.Finished | hades.core.RuleError.TaskPaused
         | hades.core.RuleError.WrongStation | hades.core.RuleError.WrongActor | hades.core.RuleError.SelfApproval | hades.core.RuleError.StaleCommit
         | hades.core.RuleError.NoCriteria | hades.core.RuleError.UncoveredCriterion | hades.core.RuleError.EmptyValue | hades.core.RuleError.NotApproved
@@ -94,22 +96,6 @@ priv fn serve_accounts(dir: str, a: Account, w: hades.app.Wires) needs { hades.a
     a.up.set(false)
 }
 
-/// The first line a program writes, or nothing if it fails.
-priv fn line_from(program: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } {
-    let said = ""
-    let spec = hades.engine.RunSpec { program: program.clone(), args: args.clone(), timeout_ns: 5_000_000_000 }
-    let _ = hades.engine.run_streaming(spec, { bytes => said.push(std.text.from_utf8_lossy(bytes)); said.len() < 1_000 }) catch { std.sys.IoError { kind: _, path: _ } => return "" }
-    charon.core.one_line(said, 60)
-}
-
-/// What the person called this computer, for the page that asks before a sign-in and for the list of devices.
-priv fn computer_name() -> str needs { std.sys.Process, std.sys.Clock } {
-    let given = line_from("/usr/sbin/scutil", ["--get", "ComputerName"])
-    if !given.is_empty() { return given }
-    let host = line_from("/bin/hostname", [])
-    if host.is_empty() { hades.app.DEVICE_NAME.clone() } else { host }
-}
-
 /// The client for one server, until it is told to end. The key is only for the server inside this app.
 priv fn work_with(a: Account, server: str, device: str) needs { charon.client.Working } {
     let ours = server == hades.accounts.ADDRESS
@@ -118,9 +104,9 @@ priv fn work_with(a: Account, server: str, device: str) needs { charon.client.Wo
 }
 
 /// Runs the client. Without the server it still knows who was signed in last.
-priv fn keep_account(a: Account, first: str) needs { ui.desktop.CredentialHost, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, charon.crypto.System } {
-    provide { charon.curl.Curl, charon.client.MacBrowser, charon.client.MacClipboard } {
-        let device = computer_name()
+priv fn keep_account(a: Account, first: str) needs { ui.desktop.CredentialHost, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, charon.crypto.System } {
+    provide { charon.curl.Curl, charon.client.SystemBrowser, charon.client.SystemClipboard(std.sys.Env.var("WAYLAND_DISPLAY") is .Some(display) && !display.is_empty()) } {
+        let device = hades.app.computer_name()
         let server = first.clone()
         loop {
             work_with(a, server, device)
@@ -144,22 +130,6 @@ priv fn take_outside(mut s: hades.app.State, w: hades.app.Wires, account: charon
     any
 }
 
-/// Asks for a project folder with the Mac's own picker. Nothing happens if the person cancels.
-priv fn choose_folder(mut s: hades.app.State, w: hades.app.Wires) needs { ui.desktop.Host } {
-    let picked = try {
-        ui.desktop.open_files(ui.desktop.OpenFileOptions { prompt: .Some("Choose"), can_choose_files: false, can_choose_directories: true })?
-    } catch { e => {
-        s.problem = "The folder picker did not open: $e"
-        .None
-    } }
-    if picked is .Some(paths) && paths.len() > 0 {
-        s.problem = ""
-        s.window.menu = .Closed
-        for c in hades.app.flush_layout(mut s) { let _ = w.commands.try_send(c.clone()) }
-        let _ = w.commands.try_send(.OpenProject { path: paths[0].clone() })
-    }
-}
-
 /// Opens ChatGPT's own page for limits and usage in the person's browser.
 priv fn manage_usage(mut s: hades.app.State) needs { ui.desktop.Host } {
     try { ui.desktop.open_url("https://chatgpt.com/settings/usage")? } catch { e => s.problem = "The browser did not open: $e" }
@@ -171,7 +141,7 @@ priv fn open_outside(mut s: hades.app.State) needs { ui.desktop.Host } {
     try { ui.desktop.open_url(s.browser.address)? } catch { e => s.problem = "The browser did not open: $e" }
 }
 
-priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, avatars: hades.app.Avatars) needs { ui.WindowHost, ui.desktop.Host, hades.app.TitleBar, hades.app.WebPane, Shells } {
+priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, avatars: hades.app.Avatars) needs { ui.WindowHost, ui.desktop.Host, std.sys.Process, hades.app.TitleBar, hades.app.WebPane, Shells } {
     let still = s.still
     let account = a.wires
     let server = hades.app.server_of(s.settings.config)
@@ -181,6 +151,7 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
     let follow = hades.app.Follow {}
     let faces_in = false
     let shells = hades.app.new_terminal_shells()
+    let picker = hades.app.new_folder_picker()
     let look_at: u64 = 0
     while r.next(
         mut s,
@@ -200,7 +171,7 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
                 if go is .Quit && s.ask_to_quit() { cmds.quit() }
                 if go is .TitleBarDoubleClick { hades.app.TitleBar.double_click() }
                 if go is .Auth(auth_msg) { s.auth.update(auth_msg, account) }
-                if go is .ChooseFolder { choose_folder(mut s, w) }
+                if go is .ChooseFolder { hades.app.choose_folder(mut picker, mut s, w) }
                 if go is .ManageUsage { manage_usage(mut s) }
                 if go is .Browser(.FocusAddress) { cmds.focus(hades.app.browser_address_id(s)) }
                 if go is .Browser(.OpenInBrowser) { open_outside(mut s) }
@@ -230,10 +201,18 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
         avatars.refresh(mut r, mut s)
         hades.app.keep_window(mut follow, mut r, mut s)
         hades.app.keep_shells(mut r, mut s, mut shells, w)
+        let picked = hades.app.keep_folder_picker(mut picker, mut s)
+        if picked.picked is .Some(path) {
+            hades.app.accept_folder(mut s, w, path)
+            r.invalidate(ui.app.MAIN)
+        } else if picked.changed {
+            r.invalidate(ui.app.MAIN)
+        }
         hades.app.keep_browser(mut s, mut r)
         hades.app.keep_proof(mut s, mut r)
         hades.app.keep_faces(mut faces_in, mut s, mut r)
     }
+    hades.app.close_folder_picker(move picker)
     hades.app.close_all_shells(move shells)
     hades.app.WebPane.close(0u64)
     // A layout moved just before the window closed has not been saved yet.
@@ -265,32 +244,12 @@ priv fn why_stopped(e: std.sys.IoError, dir: str) -> (str, str) {
     ("Hades could not use its data folder. ${if e.path.is_empty() { dir.clone() } else { e.path.clone() }}: ${e.kind}.", dir.clone())
 }
 
-/// Whether this Mac is set to Reduce Motion. The window library does not report it.
-priv fn reduce_motion() -> bool needs { std.sys.Process, std.sys.Clock } {
-    let on = false
-    let spec = hades.engine.RunSpec { program: "/usr/bin/defaults", args: ["read", "com.apple.universalaccess", "reduceMotion"], timeout_ns: 5_000_000_000 }
-    // Without the setting `defaults` fails, and that means motion is on.
-    let _ = hades.engine.run_streaming(spec, { bytes => if bytes.len() > 0 && bytes[0] == 49u8 { on = true }; true }) catch { std.sys.IoError { kind: _, path: _ } => return false }
-    on
-}
-
-/// Opens the data folder for this account only, and makes sure no other Hades is using it.
-priv fn open_home(dir: str) -> std.os.Fd needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(dir)?
-    let spec = hades.engine.RunSpec { program: "/bin/chmod", args: ["700", dir.clone()], timeout_ns: 5_000_000_000 }
-    let _ = hades.engine.run_streaming(spec, { _ => true })?
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/lock"), .ReadWriteCreate, 0o600)?
-    errdefer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
-    fd
-}
-
 /// Opens everything saved and runs until the window closes.
-priv fn run_app(dir: str) needs { Mac, hades.app.WebLook, hades.accounts.Machine, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, hades.app.TitleBar, hades.app.AvatarDecoder, hades.app.WebPane, Shells, charon.crypto.System } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
-    let lock = open_home(dir)?
+priv fn run_app(dir: str) needs { Computer, hades.app.WebLook, hades.accounts.Machine, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, hades.app.TitleBar, hades.app.WebPane, Shells, charon.crypto.System } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
+    let lock = hades.app.open_home(dir)?
     defer std.sys.Fs.close_quiet(move lock)
     let config = hades.app.load_config(dir)?
-    let still = reduce_motion()
+    let still = hades.app.reduce_motion()
     // Both threads share this connection. Two that open at the same instant refuse each other.
     provide { sql.sqlite.Open("$dir/hades.db", .{}) } {
         hades.engine.open_store()?
@@ -339,9 +298,19 @@ priv fn run_app(dir: str) needs { Mac, hades.app.WebLook, hades.accounts.Machine
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, hades.app.TitleBar, hades.app.AvatarDecoder, hades.app.WebPane.Mac, hades.app.WebPaneSys, hades.app.WebLook.Mac, ui.desktop.DesktopSys, ui.desktop.Host.Live, charon.client.Keychain, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Env.Snapshot, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks, pty.PtySys, std.os.Libc, charon.crypto.System } {
+    provide { ui.WindowHost, hades.app.TitleBar.Mac, hades.app.WebPane.Mac, hades.app.WebPaneSys, hades.app.WebLook.Mac, ui.desktop.DesktopSys, ui.desktop.Host.Live, hades.app.Desktop, charon.client.SystemKeys, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Env.Snapshot, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks, pty.PtySys, std.os.Libc, charon.crypto.System } {
         let args = std.os.args()
-        let dir = if args.len() > 0 { args[0].clone() } else { "${std.sys.Env.var("HOME") ?? "/var/empty"}/Library/Application Support/Hades" }
+        let dir = if args.len() > 0 { args[0].clone() } else {
+            match hades.app.data_dir() {
+                .Some(found) => found,
+                .None => {
+                    let why = "HOME is not set, so Hades does not know where its data folder is."
+                    std.sys.Stdio.eprintln("Hades could not start: $why")
+                    show_stopped(why, "")
+                    return 1
+                }
+            }
+        }
         let (why, file) = try {
             run_app(dir)?
             ("", "")
