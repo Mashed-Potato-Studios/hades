@@ -12,6 +12,7 @@
 
 - Work only in the folder you are given, and change only the files your task names, their `_tests` files, and new files your task names. If you need a change elsewhere, write the exact lines into your report instead.
 - Run `export PATH="$HOME/.blood/bin:$PATH"` first. `blood check PACKAGE`, `blood test PACKAGE -k "WORDS" --timeout 60`, `blood lint PACKAGE`, `blood show NAME`, `blood map NAMESPACE`. Guides: `~/.cache/blood-src/blood/docs/guide`. Blood's packages: `~/.cache/blood-src/blood/pkg`. Never search all of `~/.cache/blood-src`; name the package's folder.
+- **The app must build before every commit that touches `pkg/app`:** `blood build hades.app.main.main -o /tmp/hades-release/build-check`, then remove that file. `blood check` and all tests can pass while the build refuses the same code: on 2026-12-26 `run_app` was refused after one more `fork { … }` was added to it. New threads go into its list `parts`.
 - While you work, run single tests by name. Run the whole package only before a commit. Never run two `blood build` at once.
 - Tests first: write them, see them fail, then write the code. Functions under 50 lines, files under 400. Comments say why, in plain English, like the ones there.
 - A function never changes a value its caller still holds, except a `mut` parameter in the way the code there already does it.
