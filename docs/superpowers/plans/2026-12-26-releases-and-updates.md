@@ -152,12 +152,12 @@ pub fn read_verdict(json: str) -> Verdict
 pub fn make_mac_files(app: str, out: str, b: Build, s: ReleaseSettings, t: Tools) -> Vec<Made> fails { ReleaseError }
 ```
 
-- [ ] Order: zip the app with `ditto -c -k --keepParent`; `xcrun notarytool submit ZIP --keychain-profile PROFILE --wait --timeout 30m --output-format json`; on `Accepted` staple the **app**; make the `.tar.gz` from it with `COPYFILE_DISABLE=1`; make the image from the app and a link to `/Applications`; sign the image; send the image; staple it; `spctl -a -t open --context context:primary-signature -v` must accept it. Stapling the app itself matters because updates bring the app without the image.
-- [ ] When Apple refuses, the submission's log is fetched with `notarytool log ID` and its issues are named. Only `NoAnswer` is tried again: three times, after 1, 5 and 15 minutes.
-- [ ] SHA-256 comes from `charon.crypto.sha256` over the finished file, read in pieces.
-- [ ] `release mac 0.1.0` does Task 2 and this task and prints the files with size and SHA-256.
-- [ ] Tests with stand-ins: accepted, refused with two issues, no answer three times, no answer then accepted, a full disk (a stand-in for `hdiutil` that fails), and never an image after a refusal.
-- [ ] Commit `feat: the Mac app as a disk image that Apple has checked`.
+- [x] Order: zip the app with `ditto -c -k --keepParent`; `xcrun notarytool submit ZIP --keychain-profile PROFILE --wait --timeout 30m --output-format json`; on `Accepted` staple the **app**; make the `.tar.gz` from it with `COPYFILE_DISABLE=1`; make the image from the app and a link to `/Applications`; sign the image; send the image; staple it; `spctl -a -t open --context context:primary-signature -v` must accept it. Stapling the app itself matters because updates bring the app without the image.
+- [x] When Apple refuses, the submission's log is fetched with `notarytool log ID` and its issues are named. Only `NoAnswer` is tried again: three times, after 1, 5 and 15 minutes.
+- [x] SHA-256 comes from `charon.crypto.sha256` over the finished file, read in pieces.
+- [x] `release mac 0.1.0` does Task 2 and this task and prints the files with size and SHA-256.
+- [x] Tests with stand-ins: accepted, refused with two issues, no answer three times, no answer then accepted, a full disk (a stand-in for `hdiutil` that fails), and never an image after a refusal.
+- [x] Commit `feat: the Mac app as a disk image that Apple has checked`.
 
 **Before the reviewer's run, by the person:** `xcrun notarytool store-credentials hades`, typed in their own terminal with an app password made on Apple's site.
 

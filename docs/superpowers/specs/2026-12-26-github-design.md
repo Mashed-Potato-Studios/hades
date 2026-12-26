@@ -89,7 +89,7 @@
 | `hades.connect` | Connecting, renewing, disconnecting | Tasks |
 | `hades.github`, new | Asks GitHub and reads its answers into plain values; decides what may merge and what counts as news | Windows, tasks, Git |
 | `hades.engine`, `remote.blood` | Fetching and sending with Git, the only place that hands Git a token | Windows |
-| `hades.app`, the GitHub thread | Is the only one with the token. Does what the window asks, looks for news, writes events | How things are drawn |
+| `hades.app`, the GitHub thread | Is the only one with the token. Does what the window asks, looks for news, reports to the desk, which writes the events | How things are drawn |
 | `hades.app`, views | List, page, forms | The thread |
 
 Events are only added: opened, updated, sent back, watched, merged and closed. Old logs read as before. Hades from before this part cannot read a log with the new events; the update keeps a copy, as its design says.
