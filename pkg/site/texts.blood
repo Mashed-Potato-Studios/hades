@@ -1,0 +1,370 @@
+/// The page for a wrong address, the text pages and the list of what is new.
+namespace hades.site
+
+/// The page for an address that does not exist, with the line for an ended invite.
+pub fn not_found_page(i: SiteInput) -> str {
+    let b = http.HtmlBuf.with_capacity(4096u64)
+    page_open(mut b, "This page does not exist · Hades", "This page does not exist. Did you follow an invite? It may have ended. Ask for a new one.", "in no-container", false, false, i.contact)
+    b.open("main", [])
+    b.open("section", [("class", "plain")])
+    b.elem("h1", [], "This page does not exist")
+    b.elem("p", [("class", "lead")], "Did you follow an invite? It may have ended. Ask for a new one.")
+    b.open("p", [("class", "mt28")])
+    b.elem("a", [("class", "btn main"), ("href", "/")], "Go to the front page")
+    b.close("p")
+    b.close("section")
+    b.close("main")
+    foot(mut b, i.version)
+    close_page(mut b)
+    http.SafeHtml.into_str(b.finish())
+}
+
+/// "27 December 2026" from "2026-12-27".
+pub fn long_date(iso: str) -> str {
+    let parts = std.text.split(iso, "-")
+    if parts.len() != 3u64 { return iso.clone() }
+    let year = parts[0].trim().clone()
+    let month = parts[1].trim().clone()
+    let day_raw = parts[2].trim().clone()
+    if year.len() != 4u64 || month.len() != 2u64 || day_raw.is_empty() || day_raw.len() > 2u64 {
+        return iso.clone()
+    }
+    let m0 = month.byte(0)
+    let m1 = month.byte(1)
+    if m0 < '0' || m0 > '9' || m1 < '0' || m1 > '9' { return iso.clone() }
+    let month_num = (m0 - '0').to_u64() * 10u64 + (m1 - '0').to_u64()
+    let name = match month_num {
+        1u64 => "January", 2u64 => "February", 3u64 => "March", 4u64 => "April",
+        5u64 => "May", 6u64 => "June", 7u64 => "July", 8u64 => "August",
+        9u64 => "September", 10u64 => "October", 11u64 => "November", 12u64 => "December",
+        _ => return iso.clone(),
+    }
+    let day = day_raw.clone()
+    if day.len() == 2u64 && day.byte(0) == '0' { day = day[1..2].clone() }
+    "${day} ${name} ${year}"
+}
+
+/// The anchor for a news version, such as `v0-1-0`.
+pub fn version_anchor(version: str) -> str {
+    let out: str = "v"
+    for idx in 0..version.len() {
+        let c = version.byte(idx)
+        if c >= 'a' && c <= 'z' {
+            out.push_byte(c)
+        } else if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else if c >= '0' && c <= '9' {
+            out.push_byte(c)
+        } else if !out.ends_with("-") {
+            out.push_byte(45u8)
+        }
+    }
+    out
+}
+
+priv fn space_byte(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+priv fn block_line(line: str) -> bool {
+    line.starts_with("#") || line.starts_with("```") || line.starts_with("|")
+        || line == "---" || line == "==="
+}
+
+priv fn list_line(line: str) -> bool {
+    line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ")
+}
+
+priv fn first_paragraph(markdown: str) -> str {
+    let lines = std.text.split(markdown, "\n")
+    let out: str = ""
+    let started = false
+    for idx in 0..lines.len() {
+        let t = lines[idx].trim().clone()
+        if t.is_empty() {
+            if started { break }
+            continue
+        }
+        if !started {
+            if block_line(t) || list_line(t) { continue }
+            started = true
+            out.push(t)
+        } else {
+            if block_line(t) || list_line(t) { break }
+            out.push(" ")
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn strip_links(s: str) -> str {
+    let out: str = ""
+    let pos: u64 = 0u64
+    while pos < s.len() {
+        let lb = std.text.find_byte_in(s, pos, s.len(), 91u8)
+        if lb >= s.len() {
+            out.push(s[pos..s.len()])
+            break
+        }
+        let rb = std.text.find_byte_in(s, lb + 1u64, s.len(), 93u8)
+        if rb >= s.len() {
+            out.push(s[pos..s.len()])
+            break
+        }
+        if rb + 1u64 < s.len() && s.byte(rb + 1u64) == 40u8 {
+            let rp = std.text.find_byte_in(s, rb + 2u64, s.len(), 41u8)
+            if rp < s.len() {
+                out.push(s[pos..lb])
+                out.push(s[lb + 1u64..rb])
+                pos = rp + 1u64
+                continue
+            }
+        }
+        out.push(s[pos..lb + 1u64])
+        pos = lb + 1u64
+    }
+    out
+}
+
+priv fn strip_inline(s: str) -> str {
+    let t = strip_links(s)
+    t = std.text.replace(t, "**", "")
+    t = std.text.replace(t, "__", "")
+    t = std.text.replace(t, "`", "")
+    t = std.text.replace(t, "*", "")
+    std.text.replace(t, "_", "")
+}
+
+priv fn cut_words(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let end = limit
+    while end > 0u64 && (text.byte(end) & 0xC0u8) == 0x80u8 { end -= 1u64 }
+    if end == 0u64 { return "" }
+    if !space_byte(text.byte(end)) && !space_byte(text.byte(end - 1u64)) {
+        let at = end
+        while at > 0u64 {
+            if space_byte(text.byte(at - 1u64)) { break }
+            at -= 1u64
+        }
+        if at > 0u64 {
+            let cut = text[0..at - 1u64].clone()
+            return cut.trim()
+        }
+    }
+    let cut = text[0..end].clone()
+    cut.trim()
+}
+
+/// The first paragraph of Markdown as plain text, at most 160 characters, cut at a word.
+pub fn describe_markdown(markdown: str) -> str {
+    let words = strip_inline(first_paragraph(markdown))
+    cut_words(words, 160u64)
+}
+
+priv fn split_first_heading(markdown: str) -> (str, str) {
+    if !markdown.starts_with("# ") { return ("", markdown.clone()) }
+    let nl = std.text.find_byte_in(markdown, 0u64, markdown.len(), 10u8)
+    if nl >= markdown.len() {
+        return (markdown[2u64..markdown.len()].trim().clone(), "")
+    }
+    let title = markdown[2u64..nl].trim().clone()
+    (title, markdown[nl + 1u64..markdown.len()].clone())
+}
+
+priv fn cap_h1(html: str) -> str {
+    let s = std.text.replace(html, "<h1", "<h2")
+    std.text.replace(s, "</h1>", "</h2>")
+}
+
+priv fn shift_headings(html: str, shift: u64) -> str {
+    if shift == 0u64 { return html.clone() }
+    let s = html.clone()
+    let old = 6u64 - shift
+    while old > 0u64 {
+        let target = old + shift
+        s = std.text.replace(s, "<h${old}", "<h${target}")
+        s = std.text.replace(s, "</h${old}>", "</h${target}>")
+        old -= 1u64
+    }
+    s
+}
+
+priv fn wrap_tables(html: str) -> str {
+    let s = std.text.replace(html, "<table>", "<div class=\"table-wrap\"><table>")
+    std.text.replace(s, "</table>", "</table></div>")
+}
+
+priv fn page_body_html(body: str) -> str {
+    let opts = md.Options.plain()
+    let html = md.to_html_with(body, opts)
+    wrap_tables(cap_h1(html))
+}
+
+priv fn news_body_html(body: str) -> str {
+    let opts = md.Options.plain()
+    let html = md.to_html_with(body, opts)
+    wrap_tables(shift_headings(html, 1u64))
+}
+
+priv fn decode_entities(s: str) -> str {
+    let t = std.text.replace(s, "&#39;", "'")
+    t = std.text.replace(t, "&#x27;", "'")
+    t = std.text.replace(t, "&quot;", "\"")
+    t = std.text.replace(t, "&lt;", "<")
+    t = std.text.replace(t, "&gt;", ">")
+    std.text.replace(t, "&amp;", "&")
+}
+
+priv fn heading_text(inner: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < inner.len() {
+        if inner.byte(i) == 60u8 {
+            let end = std.text.find_byte_in(inner, i, inner.len(), 62u8)
+            if end >= inner.len() { break }
+            i = end + 1u64
+        } else {
+            out.push_byte(inner.byte(i))
+            i += 1u64
+        }
+    }
+    decode_entities(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn extract_id(tag: str) -> str {
+    let needle = " id=\""
+    let at = match std.text.find_sub_in(tag, 0u64, tag.len(), needle) {
+        .Some(v) => v,
+        .None => return "",
+    }
+    let start = at + needle.len()
+    let end = std.text.find_byte_in(tag, start, tag.len(), 34u8)
+    if end >= tag.len() { return "" }
+    tag[start..end].clone()
+}
+
+priv fn collect_headings(html: str) -> (Vec<(str, str)>, u64) {
+    let items: Vec<(str, str)> = []
+    let total: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < html.len() {
+        let at = match std.text.find_sub_in(html, pos, html.len(), "<h") {
+            .Some(v) => v,
+            .None => break,
+        }
+        let lvl_at = at + 2u64
+        if lvl_at + 1u64 >= html.len() { break }
+        let c = html.byte(lvl_at)
+        let next = html.byte(lvl_at + 1u64)
+        if c < '2' || c > '6' || !(next == ' ' || next == '>') {
+            pos = at + 2u64
+            continue
+        }
+        total += 1u64
+        let open_end = std.text.find_byte_in(html, at, html.len(), 62u8)
+        if open_end >= html.len() { break }
+        if c == '2' && next == ' ' {
+            let tag = html[at..open_end + 1u64].clone()
+            let id = extract_id(tag)
+            let close_at = std.text.find_sub_in(html, open_end + 1u64, html.len(), "</h2>")
+            match close_at {
+                .Some(close) => {
+                    if !id.is_empty() {
+                        let inner = html[open_end + 1u64..close].clone()
+                        items.push((id, heading_text(inner)))
+                    }
+                },
+                .None => {},
+            }
+        }
+        pos = open_end + 1u64
+    }
+    (items, total)
+}
+
+priv fn contents_list(mut b: http.HtmlBuf, items: Vec<(str, str)>, total: u64) {
+    if total <= 4u64 || items.is_empty() { return }
+    b.open("nav", [("class", "toc"), ("aria-label", "On this page")])
+    b.elem("p", [("class", "toc-title")], "On this page")
+    b.open("ul", [])
+    for idx in 0..items.len() {
+        b.open("li", [])
+        b.elem("a", [("href", "#${items[idx].0}")], items[idx].1.clone())
+        b.close("li")
+    }
+    b.close("ul")
+    b.close("nav")
+}
+
+/// One Markdown text page, with its first line as the page's one h1.
+pub fn text_page(i: SiteInput, p: Page) -> str {
+    let (heading, rest) = split_first_heading(p.markdown)
+    let h1 = if heading.is_empty() { p.title.clone() } else { heading.clone() }
+    let body = page_body_html(rest)
+    let (items, total) = collect_headings(body)
+    let b = http.HtmlBuf.with_capacity(4096u64)
+    page_open(mut b, "${p.title} · Hades", describe_markdown(p.markdown), "in no-container", false, false, i.contact)
+    b.open("main", [])
+    b.open("article", [("class", "plain doc")])
+    b.elem("h1", [], h1)
+    contents_list(mut b, items, total)
+    b.open("div", [("class", "prose")])
+    b.safe(http.SafeHtml.raw_trusted(body))
+    b.close("div")
+    b.close("article")
+    b.close("main")
+    foot(mut b, i.version)
+    close_page(mut b)
+    http.SafeHtml.into_str(b.finish())
+}
+
+priv fn describe_news(news: Vec<NewsPage>) -> str {
+    if news.len() > 0u64 { return describe_markdown(news[0].markdown.clone()) }
+    "What is new in Hades."
+}
+
+priv fn ordered_news(news: Vec<NewsPage>) -> Vec<NewsPage> {
+    let rows: Vec<(semver.Version, NewsPage)> = []
+    for idx in 0..news.len() {
+        match try semver.Version.parse(news[idx].version) {
+            .Ok(v) => rows.push((v, news[idx].clone())),
+            .Err(_) => return news.clone(),
+        }
+    }
+    rows.sort_by(|a: (semver.Version, NewsPage), b: (semver.Version, NewsPage)| -> std.Ordering {
+        semver.Version.cmp(b.0, a.0)
+    })
+    let out: Vec<NewsPage> = []
+    for idx in 0..rows.len() { out.push(rows[idx].1.clone()) }
+    out
+}
+
+/// `/new/`: every preview, newest first, each with a version anchor.
+pub fn news_page(i: SiteInput) -> str {
+    let news = ordered_news(i.news)
+    let b = http.HtmlBuf.with_capacity(8192u64)
+    page_open(mut b, "What is new · Hades", describe_news(news), "in no-container", false, false, i.contact)
+    b.open("main", [])
+    b.open("article", [("class", "plain doc")])
+    b.elem("h1", [], "What is new")
+    for idx in 0..news.len() {
+        let version = news[idx].version.clone()
+        let date = news[idx].date.clone()
+        let markdown = news[idx].markdown.clone()
+        let (title_raw, rest) = split_first_heading(markdown)
+        let title = if title_raw.is_empty() { "Hades ${version}" } else { title_raw }
+        b.open("section", [("class", "news-item")])
+        b.elem("h2", [("id", version_anchor(version))], title)
+        if !date.is_empty() { b.elem("p", [("class", "q mt4")], long_date(date)) }
+        b.open("div", [("class", "prose")])
+        b.safe(http.SafeHtml.raw_trusted(news_body_html(rest)))
+        b.close("div")
+        b.close("section")
+    }
+    b.close("article")
+    b.close("main")
+    foot(mut b, i.version)
+    close_page(mut b)
+    http.SafeHtml.into_str(b.finish())
+}
