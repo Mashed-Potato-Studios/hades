@@ -1,21 +1,26 @@
-/// The starts thread: makes and later looks at and copies projects, one job at a time.
+/// The starts thread: makes, looks at and later copies projects, one job at a time.
 namespace hades.app
 
 /// What is sent to the starts thread.
 @derive(Eq, Show)
 pub enum StartJob {
     Create { name: str, place: str }
+    Look { folder: str }
+    StartGit { folder: str, files: Vec<str>, write_ignore: bool }
 }
 
 /// What the starts thread tells the window.
 @derive(Eq, Show)
 pub enum StartNews {
     Busy { text: str }
+    Looked { look: hades.engine.FolderLook }
     Done { repo: str, branch: str }
     Failed { why: str }
 }
 
 pub const START_CREATE_BUSY: str = "Creating the project..."
+pub const START_LOOK_BUSY: str = "Looking at the folder..."
+pub const START_GIT_BUSY: str = "Starting Git..."
 priv const START_WAIT_NS: u64 = 100_000_000
 
 priv fn start_tell(w: Wires, n: StartNews) { let _ = w.news.try_send(.Start(n.clone())) }
@@ -23,12 +28,13 @@ priv fn start_tell(w: Wires, n: StartNews) { let _ = w.news.try_send(.Start(n.cl
 /// Whether the running job was asked to stop, or the thread is closing.
 pub fn start_stopped(w: Wires) -> bool {
     if w.starts.is_closed() { return true }
-    loop {
-        match w.start_stop.try_recv() {
-            .Ok(_) => return true,
-            .Err(.Empty) => return false,
-            .Err(.Closed) => return true,
+    match w.start_stop.try_recv() {
+        .Ok(value) => {
+            let _ = w.start_stop.try_send(value);
+            true
         }
+        .Err(.Empty) => false,
+        .Err(.Closed) => true,
     }
 }
 
@@ -37,7 +43,7 @@ priv fn drain_stops(w: Wires) {
 }
 
 /// Runs one starting job and tells the window how it ended.
-fn run_start_job(move job: StartJob, w: Wires) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+fn run_start_job(move job: StartJob, w: Wires, dir: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     match job {
         .Create { name, place } => {
             start_tell(w, .Busy { text: START_CREATE_BUSY.clone() })
@@ -46,6 +52,45 @@ fn run_start_job(move job: StartJob, w: Wires) needs { std.sys.Process, std.sys.
             }
             match made {
                 .Ok(repo) => start_tell(w, .Done { repo, branch: "main" }),
+                .Err(why) => start_tell(w, .Failed { why: why.clone() }),
+            }
+        }
+        .Look { folder } => {
+            start_tell(w, .Busy { text: START_LOOK_BUSY.clone() })
+            let got: std.Result<hades.engine.FolderLook, str> = try {
+                .Ok(hades.engine.look_at_folder(folder.clone(), dir.clone(), { => !start_stopped(w) })?)
+            } catch {
+                hades.engine.StartError.Refused { why } => .Err(why.clone()),
+            }
+            if start_stopped(w) { return }
+            match got {
+                .Ok(look) => start_tell(w, .Looked { look }),
+                .Err(why) => start_tell(w, .Failed { why: why.clone() }),
+            }
+        }
+        .StartGit { folder, files, write_ignore } => {
+            start_tell(w, .Busy { text: START_GIT_BUSY.clone() })
+            let name = start_folder_leaf(folder.clone())
+            let got: std.Result<str, str> = try {
+                .Ok(hades.engine.start_git_going(folder.clone(), files.clone(), write_ignore, name, { => !start_stopped(w) })?)
+            } catch {
+                hades.engine.StartError.Refused { why } => .Err(why.clone()),
+            }
+            if start_stopped(w) { return }
+            match got {
+                .Ok(repo) => {
+                    let br: std.Result<str, ()> = try {
+                        .Ok(hades.engine.git_read(hades.engine.repo_place(repo.clone()), ["rev-parse", "--abbrev-ref", "HEAD"])?.trim().clone())
+                    } catch {
+                        hades.engine.GitError.Failed { .. } => .Err(()),
+                        std.sys.IoError { .. } => .Err(()),
+                    }
+                    let branch = match br {
+                        .Ok(b) => if b == "HEAD" { "" } else { b },
+                        .Err(_) => "main",
+                    }
+                    start_tell(w, .Done { repo, branch })
+                }
                 .Err(why) => start_tell(w, .Failed { why: why.clone() }),
             }
         }
@@ -71,5 +116,5 @@ priv fn run_starts_with(dir: str, w: Wires, run: |StartJob| -> ()) needs { std.s
 
 /// The starts thread. Ends when `starts` closes; closing Hades stops the running job too.
 pub fn run_starts(dir: str, w: Wires) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
-    run_starts_with(dir, w, |job: StartJob| -> () { run_start_job(job.clone(), w) })
+    run_starts_with(dir.clone(), w, |job: StartJob| -> () { run_start_job(job.clone(), w, dir.clone()) })
 }

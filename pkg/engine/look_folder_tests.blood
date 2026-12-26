@@ -1,0 +1,324 @@
+/// Looking at a folder and starting Git in it with real Git in a temporary folder.
+namespace hades.engine
+
+bundle LookHost = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live }
+bundle LookTestHost = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test }
+
+priv fn lf_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn lf_read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+priv fn lf_sh(root: str, cwd: str, script: str) needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let spec = RunSpec { program: "/bin/sh", args: ["-ec", script.clone()], cwd: cwd.clone(), env: ["PATH=/usr/bin:/bin", "HOME=$root/home"] }
+    if run_streaming(spec, { _ => true })? != .Exited(0) { std.r#test.fail_msg("script failed: $script") }
+}
+
+priv fn lf_root(tmp: std.r#test.TempDir) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.resolve(tmp.path())?
+    std.sys.Fs.make_dir_all("$root/home")?
+    std.sys.Fs.make_dir_all("$root/data")?
+    root
+}
+
+priv fn lf_look(folder: str, scratch: str) -> FolderLook needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    try { look_at_folder(folder.clone(), scratch.clone(), { => true })? } catch {
+        StartError.Refused { why } => { std.r#test.fail_msg("look failed: $why"); FolderLook { folder: "", files: [], total: 0, inner: [], has_ignore: false, has_git: false, left_out: [] } },
+    }
+}
+
+priv fn lf_fail_look(folder: str, scratch: str) -> str needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    try { let _ = look_at_folder(folder.clone(), scratch.clone(), { => true })?; "" } catch { StartError.Refused { why } => why.clone() }
+}
+
+priv fn lf_fail_start(folder: str, files: Vec<str>, write_ignore: bool, name: str) -> str needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    try { let _ = start_git(folder.clone(), files.clone(), write_ignore, name.clone())?; "" } catch { StartError.Refused { why } => why.clone() }
+}
+
+priv fn lf_start(folder: str, files: Vec<str>, write_ignore: bool, name: str) -> str needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    try { start_git(folder.clone(), files.clone(), write_ignore, name.clone())? } catch { StartError.Refused { why } => { std.r#test.fail_msg("start_git failed: $why"); "" } }
+}
+
+priv fn lf_names(look: FolderLook) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in look.files { out.push(f.path.clone()) }
+    out
+}
+
+priv fn lf_seen(look: FolderLook, path: str) -> Option<SeenFile> {
+    for f in look.files { if f.path == path { return .Some(f.clone()) } }
+    .None
+}
+
+priv fn lf_git_files(repo: str) -> Vec<str> needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out = git_read(repo_place(repo.clone()), ["ls-files", "-z"]) ?? ""
+    let names: Vec<str> = []
+    for n in out.split("\0") { if !n.is_empty() { names.push(n.clone()) } }
+    names.sort()
+    names
+}
+
+test "a folder without a .gitignore lists its files largest first, with the ignore list counted and links not followed" {
+    provide { LookHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-look")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = lf_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let folder = "$root/folder"
+        std.sys.Fs.make_dir_all("$folder/node_modules/pkg")?
+        std.sys.Fs.make_dir_all("$folder/deep")?
+        std.sys.Fs.make_dir_all("$folder/inner")?
+        std.sys.Fs.make_dir_all("$root/outside")?
+        std.sys.write_text("$folder/node_modules/pkg/x.js", "x")?
+        std.sys.write_text("$folder/.env", "SECRET=1")?
+        std.sys.write_text("$folder/.env.example", "KEY=")?
+        std.sys.write_text("$folder/a.pem", "key")?
+        std.sys.write_text("$folder/b.key", "key")?
+        std.sys.write_text("$folder/.DS_Store", "x")?
+        std.sys.write_text("$folder/deep/text.txt", "small")?
+        std.sys.write_text("$folder/deep/big.txt", "1234567890")?
+        std.sys.write_text("$root/outside/huge.bin", std.text.repeat("x", 64u64))?
+        std.sys.Fs.symlink("/etc/passwd", "$folder/file-link")?
+        std.sys.Fs.symlink("$root/outside", "$folder/dir-link")?
+        lf_sh(root, "$folder/inner", "git init -q --template= -b main && printf y > y.txt")?
+        let scratch = "$root/data"
+        let look = lf_look(folder.clone(), scratch.clone())
+        assert look.folder == folder
+        assert !look.has_git && !look.has_ignore
+        assert look.inner == ["inner"]
+        let l: Vec<str> = []
+        for line in look.left_out { l.push(line.clone()) }
+        assert l == ["node_modules/", ".env", "*.pem", "*.key", ".DS_Store"]
+        let names = lf_names(look.clone())
+        assert names.contains("deep/big.txt") && names.contains("deep/text.txt") && names.contains(".env.example")
+        assert names.contains("file-link") && names.contains("dir-link") && names.contains(".gitignore")
+        assert !(names.any { n => n.starts_with("inner") || n.starts_with("node_modules") || n == ".env" })
+        assert names.len() == 6u64
+        let link = lf_seen(look.clone(), "file-link") ?? SeenFile { path: "", size: 0, secret: false }
+        assert link.size == 11u64 && !link.secret
+        let dir_link = lf_seen(look.clone(), "dir-link") ?? SeenFile { path: "", size: 0, secret: false }
+        assert dir_link.size == "$root/outside".len
+        let ignore = lf_seen(look.clone(), ".gitignore") ?? SeenFile { path: "", size: 0, secret: false }
+        assert ignore.size > 0u64 && !ignore.secret
+        let whole: u64 = 0u64
+        for f in look.files { whole += f.size }
+        assert look.total == whole
+        for i in 1..look.files.len() { assert look.files[i - 1u64].size >= look.files[i].size }
+        assert std.sys.Fs.list(scratch)?.len() == 0u64
+        assert !lf_exists("$folder/.git")
+    }
+}
+
+test "a folder with its own .gitignore follows only its rules and marks secrets at every depth and case" {
+    provide { LookHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-look-ignore")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = lf_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let folder = "$root/folder"
+        std.sys.Fs.make_dir_all("$folder/Deep/Sub")?
+        std.sys.write_text("$folder/.gitignore", "ignored.txt\n")?
+        std.sys.write_text("$folder/ignored.txt", "x")?
+        std.sys.write_text("$folder/kept.txt", "keep")?
+        std.sys.write_text("$folder/.env.example", "KEY=")?
+        std.sys.write_text("$folder/Deep/Sub/.ENV", "secret")?
+        std.sys.write_text("$folder/Deep/Sub/Key.PEM", "secret")?
+        std.sys.write_text("$folder/Deep/id_rsa.pub", "secret")?
+        std.sys.write_text("$folder/node_modules_kept", "x")?
+        let look = lf_look(folder.clone(), "$root/data")
+        assert look.has_ignore && !look.has_git
+        assert look.left_out.len() == 0u64
+        assert !lf_names(look.clone()).contains("ignored.txt")
+        let secret = lf_seen(look.clone(), "Deep/Sub/.ENV") ?? SeenFile { path: "", size: 0, secret: false }
+        assert secret.secret
+        let pem = lf_seen(look.clone(), "Deep/Sub/Key.PEM") ?? SeenFile { path: "", size: 0, secret: false }
+        assert pem.secret
+        let rsa = lf_seen(look.clone(), "Deep/id_rsa.pub") ?? SeenFile { path: "", size: 0, secret: false }
+        assert rsa.secret
+        let example = lf_seen(look.clone(), ".env.example") ?? SeenFile { path: "", size: 0, secret: false }
+        assert !example.secret
+    }
+}
+
+test "the home folder, root, a file and a folder inside another project are refused before counting" {
+    provide { LookHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-look-refuse")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = lf_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let home = "$root/home"
+        let why_home = lf_fail_look(home.clone(), "$root/data")
+        assert why_home.contains("home folder")
+        let why_root = lf_fail_look("/", "$root/data")
+        assert why_root.contains("/") && why_root.contains("cannot")
+        let file = "$root/plain.txt"
+        std.sys.write_text(file.clone(), "x")?
+        let why_file = lf_fail_look(file.clone(), "$root/data")
+        assert why_file.contains("not a folder")
+        assert lf_fail_look("$root/missing", "$root/data").contains("not a folder")
+        let outer = "$root/outer"
+        std.sys.Fs.make_dir_all("$outer/deep")?
+        lf_sh(root, outer.clone(), "git init -q --template= -b main && printf x > a.txt && git add a.txt && git -c user.name=t -c user.email=t@t.invalid commit -qm start")?
+        let why_inside = lf_fail_look("$outer/deep", "$root/data")
+        assert why_inside.contains("is inside the project $outer")
+        assert std.sys.Fs.list("$root/data")?.len() == 0u64
+    }
+}
+
+test "a chosen folder that is a link is followed like open_project does, and a large look stops at the limit" {
+    provide { LookHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-look-link")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = lf_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        std.sys.Fs.make_dir_all("$root/real")?
+        std.sys.write_text("$root/real/a.txt", "hello")?
+        std.sys.Fs.symlink("$root/real", "$root/link")?
+        let look = lf_look("$root/link", "$root/data")
+        assert look.folder == "$root/real" && lf_seen(look, "a.txt") is .Some(_)
+        assert LOOK_LIMIT_NS == 20_000_000_000u64 && MANY_FILES == 20_000u64 && LARGE_FILE == 52_428_800u64
+    }
+    provide { LookTestHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-look-slow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = lf_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        std.sys.Fs.make_dir_all("$root/folder")?
+        for i in 0..40u64 { std.sys.write_text("$root/folder/f$i.txt", "x")? }
+        std.sys.Clock.Test.set_step(std.time.seconds(1))
+        let why = lf_fail_look("$root/folder", "$root/data")
+        assert why == "This folder is very large. Choose a smaller one."
+    }
+}
+
+test "start_git commits exactly the list, with odd names through standard input, and writes a new .gitignore" {
+    provide { LookHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-start-git")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = lf_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        std.sys.write_text("$root/home/.gitconfig", "[user]\n\tname = Pat Stone\n\temail = pat@example.com\n")?
+        let folder = "$root/folder"
+        std.sys.Fs.make_dir_all("$folder/sub")?
+        let odd = ["line\nbreak.txt", "quote\"and's.txt", "space name.txt", "-leading-dash.txt", ":(glob)note.txt", "sub/deep.txt"]
+        for name in odd { std.sys.write_text("$folder/$name", "data")? }
+        let look = lf_look(folder.clone(), "$root/data")
+        let files = lf_names(look.clone())
+        std.sys.write_text("$folder/after-looking.txt", "new")?
+        let repo = lf_start(folder.clone(), files.clone(), true, "Folder One")
+        assert repo == folder
+        assert lf_exists("$folder/.gitignore") && lf_read("$folder/.gitignore").contains("node_modules/")
+        assert git_read(repo_place(repo.clone()), ["rev-parse", "--abbrev-ref", "HEAD"])?.trim() == "main"
+        assert git_read(repo_place(repo.clone()), ["log", "-1", "--format=%s"])?.trim() == "Start Folder One"
+        assert git_read(repo_place(repo.clone()), ["log", "-1", "--format=%an <%ae>"])?.trim() == "Pat Stone <pat@example.com>"
+        let committed = lf_git_files(repo.clone())
+        let want: Vec<str> = []
+        for n in files { want.push(n.clone()) }
+        want.sort()
+        assert committed == want
+        assert !committed.contains("after-looking.txt")
+        let staged = git_read(repo_place(repo.clone()), ["ls-files", "-s", "-z"]) ?? ""
+        for name in odd {
+            assert committed.contains(name.clone())
+            let found = false
+            for rec in staged.split("\0") {
+                let tab = rec.find("\t") ?? rec.len
+                if tab < rec.len && rec[tab + 1u64..rec.len] == name {
+                    assert rec.starts_with("100644 ")
+                    found = true
+                }
+            }
+            assert found
+        }
+    }
+}
+
+test "start_git keeps an unborn Git, commits a ticked secret, never follows links, and rolls back what it made" {
+    provide { LookHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-start-git-more")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = lf_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let folder = "$root/unborn"
+        std.sys.Fs.make_dir_all(folder.clone())?
+        lf_sh(root, folder.clone(), "git init -q --template= -b trunk")?
+        std.sys.write_text("$folder/.gitignore", "*.pem\n")?
+        std.sys.write_text("$folder/keep.txt", "x")?
+        std.sys.write_text("$folder/.ENV", "secret")?
+        std.sys.write_text("$root/target.txt", "do not commit me")?
+        std.sys.Fs.symlink("$root/target.txt", "$folder/link")?
+        let look = lf_look(folder.clone(), "$root/data")
+        assert look.has_git && look.has_ignore
+        match lf_seen(look.clone(), ".ENV") {
+            .Some(f) => assert f.secret,
+            .None => assert false,
+        }
+        let files = lf_names(look.clone())
+        assert files.contains(".ENV") && files.contains("link")
+        let repo = lf_start(folder.clone(), files.clone(), false, "Unborn")
+        assert lf_exists("$folder/.git") && git_read(repo_place(repo.clone()), ["rev-parse", "--abbrev-ref", "HEAD"])?.trim() == "trunk"
+        let committed = lf_git_files(repo.clone())
+        assert committed.contains(".ENV") && committed.contains("link") && committed.contains("keep.txt")
+        let link_mode = git_read(repo_place(repo.clone()), ["ls-files", "-s", "--", "link"])?.trim().clone()
+        assert link_mode.starts_with("120000 ") && !committed.contains("target.txt")
+        assert std.sys.Fs.read_link("$folder/link")? == "$root/target.txt"
+
+        let made = "$root/made"
+        std.sys.Fs.make_dir_all(made.clone())?
+        let lf2 = lf_look(made.clone(), "$root/data")
+        let files2 = lf_names(lf2.clone())
+        lf_start(made.clone(), files2.clone(), true, "Made")
+        assert lf_exists("$folder/.gitignore") && lf_read("$folder/.gitignore") == "*.pem\n"
+    }
+    provide { LookHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-start-git-fail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = lf_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let folder = "$root/fail"
+        std.sys.Fs.make_dir_all(folder.clone())?
+        std.sys.write_text("$folder/gone.txt", "x")?
+        std.sys.write_text("$folder/keep.txt", "y")?
+        let look = lf_look(folder.clone(), "$root/data")
+        assert look.files.len() >= 2u64
+        std.sys.Fs.remove("$folder/gone.txt")?
+        let why = lf_fail_start(folder.clone(), lf_names(look.clone()), true, "Fail")
+        assert why.contains("gone.txt")
+        assert !lf_exists("$folder/.git") && !lf_exists("$folder/.gitignore")
+        assert lf_exists("$folder/keep.txt")
+        let unborn = "$root/unborn-fail"
+        std.sys.Fs.make_dir_all(unborn.clone())?
+        lf_sh(root, unborn.clone(), "git init -q --template= -b main")?
+        std.sys.write_text("$unborn/a.txt", "x")?
+        let look2 = lf_look(unborn.clone(), "$root/data")
+        std.sys.write_text("$unborn/.gitignore", "mine\n")?
+        let why2 = lf_fail_start(unborn.clone(), lf_names(look2.clone()), true, "Unborn Fail")
+        assert why2.contains(".gitignore")
+        assert lf_exists("$unborn/.git") && lf_read("$unborn/.gitignore") == "mine\n"
+        let broken = "$root/broken"
+        std.sys.Fs.make_dir_all("$broken/.git")?
+        std.sys.write_text("$broken/a.txt", "x")?
+        let look3 = lf_look(broken.clone(), "$root/data")
+        let why3 = lf_fail_start(broken.clone(), lf_names(look3.clone()), true, "Broken")
+        assert !why3.is_empty()
+        assert lf_exists("$broken/.git") && !lf_exists("$broken/.gitignore")
+        assert lf_exists("$broken/a.txt")
+    }
+}
+
+test "a look can be stopped, and a stopped start leaves nothing it made" {
+    provide { LookHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-start-stop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = lf_root(tmp)?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let folder = "$root/folder"
+        std.sys.Fs.make_dir_all(folder.clone())?
+        std.sys.write_text("$folder/a.txt", "x")?
+        let stopped = try { let _ = look_at_folder(folder.clone(), "$root/data", { => false })?; false } catch { StartError.Refused { .. } => true }
+        assert stopped
+        assert std.sys.Fs.list("$root/data")?.len() == 0u64
+        let look = lf_look(folder.clone(), "$root/data")
+        let stopped2 = try { let _ = start_git_going(folder.clone(), lf_names(look), true, "Nope", { => false })?; false } catch { StartError.Refused { .. } => true }
+        assert stopped2 && !lf_exists("$folder/.git") && !lf_exists("$folder/.gitignore")
+    }
+}

@@ -108,3 +108,66 @@ test "Start and StopStart go past the desk to the starts thread" {
     }
     drop_wires(move w)
 }
+
+test "the starts thread looks at a folder and starts Git in it, as tasks 4 asks" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-starts-folder")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let home = "$root/home"
+        std.sys.Fs.make_dir_all(home.clone())?
+        std.sys.Env.Test.set("HOME", home.clone())
+        let folder = "$root/shop"
+        std.sys.Fs.make_dir_all(folder.clone())?
+        std.sys.write_text("$folder/a.txt", "a")?
+        std.sys.write_text("$folder/b.txt", "b")?
+        let dir = "$root/data"
+        let w = new_wires()
+        scope {
+            let worker = fork { hades.app.run_starts(dir.clone(), w); true }
+            let _ = w.starts.try_send(StartJob.Look { folder: folder.clone() })
+            let news: Vec<StartNews> = []
+            let end = std.sys.Clock.now() + 10_000_000_000
+            while !(news.any { n => n is .Looked { .. } || n is .Failed { .. } }) && std.sys.Clock.now() < end {
+                if w.news.recv_timeout(50_000_000) is .Ok(.Start(n)) { news.push(n) }
+            }
+            assert news.len() >= 2u64
+            assert news[0] == .Busy { text: START_LOOK_BUSY.clone() }
+            let look = match news[news.len() - 1u64].clone() {
+                .Looked { look } => look,
+                other => { std.r#test.fail_msg("expected Looked, got ${other}"); hades.engine.FolderLook { folder: "", files: [], total: 0, inner: [], has_ignore: false, has_git: false, left_out: [] } },
+            }
+            assert look.folder == folder && look.files.len() == 3u64 && !look.has_git && !look.has_ignore
+            let files: Vec<str> = ["a.txt", ".gitignore"]
+            let _ = w.starts.try_send(StartJob.StartGit { folder: folder.clone(), files, write_ignore: true })
+            let news2: Vec<StartNews> = []
+            let end2 = std.sys.Clock.now() + 10_000_000_000
+            while !(news2.any { n => n is .Done { .. } || n is .Failed { .. } }) && std.sys.Clock.now() < end2 {
+                if w.news.recv_timeout(50_000_000) is .Ok(.Start(n)) { news2.push(n) }
+            }
+            assert news2.len() >= 2u64
+            assert news2[0] == .Busy { text: START_GIT_BUSY.clone() }
+            match news2[news2.len() - 1u64].clone() {
+                .Done { repo, branch } => assert repo == folder && branch == "main",
+                other => { std.r#test.fail_msg("expected Done, got ${other}"); assert false },
+            }
+            let raw = hades.engine.git_read(hades.engine.repo_place(folder.clone()), ["ls-files", "-z"]) ?? ""
+            let names: Vec<str> = []
+            for n in raw.split("\0") { if !n.is_empty() { names.push(n.clone()) } }
+            names.sort()
+            assert names == [".gitignore", "a.txt"]
+            let _ = w.starts.try_send(StartJob.Look { folder: home.clone() })
+            let failed = ""
+            let end3 = std.sys.Clock.now() + 5_000_000_000
+            while failed.is_empty() && std.sys.Clock.now() < end3 {
+                if w.news.recv_timeout(50_000_000) is .Ok(.Start(n)) {
+                    match n { .Failed { why } => failed = why.clone(), _ => {} }
+                }
+            }
+            assert failed.contains("home folder")
+            w.starts.close()
+            assert worker.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
