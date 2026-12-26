@@ -1,0 +1,326 @@
+/// Connecting to GitHub with a code, renewing, and signing out, against a pretend GitHub.
+namespace hades.connect
+
+priv const TEST_CLIENT: str = "test-client"
+priv const DEVICE_URL: str = "https://github.com/login/device"
+priv const OK_ACCESS: str = "ghu_access-1"
+priv const OK_REFRESH: str = "ghr_refresh-1"
+
+priv fn gh_json(status: u16, move text: str) -> http.Response {
+    http.Response.text(status, move text).with_content_type("application/json")
+}
+
+priv fn in_mode(mode: str, names: Vec<str>) -> bool { names.any { n => n == mode } }
+
+priv fn device_answer(mode: str, client: str) -> http.Response {
+    if client != TEST_CLIENT { return gh_json(200, "{\"error\":\"incorrect_client_credentials\"}") }
+    if mode == "code-disabled" { return gh_json(200, "{\"error\":\"device_flow_disabled\"}") }
+    if mode == "code-bad-client" { return gh_json(200, "{\"error\":\"incorrect_client_credentials\"}") }
+    let uri = if mode == "bad-uri" { "https://evil.example/login/device" } else { DEVICE_URL }
+    let user = if mode == "short-code" { "abc" } else if mode == "long-code" { "ABCDEFGHIJKLMNOPQRSTU" }
+        else if mode == "bad-code-char" { "AB_CD" } else { "ABCD-1234" }
+    let interval = if mode == "no-interval" { "" } else if mode == "short-interval" { ",\"interval\":1" } else { ",\"interval\":5" }
+    gh_json(200, "{\"device_code\":\"device-code-1\",\"user_code\":\"$user\",\"verification_uri\":\"$uri\",\"expires_in\":900$interval}")
+}
+
+priv fn poll_answer(mode: str, form: Vec<(str, str)>, polls: std.sync.Mutex<u64>) -> http.Response {
+    let client = http.Form.get_cloned(form, "client_id") ?? ""
+    let device = http.Form.get_cloned(form, "device_code") ?? ""
+    let grant = http.Form.get_cloned(form, "grant_type") ?? ""
+    if client != TEST_CLIENT || device != "device-code-1" || grant != "urn:ietf:params:oauth:grant-type:device_code" {
+        return gh_json(400, "{\"error\":\"incorrect_client_credentials\"}")
+    }
+    let n = std.sync.Mutex.with(polls, |mut c: u64| -> u64 { let old = c; c += 1; old })
+    for e in ["expired_token", "access_denied", "device_flow_disabled", "incorrect_client_credentials"] {
+        if mode == e { return gh_json(200, "{\"error\":\"$mode\"}") }
+    }
+    if mode == "pending" || (mode == "pending-ok" && n == 0) { return gh_json(200, "{\"error\":\"authorization_pending\"}") }
+    if mode == "slow-ok" && n == 0 { return gh_json(200, "{\"error\":\"slow_down\",\"interval\":7}") }
+    if mode == "slow-more" && n == 0 { return gh_json(200, "{\"error\":\"slow_down\"}") }
+    let access = if mode == "bad-access" { "ghx_bad-access" } else if mode == "token-leak" { "ghu_leak-access" } else { OK_ACCESS }
+    let refresh = if mode == "bad-refresh" { "ghx_bad-refresh" } else if mode == "token-leak" { "ghr_leak-refresh" } else { OK_REFRESH }
+    let expires = if mode == "no-expires" || mode == "token-leak" { "" } else { ",\"expires_in\":28800" }
+    let kind = if mode == "bad-type" { "mac" } else { "bearer" }
+    gh_json(200, "{\"access_token\":\"$access\",\"refresh_token\":\"$refresh\",\"token_type\":\"$kind\"$expires}")
+}
+
+priv fn refresh_answer(mode: str, form: Vec<(str, str)>) -> http.Response needs { ui.desktop.CredentialHost } {
+    let client = http.Form.get_cloned(form, "client_id") ?? ""
+    let grant = http.Form.get_cloned(form, "grant_type") ?? ""
+    let token = http.Form.get_cloned(form, "refresh_token") ?? ""
+    if mode == "renew-signed-out" {
+        let _ = try ui.desktop.CredentialHost.delete(SHELF, GITHUB_ENTRY)
+    }
+    if client != TEST_CLIENT || grant != "refresh_token" { return gh_json(400, "{\"error\":\"incorrect_client_credentials\"}") }
+    if mode == "renew-down" { return gh_json(503, "{}") }
+    if mode == "renew-bad" { return gh_json(200, "{\"error\":\"bad_refresh_token\"}") }
+    if mode == "renew-bad-token" {
+        return gh_json(200, "{\"access_token\":\"ghu_secret-access\",\"refresh_token\":\"ghr_secret-refresh\",\"token_type\":\"mac\",\"expires_in\":28800}")
+    }
+    if mode == "renew-invalid" {
+        return gh_json(200, "{\"access_token\":\"ghu_other\",\"refresh_token\":\"ghr_other\",\"token_type\":\"bearer\"}")
+    }
+    if mode == "renew-two" {
+        if token == OK_REFRESH {
+            return gh_json(200, "{\"access_token\":\"ghu_access-2\",\"refresh_token\":\"ghr_refresh-2\",\"token_type\":\"bearer\",\"expires_in\":540}")
+        }
+        if token == "ghr_refresh-2" {
+            return gh_json(200, "{\"access_token\":\"ghu_access-3\",\"refresh_token\":\"ghr_refresh-3\",\"token_type\":\"bearer\",\"expires_in\":28800}")
+        }
+        return gh_json(200, "{\"error\":\"bad_refresh_token\"}")
+    }
+    gh_json(200, "{\"access_token\":\"ghu_access-2\",\"refresh_token\":\"ghr_refresh-2\",\"token_type\":\"bearer\",\"expires_in\":28800}")
+}
+
+/// A pretend GitHub. `mode` says what is wrong with it today.
+priv layer PretendGitHub(mode: str, log: std.sync.Channel<str>): http.App needs { ui.desktop.CredentialHost } {
+    let polls: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_lossy(req.path())
+        let body = std.text.from_utf8_lossy(req.body_bytes())
+        let bearer = req.header("authorization") ?? ""
+        let form = http.Form.parse(body)
+        let _ = log.try_send("$path $body")
+        match path {
+            "/login/device/code" => device_answer(mode, http.Form.get_cloned(form, "client_id") ?? "")
+            "/login/oauth/access_token" => if http.Form.get_cloned(form, "grant_type") == .Some("refresh_token") {
+                refresh_answer(mode, form)
+            } else {
+                poll_answer(mode, form, polls)
+            }
+            "/user" => if bearer == "Bearer $OK_ACCESS" { gh_json(200, "{\"login\":\"maya\"}") } else { gh_json(401, "{}") }
+            _ => http.Response.empty(404)
+        }
+    }
+}
+
+priv fn put_github(in_s: u64) needs { ui.desktop.CredentialHost, std.sys.Clock } {
+    let r = GithubRecord { login: "maya", access_token: OK_ACCESS.clone(), refresh_token: OK_REFRESH.clone(), ends_s: now_s() + in_s }
+    let _ = try ui.desktop.CredentialHost.set(SHELF, GITHUB_ENTRY, std.json.encode(r))
+}
+
+priv struct Channels { opened: std.sync.Channel<str>, log: std.sync.Channel<str>, wishes: std.sync.Channel<Wish>, codes: std.sync.Channel<Code> }
+
+priv fn channels() -> Channels {
+    Channels { opened: std.sync.Channel.unbounded<str>(), log: std.sync.Channel.unbounded<str>(), wishes: std.sync.Channel.unbounded<Wish>(), codes: std.sync.Channel.unbounded<Code>() }
+}
+
+priv fn drop_channels(move c: Channels) {
+    std.sync.Channel.release(move c.opened)
+    std.sync.Channel.release(move c.log)
+    std.sync.Channel.release(move c.wishes)
+    std.sync.Channel.release(move c.codes)
+}
+
+priv fn try_sign(mode: str, browser: str, c: Channels) -> std.Result<str, Trouble> needs { std.sys.Clock, std.sys.Process, ui.desktop.CredentialHost } {
+    provide { FakeBrowser(browser, "maya", c.opened), PretendGitHub(mode, c.log), http.Call.Loopback } {
+        try github_sign_in_with(places(), TEST_CLIENT, { code => let _ = c.codes.try_send(code.clone()) }, c.wishes)
+    }
+}
+
+priv fn try_token(mode: str, log: std.sync.Channel<str>) -> std.Result<str, Trouble> needs { std.sys.Clock, ui.desktop.CredentialHost, charon.crypto.System } {
+    provide { PretendGitHub(mode, log), http.Call.Loopback } { try github_token_with(places(), TEST_CLIENT) }
+}
+
+priv fn record() -> Option<GithubRecord> needs { ui.desktop.CredentialHost } { github_record_in(stored(GITHUB_ENTRY)) }
+
+test "without an app number nothing is asked of GitHub" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
+        let c = channels()
+        defer drop_channels(move c)
+        provide { FakeBrowser("away", "maya", c.opened), PretendGitHub("ok", c.log), http.Call.Loopback } {
+            assert (try github_sign_in(places(), { _code: Code => () }, c.wishes)) == .Err(.NoGitHubApp)
+        }
+        assert next(c.log) == "none" && next(c.opened) == "none" && stored(GITHUB_ENTRY) == ""
+        assert GITHUB_CLIENT == "" && GITHUB_APP == ""
+    }
+}
+
+test "the whole way: a code, the browser, two polls, the login and signing out" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
+        let c = channels()
+        defer drop_channels(move c)
+        assert github_login()? is .None
+        assert try_sign("pending-ok", "away", c) == .Ok("maya")
+        assert github_login()? == .Some("maya")
+        match c.codes.try_recv() {
+            .Ok(code) => { assert code.user_code == "ABCD-1234" && code.url == DEVICE_URL && code.ends_s == 900 }
+            .Err(_) => assert false
+        }
+        assert next(c.opened) == DEVICE_URL && next(c.opened) == "none"
+        let lines = drain(c.log)
+        assert lines.len() == 4 && lines[0].starts_with("/login/device/code ") && lines[0].contains("client_id=test-client")
+        assert lines[1].starts_with("/login/oauth/access_token ") && lines[1].contains("device_code=device-code-1")
+        assert lines[1].contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code")
+        assert lines[2].starts_with("/login/oauth/access_token ") && lines[3].starts_with("/user ")
+        match record() {
+            .Some(r) => assert r.login == "maya" && r.access_token == OK_ACCESS && r.refresh_token == OK_REFRESH && r.ends_s == now_s() + 28800
+            .None => assert false
+        }
+        github_forget()?
+        assert github_login()? is .None && stored(GITHUB_ENTRY) == ""
+    }
+}
+
+test "the wait is at least five seconds, and slow_down makes it longer or adds five" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
+        let c = channels()
+        defer drop_channels(move c)
+        for (mode, spent) in [("short-interval", 5u64), ("no-interval", 5u64), ("slow-ok", 12u64), ("slow-more", 15u64)] {
+            let start = std.sys.Clock.now()
+            assert try_sign(mode, "away", c) == .Ok("maya")
+            assert std.sys.Clock.now() - start == spent * 1_000_000_000
+            let _ = drain(c.opened)
+            while c.codes.try_recv() is .Ok(_) {}
+            let _ = drain(c.log)
+        }
+    }
+}
+
+test "each refusal from GitHub has its own trouble" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
+        let c = channels()
+        defer drop_channels(move c)
+        let cases = [("expired_token", Trouble.CodeExpired), ("access_denied", Trouble.AccessDenied),
+            ("device_flow_disabled", Trouble.DeviceFlowOff), ("incorrect_client_credentials", Trouble.BadClient),
+            ("code-disabled", Trouble.DeviceFlowOff), ("code-bad-client", Trouble.BadClient)]
+        for (mode, want) in cases {
+            assert try_sign(mode, "away", c) == .Err(want)
+            assert stored(GITHUB_ENTRY) == ""
+            let _ = drain(c.opened)
+            while c.codes.try_recv() is .Ok(_) {}
+            let _ = drain(c.log)
+        }
+    }
+}
+
+test "no browser, and waiting can be cancelled or open the browser again" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
+        let c = channels()
+        defer drop_channels(move c)
+        assert try_sign("ok", "none", c) == .Err(.NoBrowser)
+        assert next(c.opened) == DEVICE_URL && next(c.opened) == "none"
+        let _ = drain(c.log)
+        while c.codes.try_recv() is .Ok(_) {}
+        let _ = c.wishes.try_send(.OpenAgain)
+        let _ = c.wishes.try_send(.Cancel)
+        assert try_sign("pending", "away", c) == .Err(.Cancelled)
+        assert next(c.opened) == DEVICE_URL && next(c.opened) == DEVICE_URL && next(c.opened) == "none"
+    }
+}
+
+test "the address and the code must be right, and a wrong address is not trusted" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
+        let c = channels()
+        defer drop_channels(move c)
+        assert try_sign("bad-uri", "away", c) == .Err(.NotTrusted)
+        assert next(c.opened) == "none" && c.codes.try_recv() is .Err(.Empty) && stored(GITHUB_ENTRY) == ""
+        for mode in ["short-code", "long-code", "bad-code-char"] {
+            assert try_sign(mode, "away", c) == .Err(.NotTrusted)
+            assert stored(GITHUB_ENTRY) == ""
+            let _ = drain(c.opened)
+            let _ = drain(c.log)
+            while c.codes.try_recv() is .Ok(_) {}
+        }
+    }
+}
+
+test "tokens are kept only when both prefixes, bearer and expires_in fit" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
+        let c = channels()
+        defer drop_channels(move c)
+        for mode in ["no-expires", "bad-access", "bad-refresh", "bad-type", "token-leak"] {
+            let got = try_sign(mode, "away", c)
+            assert got == .Err(.NotTrusted) && stored(GITHUB_ENTRY) == ""
+            let _ = drain(c.opened)
+            while c.codes.try_recv() is .Ok(_) {}
+            let _ = drain(c.log)
+        }
+    }
+}
+
+test "a token is renewed at nine minutes before its end and not at eleven" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move log)
+        put_github(660)
+        assert try_token("ok", log) == .Ok(OK_ACCESS) && drain(log).len() == 0
+        put_github(540)
+        assert try_token("ok", log) == .Ok("ghu_access-2")
+        let lines = drain(log)
+        assert lines.len() == 1 && lines[0].starts_with("/login/oauth/access_token ")
+        assert lines[0].contains("client_id=test-client") && lines[0].contains("grant_type=refresh_token") && lines[0].contains("refresh_token=$OK_REFRESH")
+        match record() {
+            .Some(r) => assert r.login == "maya" && r.access_token == "ghu_access-2" && r.refresh_token == "ghr_refresh-2"
+            .None => assert false
+        }
+    }
+}
+
+test "two renewals never use the same renewal token, and a new pair is kept before it is used" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move log)
+        put_github(540)
+        assert try_token("renew-two", log) == .Ok("ghu_access-2")
+        assert try_token("renew-two", log) == .Ok("ghu_access-3")
+        let lines = drain(log)
+        assert lines.len() == 2 && lines[0].contains("refresh_token=$OK_REFRESH") && lines[1].contains("refresh_token=ghr_refresh-2")
+        match record() {
+            .Some(r) => assert r.access_token == "ghu_access-3" && r.refresh_token == "ghr_refresh-3"
+            .None => assert false
+        }
+        put_github(540)
+        provide { ReadOnly } { assert try_token("ok", log) == .Err(.NotKept) }
+        assert record() is .Some(r) && r.refresh_token == OK_REFRESH
+        provide { LocksLater } { assert try_token("ok", log) == .Err(.NotKept) }
+        assert record() is .Some(r) && r.refresh_token == OK_REFRESH && record() is .Some(k) && k.access_token == OK_ACCESS
+        // A sign-in whose new pair cannot be kept gives back no login either.
+        github_forget()?
+        let c = channels()
+        defer drop_channels(move c)
+        provide { ReadOnly } { assert try_sign("ok", "away", c) == .Err(.NotKept) }
+        assert stored(GITHUB_ENTRY) == ""
+    }
+}
+
+test "a dead renewal token forgets the entry, and no answer keeps everything" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move log)
+        put_github(540)
+        let before = stored(GITHUB_ENTRY)
+        assert try_token("renew-down", log) == .Err(.NoAnswer) && stored(GITHUB_ENTRY) == before
+        assert try_token("renew-invalid", log) == .Err(.NotTrusted) && stored(GITHUB_ENTRY) == before
+        assert try_token("renew-bad", log) == .Err(.SignInAgain) && stored(GITHUB_ENTRY) == ""
+    }
+}
+
+test "a sign-out while GitHub answers a renewal stays signed out" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move log)
+        put_github(540)
+        assert try_token("renew-signed-out", log) == .Err(.SignInAgain)
+        assert stored(GITHUB_ENTRY) == "" && github_login()? is .None
+    }
+}
+
+test "no token is in an error" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
+        let log = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move log)
+        put_github(540)
+        let before = stored(GITHUB_ENTRY)
+        match try_token("renew-bad-token", log) {
+            .Err(e) => assert e == .NotTrusted && !("$e").contains("secret")
+            .Ok(_) => assert false
+        }
+        assert stored(GITHUB_ENTRY) == before
+        let c = channels()
+        defer drop_channels(move c)
+        assert try_sign("token-leak", "away", c) == .Err(.NotTrusted) && stored(GITHUB_ENTRY) == before
+    }
+}
