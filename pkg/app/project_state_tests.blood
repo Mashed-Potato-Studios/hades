@@ -105,6 +105,56 @@ test "after TooSlow nothing looks by itself until Look now, which may take much 
     assert pj_found(s2.project, "/r").waiting
 }
 
+test "a project is looked at again at once after another was looked at, though its last look never answered" {
+    let places = (Workspaces {}).visit("/a", "main", "").visit("/b", "main", "").visit("/a", "", "")
+    let s = State { places, ..a_state() }
+    s.files.window_focused = true
+    let first = take_project_jobs(mut s, 0u64)
+    assert first == [.Project(.Look { repo: "/a", front: true, patient: false })]
+    assert pj_found(s.project, "/a").waiting
+    s.places.open = "/b"
+    let second = take_project_jobs(mut s, 100u64)
+    assert second == [.Project(.Look { repo: "/b", front: true, patient: false })]
+    s.places.open = "/a"
+    let third = take_project_jobs(mut s, 200u64)
+    assert third == [.Project(.Look { repo: "/a", front: true, patient: false })]
+}
+
+test "facts with another head drop the long list and ask for it again when Show all is on" {
+    let head1 = "0123456789abcdef0123456789abcdef01234567"
+    let head2 = "1123456789abcdef0123456789abcdef01234567"
+    let list: Vec<hades.engine.LastCommit> = [hades.engine.LastCommit { id: head1.clone(), title: "Start", author: "Pat", at_s: 10u64 }]
+    let shown = State { project: pj_base("/r", ProjectEntry { show_all: true, commits: .Some(list.clone()), ..pj_entry("/r", head1.clone()) }), ..pj_state("/r") }
+    let same = pj_facts(head1.clone(), "repo", "")
+    assert !take_news_changed(mut shown, .Project(.Facts { repo: "/r", facts: same }))
+    assert pj_found(shown.project, "/r").commits == .Some(list.clone())
+    let moved = pj_facts(head2.clone(), "repo", "")
+    assert take_news_changed(mut shown, .Project(.Facts { repo: "/r", facts: moved }))
+    assert pj_found(shown.project, "/r").commits is .None
+    assert shown.project.outbox == [.Commits { repo: "/r" }]
+
+    let quiet = State { project: pj_base("/r", ProjectEntry { commits: .Some(list.clone()), ..pj_entry("/r", head1) }), ..pj_state("/r") }
+    let moved = pj_facts(head2, "repo", "")
+    assert take_news_changed(mut quiet, .Project(.Facts { repo: "/r", facts: moved }))
+    assert pj_found(quiet.project, "/r").commits is .None
+    assert quiet.project.outbox.is_empty()
+}
+
+test "the project's test command is offered once for each task, and clearing it keeps it empty" {
+    let facts = pj_facts("h1", "repo", "cargo test")
+    let t1 = hades.core.Task { id: "t1", repo: "/r", station: .Spec, status: .Queued, criteria: [], ..a_task("t1") }
+    let t2 = hades.core.Task { id: "t2", repo: "/r", station: .Spec, status: .Queued, criteria: [], ..a_task("t2") }
+    let s = State { tasks: [t1, t2], open: "t1", ..pj_state("/r") }
+    assert take_news_changed(mut s, .Project(.Facts { repo: "/r", facts: facts.clone() }))
+    assert s.drafts.test_command == "cargo test"
+    let _ = update(mut s, .DraftTestCommand { text: "" })
+    assert s.drafts.test_command == ""
+    let _ = update(mut s, .DraftMessage { text: "still empty" })
+    assert s.drafts.test_command == ""
+    let _ = update(mut s, .OpenTask { id: "t2" })
+    assert s.drafts.test_command == "cargo test"
+}
+
 test "the state keeps the last answer for each open project until the next one comes" {
     let s = pj_state("/r1")
     s.places.list.push(Workspace { repo: "/r2" })
@@ -156,7 +206,7 @@ test "Show all asks for commits, a commit asks for its patch, and both keep the 
     assert update(mut s, .Project(.ShowAll)).is_empty()
     assert pj_found(s.project, "/r").show_all
     let jobs = take_project_jobs(mut s, 1_500_000_000u64)
-    assert jobs == [.Project(.Commits)]
+    assert jobs == [.Project(.Commits { repo: "/r" })]
     let head = "0123456789abcdef0123456789abcdef01234567"
     let list: Vec<hades.engine.LastCommit> = [hades.engine.LastCommit { id: head.clone(), title: "Start", author: "Pat", at_s: 10u64 }]
     assert take_news_changed(mut s, .Project(.Commits { repo: "/r", list: list.clone() }))
@@ -169,7 +219,7 @@ test "Show all asks for commits, a commit asks for its patch, and both keep the 
     assert pj_found(s.project, "/r").open_commit == head
     assert s.tool_picked
     let jobs = take_project_jobs(mut s, 1_600_000_000u64)
-    assert jobs == [.Project(.Patch { id: head.clone() })]
+    assert jobs == [.Project(.Patch { repo: "/r", id: head.clone() })]
     assert take_news_changed(mut s, .Project(.Patch { repo: "/r", id: head.clone(), text: "diff --git a/a b/a\n" }))
     assert pj_found(s.project, "/r").patch == .Some(ProjectPatch { id: head.clone(), text: "diff --git a/a b/a\n" })
     s.window.stirred = false
@@ -181,14 +231,86 @@ test "Trouble keeps the last answer, pauses after TooSlow, and Look now clears t
     let s = pj_state("/r")
     s.files.window_focused = true
     s.project = pj_base("/r", pj_entry("/r", "h1"))
-    assert take_news_changed(mut s, .Project(.Trouble { repo: "/r", what: .TooSlow }))
+    assert take_news_changed(mut s, .Project(.Trouble { repo: "/r", what: .TooSlow, of: .Look }))
     let e = pj_found(s.project, "/r")
     assert e.trouble == .Some(hades.engine.LookError.TooSlow) && e.too_slow && e.now == .Some(pj_now("h1", "main"))
     s.window.stirred = false
-    assert !take_news_changed(mut s, .Project(.Trouble { repo: "/r", what: .TooSlow }))
+    assert !take_news_changed(mut s, .Project(.Trouble { repo: "/r", what: .TooSlow, of: .Look }))
     assert !s.window.stirred
     let _ = update(mut s, .Project(.LookNow))
     assert pj_found(s.project, "/r").trouble is .None && !pj_found(s.project, "/r").too_slow
+}
+
+test "closing a project drops only its asks from the outbox" {
+    let places = Workspaces {
+        open: "/a"
+        list: [Workspace { repo: "/a" }, Workspace { repo: "/b" }, Workspace { repo: "/c", hidden: true }]
+    }
+    let s = State { places, ..a_state() }
+    let asks: Vec<ProjectAsk> = [
+        .Look { repo: "/a", front: true, patient: false },
+        .Now { repo: "/a" },
+        .Commits { repo: "/b" },
+        .Patch { repo: "/c", id: "x" },
+    ]
+    s.project = ProjectState {
+        entries: [ProjectEntry { repo: "/a" }, ProjectEntry { repo: "/b" }, ProjectEntry { repo: "/c" }]
+        open: "/a", outbox: asks
+    }
+    s.project_forget_closed()
+    assert pj_found(s.project, "/c").repo == ""
+    assert s.project.outbox == [.Look { repo: "/a", front: true, patient: false }, .Now { repo: "/a" }, .Commits { repo: "/b" }]
+}
+
+test "Trouble says what failed, keeps a commit list or patch error beside it, and never pauses looks" {
+    let head = "0123456789abcdef0123456789abcdef01234567"
+    let s = State { project: pj_base("/r", ProjectEntry { waiting: true, ..pj_entry("/r", "h1") }), ..pj_state("/r") }
+    assert take_news_changed(mut s, .Project(.Trouble { repo: "/r", what: .TooSlow, of: .Commits }))
+    let e = pj_found(s.project, "/r")
+    assert e.commits_trouble == .Some(hades.engine.LookError.TooSlow)
+    assert e.trouble is .None && !e.too_slow && e.waiting
+    let free = State { project: pj_base("/r", ProjectEntry { waiting: false, ..e }), ..pj_state("/r") }
+    assert next_project_look(20_000_000_000u64, free.project) is .Some(_)
+
+    let list: Vec<hades.engine.LastCommit> = []
+    let mixed = State {
+        project: pj_base("/r", ProjectEntry {
+            trouble: .Some(hades.engine.LookError.TooSlow), too_slow: true,
+            commits_trouble: .Some(hades.engine.LookError.Gone { why: "old" }), ..pj_entry("/r", "h1")
+        })
+        ..pj_state("/r")
+    }
+    assert take_news_changed(mut mixed, .Project(.Commits { repo: "/r", list: list.clone() }))
+    let e = pj_found(mixed.project, "/r")
+    assert e.commits_trouble is .None && e.commits == .Some(list)
+    assert e.trouble == .Some(hades.engine.LookError.TooSlow) && e.too_slow
+    assert take_news_changed(mut mixed, .Project(.Now { repo: "/r", now: pj_now("h1", "main") }))
+    let e = pj_found(mixed.project, "/r")
+    assert e.trouble is .None && !e.too_slow && e.commits_trouble is .None
+
+    let p = State {
+        project: pj_base("/r", ProjectEntry {
+            trouble: .Some(hades.engine.LookError.TooSlow), too_slow: true, waiting: true,
+            commits_trouble: .Some(hades.engine.LookError.Gone { why: "old" }), ..pj_entry("/r", "h1")
+        })
+        ..pj_state("/r")
+    }
+    assert take_news_changed(mut p, .Project(.Trouble { repo: "/r", what: .TooSlow, of: .Patch { id: head.clone() } }))
+    let e = pj_found(p.project, "/r")
+    assert e.trouble == .Some(hades.engine.LookError.TooSlow) && e.too_slow && e.waiting
+    assert e.commits_trouble == .Some(hades.engine.LookError.Gone { why: "old" })
+    match e.patch {
+        .Some(x) => assert x.id == head && x.trouble == .Some(hades.engine.LookError.TooSlow),
+        .None => assert false,
+    }
+    assert take_news_changed(mut p, .Project(.Patch { repo: "/r", id: head.clone(), text: "diff" }))
+    let e = pj_found(p.project, "/r")
+    assert e.trouble == .Some(hades.engine.LookError.TooSlow) && e.too_slow
+    assert e.commits_trouble == .Some(hades.engine.LookError.Gone { why: "old" })
+    match e.patch {
+        .Some(x) => assert x.id == head && x.text == "diff" && x.trouble is .None,
+        .None => assert false,
+    }
 }
 
 test "the new task form takes the branch that is checked out now, never words the person typed" {

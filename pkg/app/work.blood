@@ -36,7 +36,7 @@ pub enum WorkJob {
 }
 
 @derive(Eq, Show)
-priv struct ProjectQueued { repo: str, ask: ProjectAsk }
+priv struct ProjectQueued { repo: str, ask: ProjectAsk, interrupted: u64 = 0 }
 
 struct Worker {
     open: Option<hades.core.Task> = .None
@@ -56,7 +56,6 @@ struct Worker {
     project_front: bool = false
     heads: Vec<(str, str)> = []
     facts_cache: Vec<(str, hades.engine.ProjectFacts)> = []
-    wake: bool = false
 }
 
 /// Says how large an over-limit patch is instead of sending it.
@@ -92,7 +91,6 @@ priv fn Worker.task_moved(mut s: Worker, t: hades.core.Task, tool_done: bool) {
 
 /// Takes in a job from the desk.
 priv fn Worker.take(mut s: Worker, j: WorkJob) {
-    if !(j is .Project(_)) { s.wake = true }
     match j {
         .Open { task, state } => s.open_changed(task, state)
         .Task { task } => s.task_moved(task, false)
@@ -105,8 +103,21 @@ priv fn Worker.take(mut s: Worker, j: WorkJob) {
                 .Look { repo, front, .. } => { s.project_repo = repo.clone(); s.project_front = front }
                 _ => {}
             }
-            s.projects.push(ProjectQueued { repo: s.project_repo.clone(), ask: ask.clone() })
+            s.projects.push(ProjectQueued { repo: project_ask_repo(ask.clone()), ask: ask.clone() })
         }
+    }
+}
+
+priv fn ask_is_look(ask: ProjectAsk) -> bool {
+    match ask { .Look { .. } => true, _ => false }
+}
+
+priv fn ask_part(ask: ProjectAsk) -> ProjectPart {
+    match ask {
+        .Look { .. } => ProjectPart.Look,
+        .Now { .. } => ProjectPart.Look,
+        .Commits { .. } => ProjectPart.Commits,
+        .Patch { id, .. } => ProjectPart.Patch { id: id.clone() },
     }
 }
 
@@ -117,16 +128,24 @@ priv fn Worker.absorb(mut s: Worker, w: Wires) {
 
 /// Whether a job that goes first waits in the worker.
 priv fn Worker.has_urgent(s: Worker, now: u64) -> bool {
-    if s.wake || s.files.len() > 0u64 { return true }
+    if s.files.len() > 0u64 { return true }
     if s.commit is .Some(_) { return true }
     s.live_job(now) is .Some(_)
 }
 
+/// A project job past its second interruption is interrupted only by a file job.
+priv fn Worker.urgent_for(s: Worker, now: u64, interrupted: u64) -> bool {
+    if s.files.len() > 0u64 { return true }
+    if interrupted >= 2u64 { return false }
+    s.has_urgent(now)
+}
+
 /// Keeps the look going while no job that goes first is waiting and the look has time left.
-priv fn Worker.look_go(mut s: Worker, w: Wires, end: u64, repo: str) -> bool needs { std.sys.Clock } {
+priv fn Worker.look_go(mut s: Worker, w: Wires, end: u64, repo: str, interrupted: u64, follows_tab: bool) -> bool needs { std.sys.Clock } {
     s.absorb(w)
-    if w.work.is_closed() || s.project_repo != repo { return false }
-    if s.has_urgent(std.sys.Clock.now()) { return false }
+    if w.work.is_closed() { return false }
+    if follows_tab && s.project_repo != repo { return false }
+    if s.urgent_for(std.sys.Clock.now(), interrupted) { return false }
     std.sys.Clock.now() < end
 }
 
@@ -169,7 +188,7 @@ priv fn Worker.remember_head(mut s: Worker, repo: str, head: str) {
 }
 
 priv fn Worker.requeue_project(mut s: Worker, q: ProjectQueued) {
-    let next: Vec<ProjectQueued> = [q.clone()]
+    let next: Vec<ProjectQueued> = [ProjectQueued { interrupted: q.interrupted + 1u64, ..q.clone() }]
     for old in s.projects { next.push(old.clone()) }
     s.projects = next
 }
@@ -182,19 +201,21 @@ priv fn project_left(end: u64) -> u64 needs { std.sys.Clock } {
 /// A project job failed: begin again after a job that goes first, or tell the window why not.
 priv fn project_failed(mut s: Worker, w: Wires, q: ProjectQueued, e: hades.engine.LookError) needs { std.sys.Clock } {
     s.absorb(w)
-    if w.work.is_closed() || s.project_repo != q.repo { return }
-    if s.has_urgent(std.sys.Clock.now()) {
+    if w.work.is_closed() { return }
+    if ask_is_look(q.ask.clone()) && s.project_repo != q.repo { return }
+    if s.urgent_for(std.sys.Clock.now(), q.interrupted) {
         s.requeue_project(q.clone())
         return
     }
-    tell(w, .Project(.Trouble { repo: q.repo.clone(), what: e.clone() }))
+    tell(w, .Project(.Trouble { repo: q.repo.clone(), what: e.clone(), of: ask_part(q.ask.clone()) }))
 }
 
 /// Whether the worker is still on this project and free of a job that goes first.
 priv fn project_can_answer(mut s: Worker, w: Wires, q: ProjectQueued) -> bool needs { std.sys.Clock } {
     s.absorb(w)
-    if w.work.is_closed() || s.project_repo != q.repo { return false }
-    if s.has_urgent(std.sys.Clock.now()) {
+    if w.work.is_closed() { return false }
+    if ask_is_look(q.ask.clone()) && s.project_repo != q.repo { return false }
+    if s.urgent_for(std.sys.Clock.now(), q.interrupted) {
         s.requeue_project(q.clone())
         return false
     }
@@ -204,8 +225,9 @@ priv fn project_can_answer(mut s: Worker, w: Wires, q: ProjectQueued) -> bool ne
 priv fn run_project_look(w: Wires, mut s: Worker, q: ProjectQueued, repo: str, patient: bool) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let limit = if patient { PROJECT_LOOK_NOW_NS } else { hades.engine.LOOK_DEADLINE_NS }
     let end = std.sys.Clock.now() + limit
+    let tries = q.interrupted
     let made: std.Result<hades.engine.ProjectNow, hades.engine.LookError> = try {
-        hades.engine.project_now(repo.clone(), { => s.look_go(w, end, repo.clone()) }, project_left(end))?
+        hades.engine.project_now(repo.clone(), { => s.look_go(w, end, repo.clone(), tries, true) }, project_left(end))?
     }
     let now = match made {
         .Ok(now) => now,
@@ -217,7 +239,7 @@ priv fn run_project_look(w: Wires, mut s: Worker, q: ProjectQueued, repo: str, p
         .Some(f) if f.head == now.head => f,
         _ => {
             let facts_got: std.Result<hades.engine.ProjectFacts, hades.engine.LookError> = try {
-                hades.engine.project_facts(repo.clone(), now.head.clone(), { => s.look_go(w, end, repo.clone()) }, project_left(end))?
+                hades.engine.project_facts(repo.clone(), now.head.clone(), { => s.look_go(w, end, repo.clone(), tries, true) }, project_left(end))?
             }
             let facts = match facts_got {
                 .Ok(facts) => facts,
@@ -239,8 +261,9 @@ priv fn run_project_look(w: Wires, mut s: Worker, q: ProjectQueued, repo: str, p
 priv fn run_project_now(w: Wires, mut s: Worker, q: ProjectQueued) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let repo = q.repo.clone()
     let end = std.sys.Clock.now() + hades.engine.LOOK_DEADLINE_NS
+    let tries = q.interrupted
     let made: std.Result<hades.engine.ProjectNow, hades.engine.LookError> = try {
-        hades.engine.project_now(repo.clone(), { => s.look_go(w, end, repo.clone()) }, project_left(end))?
+        hades.engine.project_now(repo.clone(), { => s.look_go(w, end, repo.clone(), tries, false) }, project_left(end))?
     }
     let now = match made {
         .Ok(now) => now,
@@ -254,9 +277,10 @@ priv fn run_project_now(w: Wires, mut s: Worker, q: ProjectQueued) needs { std.s
 priv fn run_project_commits(w: Wires, mut s: Worker, q: ProjectQueued) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let repo = q.repo.clone()
     let end = std.sys.Clock.now() + hades.engine.LOOK_DEADLINE_NS
+    let tries = q.interrupted
     let head = s.head_of(repo.clone())
     let made: std.Result<Vec<hades.engine.LastCommit>, hades.engine.LookError> = try {
-        hades.engine.project_commits(repo.clone(), head, 200u64, { => s.look_go(w, end, repo.clone()) })?
+        hades.engine.project_commits(repo.clone(), head, 200u64, { => s.look_go(w, end, repo.clone(), tries, false) })?
     }
     let list = match made {
         .Ok(list) => list,
@@ -269,8 +293,9 @@ priv fn run_project_commits(w: Wires, mut s: Worker, q: ProjectQueued) needs { s
 priv fn run_project_patch(w: Wires, mut s: Worker, q: ProjectQueued, id: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let repo = q.repo.clone()
     let end = std.sys.Clock.now() + hades.engine.LOOK_DEADLINE_NS
+    let tries = q.interrupted
     let made: std.Result<str, hades.engine.LookError> = try {
-        hades.engine.commit_patch(repo.clone(), id.clone(), { => s.look_go(w, end, repo.clone()) })?
+        hades.engine.commit_patch(repo.clone(), id.clone(), { => s.look_go(w, end, repo.clone(), tries, false) })?
     }
     let text = match made {
         .Ok(text) => text,
@@ -283,9 +308,9 @@ priv fn run_project_patch(w: Wires, mut s: Worker, q: ProjectQueued, id: str) ne
 priv fn run_project_job(w: Wires, mut s: Worker, q: ProjectQueued) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     match q.ask.clone() {
         .Look { repo, patient, .. } => run_project_look(w, mut s, q, repo, patient),
-        .Now => run_project_now(w, mut s, q),
-        .Commits => run_project_commits(w, mut s, q),
-        .Patch { id } => run_project_patch(w, mut s, q, id),
+        .Now { .. } => run_project_now(w, mut s, q),
+        .Commits { .. } => run_project_commits(w, mut s, q),
+        .Patch { id, .. } => run_project_patch(w, mut s, q, id),
     }
 }
 
@@ -383,7 +408,6 @@ pub fn run_work(dir: str, w: Wires) needs { sql.Db, std.sys.Process, std.sys.Clo
             continue
         }
         if s.projects.len() > 0u64 {
-            s.wake = false
             let q = s.projects[0u64].clone()
             std.Vec.drop_front(mut s.projects, 1u64)
             run_project_job(w, mut s, q)
