@@ -63,6 +63,9 @@ why. It never runs them unprotected without the person knowing.
   well as its own fonts. The room for the Mac's window buttons is empty there. The desktop placed the window in a column 626
   points wide, narrower than we test. Blood finds the drawing library `wgpu-native` only in a system folder, so the package
   has to bring it.
+- **The tests on that computer, after the Linux parts were merged:** all 176 of the engine and all 69 of the accounts' client pass,
+  and 608 of the window's 611. The 3 others are about the Mac. The app starts with an empty data folder and needs less than 1% of
+  one core when nothing happens. Keys were stored and read back with a real key service.
 - (b) **Yes, with two additions.** `bubblewrap` kept a command away from the home folder, the system, the desktop's sockets
   and the network. The network choices need `pasta` from the package `passt`. It cannot forbid a new `.git` folder, and such a
   folder made Hades' own git start a program of the agent. So Hades stages files in a way that never looks inside one, on
