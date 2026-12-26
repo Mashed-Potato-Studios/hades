@@ -31,6 +31,8 @@ priv fn poll_answer(mode: str, form: Vec<(str, str)>, polls: std.sync.Mutex<u64>
         return gh_json(400, "{\"error\":\"incorrect_client_credentials\"}")
     }
     let n = std.sync.Mutex.with(polls, |mut c: u64| -> u64 { let old = c; c += 1; old })
+    if mode == "two-polls-down" && n < 2 { return gh_json(503, "{}") }
+    if mode == "polls-down" { return gh_json(503, "{}") }
     for e in ["expired_token", "access_denied", "device_flow_disabled", "incorrect_client_credentials"] {
         if mode == e { return gh_json(200, "{\"error\":\"$mode\"}") }
     }
@@ -75,6 +77,7 @@ priv fn refresh_answer(mode: str, form: Vec<(str, str)>) -> http.Response needs 
 /// A pretend GitHub. `mode` says what is wrong with it today.
 priv layer PretendGitHub(mode: str, log: std.sync.Channel<str>): http.App needs { ui.desktop.CredentialHost } {
     let polls: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    let users: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -90,7 +93,12 @@ priv layer PretendGitHub(mode: str, log: std.sync.Channel<str>): http.App needs 
             } else {
                 poll_answer(mode, form, polls)
             }
-            "/user" => if bearer == "Bearer $OK_ACCESS" { gh_json(200, "{\"login\":\"maya\"}") } else { gh_json(401, "{}") }
+            "/user" => {
+                let n = std.sync.Mutex.with(users, |mut c: u64| -> u64 { let old = c; c += 1; old })
+                if mode == "user-down-twice" && n < 2 { gh_json(503, "{}") }
+                else if bearer == "Bearer $OK_ACCESS" { gh_json(200, "{\"login\":\"maya\"}") }
+                else { gh_json(401, "{}") }
+            }
             _ => http.Response.empty(404)
         }
     }
@@ -131,10 +139,10 @@ test "without an app number nothing is asked of GitHub" {
         let c = channels()
         defer drop_channels(move c)
         provide { FakeBrowser("away", "maya", c.opened), PretendGitHub("ok", c.log), http.Call.Loopback } {
-            assert (try github_sign_in(places(), { _code: Code => () }, c.wishes)) == .Err(.NoGitHubApp)
+            assert (try github_sign_in_with(places(), "", { _code: Code => () }, c.wishes)) == .Err(.NoGitHubApp)
         }
         assert next(c.log) == "none" && next(c.opened) == "none" && stored(GITHUB_ENTRY) == ""
-        assert GITHUB_CLIENT == "" && GITHUB_APP == ""
+        assert GITHUB_CLIENT == "Iv23liMnxWY4NPFQjvCo" && GITHUB_APP == "hades-by-mashed-potato-studios"
     }
 }
 
@@ -143,6 +151,7 @@ test "the whole way: a code, the browser, two polls, the login and signing out" 
         let c = channels()
         defer drop_channels(move c)
         assert github_login()? is .None
+        let _ = c.wishes.try_send(.OpenAgain)
         assert try_sign("pending-ok", "away", c) == .Ok("maya")
         assert github_login()? == .Some("maya")
         match c.codes.try_recv() {
@@ -161,6 +170,68 @@ test "the whole way: a code, the browser, two polls, the login and signing out" 
         }
         github_forget()?
         assert github_login()? is .None && stored(GITHUB_ENTRY) == ""
+    }
+}
+
+test "no browser is opened without a wish" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
+        let c = channels()
+        defer drop_channels(move c)
+        assert try_sign("pending-ok", "away", c) == .Ok("maya")
+        assert next(c.opened) == "none"
+    }
+}
+
+test "two failed polls and then the token" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
+        let c = channels()
+        defer drop_channels(move c)
+        let start = std.sys.Clock.now()
+        assert try_sign("two-polls-down", "away", c) == .Ok("maya")
+        // 5 seconds, then 10 after the first missing answer, then 15 after the second.
+        assert std.sys.Clock.now() - start == 30 * 1_000_000_000
+        assert record() is .Some(r) && r.login == "maya" && r.access_token == OK_ACCESS
+        let lines = drain(c.log)
+        assert lines.len() == 5 && lines[4] == "/user "
+        assert lines[0].starts_with("/login/device/code ") && lines[1].starts_with("/login/oauth/access_token ")
+        assert lines[2].starts_with("/login/oauth/access_token ") && lines[3].starts_with("/login/oauth/access_token ")
+    }
+}
+
+test "the server gone until the code ends gives CodeExpired" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
+        let c = channels()
+        defer drop_channels(move c)
+        let start = std.sys.Clock.now()
+        assert try_sign("polls-down", "away", c) == .Err(.CodeExpired)
+        assert stored(GITHUB_ENTRY) == "" && std.sys.Clock.now() - start >= 900 * 1_000_000_000 && drain(c.log).len() > 5
+    }
+}
+
+test "the login is asked again twice before the sign-in fails" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
+        let c = channels()
+        defer drop_channels(move c)
+        let start = std.sys.Clock.now()
+        assert try_sign("user-down-twice", "away", c) == .Ok("maya")
+        // One 5-second poll wait, then two 2-second waits before the third ask of /user.
+        assert std.sys.Clock.now() - start == 9 * 1_000_000_000
+        assert record() is .Some(r) && r.login == "maya" && r.access_token == OK_ACCESS
+        let lines = drain(c.log)
+        assert lines.len() == 5 && lines[2] == "/user " && lines[3] == "/user " && lines[4] == "/user "
+        assert lines[0].starts_with("/login/device/code ") && lines[1].starts_with("/login/oauth/access_token ")
+    }
+}
+
+test "cancel still works between two tries at the login" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
+        let c = channels()
+        defer drop_channels(move c)
+        let _ = c.wishes.try_send(.Cancel)
+        provide { FakeBrowser("away", "maya", c.opened), PretendGitHub("user-down-twice", c.log), http.Call.Loopback } {
+            assert (try github_login_for(places(), OK_ACCESS, c.wishes, DEVICE_URL)) == .Err(.Cancelled)
+        }
+        assert stored(GITHUB_ENTRY) == ""
     }
 }
 
@@ -196,18 +267,19 @@ test "each refusal from GitHub has its own trouble" {
     }
 }
 
-test "no browser, and waiting can be cancelled or open the browser again" {
+test "a browser that cannot be opened is not the end of the wait" {
     provide { std.sys.Clock.Test, std.sys.SystemProcess, ui.desktop.CredentialHost.Memory, charon.crypto.System } {
         let c = channels()
         defer drop_channels(move c)
-        assert try_sign("ok", "none", c) == .Err(.NoBrowser)
+        let _ = c.wishes.try_send(.OpenAgain)
+        assert try_sign("pending-ok", "none", c) == .Ok("maya")
         assert next(c.opened) == DEVICE_URL && next(c.opened) == "none"
         let _ = drain(c.log)
         while c.codes.try_recv() is .Ok(_) {}
         let _ = c.wishes.try_send(.OpenAgain)
         let _ = c.wishes.try_send(.Cancel)
-        assert try_sign("pending", "away", c) == .Err(.Cancelled)
-        assert next(c.opened) == DEVICE_URL && next(c.opened) == DEVICE_URL && next(c.opened) == "none"
+        assert try_sign("pending", "none", c) == .Err(.Cancelled)
+        assert next(c.opened) == DEVICE_URL && next(c.opened) == "none"
     }
 }
 

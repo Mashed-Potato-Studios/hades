@@ -1,15 +1,22 @@
 /// Signing in to GitHub with a short code typed in the browser.
 namespace hades.connect
 
-/// The app's public number and name at GitHub. Empty until the person has registered it.
-pub const GITHUB_CLIENT: str = ""
-pub const GITHUB_APP: str = ""
+/// The app's public number and name at GitHub. Both are public: the number is in every sign-in and
+/// the name is in the app's address.
+pub const GITHUB_CLIENT: str = "Iv23liMnxWY4NPFQjvCo"
+pub const GITHUB_APP: str = "hades-by-mashed-potato-studios"
 pub const GITHUB_ENTRY: str = "github account"
 
 /// The only address shown and opened for a code.
 priv const GITHUB_DEVICE_URL: str = "https://github.com/login/device"
 /// How often the window checks for Cancel or OpenAgain while it waits.
 priv const GITHUB_SLICE_NS: u64 = 100_000_000
+/// A missing answer makes the wait between polls five seconds longer, up to half a minute.
+priv const GITHUB_BACKOFF_S: u64 = 5
+priv const GITHUB_LONGEST_POLL_S: u64 = 30
+/// How often the login is asked after the tokens come, and how long between asks.
+priv const GITHUB_USER_TRIES: u64 = 3
+priv const GITHUB_USER_AGAIN_S: u64 = 2
 
 @derive(Eq, Show)
 pub struct Code { pub user_code: str, pub url: str, pub ends_s: u64 }
@@ -63,14 +70,41 @@ priv fn github_start(p: Places, client_id: str) -> (str, Code, u64) needs { http
     (device, Code { user_code: shown, url: GITHUB_DEVICE_URL.clone(), ends_s: ends }, seconds)
 }
 
-/// Who the new token belongs to, asked from GitHub itself.
-priv fn github_login_for(p: Places, token: str) -> str needs { http.Call } fails { Trouble } {
+/// Who a token belongs to, asked once from GitHub itself.
+priv fn github_login_once(p: Places, token: str) -> str needs { http.Call } fails { Trouble } {
     let r = http.ClientRequest.get("${p.github_api}/user").with_header("Authorization", "Bearer $token") catch { _ => fail .NotTrusted }
     let answer = exchange(r)?
     if answer.status != 200 { fail .Refused }
     let login = text_of(answer.body, "login")
     if !fits(login) { fail .NotTrusted }
     login
+}
+
+/// Who the new token belongs to. The code is spent by now, so `/user` is tried three times, two
+/// seconds apart; the person may still cancel between tries.
+priv fn github_login_for(p: Places, token: str, wishes: std.sync.Channel<Wish>, url: str) -> str needs { http.Call, charon.client.Browser, std.sys.Clock } fails { Trouble } {
+    let last: Trouble = .NoAnswer
+    for i in 0..GITHUB_USER_TRIES {
+        if i > 0 { github_wait_turn(GITHUB_USER_AGAIN_S, wishes, url)? }
+        match try github_login_once(p, token) {
+            .Ok(login) => return login,
+            .Err(e) => last = e
+        }
+    }
+    fail last
+}
+
+/// One poll for the token. A missing answer is `None`, so the wait goes on.
+priv fn github_poll(p: Places, client_id: str, device: str) -> Option<Answer> needs { http.Call } fails { Trouble } {
+    match try post("${p.github}/login/oauth/access_token", FORM, form([
+        ("client_id", client_id.clone()),
+        ("device_code", device.clone()),
+        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
+    ])) {
+        .Ok(answer) => .Some(answer.clone())
+        .Err(.NoAnswer) => .None
+        .Err(e) => fail e
+    }
 }
 
 /// Asks for a code and waits until the person has typed it. Returns the login.
@@ -85,15 +119,16 @@ priv fn github_sign_in_with(p: Places, client_id: str, on_code: Code -> (), wish
     let (device, code, first) = github_start(p, client_id)?
     let interval = first
     on_code(code)
-    try { charon.client.Browser.open(code.url)? } catch { charon.client.BrowserError.Failed => fail .NoBrowser }
     loop {
         github_wait_turn(interval, wishes, code.url)?
         if now_s() >= code.ends_s { fail .CodeExpired }
-        let answer = post("${p.github}/login/oauth/access_token", FORM, form([
-            ("client_id", client_id.clone()),
-            ("device_code", device.clone()),
-            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code")
-        ]))?
+        let answer = match github_poll(p, client_id, device)? {
+            .Some(answer) => answer,
+            .None => {
+                interval = std.num.min<u64>(interval + GITHUB_BACKOFF_S, GITHUB_LONGEST_POLL_S)
+                continue
+            }
+        }
         let err = text_of(answer.body, "error")
         if !err.is_empty() {
             if err == "authorization_pending" { continue }
@@ -106,7 +141,7 @@ priv fn github_sign_in_with(p: Places, client_id: str, on_code: Code -> (), wish
         }
         if answer.status != 200 { fail .Refused }
         let .Some(tokens) = github_tokens_in(answer.body, now_s()) else { fail .NotTrusted }
-        let login = github_login_for(p, tokens.access)?
+        let login = github_login_for(p, tokens.access, wishes, code.url)?
         let record = GithubRecord { login: login.clone(), access_token: tokens.access.clone(), refresh_token: tokens.refresh.clone(), ends_s: tokens.ends_s }
         keep(GITHUB_ENTRY, std.json.encode(record))?
         return login
