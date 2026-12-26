@@ -43,6 +43,8 @@ pub struct Wires {
     /// To the services thread.
     pub asks: std.sync.Channel<Ask>
     pub wishes: std.sync.Channel<hades.connect.Wish>
+    /// To the GitHub hub.
+    pub hub: std.sync.Channel<HubAsk>
     /// To the diff thread.
     pub work: std.sync.Channel<WorkJob>
     /// To the preview thread.
@@ -60,16 +62,23 @@ pub fn Wires.send(w: Wires, c: Command) {
     match c {
         .Ask(a) => { let _ = w.asks.try_send(a.clone()) }
         .Wish(x) => { let _ = w.wishes.try_send(x) }
+        .Hub(a) => {
+            if a is .CancelConnect {
+                let _ = w.wishes.try_send(.Cancel)
+            } else {
+                let _ = w.hub.try_send(a.clone())
+            }
+        }
         _ => { let _ = w.commands.try_send(c.clone()) }
     }
 }
 
 pub fn new_wires() -> Wires {
-    Wires { commands: std.sync.Channel.unbounded<Command>(), jobs: std.sync.Channel.unbounded<bool>(), chores: std.sync.Channel.unbounded<Job>(), news: std.sync.Channel.unbounded<News>(), asks: std.sync.Channel.unbounded<Ask>(), wishes: std.sync.Channel.unbounded<hades.connect.Wish>(), work: std.sync.Channel.unbounded<WorkJob>(), preview: std.sync.Channel.unbounded<PreviewJob>(), pass: new_pass_lock(), shift: new_shift_lock(), done: new_line_done(hades.core.MAX_AT_ONCE + 1u64) }
+    Wires { commands: std.sync.Channel.unbounded<Command>(), jobs: std.sync.Channel.unbounded<bool>(), chores: std.sync.Channel.unbounded<Job>(), news: std.sync.Channel.unbounded<News>(), asks: std.sync.Channel.unbounded<Ask>(), wishes: std.sync.Channel.unbounded<hades.connect.Wish>(), hub: std.sync.Channel.unbounded<HubAsk>(), work: std.sync.Channel.unbounded<WorkJob>(), preview: std.sync.Channel.unbounded<PreviewJob>(), pass: new_pass_lock(), shift: new_shift_lock(), done: new_line_done(hades.core.MAX_AT_ONCE + 1u64) }
 }
 
 pub fn drop_wires(move w: Wires) {
-    let Wires { commands, jobs, chores, news, asks, wishes, work, preview, pass, shift, done } = move w
+    let Wires { commands, jobs, chores, news, asks, wishes, hub, work, preview, pass, shift, done } = move w
     drop_pass_lock(move pass)
     drop_shift_lock(move shift)
     drop_line_done(move done)
@@ -79,6 +88,7 @@ pub fn drop_wires(move w: Wires) {
     std.sync.Channel.release(move news)
     std.sync.Channel.release(move asks)
     std.sync.Channel.release(move wishes)
+    std.sync.Channel.release(move hub)
     std.sync.Channel.release(move work)
     std.sync.Channel.release(move preview)
 }
@@ -453,8 +463,35 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
         .CreateGoal { repo, title, branch, local_network } => d.create(w, repo, title, branch, local_network, true)?
         .SubmitParts { task, parts } => desk_submit_parts(d, task, parts)?
         .ApproveSpecs { specs } => desk_approve_specs(d, w, specs)?
-        // `Wires.send` takes the first two to the services thread.
-        .Ask(_) | .Wish(_) | .Quit => {}
+        .RecordPull { task, person, body } => d.record_pull(w, task, person, body)?
+        // `Wires.send` takes the first three to the services thread or the hub.
+        .Ask(_) | .Wish(_) | .Hub(_) | .Quit => {}
+    }
+}
+
+/// Records an event from the hub only if it still fits the task. One that does not is dropped quietly.
+priv fn Desk.record_pull(mut d: Desk, w: Wires, task: str, person: bool, body: hades.core.Body) needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.engine.StoreError } {
+    let t = match d.snapshot(task) {
+        .Some(found) => found,
+        .None => match replay_task(task)? {
+            .Some(found) => found,
+            .None => return,
+        }
+    }
+    let actor = if person { d.me() } else { hades.core.engine() }
+    let made: std.Result<hades.core.Task, ()> = try {
+        .Ok(hades.engine.record(d.config.device, t, actor, body)?)
+    } catch {
+        hades.core.RuleError.NotCreated | hades.core.RuleError.AlreadyCreated | hades.core.RuleError.Finished
+        | hades.core.RuleError.TaskPaused | hades.core.RuleError.WrongStation | hades.core.RuleError.WrongActor
+        | hades.core.RuleError.SelfApproval | hades.core.RuleError.StaleCommit | hades.core.RuleError.NoCriteria
+        | hades.core.RuleError.UncoveredCriterion | hades.core.RuleError.EmptyValue | hades.core.RuleError.NotApproved
+        | hades.core.RuleError.UnknownVersion | hades.core.RuleError.NotReady => .Err(()),
+        _ => ?,
+    }
+    match made {
+        .Ok(next) => go_on(w, next),
+        .Err(_) => {}
     }
 }
 

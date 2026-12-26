@@ -1,0 +1,166 @@
+/// The hub's pure decisions: when to look, what to ask, what goes to the desk, and what the window shows.
+namespace hades.app
+
+priv fn hs_task(id: str, repo: str, number: u64, finished: bool) -> hades.core.Task {
+    let pull = hades.core.Pull { number, url: "https://github.com/o/n/pull/$number", branch: "b" }
+    let t = hades.core.Task { id: id.clone(), title: "Task $id", repo: repo.clone(), base_branch: "main", base_commit: "b0", pull: .Some(pull) }
+    if finished { hades.core.Task { status: .Merged, ..t } } else { t }
+}
+
+priv fn hs_page(number: u64, updated: str, checks: Vec<hades.github.Check>, end: hades.github.PullEnd) -> hades.github.PullPage {
+    let line = hades.github.PullLine {
+        number, title: "T", author: "maya", url: "https://github.com/o/n/pull/$number", draft: false,
+        head: "h1", branch: "b", base: "main", outside: false, checks: .None, changes_asked: false,
+        approved: false, comments: 0, updated: updated.clone()
+    }
+    hades.github.PullPage {
+        id: "PR$number", line, body: "", mine: false, may_write: true, base_commit: "base1",
+        state: "CLEAN", queue: false, end: end.clone(), checks: checks.clone(), said: [], cut: false
+    }
+}
+
+test "the next look is 60 seconds in front, 300 behind, at once after an ask, and never before WaitUntil" {
+    assert next_look_s(1000, true, 0, false) == 1060
+    assert next_look_s(1000, false, 0, false) == 1300
+    assert next_look_s(1000, false, 0, true) == 1000
+    assert next_look_s(1000, true, 0, true) == 1000
+    assert next_look_s(1000, true, 1200, false) == 1200
+    assert next_look_s(1000, true, 1200, true) == 1200
+    assert next_look_s(1000, true, 900, false) == 1060
+}
+
+test "the look asks for the project on show and every unfinished task's pull request, one list before its ones" {
+    let tasks: Vec<hades.core.Task> = [hs_task("t1", "/r1", 43, false), hs_task("t2", "/r1", 44, false), hs_task("t3", "/r2", 7, false), hs_task("t4", "/r1", 45, true)]
+    let asks = look_asks(tasks, Look { repo: "/r1", number: 43, front: true })
+    assert asks == [
+        .List { repo: "/r1" },
+        .One { repo: "/r1", number: 43 },
+        .One { repo: "/r1", number: 44 },
+        .List { repo: "/r2" },
+        .One { repo: "/r2", number: 7 },
+    ]
+    let one: Vec<hades.core.Task> = [hs_task("t1", "/r1", 43, false)]
+    let no_show = look_asks(one, Look { repo: "", number: 0, front: false })
+    assert no_show == [.List { repo: "/r1" }, .One { repo: "/r1", number: 43 }]
+    let none: Vec<hades.core.Task> = []
+    let page_only = look_asks(none, Look { repo: "/r1", number: 9, front: true })
+    assert page_only == [.List { repo: "/r1" }, .One { repo: "/r1", number: 9 }]
+}
+
+test "a page is left out when its updatedAt and checks did not change" {
+    let a = hs_page(43, "2026-12-26T13:00:00Z", [], .Open)
+    let same = hs_page(43, "2026-12-26T13:00:00Z", [], .Open)
+    let newer = hs_page(43, "2026-12-26T13:01:00Z", [], .Open)
+    let check = hades.github.Check { id: "C1", job: 1, name: "test", state: .Failed, required: true, words: "FAILURE", url: "" }
+    let checked = hs_page(43, "2026-12-26T13:00:00Z", [check], .Open)
+    assert page_changed(.None, a.clone())
+    assert !page_changed(.Some(a.clone()), same)
+    assert page_changed(.Some(a.clone()), newer)
+    assert page_changed(.Some(a.clone()), checked)
+}
+
+test "a merged or closed page becomes the desk's event, and an open one does not" {
+    let t = hs_task("t1", "/r", 43, false)
+    let merged = hs_page(43, "u", [], .Merged { commit: "m1" })
+    assert desk_event(t, merged, "base9") == .Some(DeskEvent { task: "t1", person: false, body: .PullMerged { commit: "base9" } })
+    let closed = hs_page(43, "u", [], .Closed)
+    assert desk_event(t, closed, "base9") == .Some(DeskEvent { task: "t1", person: false, body: .PullClosed })
+    let open = hs_page(43, "u", [], .Open)
+    assert desk_event(t, open, "base9") is .None
+    let other = hs_page(44, "u", [], .Closed)
+    assert desk_event(t, other, "base9") is .None
+    let done = hs_task("t1", "/r", 43, true)
+    assert desk_event(done, hs_page(43, "u", [], .Closed), "base9") is .None
+    assert !not_found_twice(0) && !not_found_twice(1) && not_found_twice(2) && not_found_twice(3)
+}
+
+test "the time left and the trouble words are plain" {
+    assert time_left_words(1000, 1000) == "The code has ended."
+    assert time_left_words(1000, 990) == "The code has ended."
+    assert time_left_words(1000, 1030) == "Less than a minute left"
+    assert time_left_words(1000, 1060) == "1 minute left"
+    assert time_left_words(1000, 1780) == "13 minutes left"
+    assert trouble_of(.WaitUntil { at_s: 77 }, "o/n") == .WaitUntil { at_s: 77 }
+    assert trouble_of(.ConnectAgain, "o/n") == .ConnectAgain
+    assert trouble_of(.MayNotUse, "o/n") == .MayNotUse { name: "o/n" }
+    assert trouble_of(.NotFound, "o/n") == .MayNotUse { name: "o/n" }
+    assert trouble_of(.NoAnswer, "o/n") == .NoConnection
+    assert trouble_of(.Unclear, "o/n") == .NoConnection
+    assert trouble_of(.Refused { why: "no" }, "o/n") == .NoConnection
+    assert github_trouble_words(.Cancelled) == ""
+    assert github_trouble_words(.NoGitHubApp) == "This version of Hades cannot connect to GitHub yet."
+    assert github_trouble_words(.SignInAgain) == "GitHub ended the connection. Connect again."
+    assert github_trouble_words(.NotKept).contains("This computer")
+}
+
+test "the window asks the hub to look when the project, the pull request or the front changes" {
+    let t = hs_task("t1", "/r", 43, false)
+    let s = State { tasks: [t], open: "t1", places: Workspaces { open: "/r" }, ..a_state() }
+    let first = s.want_look()
+    assert first == [.Hub(.Look { repo: "/r", number: 43, front: false })]
+    assert s.want_look().is_empty()
+    s.files.window_focused = true
+    assert s.want_look() == [.Hub(.Look { repo: "/r", number: 43, front: true })]
+    s.places.open = "/other"
+    assert s.want_look() == [.Hub(.Look { repo: "/other", number: 43, front: true })]
+    s.open = ""
+    assert s.want_look() == [.Hub(.Look { repo: "/other", number: 0, front: true })]
+}
+
+test "the window takes the hub's news and keeps the last list with NoConnection" {
+    let s = a_state()
+    let project = hades.github.Project { id: "R", name: "o/n", private: true, main: "main", may_write: true, merge: true, squash: true, squash_first: false }
+    let line = hs_page(43, "u", [], .Open).line
+    take_news(mut s, .Hub(.Code { code: "ABCD-1234", until_s: 2000 }))
+    assert s.hub.code == "ABCD-1234" && s.hub.connecting && s.hub.code_until_s == 2000
+    take_news(mut s, .Hub(.Connected { login: "maya" }))
+    assert s.hub.login == "maya" && !s.hub.connecting && s.hub.code == ""
+    take_news(mut s, .Hub(.List { repo: "/r", project: .Some(project.clone()), lines: [line.clone()], seen_s: 1500, trouble: .None }))
+    assert s.hub.repo == "/r" && s.hub.lines.len() == 1 && s.hub.seen_s == 1500 && s.hub.trouble is .None
+    take_news(mut s, .Hub(.List { repo: "/r", project: .Some(project.clone()), lines: [line.clone()], seen_s: 1500, trouble: .NoConnection }))
+    assert s.hub.lines.len() == 1 && s.hub.seen_s == 1500 && s.hub.trouble is .NoConnection && s.hub.login == "maya"
+    take_news(mut s, .Hub(.List { repo: "/r", project: .None, lines: [], seen_s: 0, trouble: .ConnectAgain }))
+    assert s.hub.login == "" && s.hub.trouble is .ConnectAgain
+    take_news(mut s, .Hub(.NotConnected { why: "GitHub ended the connection. Connect again." }))
+    assert s.hub.why.contains("Connect again")
+    take_news(mut s, .Hub(.Page { repo: "/r", pull: hs_page(43, "u", [], .Open), diff: "+a", seen_s: 1600 }))
+    assert s.hub.page_repo == "/r" && s.hub.diff == "+a" && s.hub.page_seen_s == 1600
+    take_news(mut s, .Hub(.Did { what: "merge", why: "not yet" }))
+    assert s.hub.did == "merge" && s.hub.did_why == "not yet"
+    take_news(mut s, .Hub(.Projects { all: [project] }))
+    assert s.hub.projects.len() == 1
+}
+
+test "the window's GitHub buttons send the hub's asks" {
+    let s = a_state()
+    assert update(mut s, .Hub(.ConnectGitHub)) == [.Hub(.Connect)]
+    assert s.hub.connecting && s.hub.why == ""
+    assert update(mut s, .Hub(.CancelGitHub)) == [.Hub(.CancelConnect)] && !s.hub.connecting
+    assert update(mut s, .Hub(.CopyCodeAndOpen)) == [.Wish(.OpenAgain)]
+    assert update(mut s, .Hub(.DisconnectGitHub)) == [.Hub(.Disconnect)]
+    assert update(mut s, .Hub(.ChooseProjects)).is_empty()
+    assert update(mut s, .Hub(.RefreshPulls)) == [.Hub(.Refresh)]
+    let empty = a_state()
+    assert hub_msg_with("", mut empty, .ConnectGitHub).is_empty()
+    assert empty.problem == "This version of Hades cannot connect to GitHub yet."
+}
+
+test "the log words for GitHub do not say Hades did it" {
+    let e = hades.core.Event { event_id: "e1", task_id: "t1", actor: hades.core.engine(), at_ms: 0, version: hades.core.EVENT_VERSION, body: .PullMerged { commit: "abc" } }
+    let one: Vec<hades.core.Event> = [e.clone()]
+    let lines = session_lines(one)
+    assert lines.len() == 1 && lines[0].text == "the pull request was merged at GitHub"
+    assert history_line(e).contains("the pull request was merged at GitHub")
+    let closed = hades.core.Event { event_id: "e2", task_id: "t1", actor: hades.core.engine(), at_ms: 0, version: hades.core.EVENT_VERSION, body: .PullClosed }
+    let one_closed: Vec<hades.core.Event> = [closed.clone()]
+    assert session_lines(one_closed)[0].text == "the pull request was closed at GitHub"
+    assert history_line(closed).contains("the pull request was closed at GitHub")
+    let watched = hades.core.Event { event_id: "e3", task_id: "t1", actor: hades.core.person("dev"), at_ms: 0, version: hades.core.EVENT_VERSION, body: .PullWatched { on: true } }
+    let one_watched: Vec<hades.core.Event> = [watched.clone()]
+    assert session_lines(one_watched)[0].text == "switched on: keep fixing by itself"
+    assert history_line(watched).contains("switched on: keep fixing by itself")
+    let off = hades.core.Event { event_id: "e4", task_id: "t1", actor: hades.core.person("dev"), at_ms: 0, version: hades.core.EVENT_VERSION, body: .PullWatched { on: false } }
+    let one_off: Vec<hades.core.Event> = [off.clone()]
+    assert session_lines(one_off)[0].text == "switched off: keep fixing by itself"
+    assert history_line(off).contains("switched off: keep fixing by itself")
+}

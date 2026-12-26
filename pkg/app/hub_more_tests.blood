@@ -1,0 +1,236 @@
+/// More hub thread tests: NotFound, ConnectAgain, WaitUntil, MayNotUse, closing and the desk.
+namespace hades.app
+
+test "a pull request not found twice sends PullClosed and a sentence" {
+    provide { HubRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-hub")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = hub_repo(tmp.path())?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        hub_put_record(28800)
+        hades.engine.open_store()?
+        hub_seed_pull(repo, 43)?
+        let w = new_wires()
+        let log = std.sync.Channel.unbounded<str>()
+        let opened = std.sync.Channel.unbounded<str>()
+        let places = hub_places()
+        scope {
+            let hub = fork { hub_part(dir.clone(), places.clone(), w, HubRemote {}, "notfound", log, opened) ?? false }
+            let _ = w.hub.try_send(.Look { repo: repo.clone(), number: 0, front: true })
+            let first = hub_take_news(w, 1_000_000_000)
+            assert first.any { n => n is .Hub(.List { .. }) }
+            assert hub_commands(w).is_empty()
+            let _ = w.hub.try_send(.Refresh)
+            let cmd = hub_wait_command(w, 5_000_000_000)
+            match cmd {
+                .Some(.RecordPull { task, person, body }) => {
+                    assert task == "t1" && !person && body is .PullClosed
+                }
+                _ => assert false
+            }
+            let news = hub_take_news(w, 500_000_000)
+            assert news.any { n => n is .Notice { text } && text.contains("could not be found") }
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move log)
+        std.sync.Channel.release(move opened)
+        drop_wires(move w)
+    }
+}
+
+test "ConnectAgain shows Connect again and stops asking until the person connects" {
+    provide { HubRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-hub")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = hub_repo(tmp.path())?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        hub_put_record(28800)
+        hades.engine.open_store()?
+        hub_seed_pull(repo, 43)?
+        let w = new_wires()
+        let log = std.sync.Channel.unbounded<str>()
+        let opened = std.sync.Channel.unbounded<str>()
+        let places = hub_places()
+        scope {
+            let hub = fork { hub_part(dir.clone(), places.clone(), w, HubRemote {}, "connectagain", log, opened) ?? false }
+            let _ = w.hub.try_send(.Look { repo: repo.clone(), number: 0, front: true })
+            let news = hub_take_news(w, 1_000_000_000)
+            assert news.any { n => n is .Hub(.List { trouble: .ConnectAgain, .. }) }
+            assert news.any { n => n is .Hub(.NotConnected { why }) && why.contains("Connect again") }
+            let _ = hub_log(log)
+            let _ = w.hub.try_send(.Refresh)
+            let _ = hub_take_news(w, 200_000_000)
+            assert hub_log(log).is_empty()
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move log)
+        std.sync.Channel.release(move opened)
+        drop_wires(move w)
+    }
+}
+
+test "WaitUntil is obeyed for reads" {
+    provide { HubRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-hub")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = hub_repo(tmp.path())?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        hub_put_record(28800)
+        hades.engine.open_store()?
+        hub_seed_pull(repo, 43)?
+        let w = new_wires()
+        let log = std.sync.Channel.unbounded<str>()
+        let opened = std.sync.Channel.unbounded<str>()
+        let places = hub_places()
+        scope {
+            let hub = fork { hub_part(dir.clone(), places.clone(), w, HubRemote {}, "wait", log, opened) ?? false }
+            let _ = w.hub.try_send(.Look { repo: repo.clone(), number: 0, front: true })
+            let news = hub_take_news(w, 1_000_000_000)
+            assert news.any { n => n is .Hub(.List { trouble: .WaitUntil { .. }, .. }) }
+            let _ = hub_log(log)
+            let _ = w.hub.try_send(.Refresh)
+            let _ = hub_take_news(w, 200_000_000)
+            assert hub_log(log).is_empty()
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move log)
+        std.sync.Channel.release(move opened)
+        drop_wires(move w)
+    }
+}
+
+test "MayNotUse is a state of the project and keeps the connection" {
+    provide { HubRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-hub")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = hub_repo(tmp.path())?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        hub_put_record(28800)
+        hades.engine.open_store()?
+        hub_seed_pull(repo, 43)?
+        let w = new_wires()
+        let log = std.sync.Channel.unbounded<str>()
+        let opened = std.sync.Channel.unbounded<str>()
+        let places = hub_places()
+        scope {
+            let hub = fork { hub_part(dir.clone(), places.clone(), w, HubRemote {}, "maynotuse", log, opened) ?? false }
+            let _ = w.hub.try_send(.Look { repo: repo.clone(), number: 0, front: true })
+            let news = hub_take_news(w, 1_000_000_000)
+            assert news.any { n => n is .Hub(.List { trouble: .MayNotUse { name }, .. }) && name == "tidepool/hades-practice" }
+            assert !news.any { n => n is .Hub(.NotConnected { .. }) }
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move log)
+        std.sync.Channel.release(move opened)
+        drop_wires(move w)
+    }
+}
+
+test "the hub opens the browser only on Wish.OpenAgain and Cancel ends the wait at once" {
+    provide { HubRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-hub")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        hades.engine.open_store()?
+        let w = new_wires()
+        let log = std.sync.Channel.unbounded<str>()
+        let opened = std.sync.Channel.unbounded<str>()
+        let places = hub_places()
+        scope {
+            let hub = fork { hub_part(dir.clone(), places.clone(), w, HubRemote {}, "signin", log, opened) ?? false }
+            let _ = w.hub.try_send(.Connect)
+            let code = hub_wait_news(w, 5_000_000_000)
+            match code {
+                .Some(.Hub(.Code { code, until_s })) => assert code == "ABCD-1234" && until_s > 0u64,
+                _ => assert false,
+            }
+            assert opened.try_recv() is .Err(.Empty)
+            let _ = w.wishes.try_send(.OpenAgain)
+            let url = opened.recv_timeout(2_000_000_000)
+            match url { .Ok(u) => assert u == "https://github.com/login/device", .Err(_) => assert false }
+            let started = std.sys.Clock.now()
+            w.send(.Hub(.CancelConnect))
+            let done = hub_wait_news(w, 2_000_000_000)
+            match done { .Some(.Hub(.NotConnected { why })) => assert why == "", _ => assert false }
+            assert std.sys.Clock.now() - started < 1_000_000_000
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move log)
+        std.sync.Channel.release(move opened)
+        drop_wires(move w)
+    }
+}
+
+test "closing Hades while the hub waits for a code takes no longer than today" {
+    provide { HubRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-hub")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        hades.engine.open_store()?
+        let w = new_wires()
+        let log = std.sync.Channel.unbounded<str>()
+        let opened = std.sync.Channel.unbounded<str>()
+        let places = hub_places()
+        scope {
+            let hub = fork { hub_part(dir.clone(), places.clone(), w, HubRemote {}, "signin", log, opened) ?? false }
+            let _ = w.hub.try_send(.Connect)
+            let code = hub_wait_news(w, 5_000_000_000)
+            assert code is .Some(.Hub(.Code { .. }))
+            let started = std.sys.Clock.now()
+            close_hub(w)
+            assert hub.join_ok()
+            assert std.sys.Clock.now() - started < 1_000_000_000
+        }
+        std.sync.Channel.release(move log)
+        std.sync.Channel.release(move opened)
+        drop_wires(move w)
+    }
+}
+
+test "the desk drops an event from the hub that does not fit without a line in the log" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, ui.desktop.CredentialHost.Memory, sql.sqlite.Memory, charon.crypto.System } {
+        hades.engine.open_store()?
+        let w = new_wires()
+        defer drop_wires(move w)
+        let d = new_desk("nowhere", default_config("dev"))
+        let me = hades.core.person("dev")
+        let _ = hades.engine.append("dev", "t1", me.clone(), .TaskCreated { title: "T", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false })?
+        let before = hades.engine.load("t1")?.len()
+        d.try_act(w, .RecordPull { task: "t1", person: false, body: .PullClosed })?
+        assert hades.engine.load("t1")?.len() == before
+        let problem = false
+        while w.news.try_recv() is .Ok(n) { if n is .Problem { problem = true } }
+        assert !problem
+        let _ = hades.engine.append("dev", "t2", me, .PullTaskCreated {
+            title: "Fix #43", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false,
+            number: 43, url: "https://github.com/o/n/pull/43", branch: "b", items: []
+        })?
+        d.try_act(w, .RecordPull { task: "t2", person: false, body: .PullClosed })?
+        let after = hades.engine.load("t2")?
+        assert after.len() == 2 && after[1].body is .PullClosed
+    }
+}
+
+test "the requests folder is emptied at the start" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-hub")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$dir/requests/old")?
+        std.sys.write_text("$dir/requests/old/cred", "secret")?
+        reset_requests(dir)?
+        assert std.sys.Fs.exists("$dir/requests")?
+        assert std.sys.Fs.list("$dir/requests")?.is_empty()
+    }
+}

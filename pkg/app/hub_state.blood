@@ -1,0 +1,287 @@
+/// What the window asks of the hub, what it hears, and the pure decisions about looking.
+namespace hades.app
+
+@derive(Eq, Show)
+pub enum HubAsk {
+    Connect, CancelConnect, Disconnect
+    /// The project on show, and whether the window is in front. Sent when either changes.
+    Look { repo: str, number: u64, front: bool }
+    Refresh
+    Open { task: str, commit: str, title: str, body: str, draft: bool }
+    Update { task: str, commit: str, answers: Vec<hades.core.Answer> }
+    Reply { number: u64, thread: str, text: str }
+    Resolve { thread: str }
+    Judge { number: u64, commit: str, approve: bool, text: str }
+    Merge { number: u64, commit: str, squash: bool }
+    Send { number: u64, task: str, ids: Vec<str>, text: str }
+    BaseForward { repo: str, branch: str }
+    Projects { search: str }
+    Copy { name: str, place: str }
+    PutOn { repo: str, owner: str, name: str, private: bool }
+}
+
+@derive(Eq, Show)
+pub enum HubNews {
+    Code { code: str, until_s: u64 }
+    Connected { login: str }
+    NotConnected { why: str }
+    /// The project's list. `seen_s` is when GitHub said so. `trouble` is empty when all is well.
+    List { repo: str, project: Option<hades.github.Project>, lines: Vec<hades.github.PullLine>, seen_s: u64, trouble: HubTrouble }
+    Page { repo: str, pull: hades.github.PullPage, diff: str, seen_s: u64 }
+    /// An answer to one press. `what` names the button, so that its form can close or say why not.
+    Did { what: str, why: str }
+    Projects { all: Vec<hades.github.Project> }
+}
+
+@derive(Eq, Show)
+pub enum HubTrouble { None, NoConnection, WaitUntil { at_s: u64 }, ConnectAgain, MayNotUse { name: str }, NotOnGitHub }
+
+/// What the window's GitHub controls send.
+@derive(Copy, Eq, Show)
+pub enum HubMsg {
+    ConnectGitHub
+    CancelGitHub
+    CopyCodeAndOpen
+    DisconnectGitHub
+    ChooseProjects
+    RefreshPulls
+}
+
+/// What the window shows of GitHub. Never holds a token.
+@derive(Eq, Show)
+pub struct Hub {
+    pub login: str = ""
+    pub code: str = ""
+    pub code_until_s: u64 = 0
+    pub connecting: bool = false
+    pub why: str = ""
+    pub repo: str = ""
+    pub project: Option<hades.github.Project> = .None
+    pub lines: Vec<hades.github.PullLine> = []
+    pub seen_s: u64 = 0
+    pub trouble: HubTrouble = HubTrouble.None
+    pub page_repo: str = ""
+    pub page: Option<hades.github.PullPage> = .None
+    pub diff: str = ""
+    pub page_seen_s: u64 = 0
+    pub projects: Vec<hades.github.Project> = []
+    pub did: str = ""
+    pub did_why: str = ""
+    /// The current time in seconds, set by the window's loop for the time left.
+    pub now_s: u64 = 0
+    /// The last look sent to the hub, so it is sent only when it changes.
+    pub look_repo: str = ""
+    pub look_number: u64 = 0
+    pub look_front: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Look { pub repo: str = "", pub number: u64 = 0, pub front: bool = false }
+
+@derive(Eq, Show)
+pub enum LookAsk { List { repo: str }, One { repo: str, number: u64 } }
+
+@derive(Eq, Show)
+pub struct DeskEvent { pub task: str, pub person: bool, pub body: hades.core.Body }
+
+/// Where the hub's Git commands go. Tests may use a local remote and allow file addresses.
+@derive(Eq, Show)
+pub struct HubRemote {
+    pub url: str = ""
+    pub program: str = ""
+    pub allow_file: bool = false
+}
+
+@derive(Eq, Show)
+priv struct RepoGit { pub name: str, pub url: str }
+
+@derive(Eq, Show)
+priv struct LastList { pub repo: str, pub project: Option<hades.github.Project>, pub lines: Vec<hades.github.PullLine>, pub seen_s: u64 }
+
+priv struct HubRun {
+    look: Look
+    login: str
+    stopped: bool
+    wait_until: u64
+    last_list: Option<LastList>
+    last_page: Option<hades.github.PullPage>
+    last_page_repo: str
+    last_page_number: u64
+    last_page_seen_s: u64
+    last_diff: str
+    not_found: Vec<(str, u64)>
+    names: Vec<(str, Option<RepoGit>)>
+}
+
+/// Seconds between looks while the window is in front, and while it is not.
+pub const FRONT_S: u64 = 60
+pub const BACK_S: u64 = 300
+
+/// When the hub should look next, in seconds since the epoch. `asked` means an ask just came.
+priv fn next_look_s(now_s: u64, front: bool, wait_until: u64, asked: bool) -> u64 {
+    let base = if asked { now_s } else { now_s + if front { FRONT_S } else { BACK_S } }
+    if base < wait_until { wait_until } else { base }
+}
+
+/// The project on show and every unfinished task's pull request, one list before its ones.
+pub fn look_asks(tasks: Vec<hades.core.Task>, look: Look) -> Vec<LookAsk> {
+    let repos: Vec<str> = []
+    if !look.repo.is_empty() { repos.push(look.repo.clone()) }
+    for t in tasks {
+        if t.is_finished() || t.pull is .None { continue }
+        if !repos.contains(t.repo.clone()) { repos.push(t.repo.clone()) }
+    }
+    let out: Vec<LookAsk> = []
+    for repo in repos {
+        out.push(.List { repo: repo.clone() })
+        let numbers: Vec<u64> = []
+        if repo == look.repo && look.number > 0u64 { numbers.push(look.number) }
+        for t in tasks {
+            if t.repo != repo || t.is_finished() { continue }
+            match t.pull {
+                .Some(p) => if !numbers.contains(p.number) { numbers.push(p.number) },
+                .None => {}
+            }
+        }
+        for n in numbers { out.push(.One { repo: repo.clone(), number: n }) }
+    }
+    out
+}
+
+/// Whether a page is worth sending on: its time or its checks changed.
+pub fn page_changed(old: Option<hades.github.PullPage>, next: hades.github.PullPage) -> bool {
+    match old {
+        .None => true,
+        .Some(p) => p.line.updated != next.line.updated || p.checks != next.checks,
+    }
+}
+
+/// What a finished pull request tells the desk, or none while it is still open.
+pub fn desk_event(t: hades.core.Task, page: hades.github.PullPage, base_commit: str) -> Option<DeskEvent> {
+    if t.is_finished() { return .None }
+    let .Some(p) = t.pull.clone() else { return .None }
+    if p.number != page.line.number { return .None }
+    match page.end {
+        .Merged { .. } => .Some(DeskEvent { task: t.id.clone(), person: false, body: .PullMerged { commit: base_commit.clone() } }),
+        .Closed => .Some(DeskEvent { task: t.id.clone(), person: false, body: .PullClosed }),
+        .Open => .None,
+    }
+}
+
+pub fn not_found_twice(count: u64) -> bool { count >= 2u64 }
+
+pub fn time_left_words(now_s: u64, until_s: u64) -> str {
+    if until_s <= now_s { return "The code has ended." }
+    let minutes = (until_s - now_s) / 60u64
+    if minutes == 0u64 { "Less than a minute left" }
+    else if minutes == 1u64 { "1 minute left" }
+    else { "$minutes minutes left" }
+}
+
+/// What a list's error means for the project on show.
+pub fn trouble_of(e: hades.github.GitHubError, name: str) -> HubTrouble {
+    match e {
+        .WaitUntil { at_s } => .WaitUntil { at_s }
+        .ConnectAgain => .ConnectAgain
+        .MayNotUse => .MayNotUse { name: name.clone() }
+        .NotFound => .MayNotUse { name: name.clone() }
+        .NoAnswer | .Unclear | .Refused { .. } => .NoConnection
+    }
+}
+
+/// What plain words a GitHub sign-in trouble stands for.
+pub fn github_trouble_words(t: hades.connect.Trouble) -> str {
+    match t {
+        .Cancelled => ""
+        .TooLate => "The browser took longer than ten minutes. Try again."
+        .NoBrowser => "Your browser did not open. Try again."
+        .NoPort => "Hades could not wait for the browser. Try again."
+        .Refused => "GitHub did not allow it. Try again if that was not you."
+        .NoAnswer => "GitHub did not answer. Check your connection and try again."
+        .NotTrusted => "The answer could not be checked, so it was not used. Try again."
+        .PlanNotAllowed => "Hades may not use this ChatGPT plan. Sign in again and allow it, or ask whoever runs your workspace."
+        .SignInAgain => "GitHub ended the connection. Connect again."
+        .NotKept => "This computer's key storage did not take it. Unlock it and try again."
+        .NoGitHubApp => "This version of Hades cannot connect to GitHub yet."
+        .CodeExpired => "The GitHub code ran out of time. Try again."
+        .AccessDenied => "GitHub was not allowed to connect. Try again when you are ready."
+        .DeviceFlowOff => "GitHub has device sign-in turned off for this app. Ask whoever publishes Hades to turn it on."
+        .BadClient => "GitHub did not accept this app's number. Tell whoever publishes Hades."
+    }
+}
+
+/// What plain words a key storage trouble stands for.
+pub fn credential_words(e: ui.desktop.CredentialError) -> str {
+    let help = keys_problem(std.os.target())
+    if !help.is_empty() { return help }
+    match e {
+        .NotFound => "There is no such stored key.",
+        .AccessDenied => "This computer's key storage did not allow Hades to use it.",
+        .Unsupported => "The key could not be stored or read.",
+        .InvalidKey | .InvalidSecret => "That name or key cannot be stored.",
+        .Failed => "The key could not be stored or read.",
+    }
+}
+
+pub fn github_trouble_sentence(t: hades.connect.Trouble) -> str {
+    if t is .NotKept {
+        let help = keys_problem(std.os.target())
+        if !help.is_empty() { return help }
+    }
+    github_trouble_words(t)
+}
+
+pub fn owner_name(name: str) -> (str, str) {
+    let at = name.find("/") ?? name.len
+    if at >= name.len { return (name.clone(), "") }
+    (name[0..at].clone(), name[at + 1u64..name.len()].clone())
+}
+
+pub fn find_task(tasks: Vec<hades.core.Task>, repo: str, number: u64) -> Option<hades.core.Task> {
+    for t in tasks {
+        if t.repo != repo || t.is_finished() { continue }
+        match t.pull {
+            .Some(p) => if p.number == number { return .Some(t.clone()) },
+            .None => {}
+        }
+    }
+    .None
+}
+
+pub fn find_project(projects: Vec<(str, hades.github.Project)>, repo: str) -> Option<hades.github.Project> {
+    for pair in projects {
+        if pair.0 == repo { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+pub fn remote_of(dir: str, url: str, token: str, remote: HubRemote) -> hades.engine.Remote {
+    let use_url = if remote.url.is_empty() { url.clone() } else { remote.url.clone() }
+    let program = if remote.program.is_empty() { hades.engine.GIT_PROGRAM.clone() } else { remote.program.clone() }
+    hades.engine.Remote { url: use_url, token: token.clone(), requests: "$dir/requests", program, allow_file: remote.allow_file }
+}
+
+pub fn reset_not_found(mut h: HubRun, task: str) {
+    h.not_found = [pair.clone() for pair in h.not_found if pair.0 != task]
+}
+
+pub fn bump_not_found(mut h: HubRun, task: str) -> u64 {
+    let count = 1u64
+    let out: Vec<(str, u64)> = []
+    for pair in h.not_found {
+        if pair.0 == task { count = pair.1 + 1u64 } else { out.push(pair.clone()) }
+    }
+    out.push((task.clone(), count))
+    h.not_found = out
+    count
+}
+
+/// The project on show, the pull request on show and whether the window is in front.
+pub fn look_of(s: State) -> Look {
+    let repo = s.places.open.clone()
+    let number = match s.task() {
+        .Some(t) => match t.pull { .Some(p) => p.number, .None => 0u64 },
+        .None => 0u64,
+    }
+    Look { repo, number, front: s.files.window_focused }
+}

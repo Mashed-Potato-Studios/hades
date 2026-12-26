@@ -8,7 +8,7 @@ bundle Shells = { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.F
 
 bundle System = { Computer, hades.app.WebLook, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Random, charon.crypto.System }
 
-priv enum Part { Desk { config: hades.app.Config }, Line, Errands, Services, Work, Preview }
+priv enum Part { Desk { config: hades.app.Config }, Line, Errands, Services, Work, Preview, Hub }
 
 priv fn run_part(part: Part, dir: str, w: hades.app.Wires) needs { System } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, ui.desktop.CredentialError } {
     match part {
@@ -48,6 +48,11 @@ priv fn run_part(part: Part, dir: str, w: hades.app.Wires) needs { System } fail
         }
         .Work => hades.app.run_work(dir, w)
         .Preview => hades.app.run_previews(dir, w)
+        .Hub => {
+            provide { charon.curl.Curl, charon.client.SystemBrowser } {
+                hades.app.run_hub(dir, hades.connect.real_places(), w)?
+            }
+        }
     }
 }
 
@@ -124,7 +129,9 @@ priv fn keep_account(a: Account, first: str) needs { ui.desktop.CredentialHost, 
 }
 
 /// Takes in what the other threads have told since the last turn. Returns whether there was anything.
-priv fn take_outside(mut s: hades.app.State, w: hades.app.Wires, account: charon.client.Wires) -> bool needs { ui.desktop.CredentialHost } {
+priv fn take_outside(mut s: hades.app.State, w: hades.app.Wires, account: charon.client.Wires) -> bool needs { ui.desktop.CredentialHost, std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    s.hub.now_s = if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
     let any = false
     while w.news.try_recv() is .Ok(n) {
         hades.app.take_news(mut s, n)
@@ -132,6 +139,7 @@ priv fn take_outside(mut s: hades.app.State, w: hades.app.Wires, account: charon
     }
     if s.take_auth(account) { any = true }
     if hades.app.finish_key_removal(mut s, account) { any = true }
+    for c in s.want_look() { w.send(c) }
     any
 }
 
@@ -190,8 +198,21 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
                 }
                 if go is .Browser(.FocusAddress) { cmds.focus(hades.app.browser_address_id(s)) }
                 if go is .Browser(.OpenInBrowser) { open_outside(mut s) }
+                if go is .Hub(.CopyCodeAndOpen) {
+                    let code = s.hub.code.clone()
+                    if !code.is_empty() && !hades.app.copy_text(code) { s.problem = "The code could not be copied. Type it from the screen." }
+                }
+                if go is .Hub(.ChooseProjects) {
+                    let why = hades.app.open_page("https://github.com/apps/${hades.connect.GITHUB_APP}/installations/new")
+                    if !why.is_empty() { s.problem = why }
+                }
+                if go is .Hub(.DisconnectGitHub) {
+                    let why = hades.app.open_page("https://github.com/settings/apps/authorizations")
+                    if !why.is_empty() { s.problem = why }
+                }
                 let msg_focus = go is .MessageMate && s.can_message_mate()
                 for c in hades.app.update(mut s, go) { w.send(c) }
+                for c in s.want_look() { w.send(c) }
                 if msg_focus && s.peek is .None && s.files.ask is .None && s.screen is .Line { cmds.focus(hades.app.message_field_id()) }
                 if s.take_quit() && s.ask_to_quit_keys() { cmds.quit() }
             }
@@ -201,6 +222,8 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
     ) {
         // An agent's words come one by one and each look draws the window again, so they are taken in bunches.
         let now = std.sys.Clock.now()
+        let wall = std.sys.Clock.wall().ns
+        s.hub.now_s = if wall <= 0i64 { 0u64 } else { (wall / 1_000_000_000i64).to_u64() }
         if now >= look_at {
             look_at = now + NEWS_MS * 1_000_000
             if take_outside(mut s, w, account) { r.invalidate(ui.app.MAIN) }
@@ -281,6 +304,7 @@ pub fn prepare_dir(dir: str, usual: Option<str>) -> (str, str) needs { std.sys.F
 priv fn run_app(dir: str, test_folder: bool) needs { Computer, hades.app.WebLook, hades.accounts.Machine, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, hades.app.TitleBar, hades.app.WebPane, hades.app.FolderDialog, hades.app.Typefaces, Shells, charon.crypto.System } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
     let lock = hades.app.open_home(dir)?
     defer std.sys.Fs.close_quiet(move lock)
+    hades.app.reset_requests(dir)?
     let fonts_dir = hades.app.font_dir(dir)
     let _ = hades.app.use_typefaces(fonts_dir)
     let config = hades.app.load_config(dir)?
@@ -304,6 +328,7 @@ priv fn run_app(dir: str, test_folder: bool) needs { Computer, hades.app.WebLook
             let services = fork { part_thread(.Services, dir, w) }
             let work = fork { part_thread(.Work, dir, w) }
             let preview = fork { part_thread(.Preview, dir, w) }
+            let hub = fork { part_thread(.Hub, dir, w) }
             let accounts = fork { serve_accounts(dir, a, w) }
             let account = fork { keep_account(a, hades.app.server_of(config)) }
             provide { charon.client.SystemClipboard(std.sys.Env.var("WAYLAND_DISPLAY") is .Some(display) && !display.is_empty()) } {
@@ -311,6 +336,7 @@ priv fn run_app(dir: str, test_folder: bool) needs { Computer, hades.app.WebLook
             }
             avatars.requests.close()
             hades.app.close_services(w)
+            hades.app.close_hub(w)
             charon.client.stop(a.wires)
             let _ = a.stop.try_send(true)
             let _ = w.commands.try_send(.Quit)
@@ -321,6 +347,7 @@ priv fn run_app(dir: str, test_folder: bool) needs { Computer, hades.app.WebLook
             services.join_ok()
             work.join_ok()
             preview.join_ok()
+            hub.join_ok()
             accounts.join_ok()
             account.join_ok()
             avatar.join_ok()
