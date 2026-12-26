@@ -134,3 +134,63 @@ test "the missing key service sentence is used only on Linux" {
     assert keys_problem(.Windows) == ""
     assert keys_problem(.Wasm) == ""
 }
+
+priv fn dk_problems(w: Wires) -> Vec<str> {
+    let out: Vec<str> = []
+    while w.news.try_recv() is .Ok(n) {
+        match n { .Problem(text) => out.push(text.clone()), _ => {} }
+    }
+    out
+}
+
+test "creating a task or a goal says plainly when there is no commit or no branch" {
+    provide { DkDesk } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-desk-create")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$root/home")?
+        std.sys.Fs.make_dir_all("$root/repo")?
+        std.sys.Fs.make_dir_all("$root/data")?
+        dk_sh(root, "$root/repo", "git init -q -b main")?
+        let w = new_wires()
+        defer drop_wires(move w)
+        let d = new_desk("$root/data", default_config("dev"))
+        d.try_act(w, .Create { repo: "$root/repo", title: "Make it", branch: "main", local_network: false })?
+        assert dk_problems(w) == ["Nothing is committed in this project yet. Agents start from a commit."]
+        assert d.open.is_empty()
+        d.try_act(w, .CreateGoal { repo: "$root/repo", title: "Make it", branch: "main", local_network: false })?
+        assert dk_problems(w) == ["Nothing is committed in this project yet. Agents start from a commit."]
+        assert d.open.is_empty()
+        dk_sh(root, "$root/repo", "git config user.name Pat && git config user.email pat@example.com && echo x > a.txt && git add . && git commit -qm one")?
+        d.try_act(w, .Create { repo: "$root/repo", title: "Make it", branch: "nope", local_network: false })?
+        assert dk_problems(w) == ["There is no branch nope in this project."]
+        d.try_act(w, .CreateGoal { repo: "$root/repo", title: "Make it", branch: "nope", local_network: false })?
+        assert dk_problems(w) == ["There is no branch nope in this project."]
+        assert d.open.is_empty()
+    }
+}
+
+test "showing the project page clears the desk's open task and Watch" {
+    provide { DkDesk } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-desk-page")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = new_wires()
+        defer drop_wires(move w)
+        let d = new_desk(tmp.path().clone(), default_config("dev"))
+        d.places = (Workspaces {}).visit("/r", "main", "t1")
+        d.places_locked = true
+        d.open = "t1"
+        d.try_act(w, .ShowProject { repo: "/r" })?
+        assert d.open.is_empty()
+        let saw_open = false
+        while w.work.try_recv() is .Ok(j) {
+            match j {
+                .Open { task, state } => { assert task.is_empty() && state is .None; saw_open = true }
+                .Watch { task } => assert task.is_empty(),
+                _ => {}
+            }
+        }
+        assert saw_open
+        assert d.places.now() == .Some(Workspace { repo: "/r", branch: "main", task: "" })
+    }
+}

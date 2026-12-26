@@ -1,0 +1,395 @@
+/// The rows the project page is made of, and how high each one is.
+namespace hades.app
+
+/// The widest the page's content may be.
+pub const PAGE_MAX_W: f32 = 720.0
+/// The middle's width below which the two columns stand one above the other.
+pub const PAGE_TWO_MIN_W: f32 = 560.0
+priv const PP_ACTION_H: f32 = 32.0
+priv const PP_GAP: f32 = 16.0
+priv const PP_COLUMNS_GAP: f32 = 28.0
+priv const PP_COL_GAP: f32 = 28.0
+priv const PP_LABEL_GAP: f32 = 10.0
+priv const PP_LABEL_W: f32 = 104.0
+priv const PP_BOX_GAP: f32 = 10.0
+priv const PP_BOX_PAD_X: f32 = 14.0
+priv const PP_BOX_PAD_Y: f32 = 12.0
+priv const PP_HEAD_GAP: f32 = 10.0
+priv const PP_FOUND_LINE_H: f32 = 20.0
+priv const PP_FOUND_GAP: f32 = 6.0
+priv const PP_FIRST_COMMITS: u64 = 5
+priv const PP_COMMIT_GAP: f32 = 8.0
+priv const PP_COMMIT_PAD: f32 = 4.0
+priv const PP_SLOW_GAP: f32 = 8.0
+
+/// The line heights of the page's text, matched to the text system that draws it.
+@derive(Copy, Eq, Show)
+priv struct PPMetrics { pub title: f32, pub about: f32, pub body: f32, pub quiet: f32, pub heading: f32 }
+
+/// One answer in the What Hades found column.
+@derive(Copy, Eq, Show)
+priv enum PFound { Written, Files, Tests, Runs, Github }
+
+/// One item the page can draw.
+@derive(Copy, Eq, Show)
+priv enum PItem {
+    Name, About, Slow, Box, FreshAlone, NewTask, LatestHead, Nothing,
+    Commit { ix: u64 }, ShowAll, FoundHead, FoundRow { kind: PFound },
+    ErrorWhy, ErrorPath, OpenAnother,
+}
+
+/// One row of the page's list.
+@derive(Copy, Eq, Show)
+priv struct PRow {
+    pub item: Option<PItem> = .None,
+    pub wide: bool = false,
+    pub first_commits: u64 = 0,
+    pub show_all_inside: bool = false,
+    pub in_left: bool = false,
+    pub h: f32 = 0.0,
+}
+
+/// The line heights that match the drawing text system. Headless text measures 7.8 points a
+/// letter; the system typefaces do not.
+priv fn pp_metrics(mut v: ui.View<Msg>) -> PPMetrics {
+    let text = "Tide charts for every station"
+    let probe_font = ui.Font.sized(30.0, FACE_SIGN)
+    let probe = v.measure_text(text, probe_font)
+    let fallback = 7.8 * probe_font.effective_scale() * text.char_count().to_f32()
+    if (probe - fallback).abs() < 0.1 {
+        return PPMetrics { title: 16.0 * 30.0 / 13.0, about: 16.0 * 15.0 / 13.0, body: 16.0, quiet: 16.0 * 12.0 / 13.0, heading: 16.0 * 14.0 / 13.0 }
+    }
+    PPMetrics { title: 40.0, about: 20.0, body: 18.0, quiet: 16.0, heading: 20.0 }
+}
+
+/// What is known of the project's last commit, or the empty answer before it comes.
+priv fn pp_facts(e: ProjectEntry) -> hades.engine.ProjectFacts {
+    match e.facts {
+        .Some(f) => f.clone(),
+        .None => hades.engine.ProjectFacts {},
+    }
+}
+
+/// The commits the page shows: all of them after Show all, else the last five from the facts.
+priv fn pp_commits(e: ProjectEntry) -> Vec<hades.engine.LastCommit> {
+    if e.show_all {
+        match e.commits {
+            .Some(list) => return list.clone(),
+            .None => {}
+        }
+    }
+    pp_facts(e).commits
+}
+
+/// Whether the commits on show have more than one author, so each shows who made it.
+priv fn pp_show_author(commits: Vec<hades.engine.LastCommit>, limit: u64) -> bool {
+    if limit <= 1u64 || commits.is_empty() { return false }
+    let first = commits[0].author.clone()
+    for i in 1..limit {
+        if i < commits.len() && commits[i].author != first { return true }
+    }
+    false
+}
+
+/// The content width inside the page's own margins.
+priv fn pp_content_w(width: f32) -> f32 {
+    let room = width - PAGE_PAD * 2.0
+    if room <= 0.0 { return 0.0 }
+    if room > PAGE_MAX_W { return PAGE_MAX_W }
+    room
+}
+
+/// The command the project's app runs with, or empty.
+priv fn pp_run(s: State) -> str {
+    match s.places.now() {
+        .Some(p) => p.run.clone(),
+        .None => "",
+    }
+}
+
+/// The height of `text` at `width`, one `line_h` line when it fits and wrapped_height when not.
+priv fn pp_text_h(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32, line_h: f32) -> f32 {
+    if text.is_empty() { return line_h }
+    if v.measure_text(text, font) <= std.num.max(1.0, width - 4.0) { return line_h }
+    wrapped_height(mut v, text, font, width, line_h, 0.0)
+}
+
+/// The lines a value takes at `answer_w`, on the page's answer line height.
+priv fn pp_found_text_h(mut v: ui.View<Msg>, text: str, answer_w: f32) -> f32 {
+    pp_text_h(mut v, text, ui.Font.sized(13.0, ui.FACE_REGULAR), answer_w, PP_FOUND_LINE_H)
+}
+
+/// The height of one answer in What Hades found, including its gap below.
+priv fn pp_found_row_h(
+    s: State, e: ProjectEntry, kind: PFound, facts: hades.engine.ProjectFacts, col_w: f32, mut v: ui.View<Msg>
+) -> f32 {
+    let answer_w = std.num.max(40.0, col_w - PP_LABEL_W - PP_LABEL_GAP)
+    let h = match kind {
+        .Written => pp_found_text_h(mut v, std.text.join(facts.languages, ", "), answer_w),
+        .Files => PP_FOUND_LINE_H,
+        .Tests => pp_found_text_h(mut v, facts.tests, answer_w),
+        .Runs => pp_found_text_h(mut v, pp_run(s), answer_w),
+        .Github => PP_FOUND_LINE_H,
+    }
+    h + PP_FOUND_GAP
+}
+
+/// The answers shown under What Hades found, in their order.
+priv fn pp_found_rows(s: State, e: ProjectEntry) -> Vec<PFound> {
+    let facts = pp_facts(e)
+    let out: Vec<PFound> = []
+    if !facts.languages.is_empty() { out.push(.Written) }
+    if !facts.head.is_empty() { out.push(.Files) }
+    if !facts.tests.is_empty() { out.push(.Tests) }
+    if !pp_run(s).is_empty() { out.push(.Runs) }
+    if pp_github_answer(s) { out.push(.Github) }
+    out
+}
+
+/// The heights of the answers in What Hades found, in the same order.
+priv fn pp_found_heights(
+    s: State, e: ProjectEntry, found: Vec<PFound>, facts: hades.engine.ProjectFacts, col_w: f32, mut v: ui.View<Msg>
+) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for kind in found { out.push(pp_found_row_h(s, e, kind, facts, col_w, mut v)) }
+    out
+}
+
+/// A full-width row holding one item, with `gap` space below its content.
+priv fn pp_top_row(item: PItem, content_h: f32, gap: f32) -> PRow {
+    PRow { item: .Some(item), h: content_h + gap }
+}
+
+/// The height of the red box, from the same text and spacing its drawing uses.
+priv fn pp_red_box_h(
+    s: State, e: ProjectEntry, branch: str, width: f32, metrics: PPMetrics, mut v: ui.View<Msg>
+) -> f32 {
+    let info = pp_red_info(s, e, branch)
+    let inner = std.num.max(40.0, width - PP_BOX_PAD_X * 2.0)
+    let parts: Vec<f32> = []
+    if info.changed > 0u64 {
+        parts.push(pp_text_h(mut v, pp_changed_words(info.changed, branch), ui.Font.sized(13.0, ui.FACE_REGULAR), inner, metrics.body))
+        parts.push(PP_ACTION_H)
+    }
+    if info.fresh > 0u64 {
+        parts.push(pp_text_h(mut v, pp_fresh_words(info.fresh), ui.Font.sized(12.0, ui.FACE_REGULAR), inner, metrics.quiet))
+    }
+    if !info.warn.is_empty() {
+        parts.push(pp_text_h(mut v, info.warn, ui.Font.sized(13.0, ui.FACE_REGULAR), inner, metrics.body))
+    }
+    if info.no_model {
+        parts.push(pp_text_h(mut v, PP_MODEL_HEAD, ui.Font.sized(14.0, ui.FACE_SEMIBOLD), inner, metrics.heading))
+        parts.push(pp_text_h(mut v, PP_MODEL_LINE, ui.Font.sized(13.0, ui.FACE_REGULAR), inner, metrics.body))
+        parts.push(PP_ACTION_H)
+    }
+    let total = PP_BOX_PAD_Y * 2.0
+    let count = 0u64
+    for h in parts {
+        if count > 0u64 { total += PP_BOX_GAP }
+        total += h
+        count += 1u64
+    }
+    total
+}
+
+/// The rows for a folder that is gone or has no Git.
+priv fn pp_gone_rows(s: State, e: ProjectEntry, width: f32, metrics: PPMetrics, mut v: ui.View<Msg>) -> Vec<PRow> {
+    let rows: Vec<PRow> = []
+    let why = charon.core.one_line(pp_why_line(e), 600u64)
+    let raw = if e.repo.is_empty() { s.places.open.clone() } else { e.repo.clone() }
+    let path = charon.core.one_line(raw, 600u64)
+    rows.push(pp_top_row(PItem.Name, metrics.title, PP_GAP))
+    if !why.is_empty() {
+        rows.push(pp_top_row(PItem.ErrorWhy, pp_text_h(mut v, why, ui.Font.sized(13.0, ui.FACE_REGULAR), width, metrics.body), PP_GAP))
+    }
+    if !path.is_empty() && !why.contains(path) {
+        rows.push(pp_top_row(PItem.ErrorPath, pp_text_h(mut v, path, ui.Font.sized(13.0, ui.FACE_MONO), width, metrics.body), PP_GAP))
+    }
+    rows.push(pp_top_row(PItem.OpenAnother, PP_ACTION_H, 0.0))
+    rows
+}
+
+/// The rows above the columns: name, sentence, trouble, red box and New task.
+priv fn pp_above_rows(
+    s: State, e: ProjectEntry, branch: str, width: f32, facts: hades.engine.ProjectFacts, metrics: PPMetrics, mut v: ui.View<Msg>
+) -> Vec<PRow> {
+    let rows: Vec<PRow> = []
+    rows.push(pp_top_row(PItem.Name, metrics.title, PP_GAP))
+    if e.facts is .None && e.now is .None && e.trouble is .None {
+        rows.push(pp_top_row(PItem.NewTask, PP_ACTION_H, PP_COLUMNS_GAP))
+        return rows
+    }
+    if !facts.about.is_empty() {
+        let h = pp_text_h(mut v, facts.about, ui.Font.sized(15.0, ui.FACE_REGULAR), width, metrics.about)
+        rows.push(pp_top_row(PItem.About, h, PP_GAP))
+    }
+    if e.trouble is .Some(.TooSlow) {
+        let h = pp_text_h(mut v, PP_SLOW_TEXT, ui.Font.sized(13.0, ui.FACE_REGULAR), width, metrics.body)
+        rows.push(pp_top_row(PItem.Slow, h + PP_SLOW_GAP + PP_ACTION_H, PP_GAP))
+    }
+    let info = pp_red_info(s, e, branch)
+    if info.changed > 0u64 || !info.warn.is_empty() || info.no_model {
+        rows.push(pp_top_row(PItem.Box, pp_red_box_h(s, e, branch, width, metrics, mut v), PP_GAP))
+    } else if info.fresh > 0u64 {
+        let h = pp_text_h(mut v, pp_fresh_words(info.fresh), ui.Font.sized(12.0, ui.FACE_REGULAR), width, metrics.quiet)
+        rows.push(pp_top_row(PItem.FreshAlone, h, PP_GAP))
+    }
+    rows.push(pp_top_row(PItem.NewTask, PP_ACTION_H, PP_COLUMNS_GAP))
+    rows
+}
+
+/// The height of a commit row, including the gap below it.
+priv fn pp_commit_slot(metrics: PPMetrics) -> f32 {
+    metrics.body + 2.0 + metrics.quiet + PP_COMMIT_PAD * 2.0 + PP_COMMIT_GAP
+}
+
+/// The narrow layout: one item after another, with 28 points between the two halves.
+priv fn pp_narrow_rows(
+    s: State, e: ProjectEntry, commits: Vec<hades.engine.LastCommit>, limit: u64, width: f32,
+    found: Vec<PFound>, found_h: Vec<f32>, facts: hades.engine.ProjectFacts, metrics: PPMetrics, mut v: ui.View<Msg>
+) -> Vec<PRow> {
+    let rows: Vec<PRow> = []
+    let slot = pp_commit_slot(metrics)
+    rows.push(pp_top_row(PItem.LatestHead, metrics.heading, PP_HEAD_GAP))
+    let last_gap = PP_HEAD_GAP
+    if pp_head(e).is_empty() {
+        let h = pp_text_h(mut v, PP_NOTHING_TEXT, ui.Font.sized(13.0, ui.FACE_REGULAR), width, metrics.body)
+        rows.push(pp_top_row(PItem.Nothing, h, PP_HEAD_GAP))
+    } else {
+        for i in 0..limit { rows.push(pp_top_row(PItem.Commit { ix: i }, slot - PP_COMMIT_GAP, PP_COMMIT_GAP)) }
+        if !e.show_all && facts.commits.len() >= PP_FIRST_COMMITS {
+            rows.push(pp_top_row(PItem.ShowAll, PP_ACTION_H, PP_COL_GAP))
+            last_gap = PP_COL_GAP
+        }
+    }
+    if found.is_empty() { return rows }
+    if last_gap < PP_COL_GAP && rows.len() > 0u64 {
+        let i = rows.len() - 1u64
+        rows[i].h = rows[i].h + (PP_COL_GAP - last_gap)
+    }
+    rows.push(pp_top_row(PItem.FoundHead, metrics.heading, PP_HEAD_GAP))
+    for i in 0..found.len() { rows.push(PRow { item: .Some(PItem.FoundRow { kind: found[i] }), h: found_h[i] }) }
+    rows
+}
+
+/// The wide layout: the first row holds both columns, and further commits are rows below it.
+priv fn pp_wide_rows(
+    s: State, e: ProjectEntry, commits: Vec<hades.engine.LastCommit>, limit: u64, width: f32,
+    found: Vec<PFound>, found_h: Vec<f32>, facts: hades.engine.ProjectFacts, metrics: PPMetrics, mut v: ui.View<Msg>
+) -> Vec<PRow> {
+    let rows: Vec<PRow> = []
+    let col_w = std.num.max(0.0, (width - PP_COL_GAP) / 2.0)
+    let slot = pp_commit_slot(metrics)
+    let head_slot = metrics.heading + PP_HEAD_GAP
+    let show_inside = !e.show_all && facts.commits.len() >= PP_FIRST_COMMITS && !pp_head(e).is_empty()
+    let right_total = 0.0
+    if !found.is_empty() {
+        right_total = head_slot
+        for h in found_h { right_total += h }
+    }
+    let first_n = 0u64
+    let left_total = head_slot
+    if pp_head(e).is_empty() {
+        left_total = head_slot + pp_text_h(mut v, PP_NOTHING_TEXT, ui.Font.sized(13.0, ui.FACE_REGULAR), col_w, metrics.body)
+    } else {
+        first_n = std.num.min(limit, PP_FIRST_COMMITS)
+        let show_h = if show_inside { PP_ACTION_H } else { 0.0 }
+        while first_n < limit && left_total + first_n.to_f32() * slot + show_h < right_total { first_n += 1u64 }
+        left_total = left_total + first_n.to_f32() * slot + show_h
+    }
+    rows.push(PRow { wide: true, first_commits: first_n, show_all_inside: show_inside, h: std.num.max(left_total, right_total) })
+    for i in first_n..limit { rows.push(PRow { item: .Some(PItem.Commit { ix: i }), in_left: true, h: slot }) }
+    rows
+}
+
+/// The rows below New task, in the narrow or wide layout.
+priv fn pp_column_rows(
+    s: State, e: ProjectEntry, commits: Vec<hades.engine.LastCommit>, limit: u64, width: f32,
+    middle_w: f32, found: Vec<PFound>, found_h: Vec<f32>, facts: hades.engine.ProjectFacts, metrics: PPMetrics, mut v: ui.View<Msg>
+) -> Vec<PRow> {
+    let none: Vec<PRow> = []
+    if pp_fatal(e) || !(e.now is .Some(_) || e.facts is .Some(_)) { return none }
+    if middle_w < PAGE_TWO_MIN_W { return pp_narrow_rows(s, e, commits, limit, width, found, found_h, facts, metrics, mut v) }
+    pp_wide_rows(s, e, commits, limit, width, found, found_h, facts, metrics, mut v)
+}
+
+/// The head commit of the project, or empty before its first commit.
+priv fn pp_head(e: ProjectEntry) -> str {
+    match e.now {
+        .Some(now) => if !now.head.is_empty() { now.head.clone() } else { "" },
+        .None => pp_facts(e).head,
+    }
+}
+
+/// The red sentence about changed files, with the branch a merge waits for.
+priv fn pp_changed_words(n: u64, branch: str) -> str {
+    let to = if branch.is_empty() { "main" } else { branch }
+    if n == 1u64 {
+        "1 changed file is not committed. Agents start from the last commit, so they will not see it, and a merge into ${to} waits until it is committed or put aside."
+    } else {
+        "$n changed files are not committed. Agents start from the last commit, so they will not see them, and a merge into ${to} waits until they are committed or put aside."
+    }
+}
+
+/// The grey sentence about files Git does not know yet.
+priv fn pp_fresh_words(n: u64) -> str {
+    if n == 1u64 { "1 new file is not in Git." } else { "$n new files are not in Git." }
+}
+
+/// The warning when the checked out branch is not the one tasks go into.
+priv fn pp_branch_warning(e: ProjectEntry, branch: str) -> str {
+    match e.now {
+        .Some(now) => {
+            if !now.branch.is_empty() { return if now.branch != branch { "You are on ${now.branch}. New tasks start from it." } else { "" } }
+            if now.head.is_empty() { return "" }
+            let id = if now.head.len() > 12u64 { now.head[0..12u64].clone() } else { now.head.clone() }
+            "No branch is checked out. New tasks start from $id."
+        }
+        .None => "",
+    }
+}
+
+/// Whether no model is connected yet.
+priv fn pp_no_model(s: State) -> bool {
+    !has_model(s.saved ?? s.settings.config.clone(), s.keys)
+}
+
+/// What the red box shows, counted once.
+@derive(Eq, Show)
+priv struct PPRedInfo { pub committed: bool, pub changed: u64, pub fresh: u64, pub warn: str, pub no_model: bool }
+
+/// The red box's answers from the project's status and the connected model.
+priv fn pp_red_info(s: State, e: ProjectEntry, branch: str) -> PPRedInfo {
+    let committed = !pp_head(e).is_empty()
+    let now = match e.now {
+        .Some(n) => n.clone(),
+        .None => hades.engine.ProjectNow {},
+    }
+    PPRedInfo {
+        committed, changed: if committed { now.changed_total } else { 0u64 },
+        fresh: if committed { now.fresh_total } else { 0u64 }, warn: pp_branch_warning(e, branch), no_model: pp_no_model(s),
+    }
+}
+
+/// Whether the project can no longer be shown at all.
+priv fn pp_fatal(e: ProjectEntry) -> bool {
+    match e.trouble {
+        .Some(.Gone { .. }) => true,
+        .Some(.NoGit { .. }) => true,
+        _ => false,
+    }
+}
+
+/// The sentence explaining why the project cannot be looked at, or empty.
+priv fn pp_why_line(e: ProjectEntry) -> str {
+    match e.trouble {
+        .Some(.Gone { why }) => why.clone(),
+        .Some(.NoGit { why }) => {
+            if why != "Git is not installed on this computer." { return why.clone() }
+            let advice = if std.os.target() is .MacOs { "Hades needs Git. macOS can install it for you." }
+                else { "Hades needs Git. Install the package git with your system's package manager, then try again." }
+            "$why $advice"
+        }
+        _ => "",
+    }
+}
