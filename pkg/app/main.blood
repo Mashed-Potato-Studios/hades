@@ -124,13 +124,14 @@ priv fn keep_account(a: Account, first: str) needs { ui.desktop.CredentialHost, 
 }
 
 /// Takes in what the other threads have told since the last turn. Returns whether there was anything.
-priv fn take_outside(mut s: hades.app.State, w: hades.app.Wires, account: charon.client.Wires) -> bool {
+priv fn take_outside(mut s: hades.app.State, w: hades.app.Wires, account: charon.client.Wires) -> bool needs { ui.desktop.CredentialHost } {
     let any = false
     while w.news.try_recv() is .Ok(n) {
         hades.app.take_news(mut s, n)
         any = true
     }
     if s.take_auth(account) { any = true }
+    if hades.app.finish_key_removal(mut s, account) { any = true }
     any
 }
 
@@ -171,11 +172,13 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
         { mut s, move m, mut cmds =>
             let _ = take_outside(mut s, w, account)
             // Nothing is done yet if it would lose text that is not saved: the window asks first.
-            if s.gate(m) is .Some(go) {
+            if s.take_key_quit() {
+                cmds.quit()
+            } else if s.gate(m) is .Some(go) {
                 if go is .Quit && s.ask_to_quit() {
                     if s.ask_to_quit_keys() { cmds.quit() }
                 }
-                if go is .KeyShelf(km) && hades.app.take_key_shelf(mut s, km) { cmds.quit() }
+                if go is .KeyShelf(km) && hades.app.take_key_shelf(mut s, km, account) { cmds.quit() }
                 if go is .TitleBarDoubleClick { hades.app.TitleBar.double_click() }
                 if go is .Auth(auth_msg) { s.auth.update(auth_msg, account) }
                 if go is .ChooseFolder { hades.app.choose_folder(mut picker, mut s, w) }
@@ -201,6 +204,7 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
         if now >= look_at {
             look_at = now + NEWS_MS * 1_000_000
             if take_outside(mut s, w, account) { r.invalidate(ui.app.MAIN) }
+            if s.take_key_quit() { break }
         }
         let chosen = hades.app.server_of(s.saved ?? s.settings.config)
         if s.saved is .Some(_) && chosen != server {
@@ -258,11 +262,16 @@ priv fn why_stopped(e: std.sys.IoError, dir: str) -> (str, str) {
 
 /// Makes `dir` before it is resolved, and resolves the usual folder when there is one. With no
 /// home folder the usual path is empty, so every folder counts as a test folder.
-priv fn prepare_dir(dir: str, usual: Option<str>) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn prepare_dir(dir: str, usual: Option<str>) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
     let real = std.path.resolve(dir)?
     let usual_real = match usual {
-        .Some(found) => std.path.resolve(found)?,
+        .Some(found) => match try std.path.resolve(found) {
+            .Ok(real) => real,
+            // A computer where Hades never ran has no usual folder yet. The path as written is
+            // still the usual one, and making it is not this folder's business.
+            .Err(_) => found.clone(),
+        },
         .None => "",
     }
     (real, usual_real)

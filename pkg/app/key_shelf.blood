@@ -1,10 +1,7 @@
-/// The key storage of a test folder: the ending on every name, the layer around the storage,
+/// The key storage of a test folder: the ending on every service name, the layer around the storage,
 /// the entries Hades may have made, and what the window says about them.
 namespace hades.app
 
-/// The account name GitHub will use under `hades`. The GitHub task will export it as
-/// `hades.connect.GITHUB_ENTRY`; keep this name for now.
-pub const GITHUB_ENTRY_NAME: str = "github account"
 priv const HADES_KEYS: str = "hades"
 priv const SIGN_IN_KEYS: str = "Hades sign-in"
 priv const CHATGPT_HOST_ENTRY: str = "chatgpt-host"
@@ -23,8 +20,12 @@ pub struct KeyShelf {
     pub tried: bool = false,
     /// The entry that could not be removed, or empty.
     pub failed: str = ""
-    /// The screen the window left for the question, when it was not a screen with a top bar.
-    pub return_screen: Option<Screen> = .None
+    /// The account's worker was told to sign out, and the keys wait for it to finish.
+    pub waiting_sign_out: bool = false
+    /// The removal that waits for the sign-out is the one that closes the window.
+    pub sign_out_quits: bool = false
+    /// The removal worked and the window should close now.
+    pub quit_now: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -35,7 +36,7 @@ pub enum KeyShelfMsg {
     QuitCancel
 }
 
-/// The ending of every name in the key storage: empty for the folder Hades always uses,
+/// The ending of every service name in the key storage: empty for the folder Hades always uses,
 /// `" test 3f9a1c2b7d10"` for any other. `dir` and `usual` are real paths.
 pub fn shelf_tail(dir: str, usual: str) -> str needs { charon.crypto.System } {
     if dir == usual { return "" }
@@ -43,16 +44,16 @@ pub fn shelf_tail(dir: str, usual: str) -> str needs { charon.crypto.System } {
     " test ${hex[0..12]}"
 }
 
-/// The key storage with that ending on every name.
+/// The key storage with that ending on every service name.
 pub layer TailedKeys(tail: str): ui.desktop.CredentialHost needs { ui.desktop.CredentialHost } {
     fn get(service_name: str, account: str) -> Vec<u8> fails { ui.desktop.CredentialError } {
-        ui.desktop.CredentialHost.get("${service_name}${tail}", "${account}${tail}")?
+        ui.desktop.CredentialHost.get("${service_name}${tail}", account)?
     }
     fn set(service_name: str, account: str, secret: [u8]) fails { ui.desktop.CredentialError } {
-        ui.desktop.CredentialHost.set("${service_name}${tail}", "${account}${tail}", secret)?
+        ui.desktop.CredentialHost.set("${service_name}${tail}", account, secret)?
     }
     fn delete(service_name: str, account: str) fails { ui.desktop.CredentialError } {
-        ui.desktop.CredentialHost.delete("${service_name}${tail}", "${account}${tail}")?
+        ui.desktop.CredentialHost.delete("${service_name}${tail}", account)?
     }
 }
 
@@ -64,7 +65,7 @@ pub fn entries_of(c: Config, servers: Vec<str>) -> Vec<(str, str)> {
     out.push((HADES_KEYS, CHATGPT_HOST_ENTRY.clone()))
     out.push((HADES_KEYS, CHATGPT_KNOWN_ENTRY.clone()))
     out.push((HADES_KEYS, UPDATE_LINK_ENTRY.clone()))
-    out.push((HADES_KEYS, GITHUB_ENTRY_NAME.clone()))
+    out.push((HADES_KEYS, hades.connect.GITHUB_ENTRY.clone()))
     for server in servers { out.push((SIGN_IN_KEYS, server.clone())) }
     out
 }
@@ -81,99 +82,80 @@ pub fn remove_entries(entries: Vec<(str, str)>) -> Option<str> needs { ui.deskto
     .None
 }
 
-priv fn entry_held(service: str, account: str) -> bool needs { ui.desktop.CredentialHost } {
-    match try ui.desktop.CredentialHost.get(service, account) {
-        .Ok(_) => true
-        .Err(ui.desktop.CredentialError.NotFound) => false
-        .Err(_) => true
-    }
-}
-
-priv fn any_entry_held(entries: Vec<(str, str)>) -> bool needs { ui.desktop.CredentialHost } {
-    for (service, account) in entries {
-        if entry_held(service, account) { return true }
-    }
-    false
-}
-
 priv fn shelf_entries(s: State) -> Vec<(str, str)> {
     let c = s.saved ?? s.settings.config
     entries_of(c, known_servers(c))
 }
 
-/// Whether closing may go on now. A test folder that holds keys asks once first.
-pub fn State.ask_to_quit_keys(mut s: State) -> bool needs { ui.desktop.CredentialHost } {
+/// Whether closing may go on now. A test folder whose window knows of keys or a sign-in asks once first.
+pub fn State.ask_to_quit_keys(mut s: State) -> bool {
     if !s.test_folder { return true }
-    if s.key_shelf.ask_quit { return false }
-    if !any_entry_held(shelf_entries(s)) { return true }
+    if s.key_shelf.ask_quit || s.key_shelf.waiting_sign_out { return false }
+    if s.keys.len() == 0 && s.plan_email.is_empty() && s.auth.user() is .None { return true }
     s.key_shelf.ask_quit = true
-    // The question is drawn over a window with a top bar. A launch screen has none, so come back
-    // to it if the person cancels.
-    if s.screen is .Splash | .Setup | .Stopped {
-        s.key_shelf.return_screen = .Some(s.screen)
-        s.screen = .Line
-    }
     false
 }
 
-priv fn back_to_screen(mut s: State) {
-    match s.key_shelf.return_screen {
-        .Some(screen) => {
-            s.screen = screen
-            s.key_shelf.return_screen = .None
-        }
-        .None => {}
-    }
-}
-
-/// Applies a message about the test folder's keys. Returns whether the window should close.
-pub fn take_key_shelf(mut s: State, m: KeyShelfMsg) -> bool needs { ui.desktop.CredentialHost } {
+/// Applies a message about the test folder's keys. Returns whether the window should close now.
+/// Removing keys first tells the account's worker to sign out the same way its Sign out button does.
+pub fn take_key_shelf(mut s: State, m: KeyShelfMsg, account: charon.client.Wires) -> bool {
     match m {
-        .RemoveKeys => {
-            if !s.test_folder { return false }
-            match remove_entries(shelf_entries(s)) {
-                .None => {
-                    s.key_shelf.tried = true
-                    s.key_shelf.failed = ""
-                    s.keys = []
-                    s.plan_email = ""
-                }
-                .Some(why) => {
-                    s.key_shelf.tried = true
-                    s.key_shelf.failed = why.clone()
-                }
-            }
+        .RemoveKeys | .QuitRemove => {
+            if !s.test_folder || s.key_shelf.waiting_sign_out { return false }
+            let quitting = m is .QuitRemove
+            if quitting { s.key_shelf.ask_quit = false }
+            s.auth.update(charon.client.Msg.SignOut, account)
+            // A marker after the sign-out: when the worker takes it, the sign-out is over.
+            let _ = account.asks.try_send(charon.client.Ask.Cancel)
+            s.key_shelf.waiting_sign_out = true
+            s.key_shelf.sign_out_quits = quitting
             false
-        }
-        .QuitRemove => {
-            s.key_shelf.ask_quit = false
-            match remove_entries(shelf_entries(s)) {
-                .None => {
-                    s.key_shelf.tried = true
-                    s.key_shelf.failed = ""
-                    s.keys = []
-                    s.plan_email = ""
-                    true
-                }
-                .Some(why) => {
-                    s.key_shelf.tried = true
-                    s.key_shelf.failed = why.clone()
-                    s.problem = "The test key for $why could not be removed."
-                    back_to_screen(mut s)
-                    false
-                }
-            }
         }
         .QuitKeep => {
             s.key_shelf.ask_quit = false
-            s.key_shelf.return_screen = .None
             true
         }
         .QuitCancel => {
             s.key_shelf.ask_quit = false
-            back_to_screen(mut s)
             false
         }
+    }
+}
+
+/// Removes the keys once the account's worker has handled the sign-out asked before it.
+/// Returns whether the state changed.
+pub fn finish_key_removal(mut s: State, account: charon.client.Wires) -> bool needs { ui.desktop.CredentialHost } {
+    if !s.key_shelf.waiting_sign_out || account.asks.len() > 0u64 { return false }
+    s.key_shelf.waiting_sign_out = false
+    let quitting = s.key_shelf.sign_out_quits
+    s.key_shelf.sign_out_quits = false
+    match remove_entries(shelf_entries(s)) {
+        .None => {
+            s.key_shelf.tried = true
+            s.key_shelf.failed = ""
+            s.keys = []
+            s.plan_email = ""
+            if quitting { s.key_shelf.quit_now = true }
+        }
+        .Some(why) => {
+            s.key_shelf.tried = true
+            s.key_shelf.failed = why.clone()
+            if quitting {
+                s.problem = "The test key for $why could not be removed."
+                s.key_shelf.ask_quit = true
+            }
+        }
+    }
+    true
+}
+
+/// Whether a removal asked for on quitting worked and the window should close.
+pub fn State.take_key_quit(mut s: State) -> bool {
+    if s.key_shelf.quit_now {
+        s.key_shelf.quit_now = false
+        true
+    } else {
+        false
     }
 }
 

@@ -12,6 +12,12 @@ priv layer RefuseDelete(who: str): ui.desktop.CredentialHost needs { ui.desktop.
         ui.desktop.CredentialHost.delete(service, account)?
     }
 }
+/// Key storage that cannot be read. Deleting still goes through.
+priv layer RefuseRead: ui.desktop.CredentialHost needs { ui.desktop.CredentialHost } {
+    fn get(_service_name: str, _account: str) -> Vec<u8> fails { ui.desktop.CredentialError } { fail .AccessDenied }
+    fn set(service: str, account: str, secret: [u8]) fails { ui.desktop.CredentialError } { ui.desktop.CredentialHost.set(service, account, secret)? }
+    fn delete(service: str, account: str) fails { ui.desktop.CredentialError } { ui.desktop.CredentialHost.delete(service, account)? }
+}
 priv fn ks_config() -> Config {
     Config {
         providers: [Provider { id: "p1", api: .OpenAi, base_url: "https://a.example/v1" }, Provider { id: "p2", api: .OpenAi, base_url: "https://b.example/v1" }],
@@ -151,7 +157,7 @@ test "the usual folder reaches the key storage with today's names, letter for le
         }
     }
 }
-test "another folder adds its ending to both names and never falls back to real entries" {
+test "another folder adds its ending to the service name only and never falls back to real entries" {
     provide { ShelfRig } {
         let tail = shelf_tail("/tmp/hades-test-folder", "/tmp/hades-usually")
         assert tail.len() == 18u64
@@ -166,9 +172,10 @@ test "another folder adds its ending to both names and never falls back to real 
             assert ks_text("hades", "openrouter") == "test"
             assert ks_text("Hades sign-in", "http://127.0.0.1:4400") == "test-signin"
         }
-        assert ks_contains("hades${tail}", "openrouter${tail}")
-        assert ks_contains("Hades sign-in${tail}", "http://127.0.0.1:4400${tail}")
-        assert !ks_contains("hades${tail}", "openrouter")
+        assert ks_contains("hades${tail}", "openrouter")
+        assert ks_contains("Hades sign-in${tail}", "http://127.0.0.1:4400")
+        assert !ks_contains("hades${tail}", "openrouter${tail}")
+        assert !ks_contains("Hades sign-in${tail}", "http://127.0.0.1:4400${tail}")
         assert ks_contains("hades", "openrouter") && ks_contains("Hades sign-in", "http://127.0.0.1:4400") && ks_text("hades", "openrouter") == "real" && ks_text("Hades sign-in", "http://127.0.0.1:4400") == "real-signin" && ui.desktop.MemoryCredentialCtrl.count() == 4u64
         provide { TailedKeys(tail) } {
             ui.desktop.CredentialHost.delete("hades", "openrouter")?
@@ -186,13 +193,13 @@ test "entries_of names every fixed account, every provider and every known serve
         let want: Vec<(str, str)> = [
             (HADES_KEYS, "p1"), (HADES_KEYS, "p2"),
             (HADES_KEYS, CHATGPT_ID), (HADES_KEYS, CHATGPT_HOST_ENTRY), (HADES_KEYS, CHATGPT_KNOWN_ENTRY),
-            (HADES_KEYS, UPDATE_LINK_ENTRY), (HADES_KEYS, GITHUB_ENTRY_NAME),
+            (HADES_KEYS, UPDATE_LINK_ENTRY), (HADES_KEYS, hades.connect.GITHUB_ENTRY),
             (SIGN_IN_KEYS, hades.accounts.SERVICE.clone()), (SIGN_IN_KEYS, "https://team.example"),
         ]
         assert got == want
         assert HADES_KEYS == "hades" && SIGN_IN_KEYS == "Hades sign-in"
         assert CHATGPT_ID == "chatgpt" && CHATGPT_HOST_ENTRY == "chatgpt-host" && CHATGPT_KNOWN_ENTRY == "chatgpt-known"
-        assert UPDATE_LINK_ENTRY == "update-link" && GITHUB_ENTRY_NAME == "github account"
+        assert UPDATE_LINK_ENTRY == "update-link" && hades.connect.GITHUB_ENTRY == "github account"
         let plain = default_config("mac-1")
         assert known_servers(plain) == [hades.accounts.SERVICE.clone()]
         assert entries_of(plain, known_servers(plain)).len() == 6u64
@@ -226,25 +233,36 @@ test "Remove test keys deletes only the test folder's entries and says what happ
             ui.desktop.CredentialHost.set("Hades sign-in", service, "test-signin")?
         }
         provide { TailedKeys(tail) } {
+            let account = charon.client.new_wires()
+            defer charon.client.drop_wires(move account)
             let s = ks_state()
-            let quit = take_key_shelf(mut s, .RemoveKeys)
-            assert !quit && s.key_shelf.tried && s.key_shelf.failed.is_empty()
+            let quit = take_key_shelf(mut s, .RemoveKeys, account)
+            assert !quit && s.key_shelf.waiting_sign_out && s.key_shelf.tried == false
+            match account.asks.try_recv() { .Ok(.SignOut) => {}, _ => assert false }
+            match account.asks.try_recv() { .Ok(.Cancel) => {}, _ => assert false }
+            assert finish_key_removal(mut s, account)
+            assert s.key_shelf.tried && s.key_shelf.failed.is_empty()
             assert s.keys.len() == 0 && s.plan_email.is_empty()
         }
-        assert !ks_contains("hades${tail}", "p1${tail}") && !ks_contains("hades${tail}", "p2${tail}")
-        assert !ks_contains("Hades sign-in${tail}", "${service}${tail}")
+        assert !ks_contains("hades${tail}", "p1") && !ks_contains("hades${tail}", "p2")
+        assert !ks_contains("Hades sign-in${tail}", service)
         assert ks_contains("hades", "p1") && ks_contains("Hades sign-in", service)
         // A storage that refuses leaves the key and names it.
         provide { TailedKeys(tail) } {
             ui.desktop.CredentialHost.set("hades", "p1", "sk-test-00000000")?
         }
         provide { TailedKeys(tail) } {
+            let account = charon.client.new_wires()
+            defer charon.client.drop_wires(move account)
             ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
             let s = ks_state()
-            let _ = take_key_shelf(mut s, .RemoveKeys)
+            let _ = take_key_shelf(mut s, .RemoveKeys, account)
+            match account.asks.try_recv() { .Ok(.SignOut) => {}, _ => assert false }
+            match account.asks.try_recv() { .Ok(.Cancel) => {}, _ => assert false }
+            assert finish_key_removal(mut s, account)
             assert s.key_shelf.tried && s.key_shelf.failed == "p1"
         }
-        assert ks_contains("hades${tail}", "p1${tail}") && ks_text("hades", "p1") == "sk-real-00000000"
+        assert ks_contains("hades${tail}", "p1") && ks_text("hades", "p1") == "sk-real-00000000"
     }
 }
 test "About shows Remove test keys only in a test folder and says what became of them" {
@@ -265,22 +283,90 @@ test "About shows Remove test keys only in a test folder and says what became of
         assert says(usual, remove) == "" && says(usual, hint) == "" && says(usual, result) == ""
     }
 }
-test "closing a test folder asks once when it holds keys, and Remove, Keep or Cancel do what they say" {
+test "a test folder under a HOME with no Hades folder starts with an ending and leaves the usual folder unmade" {
+    provide { ShelfRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-home")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = "${tmp.path()}/home"
+        std.sys.Fs.make_dir_all(home)?
+        let block = if std.os.target() is .Linux { "${home}/.local" } else { "${home}/Library" }
+        let usual = hades.app.data_dir_for(std.os.target(), .Some(home), .None) ?? ""
+        assert !usual.is_empty() && !(std.sys.Fs.exists(usual) ?? true)
+        // A fresh home has no folder on the way to the usual one. Make that way a file here so
+        // resolving the missing folder fails, as it does where the usual folder cannot be reached.
+        std.sys.Fs.write_atomic(block, "x")?
+        let dir = "${tmp.path()}/test-folder"
+        let (real, usual_real) = hades.app.main.prepare_dir(dir, .Some(usual.clone()))?
+        assert real == std.path.resolve(dir)?
+        assert usual_real == usual
+        let tail = shelf_tail(real, usual_real)
+        assert tail.len() == 18u64 && tail.starts_with(" test ")
+        assert !(std.sys.Fs.exists(usual) ?? true)
+    }
+}
+
+test "closing asks from what the window knows and never reads the key storage" {
+    provide { ShelfRig } {
+        provide { RefuseRead } {
+            let none = State { keys: [], plan_email: "", ..ks_state() }
+            assert none.ask_to_quit_keys() && !none.key_shelf.ask_quit
+        }
+        let by_keys = State { keys: ["p1"], plan_email: "", ..ks_state() }
+        assert !by_keys.ask_to_quit_keys() && by_keys.key_shelf.ask_quit
+        let by_plan = State { keys: [], plan_email: "ada@example.com", ..ks_state() }
+        assert !by_plan.ask_to_quit_keys() && by_plan.key_shelf.ask_quit
+        let person = charon.core.Person { id: "p1", name: "Maya" }
+        let signed = charon.client.Auth { shown: charon.client.Shown { me: .Some(charon.api.Me { person, ways: [] }) } }
+        let by_auth = State { keys: [], plan_email: "", auth: signed, ..ks_state() }
+        assert !by_auth.ask_to_quit_keys() && by_auth.key_shelf.ask_quit
+    }
+}
+test "keys are removed only after the account's worker has handled the sign-out asked before it" {
+    provide { ShelfRig } {
+        let tail = shelf_tail("/tmp/hades-test-folder", "/tmp/hades-usually")
+        let service = hades.accounts.SERVICE.clone()
+        provide { TailedKeys(tail) } {
+            ui.desktop.CredentialHost.set("hades", "p1", "sk-test-00000000")?
+        }
+        provide { TailedKeys(tail) } {
+            let account = charon.client.new_wires()
+            defer charon.client.drop_wires(move account)
+            let base = ks_state()
+            let s = State { auth: charon.client.Auth { menu_open: true, ..base.auth.clone() }, ..base }
+            assert !take_key_shelf(mut s, .RemoveKeys, account)
+            // The same path as the account screen's Sign out button, then a marker after it.
+            assert !s.auth.menu_open && s.key_shelf.waiting_sign_out
+            assert account.asks.len() == 2u64
+            assert !finish_key_removal(mut s, account)
+            assert ks_contains("hades${tail}", "p1")
+            // The worker takes the sign-out and, as it forgets, writes an empty entry back.
+            match account.asks.try_recv() { .Ok(.SignOut) => {}, _ => assert false }
+            ui.desktop.CredentialHost.set("Hades sign-in", service, "{}")?
+            assert !finish_key_removal(mut s, account)
+            assert ks_contains("hades${tail}", "p1") && ks_contains("Hades sign-in${tail}", service)
+            match account.asks.try_recv() { .Ok(.Cancel) => {}, _ => assert false }
+            assert finish_key_removal(mut s, account)
+            assert !ks_contains("hades${tail}", "p1")
+            assert !ks_contains("Hades sign-in${tail}", service)
+            assert !finish_key_removal(mut s, account)
+        }
+    }
+}
+test "closing a test folder asks once when the window knows of keys, and Remove, Keep or Cancel do what they say" {
     provide { ShelfRig } {
         let tail = shelf_tail("/tmp/hades-test-folder", "/tmp/hades-usually")
         let service = hades.accounts.SERVICE.clone()
         ui.desktop.CredentialHost.set("hades", "p1", "sk-real-00000000")?
         ui.desktop.CredentialHost.set("Hades sign-in", service, "real-signin")?
-        // Real keys alone do not belong to the test folder, so there is no question.
         provide { TailedKeys(tail) } {
-            let s = ks_state()
-            assert s.ask_to_quit_keys() && !s.key_shelf.ask_quit
+            let empty = State { keys: [], plan_email: "", ..ks_state() }
+            assert empty.ask_to_quit_keys() && !empty.key_shelf.ask_quit
         }
         provide { TailedKeys(tail) } {
             ui.desktop.CredentialHost.set("hades", "p1", "sk-test-00000000")?
         }
         let asked = State { key_shelf: KeyShelf { ask_quit: true }, ..ks_state() }
-        let box = at(["layer", "window", "keys_quit", "middle", "panel"])
+        let box = at(["keys_quit", "middle", "panel"])
         assert says(asked, box.child("title")).contains("Remove the test keys?")
         let buttons = box.child("buttons")
         let sizes: Vec<(f32, f32)> = [(1080.0, 700.0), (1360.0, 860.0)]
@@ -290,19 +376,25 @@ test "closing a test folder asks once when it holds keys, and Remove, Keep or Ca
             assert ks_click(asked, buttons.child("cancel"), vw, vh) == [Msg.KeyShelf(.QuitCancel)]
         }
         provide { TailedKeys(tail) } {
+            let account = charon.client.new_wires()
+            defer charon.client.drop_wires(move account)
             let s = ks_state()
             assert !s.ask_to_quit_keys() && s.key_shelf.ask_quit
             assert !s.ask_to_quit_keys() && s.key_shelf.ask_quit
-            assert !take_key_shelf(mut s, .QuitCancel)
-            assert !s.key_shelf.ask_quit && ks_contains("hades${tail}", "p1${tail}")
+            assert !take_key_shelf(mut s, .QuitCancel, account)
+            assert !s.key_shelf.ask_quit && ks_contains("hades${tail}", "p1")
             assert !s.ask_to_quit_keys()
-            assert take_key_shelf(mut s, .QuitKeep)
-            assert !s.key_shelf.ask_quit && ks_contains("hades${tail}", "p1${tail}")
+            assert take_key_shelf(mut s, .QuitKeep, account)
+            assert !s.key_shelf.ask_quit && ks_contains("hades${tail}", "p1")
             assert !s.ask_to_quit_keys()
-            assert take_key_shelf(mut s, .QuitRemove)
-            assert !s.key_shelf.ask_quit
+            assert !take_key_shelf(mut s, .QuitRemove, account)
+            assert !s.key_shelf.ask_quit && s.key_shelf.waiting_sign_out
+            match account.asks.try_recv() { .Ok(.SignOut) => {}, _ => assert false }
+            match account.asks.try_recv() { .Ok(.Cancel) => {}, _ => assert false }
+            assert finish_key_removal(mut s, account)
+            assert s.take_key_quit()
         }
-        assert !ks_contains("hades${tail}", "p1${tail}")
+        assert !ks_contains("hades${tail}", "p1")
         assert ks_contains("hades", "p1") && ks_contains("Hades sign-in", service)
         assert ks_text("hades", "p1") == "sk-real-00000000"
     }
@@ -339,23 +431,19 @@ test "a test folder is marked beside the tabs with its path for screen readers, 
         assert w.rect_of(label) is .None
     }
 }
-test "the close question works on a launch screen and Cancel returns to that screen" {
+test "the close question draws on every screen, also the launch screens, and Cancel keeps the screen" {
     provide { ShelfRig } {
-        let tail = shelf_tail("/tmp/hades-test-folder", "/tmp/hades-usually")
-        provide { TailedKeys(tail) } {
-            ui.desktop.CredentialHost.set("hades", "p1", "sk-test-00000000")?
-        }
-        let c = Config { skip_sign_in: true, name: "Ada", skip_model: true, skip_project: true, ..ks_config() }
-        let s = State {
-            screen: .Setup, saved: .Some(c.clone()), settings: draft_of(c), test_folder: true,
-            terminal: TerminalState { root: "/tmp/hades-test-folder" }, ..a_state()
-        }
-        provide { TailedKeys(tail) } {
+        let screens: Vec<Screen> = [.Line, .Settings, .NewTask, .Splash, .Setup, .Stopped]
+        let base = ks_state()
+        for screen in screens {
+            let account = charon.client.new_wires()
+            defer charon.client.drop_wires(move account)
+            let s = State { screen, ..base.clone() }
             assert !s.ask_to_quit_keys()
-            assert s.screen is .Line && s.key_shelf.ask_quit
-            assert says(s, at(["layer", "window", "keys_quit", "middle", "panel", "title"])).contains("Remove the test keys?")
-            assert !take_key_shelf(mut s, .QuitCancel)
-            assert s.screen is .Setup && !s.key_shelf.ask_quit
+            assert s.screen == screen && s.key_shelf.ask_quit
+            assert says(s, at(["keys_quit", "middle", "panel", "title"])).contains("Remove the test keys?")
+            assert !take_key_shelf(mut s, .QuitCancel, account)
+            assert s.screen == screen && !s.key_shelf.ask_quit
         }
     }
 }
@@ -371,7 +459,7 @@ test "the test folder gallery scenes draw with the mark and the question" {
             assert w.node_count() > 10u64
         }
         let quit = hades.app.gallery.scene("test-folder-quit")
-        assert says(quit, at(["layer", "window", "keys_quit", "middle", "panel", "title"])).contains("Remove the test keys?")
+        assert says(quit, at(["keys_quit", "middle", "panel", "title"])).contains("Remove the test keys?")
         assert quit.test_folder && quit.terminal.root == "/tmp/hades-test-folder"
         let plain = State { key_shelf: KeyShelf {}, ..quit.clone() }
         assert says(plain, at(["layer", "window", "topbar", "bar", "test_folder", "words"])).contains("Test folder")
@@ -379,21 +467,48 @@ test "the test folder gallery scenes draw with the mark and the question" {
 }
 test "unsaved files are asked about before the test keys on quit" {
     provide { ShelfRig } {
-        let tail = shelf_tail("/tmp/hades-test-folder", "/tmp/hades-usually")
-        provide { TailedKeys(tail) } {
-            ui.desktop.CredentialHost.set("hades", "p1", "sk-test-00000000")?
-        }
         let s = fs_typed()
         s.test_folder = true
+        s.keys = ["p1"]
         s.saved = .Some(ks_config())
         s.settings = draft_of(ks_config())
         s.terminal.root = "/tmp/hades-test-folder"
         assert s.gate(.Quit) is .None && s.files.ask == .Some(.Quit)
         assert !s.key_shelf.ask_quit
         assert s.gate(.Files(.AskDiscard)) == .Some(.Quit)
+        assert !s.ask_to_quit_keys()
+        assert s.key_shelf.ask_quit
+    }
+}
+test "when a key cannot be removed at quitting, Keep and quit stays on offer and closes the window" {
+    provide { ShelfRig } {
+        let tail = shelf_tail("/tmp/hades-test-folder", "/tmp/hades-usually")
         provide { TailedKeys(tail) } {
-            assert !s.ask_to_quit_keys()
-            assert s.key_shelf.ask_quit
+            ui.desktop.CredentialHost.set("hades", "p1", "sk-test-00000000")?
         }
+        provide { RefuseDelete("p1") } {
+            provide { TailedKeys(tail) } {
+                let account = charon.client.new_wires()
+                defer charon.client.drop_wires(move account)
+                let s = ks_state()
+                assert !s.ask_to_quit_keys() && s.key_shelf.ask_quit
+                assert !take_key_shelf(mut s, .QuitRemove, account)
+                assert !s.key_shelf.ask_quit && s.key_shelf.waiting_sign_out
+                match account.asks.try_recv() { .Ok(.SignOut) => {}, _ => assert false }
+                match account.asks.try_recv() { .Ok(.Cancel) => {}, _ => assert false }
+                assert finish_key_removal(mut s, account)
+                assert s.key_shelf.ask_quit && s.key_shelf.failed == "p1" && !s.take_key_quit()
+                let box = at(["keys_quit", "middle", "panel"])
+                assert says(s, box.child("title")).contains("Remove the test keys?")
+                let buttons = box.child("buttons")
+                let sizes: Vec<(f32, f32)> = [(1080.0, 700.0), (1360.0, 860.0)]
+                for sz in sizes {
+                    assert ks_click(s, buttons.child("keep"), sz.0, sz.1) == [Msg.KeyShelf(.QuitKeep)]
+                }
+                assert take_key_shelf(mut s, .QuitKeep, account)
+                assert !s.key_shelf.ask_quit
+            }
+        }
+        assert ks_contains("hades${tail}", "p1")
     }
 }
