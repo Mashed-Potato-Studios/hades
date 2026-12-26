@@ -1,0 +1,267 @@
+/// The Open a pull request form, its counts and its Copy list search.
+namespace hades.app
+
+@derive(Eq, Show)
+pub enum SendMsg {
+    Open
+    Close
+    DraftTitle { text: str }
+    DraftBody { text: str }
+    DraftBranch { text: str }
+    TickAutomation { on: bool }
+    Submit { draft: bool }
+    CopySearch { text: str }
+    CopyPick { name: str }
+}
+
+/// What the window keeps while a task's pull request is being written.
+@derive(Eq, Show)
+pub struct SendState {
+    pub show: bool = false
+    pub task: str = ""
+    pub commit: str = ""
+    pub title: str = ""
+    pub body: str = ""
+    pub branch: str = ""
+    pub branch_edited: bool = false
+    pub taken: Vec<str> = []
+    pub files: u64 = 0
+    pub commits: u64 = 0
+    pub automation: Vec<str> = []
+    pub automation_ok: bool = false
+    pub project: str = ""
+    pub private: bool = true
+    pub base_branch: str = ""
+    pub busy: bool = false
+    pub problem: str = ""
+    pub ready: bool = false
+    /// The search in the Copy form's project list.
+    pub copy_search: str = ""
+    pub copy_problem: str = ""
+}
+
+/// The text of a new pull request: the task's goal, then each criterion on its own line.
+pub fn default_pull_body(t: hades.core.Task) -> str {
+    let out = t.goal.clone()
+    out.push("\n\n")
+    let i = 0u64
+    for c in t.criteria {
+        if i > 0u64 { out.push("\n") }
+        out.push("- $c")
+        i += 1u64
+    }
+    out
+}
+
+/// Git's answer as text, or empty when Git cannot read it.
+priv fn git_side_text(repo: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let got: std.Result<str, bool> = try { .Ok(hades.engine.git_read(hades.engine.repo_place(repo), args)?) } catch {
+        std.sys.IoError { .. } => .Err(false),
+        hades.engine.GitError.Failed { .. } => .Err(false),
+    }
+    match got { .Ok(text) => text, .Err(_) => "" }
+}
+
+/// The branches that already exist in the project, for a new branch name.
+pub fn taken_branches(repo: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out: Vec<str> = []
+    let text = git_side_text(repo, ["for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes/origin"])
+    for raw in text.lines() {
+        let name = raw.trim()
+        if !name.is_empty() && !out.contains(name.clone()) { out.push(name.clone()) }
+    }
+    out
+}
+
+/// How many commits and changed files one task commit has since its base commit.
+pub fn send_counts(repo: str, from: str, to: str) -> (u64, u64) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if from.is_empty() || to.is_empty() { return (0u64, 0u64) }
+    let count_text = git_side_text(repo, ["rev-list", "--count", "$from..$to"])
+    let commits = std.text.parse_u64(count_text.trim()) ?? 0u64
+    let files_text = git_side_text(repo, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", "$from...$to"])
+    let files = 0u64
+    for raw in files_text.split("\0") {
+        if !raw.is_empty() { files += 1u64 }
+    }
+    (files, commits)
+}
+
+/// The files of a change that run on GitHub, worked out from the same two commits the form shows.
+pub fn send_automation(repo: str, from: str, to: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if from.is_empty() || to.is_empty() { return [] }
+    let got: std.Result<Vec<str>, bool> = try { .Ok(hades.engine.automation_files(repo, from, to)?) } catch {
+        std.sys.IoError { .. } => .Err(false),
+        hades.engine.GitError.Failed { .. } => .Err(false),
+    }
+    match got { .Ok(files) => files, .Err(_) => [] }
+}
+
+fn sentence_files(n: u64, one: str, many: str) -> str {
+    if n == 1u64 { "1 $one" } else { "$n $many" }
+}
+
+/// "3 files, 2 commits", as the form shows before sending.
+pub fn send_work_line(files: u64, commits: u64) -> str {
+    "${sentence_files(files, "file", "files")}, ${sentence_files(commits, "commit", "commits")}"
+}
+
+/// Fills the counts, branch, automation files and project of the open form from its commit.
+pub fn fill_send_preview(mut s: State) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if !s.send.show { return }
+    let task = match (s.tasks.find { t => t.id == s.send.task }) {
+        .Some(t) => t.clone(),
+        .None => return,
+    }
+    let commit = if s.send.commit.is_empty() { task.head.clone() } else { s.send.commit.clone() }
+    let taken = taken_branches(task.repo.clone())
+    if !s.send.branch_edited { s.send.branch = hades.engine.branch_for(s.send.title.clone(), taken.clone()) }
+    s.send.taken = taken
+    let (files, commits) = send_counts(task.repo.clone(), task.base_commit.clone(), commit.clone())
+    s.send.files = files
+    s.send.commits = commits
+    s.send.automation = send_automation(task.repo.clone(), task.base_commit.clone(), commit)
+    s.send.base_branch = task.base_branch.clone()
+    if s.hub.repo.is_empty() || s.hub.repo == task.repo {
+        match s.hub.project {
+            .Some(p) => { s.send.project = p.name.clone(); s.send.private = p.private }
+            .None => {}
+        }
+    }
+    s.send.ready = true
+}
+
+/// Applies one message about the Open a pull request form or the Copy list.
+pub fn State.send_msg(mut s: State, msg: SendMsg) -> Vec<Command> {
+    match msg {
+        .Open => {
+            let .Some(t) = s.task() else { return [] }
+            if !(t.station is .Merge) || !(t.status is .WaitingForPerson) { return [] }
+            let reuse = s.send.task == t.id && s.send.commit == t.head && !s.send.title.is_empty()
+            if reuse {
+                s.send.show = true
+            } else {
+                let project = if s.hub.repo.is_empty() || s.hub.repo == t.repo {
+                    match s.hub.project {
+                        .Some(p) => p.name.clone(),
+                        .None => "",
+                    }
+                } else { "" }
+                let private = if s.hub.repo.is_empty() || s.hub.repo == t.repo {
+                    match s.hub.project { .Some(p) => p.private, .None => true }
+                } else { true }
+                let search = s.send.copy_search.clone()
+                s.send = SendState {
+                    show: true, task: t.id.clone(), commit: t.head.clone(), title: t.title.clone(),
+                    body: default_pull_body(t.clone()), branch: hades.engine.branch_for(t.title.clone(), []),
+                    project, private, base_branch: t.base_branch.clone(), copy_search: search,
+                }
+            }
+            [.KeepSends { repo: t.repo.clone(), sends: true }]
+        }
+        .Close => {
+            if s.send.busy { return [] }
+            s.send.show = false
+            []
+        }
+        .DraftTitle { text } => {
+            if !s.send.show || s.send.busy { return [] }
+            s.send.title = text.clone()
+            if !s.send.branch_edited { s.send.branch = hades.engine.branch_for(text, s.send.taken.clone()) }
+            s.send.problem = ""
+            []
+        }
+        .DraftBody { text } => {
+            if !s.send.show || s.send.busy { return [] }
+            s.send.body = text.clone()
+            s.send.problem = ""
+            []
+        }
+        .DraftBranch { text } => {
+            if !s.send.show || s.send.busy { return [] }
+            s.send.branch = text.clone()
+            s.send.branch_edited = true
+            s.send.problem = ""
+            []
+        }
+        .TickAutomation { on } => {
+            if !s.send.show || s.send.busy { return [] }
+            s.send.automation_ok = on
+            s.send.problem = ""
+            []
+        }
+        .Submit { draft } => {
+            if !s.send.show || s.send.busy { return [] }
+            if s.send.title.trim().is_empty() {
+                s.send.problem = "Give the pull request a title."
+                return []
+            }
+            if s.send.branch.trim().is_empty() {
+                s.send.problem = "Type a branch name."
+                return []
+            }
+            if s.send.automation.len() > 0u64 && !s.send.automation_ok {
+                s.send.problem = "These files run on GitHub and may use this project's passwords. Read them before you send."
+                return []
+            }
+            s.send.busy = true
+            s.send.problem = ""
+            [.Hub(.Open {
+                task: s.send.task.clone(), commit: s.send.commit.clone(), title: s.send.title.clone(),
+                body: s.send.body.clone(), branch: s.send.branch.clone(), draft, ticked: s.send.automation_ok
+            })]
+        }
+        .CopySearch { text } => {
+            s.send.copy_search = text.clone()
+            s.send.copy_problem = ""
+            []
+        }
+        .CopyPick { name } => {
+            if !s.starting.busy.is_empty() { return [] }
+            let typed = "https://github.com/$name"
+            let from = match hades.core.read_address(typed.clone()) {
+                .Ok(c) => c,
+                .Err(why) => {
+                    s.send.copy_problem = why
+                    return []
+                }
+            }
+            s.copy_address_changed(typed)
+            let home = s.starting.home.clone()
+            let .Some(abs) = place_understood(home, s.starting.place.clone()) else {
+                s.starting.problem = START_PLACE_WHY.clone()
+                return []
+            }
+            let parent = parent_folder(abs.clone())
+            if abs.is_empty() || abs == "/" || parent.is_empty() {
+                s.starting.problem = START_PLACE_WHY.clone()
+                return []
+            }
+            s.starting.busy = START_COPY_BUSY.clone()
+            s.starting.problem = ""
+            s.starting.open_instead = false
+            s.starting.picking_place = false
+            s.send.copy_problem = ""
+            [.Hub(.Copy { name: from.github.clone(), place: abs })]
+        }
+    }
+}
+
+/// Takes in the answer to a press in the send or Put on GitHub form.
+pub fn State.take_send_did(mut s: State, what: str, why: str) {
+    if what == "open" {
+        if why.is_empty() {
+            s.send.show = false
+            s.send.busy = false
+            s.send.problem = ""
+        } else {
+            s.send.busy = false
+            s.send.problem = why.clone()
+        }
+        return
+    }
+    if what == "projects" {
+        s.send.copy_problem = why.clone()
+        return
+    }
+    s.take_put_on_did(what, why)
+}

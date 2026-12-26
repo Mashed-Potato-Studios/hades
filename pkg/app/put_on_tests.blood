@@ -1,0 +1,182 @@
+/// Putting a project on GitHub, the Copy list, and the Put on GitHub form.
+namespace hades.app
+
+priv fn po_sh(script: str) -> bool needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let spec = hades.engine.RunSpec { program: "/bin/sh", args: ["-ec", script.clone()], env: ["PATH=/usr/bin:/bin", "HOME=/var/empty"] }
+    hades.engine.run_streaming(spec, { _ => true })? == .Exited(0)
+}
+
+priv fn po_cfg() -> Config { Config { name: "Ada", skip_sign_in: true, skip_model: true, ..default_config("mac-1") } }
+
+priv fn po_state() -> State {
+    let c = po_cfg()
+    State { screen: .Line, saved: .Some(c.clone()), keys: ["p"], starting: Starting { home: "/home/ada" }, ..a_state() }
+}
+
+priv fn po_panel() -> ui.Id { at(["layer", "window", "put_on", "middle", "panel"]) }
+priv fn po_send_panel() -> ui.Id { at(["layer", "window", "send", "middle", "panel"]) }
+priv fn po_copy_panel() -> ui.Id { at(["layer", "window", "starting", "middle", "panel"]) }
+
+test "a GitHub project name follows GitHub's rules and is cut at 100" {
+    assert github_project_name("/Users/pat/My Project!") == "my-project"
+    assert github_project_name("/Users/pat/my_project.v2") == "my_project.v2"
+    assert github_project_name("/Users/pat/!!!") == "project"
+    let long = "/Users/pat/${std.text.repeat("a", 120u64)}"
+    assert github_project_name(long) == std.text.repeat("a", 100u64)
+    assert github_name_ok("tidepool")
+    assert !github_name_ok("") && !github_name_ok("bad name") && !github_name_ok("..")
+    assert !github_name_ok(std.text.repeat("a", 101u64))
+}
+
+test "the Pull requests group offers Put on GitHub when the project is not on GitHub" {
+    let s = State {
+        places: Workspaces { open: "/r", list: [Workspace { repo: "/r", task: "" }] },
+        hub: Hub { login: "maya", repo: "/r", trouble: .NotOnGitHub },
+        ..a_state()
+    }
+    let root = at(["tasks", "list", "pulls"])
+    assert says(s, root.child("not_on_github")).starts_with("This project is not on GitHub")
+    assert says(s, root.child("put_on")).contains("Put on GitHub")
+    assert press(s, root.child("put_on")) == [Msg.PutOn(.Open)]
+}
+
+test "Put on GitHub shows the branch, counts and secret-looking files from the last commit, and needs its tick" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-puton")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = "${tmp.path()}/tidepool"
+        std.sys.Fs.make_dir_all(repo.clone())?
+        assert po_sh("cd '$repo' && git init -q -b main && git config user.name t && git config user.email t@t.invalid && printf 'one\\n' > a.txt && git add . && git commit -qm first && printf 'two\\n' > b.txt && git add . && git commit -qm second && mkdir -p deploy && printf 'KEY=1\\n' > .env && printf 'key\\n' > deploy/Key.PEM && printf 'three\\n' > c.txt && git add . && git commit -qm third")?
+        let commit = hades.engine.commit_id(hades.engine.repo_place(repo.clone()), "HEAD")?
+        let s = State {
+            places: Workspaces { open: repo.clone(), list: [Workspace { repo: repo.clone(), task: "" }] },
+            hub: Hub { login: "maya", accounts: ["maya", "tidepool"] },
+            ..po_state()
+        }
+        let cmds = update(mut s, .PutOn(.Open))
+        assert cmds == [.Hub(.Accounts)]
+        assert s.put_on.show && s.put_on.name == "tidepool" && s.put_on.private
+        fill_put_on_preview(mut s)
+        assert s.put_on.branch == "main" && s.put_on.commit == commit
+        assert s.put_on.commits == 3u64 && s.put_on.files == 5u64
+        assert s.put_on.secrets.len() == 2u64 && s.put_on.secrets.contains(".env") && s.put_on.secrets.contains("deploy/Key.PEM")
+        let panel = po_panel()
+        assert says(s, panel.child("heading")).contains("Put on GitHub")
+        assert says(s, panel.child("name").child("box").child("input")).contains("tidepool")
+        assert says(s, panel.child("counts")).contains("Sends 3 commits and 5 files of main")
+        assert says(s, panel.child("private").child("action")).contains("Private")
+        assert says(s, panel.child("secret_note")).contains("These files look like they hold passwords or keys. Everybody who can see the project can read them.")
+        assert says(s, panel.child("secrets").index(0)).contains(".env") || says(s, panel.child("secrets").index(1)).contains(".env")
+        let refused_state = s.clone()
+        let refused = update(mut refused_state, .PutOn(.Submit))
+        assert refused.is_empty() && refused_state.put_on.problem.contains("Tick")
+        let _ = update(mut s, .PutOn(.TickSecrets { on: true }))
+        let _ = update(mut s, .PutOn(.Private { on: false }))
+        let _ = update(mut s, .PutOn(.PickAccount { name: "tidepool" }))
+        let sent = update(mut s, .PutOn(.Submit))
+        assert s.put_on.busy
+        assert sent == [.Hub(.PutOn {
+            repo: repo.clone(), owner: "tidepool", name: "tidepool", private: false, ticked: true
+        })]
+        assert press(s, panel.child("buttons").child("submit")) == [Msg.PutOn(.Submit)]
+        assert press(s, panel.child("buttons").child("back")) == [Msg.PutOn(.Close)]
+        assert press(s, panel.child("private").child("action")) == [Msg.PutOn(.Private { on: true })]
+    }
+}
+
+test "a taken name is said beside the field and a failure after making keeps the form with Try again" {
+    let s = po_state()
+    s.places = Workspaces { open: "/r", list: [Workspace { repo: "/r", task: "" }] }
+    s.hub = Hub { login: "you", accounts: ["you"] }
+    let _ = update(mut s, .PutOn(.Open))
+    s.put_on.repo = "/r"
+    s.put_on.name = "tidepool"
+    let _ = update(mut s, .PutOn(.Submit))
+    take_news(mut s, .Hub(.Did { what: "put_on_taken", why: "you/tidepool is there already. Choose another name." }))
+    assert s.put_on.show && !s.put_on.busy && !s.put_on.tried
+    assert says(s, po_panel().child("name_problem")).contains("you/tidepool is there already. Choose another name.")
+    assert says(s, po_panel().child("buttons").child("submit")).contains("Put on GitHub")
+
+    let failed = s.clone()
+    let _ = update(mut failed, .PutOn(.TickSecrets { on: true }))
+    failed.put_on.busy = true
+    take_news(mut failed, .Hub(.Did { what: "put_on", why: "GitHub did not answer. Check your connection and try again." }))
+    assert failed.put_on.show && !failed.put_on.busy && failed.put_on.tried
+    assert says(failed, po_panel().child("problem")).contains("GitHub did not answer")
+    assert says(failed, po_panel().child("buttons").child("submit")).contains("Try again")
+    assert failed.put_on.name == "tidepool" && failed.put_on.account == "you"
+}
+
+test "a bad project name is refused beside the field and sends nothing" {
+    let s = po_state()
+    s.places = Workspaces { open: "/r", list: [Workspace { repo: "/r", task: "" }] }
+    s.hub = Hub { login: "maya", accounts: ["maya"] }
+    let _ = update(mut s, .PutOn(.Open))
+    let _ = update(mut s, .PutOn(.DraftName { text: "bad name" }))
+    let sent = update(mut s, .PutOn(.Submit))
+    assert sent.is_empty() && s.put_on.show && !s.put_on.busy
+    assert !s.put_on.name_problem.is_empty()
+    assert says(s, po_panel().child("name_problem")).contains("letters")
+}
+
+test "Copy one from the internet lists projects when connected, searches them and presses one into a Copy with its token path" {
+    let s = po_state()
+    s.hub = Hub {
+        login: "maya",
+        projects: [
+            hades.github.Project { id: "R1", name: "you/newest", private: true, main: "main", may_write: true, merge: true, squash: true, squash_first: false },
+            hades.github.Project { id: "R2", name: "you/older", private: false, main: "main", may_write: true, merge: true, squash: true, squash_first: false },
+        ],
+    }
+    let opened = update(mut s, .Start(.Open { form: .Copy }))
+    assert opened.any { c => c is .Hub(.Projects { .. }) }
+    assert s.starting.form is .Copy && s.starting.place == "/home/ada/Projects"
+    let projects = po_copy_panel().child("projects")
+    assert says(s, projects.child("projects_title")).contains("Projects")
+    assert says(s, projects.child("list").child("copy_0")).contains("you/newest")
+    assert says(s, projects.child("list").child("copy_1")).contains("you/older")
+    assert !says(s, po_copy_panel().child("form").child("address")).is_empty()
+    assert type_in(s.clone(), projects.child("search").child("box").child("input"), "old") == [Msg.Send(.CopySearch { text: "old" })]
+    let _ = update(mut s, .Send(.CopySearch { text: "old" }))
+    assert s.send.copy_search == "old"
+    let pressed = press(s, projects.child("list").child("copy_0"))
+    assert pressed == [Msg.Send(.CopyPick { name: "you/older" })]
+    let _ = update(mut s, .Send(.CopySearch { text: "" }))
+    let copy = update(mut s, .Send(.CopyPick { name: "you/newest" }))
+    assert copy == [.Hub(.Copy { name: "you/newest", place: "/home/ada/Projects/newest" })]
+    assert s.starting.busy == START_COPY_BUSY && s.starting.address == "https://github.com/you/newest"
+    assert says(s, po_copy_panel().child("form").child("address").child("box").child("input")).contains("https://github.com/you/newest")
+}
+
+
+test "an old workspaces file loads with sends off and the flag is saved" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-sends-file")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.write_text("${dir}/workspaces.json", "{\"open\":\"/r\",\"list\":[{\"repo\":\"/r\"}]}")?
+        let (old, lost) = load_workspaces(dir.clone())?
+        assert lost.is_empty() && old.list.len() == 1u64 && !old.list[0].sends
+        save_workspaces(dir.clone(), old.keep_sends("/r", true))?
+        let (again, _) = load_workspaces(dir)?
+        assert again.list[0].sends
+    }
+}
+
+test "the gallery send and Put on GitHub scenes draw with their words" {
+    let both = hades.app.gallery.scene("decide-both")
+    assert says(both, sd_decide_id("open_pull")).contains("Open a pull request")
+    let send = hades.app.gallery.scene("send")
+    assert says(send, po_send_panel().child("heading")).contains("Open a pull request")
+    assert says(send, po_send_panel().child("form").child("work")).contains("3 files, 2 commits")
+    let auto = hades.app.gallery.scene("send-automation")
+    assert says(auto, po_send_panel().child("form").child("automation").child("note")).contains("These files run on GitHub")
+    let failed = hades.app.gallery.scene("send-failed")
+    assert says(failed, po_send_panel().child("form").child("problem")).contains("moved on")
+    let put = hades.app.gallery.scene("put-on")
+    assert says(put, po_panel().child("counts")).contains("Sends 41 commits and 120 files of main")
+    let taken = hades.app.gallery.scene("put-on-taken")
+    assert says(taken, po_panel().child("name_problem")).contains("you/tidepool is there already")
+    let list = hades.app.gallery.scene("start-copy-list")
+    assert says(list, at(["starting", "center", "middle", "panel", "projects", "list", "copy_0"])).contains("you/newest")
+}
