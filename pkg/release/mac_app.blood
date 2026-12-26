@@ -1,0 +1,296 @@
+/// The Mac app: its version, its Info.plist, building, signing and putting it in place.
+namespace hades.release
+
+/// One built app's version facts.
+pub struct Build { pub version: str, pub commit: str, pub built: str, pub number: str }
+
+/// Whether bytes are ASCII letter or digit or a dash.
+priv fn ma_ident_char(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45
+}
+
+/// One dot-separated SemVer identifier. Numeric pre-release identifiers have no leading zero.
+priv fn ma_valid_ident(part: str, build: bool) -> bool {
+    if part.is_empty() { return false }
+    let bs: [u8] = part
+    let all_digits = true
+    for b in bs {
+        if !ma_ident_char(b) { return false }
+        if b < 48 || b > 57 { all_digits = false }
+    }
+    if !build && all_digits && bs.len() > 1 && bs[0] == 48 { return false }
+    true
+}
+
+/// A dot-separated run of identifiers, none empty.
+priv fn ma_valid_dotted(rest: str, build: bool) -> bool {
+    if rest.is_empty() { return false }
+    for part in std.text.split(rest, ".") {
+        if !ma_valid_ident(part, build) { return false }
+    }
+    true
+}
+
+/// A SemVer numeric identifier: digits, no leading zero, and small enough for u64.
+priv fn ma_valid_number(part: str) -> bool {
+    if part.is_empty() { return false }
+    let bs: [u8] = part
+    if bs.len() > 1 && bs[0] == 48 { return false }
+    for b in bs { if b < 48 || b > 57 { return false } }
+    let parsed: Option<u64> = try { .Some(std.text.parse_u64(part)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    parsed is .Some(_)
+}
+
+/// Strict SemVer 2.0.0, the versions macOS and the update file both accept.
+pub fn valid_version(version: str) -> bool {
+    let plus = std.text.find_sub_in(version, 0, version.len, "+") ?? version.len
+    let head = version[0..plus].clone()
+    let build = version[plus..version.len].clone()
+    if plus < version.len && !ma_valid_dotted(build[1..build.len()].clone(), true) { return false }
+    let minus = std.text.find_sub_in(head, 0, head.len, "-") ?? head.len
+    let core = head[0..minus].clone()
+    let pre = head[minus..head.len].clone()
+    if minus < head.len && !ma_valid_dotted(pre[1..pre.len()].clone(), false) { return false }
+    let parts = std.text.split(core, ".")
+    if parts.len() != 3 { return false }
+    for part in parts { if !ma_valid_number(part) { return false } }
+    true
+}
+
+/// "0.1.0" for "0.1.0-nightly.20261227", since macOS takes only numbers there.
+pub fn short_version(version: str) -> str {
+    let minus = std.text.find_sub_in(version, 0, version.len, "-") ?? version.len
+    let plus = std.text.find_sub_in(version, 0, version.len, "+") ?? version.len
+    let end = if minus < plus { minus } else { plus }
+    version[0..end].clone()
+}
+
+/// The number macOS compares: the day, and the count for more than one in a day. "20261227", "20261227.2".
+pub fn build_number(built: str, count: u64) -> str {
+    let day = std.text.replace(built, "-", "")
+    if count > 1 { "$day.${count}" } else { day }
+}
+
+/// A Blood string literal holding `s`, with quotes and backslashes escaped.
+priv fn ma_blood_literal(s: str) -> str {
+    let a = std.text.replace(s, "\\", "\\\\")
+    let b = std.text.replace(a, "\"", "\\\"")
+    std.text.replace(b, "\n", "\\n")
+}
+
+/// The whole `pkg/app/version.blood` file for this build, written as text.
+pub fn version_file(b: Build) -> str {
+    std.text.join([
+        "/// The version of this build. The release program writes this file in its own checkout; here it stays `-dev`.",
+        "namespace hades.app",
+        "",
+        "pub const VERSION: str = \"${ma_blood_literal(b.version)}\"",
+        "/// The commit it was built from, or empty for a build by hand.",
+        "pub const COMMIT: str = \"${ma_blood_literal(b.commit)}\"",
+        "/// The day it was built, as 2026-12-27, or empty.",
+        "pub const BUILT: str = \"${ma_blood_literal(b.built)}\"",
+        "",
+        "/// One line for `--version`: \"Hades 0.1.0-dev\", or \"Hades 0.1.0 (9d9ac87ac076, 2026-12-27)\".",
+        "pub fn version_line(version: str, commit: str, built: str) -> str {",
+        "    if commit.is_empty() && built.is_empty() { return \"Hades $$version\" }",
+        "    let short = if commit.len() > 12 { commit[0..12].clone() } else { commit.clone() }",
+        "    if commit.is_empty() { return \"Hades $$version ($$built)\" }",
+        "    if built.is_empty() { return \"Hades $$version ($$short)\" }",
+        "    \"Hades $$version ($$short, $$built)\"",
+        "}",
+        "",
+    ], "\n")
+}
+
+/// Escapes text for XML element content and attribute values.
+priv fn ma_xml(s: str) -> str {
+    let a = std.text.replace(s, "&", "&amp;")
+    let b = std.text.replace(a, "<", "&lt;")
+    let c = std.text.replace(b, ">", "&gt;")
+    let d = std.text.replace(c, "\"", "&quot;")
+    std.text.replace(d, "'", "&apos;")
+}
+
+/// The complete Info.plist of `OUT/Hades.app`.
+pub fn info_plist(b: Build) -> str {
+    let short = ma_xml(short_version(b.version))
+    let number = ma_xml(b.number)
+    let whole = ma_xml(b.version)
+    std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+        "<plist version=\"1.0\">",
+        "<dict>",
+        "\t<key>CFBundleIdentifier</key>",
+        "\t<string>studio.mashedpotato.hades</string>",
+        "\t<key>CFBundleName</key>",
+        "\t<string>Hades</string>",
+        "\t<key>CFBundleDisplayName</key>",
+        "\t<string>Hades</string>",
+        "\t<key>CFBundleExecutable</key>",
+        "\t<string>Hades</string>",
+        "\t<key>CFBundleIconFile</key>",
+        "\t<string>Hades</string>",
+        "\t<key>CFBundlePackageType</key>",
+        "\t<string>APPL</string>",
+        "\t<key>CFBundleInfoDictionaryVersion</key>",
+        "\t<string>6.0</string>",
+        "\t<key>CFBundleShortVersionString</key>",
+        "\t<string>$short</string>",
+        "\t<key>CFBundleVersion</key>",
+        "\t<string>$number</string>",
+        "\t<key>LSMinimumSystemVersion</key>",
+        "\t<string>15.0</string>",
+        "\t<key>LSApplicationCategoryType</key>",
+        "\t<string>public.app-category.developer-tools</string>",
+        "\t<key>NSHighResolutionCapable</key>",
+        "\t<true/>",
+        "\t<key>HadesVersion</key>",
+        "\t<string>$whole</string>",
+        "</dict>",
+        "</plist>",
+        "",
+    ], "\n")
+}
+
+/// A signer is the SHA-1 hash of the certificate: exactly 40 hexadecimal digits.
+pub fn signer_ok(signer: str) -> bool {
+    let bs: [u8] = signer
+    if bs.len() != 40 { return false }
+    for b in bs {
+        let digit = b >= 48 && b <= 57
+        let upper = b >= 65 && b <= 70
+        let lower = b >= 97 && b <= 102
+        if !(digit || upper || lower) { return false }
+    }
+    true
+}
+
+/// The arguments that sign an app with the hardened runtime and a time stamp.
+pub fn sign_args(signer: str, app: str) -> Vec<str> {
+    ["--force", "--options", "runtime", "--timestamp", "--sign", signer.clone(), app.clone()]
+}
+
+/// What the built program should answer to `--version`.
+priv fn ma_version_line(b: Build) -> str {
+    if b.commit.is_empty() && b.built.is_empty() { return "Hades ${b.version}" }
+    let short = if b.commit.len() > 12 { b.commit[0..12].clone() } else { b.commit.clone() }
+    if b.commit.is_empty() { return "Hades ${b.version} (${b.built})" }
+    if b.built.is_empty() { return "Hades ${b.version} ($short)" }
+    "Hades ${b.version} ($short, ${b.built})"
+}
+
+/// Removes a folder if it stands there, dropping errors because the caller reports the first failure.
+priv fn ma_remove_quiet(path: str) needs { std.sys.Fs } {
+    let had = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { kind: _, path: _ } => false }
+    if had {
+        let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { kind: _, path: _ } => false }
+    }
+}
+
+/// Puts `version.blood` back through git when a step has failed; the first failure is the one reported.
+priv fn ma_restore_quiet(root: str, logs: str, git: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let got = try run_step("restore version file", git, ["checkout", "--", "pkg/app/version.blood"], root, logs)
+    match got {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+/// Turns a filesystem failure into a sentence that says what was being done.
+priv fn ma_io_why(doing: str, e: std.sys.IoError) -> ReleaseError {
+    match e {
+        std.sys.IoError { kind: _, path } => ReleaseError.Refused { why: "Could not $doing at $path. Check that the folder exists and that you may write there." }
+    }
+}
+
+/// Builds `OUT/Hades.app` from the checkout at `root`, and signs it when `signer` is not empty.
+pub fn make_mac_app(root: str, out: str, b: Build, signer: str, t: Tools) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    if !valid_version(b.version) {
+        fail .Refused { why: "The version \"${b.version}\" is not a semantic version, such as 0.1.0 or 0.1.0-nightly.20261227." }
+    }
+    if !signer.is_empty() && !signer_ok(signer) {
+        fail .Refused { why: "The signer is not 40 hexadecimal digits. Put the certificate's SHA-1 hash in settings.json, or build with --unsigned." }
+    }
+    let logs = "$out/logs"
+    let status = run_step("check working tree", t.git, ["status", "--porcelain"], root, logs)?
+    if !status.trim().is_empty() {
+        fail .Refused { why: "The checkout has changes that are not committed. Commit them or put them aside before building." }
+    }
+    let head = run_step("check commit", t.git, ["rev-parse", "HEAD"], root, logs)?
+    if head.trim() != b.commit {
+        fail .Refused { why: "The checkout is at commit ${head.trim()}, not ${b.commit}. Check out the commit you are building." }
+    }
+    let new_dir = "$out/.new-${b.number}"
+    let had_new = try { std.sys.Fs.exists(new_dir)? } catch { e => fail ma_io_why("look for the build folder", e) }
+    if had_new {
+        try { std.sys.Fs.remove_tree(new_dir)? } catch { e => fail ma_io_why("clear the old build folder", e) }
+    }
+    try { std.sys.Fs.make_dir_all(new_dir)? } catch { e => fail ma_io_why("make the build folder", e) }
+    errdefer ma_remove_quiet(new_dir)
+
+    let version_path = "$root/pkg/app/version.blood"
+    try { std.sys.write_text(version_path, version_file(Build { version: b.version.clone(), commit: b.commit.clone(), built: b.built.clone(), number: b.number.clone() }))? } catch {
+        e => fail ma_io_why("write pkg/app/version.blood", e)
+    }
+
+    let build_args: Vec<str> = ["build", "hades.app.main.main", "--release", "-o", "$new_dir/Hades"]
+    let built_text = match try run_step("build", t.blood, build_args, root, logs) {
+        .Ok(text) => text,
+        .Err(e) => {
+            ma_restore_quiet(root, logs, t.git)
+            fail e
+        }
+    }
+    let _ = built_text
+    let _ = run_step("restore version file", t.git, ["checkout", "--", "pkg/app/version.blood"], root, logs)?
+
+    let answered = run_step("check version", "$new_dir/Hades", ["--version"], root, logs)?
+    let want = ma_version_line(Build { version: b.version.clone(), commit: b.commit.clone(), built: b.built.clone(), number: b.number.clone() })
+    if answered.trim() != want {
+        fail .Refused { why: "The built program answered \"${answered.trim()}\" to --version, but it should answer \"$want\". Check that it is the program from this checkout." }
+    }
+
+    let app_new = "$new_dir/Hades.app"
+    let contents = "$app_new/Contents"
+    for d in ["$contents/MacOS", "$contents/Resources"] {
+        try { std.sys.Fs.make_dir_all(d)? } catch { e => fail ma_io_why("make the app folder", e) }
+    }
+    try { std.sys.Fs.rename("$new_dir/Hades", "$contents/MacOS/Hades")? } catch { e => fail ma_io_why("put the program in the app", e) }
+    let icon_path = "$root/pkg/app/icon/hades.icns"
+    let icon = match try std.sys.Fs.read(icon_path) {
+        .Ok(bytes) => bytes,
+        .Err(e) => fail ma_io_why("read the app icon at $icon_path (run scripts/make-icon.swift to make it)", e),
+    }
+    try { std.sys.Fs.write("$contents/Resources/Hades.icns".clone(), icon)? } catch { e => fail ma_io_why("write the app icon", e) }
+    try { std.sys.write_text("$contents/Info.plist".clone(), info_plist(Build { version: b.version.clone(), commit: b.commit.clone(), built: b.built.clone(), number: b.number.clone() }))? } catch {
+        e => fail ma_io_why("write Info.plist", e)
+    }
+
+    if !signer.is_empty() {
+        let _ = run_step("sign", t.codesign, sign_args(signer, app_new), root, logs)?
+        let _ = run_step("verify", t.codesign, ["--verify", "--strict", app_new.clone()], root, logs)?
+    }
+
+    let final_path = "$out/Hades.app"
+    let old_path = "$out/.old-${b.number}"
+    let had_old = try { std.sys.Fs.exists(final_path)? } catch { e => fail ma_io_why("look for the older app", e) }
+    if had_old {
+        let stale = try { std.sys.Fs.exists(old_path)? } catch { e => fail ma_io_why("look for the old backup", e) }
+        if stale {
+            try { std.sys.Fs.remove_tree(old_path)? } catch { e => fail ma_io_why("clear the old backup", e) }
+        }
+        try { std.sys.Fs.rename(final_path, old_path)? } catch { e => fail ma_io_why("move the older app aside", e) }
+    }
+    let moved = try { std.sys.Fs.rename(app_new, final_path)?; true } catch { std.sys.IoError { kind: _, path: _ } => false }
+    if !moved {
+        if had_old {
+            let back = try { std.sys.Fs.rename(old_path, final_path)?; true } catch { std.sys.IoError { kind: _, path: _ } => false }
+            let _ = back
+        }
+        fail .Refused { why: "Could not put the new app at $final_path. The older app was kept where it was." }
+    }
+    if had_old { ma_remove_quiet(old_path) }
+    ma_remove_quiet(new_dir)
+    final_path
+}
