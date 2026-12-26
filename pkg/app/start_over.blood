@@ -1,0 +1,374 @@
+/// Going through the first start again, and the fresh start that is carried out at the next open.
+namespace hades.app
+
+pub const AGENT_WORKING: str = "An agent is working. Stop it first, or wait."
+pub const FRESH_WAIT_NS: u64 = 10_000_000_000u64
+
+@derive(Copy, Eq, Show)
+pub enum StartOverMsg {
+    SetUpAgain
+    ContinueAgain
+    LeaveAgain
+    OpenFresh
+    CloseFresh
+    KeepTasks
+    DeleteTasks
+    BeginFresh
+}
+
+@derive(Copy, Eq, Show)
+pub enum FreshStage { None, AskingDesk, OpenAI, Account, GitHub, Removing, Writing, Closing, Failed }
+
+@derive(Eq, Show)
+pub struct StartOver {
+    pub open: bool = false
+    pub delete_tasks: bool = false
+    pub stage: FreshStage = .None
+    pub armed: bool = false
+    pub since: u64 = 0u64
+    pub late: Vec<str> = []
+    pub failed: str = ""
+    pub reopen: bool = false
+    /// A fresh start kept the tasks, so setup asks for the project once more.
+    pub fresh_kept: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum FreshCommand {
+    Begin { tasks: bool }
+    Write
+    Stop
+}
+
+@derive(Eq, Show)
+pub enum FreshNews {
+    Start { tasks: bool }
+    Refused { why: str }
+    OpenAIDone
+    Written
+    Failed { why: str }
+}
+
+/// Whether any unfinished task is at work now.
+pub fn State.agent_working(s: State) -> bool {
+    s.tasks.any { t => !t.is_finished() && t.status is .Running }
+}
+
+/// Every task whose work is not merged yet, in the order they were made.
+pub fn unmerged_tasks(s: State) -> Vec<hades.core.Task> {
+    [t.clone() for t in s.tasks if !(t.status is .Merged)]
+}
+
+/// The steps to show when setup is gone through again: signing in only where accounts can be used.
+pub fn again_steps(s: State) -> Vec<Step> {
+    let out: Vec<Step> = []
+    if can_sign_in(s) { out.push(.SignIn) }
+    out.push(.Model)
+    out.push(.Project)
+    out
+}
+
+priv fn again_after(s: State, now: Step) -> Option<Step> {
+    let steps = again_steps(s)
+    for i in 0..steps.len() {
+        if steps[i] == now && i + 1u64 < steps.len() { return .Some(steps[i + 1u64]) }
+    }
+    .None
+}
+
+priv fn State.close_starting_form(mut s: State) {
+    let home = s.starting.home.clone()
+    if !(s.starting.form is .Closed) { s.starting = Starting { home } }
+}
+
+priv fn State.again_msg(mut s: State, m: StartOverMsg) -> Vec<Command> {
+    match m {
+        .SetUpAgain => {
+            if !(s.start_over.stage is .None || s.start_over.stage is .Failed) { return [] }
+            let steps = again_steps(s)
+            let first: Step = if steps.len() > 0u64 { steps[0] } else { Step.Model }
+            s.again = .Some(first)
+            s.screen = .Setup
+            s.problem = ""
+            s.folder_field = false
+            s.connecting = .None
+            s.browsing = .None
+            s.starting.form = .Closed
+            s.starting.git = .None
+            []
+        }
+        .ContinueAgain => match s.again {
+            .Some(now) => {
+                let out = s.leave_connect()
+                match again_after(s, now) {
+                    .Some(next) => {
+                        s.again = .Some(next)
+                        s.problem = ""
+                    }
+                    .None => {
+                        s.again = .None
+                        s.screen = .Settings
+                        s.problem = ""
+                        s.folder_field = false
+                    }
+                }
+                out
+            }
+            .None => [],
+        },
+        .LeaveAgain => match s.again {
+            .Some(_) => {
+                let out = s.leave_connect()
+                s.close_starting_form()
+                s.again = .None
+                s.screen = .Settings
+                s.problem = ""
+                s.folder_field = false
+                out
+            }
+            .None => [],
+        },
+        _ => [],
+    }
+}
+
+priv fn State.fresh_page_msg(mut s: State, m: StartOverMsg) -> Vec<Command> {
+    match m {
+        .OpenFresh => {
+            if s.start_over.stage is .None || s.start_over.stage is .Failed || s.start_over.stage is .Closing {
+                s.start_over = StartOver { open: true }
+                s.problem = ""
+                s.folder_field = false
+            }
+            []
+        }
+        .CloseFresh => {
+            if s.start_over.open && (s.start_over.stage is .None || s.start_over.stage is .Failed) {
+                s.start_over = StartOver {}
+                s.problem = ""
+            }
+            []
+        }
+        .KeepTasks => {
+            if s.start_over.open && s.start_over.stage is .None { s.start_over.delete_tasks = false }
+            []
+        }
+        .DeleteTasks => {
+            if s.start_over.open && s.start_over.stage is .None { s.start_over.delete_tasks = true }
+            []
+        }
+        .BeginFresh => {
+            if s.start_over.open && s.start_over.stage is .None {
+                s.start_over.stage = .AskingDesk
+                s.start_over.failed = ""
+                s.start_over.late = []
+                s.problem = ""
+                return [.Fresh(.Begin { tasks: s.start_over.delete_tasks })]
+            }
+            []
+        }
+        _ => [],
+    }
+}
+
+/// Applies one message about the Start over part of Settings.
+pub fn State.start_over_msg(mut s: State, m: StartOverMsg) -> Vec<Command> {
+    match m {
+        .SetUpAgain | .ContinueAgain | .LeaveAgain => s.again_msg(m),
+        .OpenFresh | .CloseFresh | .KeepTasks | .DeleteTasks | .BeginFresh => s.fresh_page_msg(m),
+    }
+}
+
+/// The name of one key storage entry in plain words.
+pub fn fresh_entry_name(c: Config, servers: Vec<str>, account: str) -> str {
+    if account == CHATGPT_ID { return "ChatGPT sign-in" }
+    if account == "chatgpt-host" || account == "chatgpt-known" { return "ChatGPT record" }
+    if account == "update-link" { return "update link" }
+    if account == hades.connect.GITHUB_ENTRY { return "GitHub sign-in" }
+    for p in c.providers {
+        if p.id == account { return "${service_name(p)} key" }
+    }
+    for s in servers {
+        if s == account { return "account sign-in for $s" }
+    }
+    "key for $account"
+}
+
+priv fn join_said(names: Vec<str>) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0u64 {
+            if i + 1u64 == names.len() { out.push(" and ") } else { out.push(", ") }
+        }
+        out.push(names[i].clone())
+    }
+    out
+}
+
+/// What is said after a fresh start when a sign-out went unanswered.
+pub fn fresh_late_words(late: Vec<str>) -> str {
+    if late.len() == 0u64 { return "" }
+    if late.len() == 1u64 {
+        return "The sign-out at ${late[0]} did not answer. That sign-in may still be open."
+    }
+    "The sign-out did not answer at ${join_said(late)}. Those sign-ins may still be open."
+}
+
+/// Takes in the desk's answer to Start fresh and the services thread's sign-out marker.
+pub fn State.take_fresh_news(mut s: State, n: FreshNews) {
+    match n {
+        .Start { tasks } => {
+            if s.start_over.stage is .AskingDesk {
+                s.start_over.delete_tasks = tasks
+                s.start_over.stage = .OpenAI
+                s.start_over.armed = false
+                s.start_over.since = 0u64
+                s.problem = ""
+            }
+        }
+        .Refused { why } => {
+            if s.start_over.stage is .AskingDesk {
+                s.start_over.stage = .None
+                s.problem = why.clone()
+            }
+        }
+        .OpenAIDone => {
+            if s.start_over.stage is .OpenAI {
+                s.start_over.stage = .Account
+                s.start_over.armed = false
+                s.start_over.since = 0u64
+            }
+        }
+        .Written => {
+            if s.start_over.stage is .Writing {
+                s.start_over.stage = .Closing
+                s.start_over.reopen = true
+            }
+        }
+        .Failed { why } => {
+            if s.start_over.stage is .Writing {
+                s.start_over.stage = .Failed
+                s.start_over.failed = why.clone()
+            }
+        }
+    }
+}
+
+/// Notices answers that matter to a fresh start: the hub's Disconnect, and a sign-out that
+/// OpenAI did not answer.
+pub fn State.fresh_heard(mut s: State, news: News) {
+    if s.start_over.stage is .GitHub && news is .Hub(.NotConnected { why }) && why.is_empty() {
+        s.start_over.stage = .Removing
+        s.start_over.armed = false
+        s.start_over.since = 0u64
+        return
+    }
+    if !(s.start_over.stage is .None || s.start_over.stage is .Failed) {
+        match news {
+            .Notice { text } => if text.contains("OpenAI did not answer") && !s.start_over.late.contains("OpenAI") {
+                s.start_over.late.push("OpenAI")
+            },
+            _ => {}
+        }
+    }
+}
+
+priv fn State.note_late(mut s: State, who: str) {
+    if !s.start_over.late.contains(who) { s.start_over.late.push(who.clone()) }
+}
+
+priv fn State.fresh_next(mut s: State, next: FreshStage) {
+    s.start_over.stage = next
+    s.start_over.armed = false
+    s.start_over.since = 0u64
+}
+
+/// Moves a fresh start along: ends each sign-in, waits, removes the keys, and asks the desk to
+/// write the note. `now` is monotonic time in nanoseconds.
+priv fn State.take_openai(mut s: State, w: Wires, now: u64) -> bool {
+    if !s.start_over.armed {
+        w.send(.Ask(.SignOut))
+        w.send(.Ask(.AfterSignOut))
+        s.start_over.armed = true
+        s.start_over.since = now
+        return true
+    }
+    if now >= s.start_over.since + FRESH_WAIT_NS {
+        let _ = w.wishes.try_send(.Cancel)
+        s.note_late("OpenAI")
+        s.fresh_next(.Account)
+        return true
+    }
+    false
+}
+
+priv fn State.take_account(mut s: State, account: charon.client.Wires, now: u64) -> bool {
+    if !s.start_over.armed {
+        s.auth.update(charon.client.Msg.SignOut, account)
+        let _ = account.asks.try_send(charon.client.Ask.Cancel)
+        s.start_over.armed = true
+        s.start_over.since = now
+        return true
+    }
+    if account.asks.len() == 0u64 {
+        if s.auth.shown.trouble is .Some(.OnlyHere) { s.note_late("account server") }
+        s.fresh_next(.GitHub)
+        return true
+    }
+    if now >= s.start_over.since + FRESH_WAIT_NS {
+        s.note_late("account server")
+        s.fresh_next(.GitHub)
+        return true
+    }
+    false
+}
+
+priv fn State.take_github(mut s: State, w: Wires, now: u64) -> bool {
+    if !s.start_over.armed {
+        w.send(.Hub(.Disconnect))
+        s.start_over.armed = true
+        s.start_over.since = now
+        return true
+    }
+    if now >= s.start_over.since + FRESH_WAIT_NS {
+        let _ = w.hub_wishes.try_send(.Cancel)
+        s.note_late("GitHub")
+        s.fresh_next(.Removing)
+        return true
+    }
+    false
+}
+
+priv fn State.take_removing(mut s: State, w: Wires) -> bool needs { ui.desktop.CredentialHost } {
+    let c = s.saved ?? s.settings.config
+    let servers = known_servers(c.clone())
+    match remove_entries(entries_of(c.clone(), servers.clone())) {
+        .None => {
+            s.keys = []
+            s.plan_email = ""
+            s.key_shelf = KeyShelf {}
+            w.send(.Fresh(.Write))
+            s.fresh_next(.Writing)
+            true
+        }
+        .Some(account_name) => {
+            let name = fresh_entry_name(c, servers, account_name.clone())
+            s.start_over.stage = .Failed
+            s.start_over.failed = "The $name could not be removed. Nothing else was changed."
+            w.send(.Fresh(.Stop))
+            true
+        }
+    }
+}
+
+/// Moves a fresh start along: ends each sign-in, waits, removes the keys, and asks the desk to
+/// write the note. `now` is monotonic time in nanoseconds.
+pub fn take_start_over(mut s: State, w: Wires, account: charon.client.Wires, now: u64) -> bool needs { ui.desktop.CredentialHost } {
+    match s.start_over.stage {
+        .OpenAI => s.take_openai(w, now),
+        .Account => s.take_account(account, now),
+        .GitHub => s.take_github(w, now),
+        .Removing => s.take_removing(w),
+        _ => false,
+    }
+}

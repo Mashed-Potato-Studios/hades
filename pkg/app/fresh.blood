@@ -1,0 +1,304 @@
+/// Starting fresh: the note that asks for it, written at once and carried out at the next start.
+namespace hades.app
+
+/// Written when the person chose Start fresh, carried out at the next start before anything is opened.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Fresh { pub tasks: bool }
+
+priv const FRESH_FILE: str = "fresh.json"
+priv const BEFORE_FRESH: str = "before-fresh"
+priv const FRESH_SETTINGS: str = "settings.json"
+priv const FRESH_WORKSPACES: str = "workspaces.json"
+priv const FRESH_DB: str = "hades.db"
+priv const FRESH_WAL: str = "hades.db-wal"
+priv const FRESH_SHM: str = "hades.db-shm"
+
+/// Writes `fresh.json` with mode 0600 to a new name beside it, then renames it over the name.
+pub fn write_fresh(dir: str, fresh: Fresh) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "$dir/$FRESH_FILE"
+    let text = std.json.encode<Fresh>(fresh)
+    let staged = std.sys.AtomicFile.create(path, 0o600)?
+    let bytes = std.bytes.of_str(text)
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, bytes.view_of())?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    match failed {
+        .Some(e) => {
+            std.sys.AtomicFile.abort(staged)
+            fail e
+        }
+        .None => std.sys.AtomicFile.commit(staged)?,
+    }
+}
+
+/// Carries out the fresh start written in `fresh.json`, before the folder is opened. Returns a
+/// sentence for the window when the file was put aside, or empty.
+pub fn carry_out_fresh_told(dir: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let (_, told, _) = fresh_carry(dir, 0u64)?
+    told
+}
+
+/// The same, and whether a fresh start that kept the tasks was carried out, so setup asks for
+/// the project once more even though its tasks bring the project back.
+pub fn carry_out_fresh_noted(dir: str) -> (str, bool) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let (_, told, kept) = fresh_carry(dir, 0u64)?
+    (told, kept)
+}
+
+/// The same, for the person's choice only; the return value is not used.
+pub fn carry_out_fresh(dir: str) -> () needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = fresh_carry(dir, 0u64)?
+}
+
+/// Stops after `stop_after` changes, to try what a crash between two steps leaves behind. A
+/// `stop_after` of 0 runs to the end. Returns whether it reached the end.
+pub fn carry_out_fresh_steps(dir: str, stop_after: u64) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let (done, _, _) = fresh_carry(dir, stop_after)?
+    done
+}
+
+@derive(Copy)
+struct Walk { steps: u64 = 0u64, stop_after: u64 = 0u64, stopped: bool = false }
+
+fn Walk.after(mut w: Walk) -> () {
+    w.steps += 1u64
+    if w.stop_after > 0u64 && w.steps >= w.stop_after { w.stopped = true }
+}
+
+priv fn path_inside(root: str, path: str) -> bool needs { std.sys.Fs } {
+    let real = try { std.path.resolve(path)? } catch { std.sys.IoError { .. } => return false }
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    real.len > prefix.len && real.starts_with(prefix)
+}
+
+priv fn quiet_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn regular_inside(root: str, path: str) -> bool needs { std.sys.Fs } {
+    if !quiet_exists(path) { return false }
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+    if !(st.kind is .File) { return false }
+    path_inside(root, path)
+}
+
+priv fn dir_inside(root: str, path: str) -> bool needs { std.sys.Fs } {
+    if !quiet_exists(path) { return false }
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+    if !(st.kind is .Dir) { return false }
+    path_inside(root, path)
+}
+
+priv fn before_ready(root: str, mut w: Walk) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = "$root/$BEFORE_FRESH"
+    if quiet_exists(before) { return dir_inside(root, before) }
+    if !path_inside(root, before) { return false }
+    std.sys.Fs.create_dir_mode(before, 0o700)?
+    w.after()
+    true
+}
+
+priv fn take_aside(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/$FRESH_FILE"
+    let aside = "$path.broken"
+    let n: u64 = 2u64
+    while quiet_exists(aside) {
+        aside = "$path.broken-$n"
+        n += 1u64
+    }
+    std.sys.Fs.rename(path, aside)?
+    let where = match std.path.file_name_view(aside.clone()) {
+        .Some(viewed) => viewed.to_owned(),
+        .None => aside.clone(),
+    }
+    "The file $FRESH_FILE could not be read, so nothing was reset. It was put aside as $where."
+}
+
+priv fn read_fresh(root: str) -> std.Result<Option<Fresh>, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/$FRESH_FILE"
+    if !regular_inside(root, path) { return .Ok(.None) }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => return .Err(take_aside(root)?),
+        std.sys.IoError { kind, path: failed } => {
+            if kind is .NotFound { return .Ok(.None) }
+            fail std.sys.IoError { kind, path: failed.clone() }
+        },
+    }
+    try { .Ok(.Some(std.json.decode<Fresh>(text)?)) } catch {
+        std.json.Bad { .. } => .Err(take_aside(root)?),
+    }
+}
+
+priv fn worktree_repo(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("$path/.git")? } catch {
+        std.Malformed { .. } => return .None,
+        std.sys.IoError { .. } => return .None,
+    }
+    let line = text.trim()
+    if !line.starts_with("gitdir: ") { return .None }
+    let told = line[8..line.len].clone()
+    let dir = if std.path.is_abs(told.clone()) { told } else { std.path.join(path.clone(), told) }
+    let at = dir.find("/.git/worktrees/") ?? dir.len
+    if at >= dir.len { return .None }
+    let repo = dir[0..at].clone()
+    if repo.is_empty() { return .None }
+    .Some(repo)
+}
+
+priv fn remove_worktrees(root: str, mut w: Walk) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let trees = "$root/worktrees"
+    if !dir_inside(root, trees) { return }
+    let entries = std.sys.Fs.list(trees)?
+    for e in entries {
+        if w.stopped { return }
+        let path = "$trees/${e.name}"
+        if !dir_inside(root, path) { continue }
+        let repo = match worktree_repo(path.clone()) { .Some(found) => found, .None => continue }
+        let place = hades.engine.Workspace {
+            task_id: e.name.clone(), branch: "hades/${e.name}", worktree: path.clone(),
+            private_dir: "$root/private/${e.name}", git_dir: "$repo/.git/worktrees/${e.name}",
+        }
+        try { place.remove(repo, true)? } catch {
+            hades.engine.GitError.Failed { .. } => fail std.sys.IoError { kind: .Other { code: 1 }, path: path.clone() },
+            std.sys.IoError { kind, path: failed } => fail std.sys.IoError { kind, path: failed.clone() },
+        }
+        w.after()
+    }
+}
+
+priv fn remove_old_db_before(root: str, mut w: Walk) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in [FRESH_DB, FRESH_WAL, FRESH_SHM] {
+        if w.stopped { return }
+        let path = "$root/$BEFORE_FRESH/$name"
+        if !regular_inside(root, path) { continue }
+        std.sys.Fs.remove(path)?
+        w.after()
+    }
+}
+
+priv fn move_into_before(root: str, name: str, mut w: Walk) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src = "$root/$name"
+    if !regular_inside(root, src) { return }
+    let dest = "$root/$BEFORE_FRESH/$name"
+    if quiet_exists(dest) {
+        if !regular_inside(root, dest) { return }
+        std.sys.Fs.remove(dest)?
+        w.after()
+        if w.stopped { return }
+    }
+    if !regular_inside(root, src) { return }
+    std.sys.Fs.rename(src, dest)?
+    w.after()
+}
+
+priv fn remove_fresh_file(root: str, mut w: Walk) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/$FRESH_FILE"
+    if !regular_inside(root, path) { return }
+    std.sys.Fs.remove(path)?
+    w.after()
+}
+
+priv fn fresh_carry(dir: str, stop_after: u64) -> (bool, str, bool) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.path.resolve(dir)?
+    let path = "$root/$FRESH_FILE"
+    if !quiet_exists(path) { return (true, "", false) }
+    if !regular_inside(root, path) { return (false, "", false) }
+    let read = read_fresh(root)?
+    let fresh = match read {
+        .Err(told) => return (false, told, false),
+        .Ok(.None) => return (true, "", false),
+        .Ok(.Some(one)) => one,
+    }
+    let kept = !fresh.tasks
+    let w = Walk { stop_after, ..Walk {} }
+    if !before_ready(root, mut w)? { return (false, "", false) }
+    if w.stopped { return (false, "", false) }
+    if fresh.tasks {
+        remove_worktrees(root, mut w)?
+        if w.stopped { return (false, "", false) }
+    } else {
+        remove_old_db_before(root, mut w)?
+        if w.stopped { return (false, "", false) }
+    }
+    move_into_before(root, FRESH_SETTINGS, mut w)?
+    if w.stopped { return (false, "", false) }
+    move_into_before(root, FRESH_WORKSPACES, mut w)?
+    if w.stopped { return (false, "", false) }
+    if fresh.tasks {
+        move_into_before(root, FRESH_WAL, mut w)?
+        if w.stopped { return (false, "", false) }
+        move_into_before(root, FRESH_SHM, mut w)?
+        if w.stopped { return (false, "", false) }
+        move_into_before(root, FRESH_DB, mut w)?
+        if w.stopped { return (false, "", false) }
+    }
+    remove_fresh_file(root, mut w)?
+    (true, "", kept)
+}
+
+/// The desk's side of Start fresh: it is the one that decides whether any agent is at work.
+pub fn Desk.begin_fresh(mut d: Desk, w: Wires, tasks: bool) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    if d.fresh {
+        tell(w, .Fresh(.Refused { why: AGENT_WORKING.clone() }))
+        return
+    }
+    d.look(w)?
+    if (d.tasks.any { t => !t.is_finished() && t.status is .Running }) {
+        tell(w, .Fresh(.Refused { why: AGENT_WORKING.clone() }))
+        return
+    }
+    d.fresh = true
+    if !w.shift.stop_for_fresh() {
+        d.fresh = false
+        tell(w, .Fresh(.Refused { why: AGENT_WORKING.clone() }))
+        return
+    }
+    d.fresh_tasks = tasks
+    tell(w, .Fresh(.Start { tasks }))
+}
+
+fn ShiftLock.stop_for_fresh(lock: ShiftLock) -> bool {
+    std.sync.Shared.with_mutex(lock.cell, |mut f: hades.core.Floor| -> bool {
+        if f.busy.len() > 0u64 { return false }
+        f.wanted = []
+        f.order = []
+        f.again = []
+        f.held = []
+        true
+    })
+}
+
+fn Desk.resume_tasks(d: Desk, w: Wires) {
+    for t in d.tasks {
+        if !t.is_finished() { go_on(w, t.clone()) }
+    }
+}
+
+pub fn Desk.stop_fresh(mut d: Desk, w: Wires) {
+    if d.fresh {
+        d.fresh = false
+        d.resume_tasks(w)
+    }
+}
+
+pub fn Desk.write_fresh_plan(mut d: Desk, w: Wires) needs { Desking } {
+    if !d.fresh { return }
+    let why = try {
+        write_fresh(d.dir.clone(), Fresh { tasks: d.fresh_tasks })?
+        ""
+    } catch {
+        std.sys.IoError { kind, path } => "The file $path could not be written: $kind."
+    }
+    if !why.is_empty() {
+        d.fresh = false
+        d.resume_tasks(w)
+        tell(w, .Fresh(.Failed { why: why.clone() }))
+        return
+    }
+    tell(w, .Fresh(.Written))
+}

@@ -1,0 +1,256 @@
+/// The Start over part of Settings, going through the first start again, and the Start fresh page.
+namespace hades.app
+
+priv fn sov_id(path: Vec<str>) -> ui.Id {
+    let id = at(["main", "settings"])
+    for k in path { id = id.child(k) }
+    id
+}
+
+priv fn sov_modelled() -> Config {
+    let p = Provider { id: "p", api: .Claude, base_url: "https://api.anthropic.com" }
+    let c = default_config("mac-1")
+    Config { planner: RoleModel { provider: "p", model: "m", instructions: "" }, builder: RoleModel { provider: "p", model: "m", instructions: "" }, reviewer: RoleModel { provider: "p", model: "m", instructions: "" }, ..add_model(add_service(c, p), PickedModel { provider: "p", id: "m", name: "m" }, ["p"]) }
+}
+
+priv fn sov_again_one(c: Config, step: Step) -> State {
+    State { screen: .Setup, again: .Some(step), saved: .Some(c.clone()), settings: draft_of(c.clone()), tasks: [sov_background()], ..a_state() }
+}
+
+priv fn sov_background() -> hades.core.Task {
+    hades.core.Task { id: "t1", title: "Fix the tide table", repo: "/Users/pat/code/tidepool", base_branch: "main", base_commit: "b0", station: .Build, status: .Running }
+}
+
+priv fn sov_settings(c: Config) -> State {
+    State { screen: .Settings, saved: .Some(c.clone()), settings: draft_of(c), ..a_state() }
+}
+
+priv fn sov_key(s: State, id: ui.Id, key: ui.KeyIn) -> Vec<Msg> {
+    let x = Shown { s: s.clone() }
+    let w = ui.Scene.open<Msg>(4096, 1360.0, 860.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, show)
+    w.input_with(mut x, .Focus { id }, show, catch_msg)
+    w.input_with(mut x, .Key { key, mods: ui.Mods {} }, show, catch_msg)
+    x.sent.clone()
+}
+
+
+priv fn sov_press(s: State, id: ui.Id) -> Vec<Msg> {
+    let x = Shown { s: s.clone() }
+    let w = ui.Scene.open<Msg>(8192, 1360.0, 2400.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, show)
+    w.input_with(mut x, .Activate { id }, show, catch_msg)
+    x.sent.clone()
+}
+
+priv fn sov_flags(s: State, id: ui.Id) -> u8 {
+    let x = Shown { s: s.clone() }
+    let w = ui.Scene.open<Msg>(4096, 1360.0, 2400.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, show)
+    match w.a11y.node(id) { .Some(n) => n.flags, .None => 0u8 }
+}
+
+test "Settings has Start over at the end with Set up again and Start fresh" {
+    let s = sov_settings(sov_modelled())
+    assert says(s, sov_id(["form", "start_over", "head", "name"])).contains("Start over")
+    assert sov_press(s, sov_id(["form", "start_over", "body", "buttons", "again"])) == [Msg.StartOver(.SetUpAgain)]
+    assert sov_press(s, sov_id(["form", "start_over", "body", "buttons", "fresh"])) == [Msg.StartOver(.OpenFresh)]
+}
+
+test "Set up again shows the steps setup has now, with what is saved" {
+    let c = sov_modelled()
+    let plain = State { screen: .Setup, again: .Some(.Model), saved: .Some(c.clone()), settings: draft_of(c.clone()), keys: ["p"], tasks: [sov_background()], ..a_state() }
+    let steps = at(["setup", "steps"])
+    assert says(plain, steps.index(0).child("name")).contains("A model") && says(plain, steps.index(1).child("name")).contains("A project")
+    assert says(plain, steps.index(2)) == ""
+    assert !says(plain, steps).contains("Sign in")
+    assert says(plain, at(["setup", "A model", "connected"])).contains("Connected")
+    assert press(plain, at(["setup", "A model", "buttons", "continue"])) == [Msg.StartOver(.ContinueAgain)]
+    assert press(plain, at(["setup", "A model", "buttons", "leave"])) == [Msg.StartOver(.LeaveAgain)]
+    assert sov_key(plain, at(["setup", "A model", "buttons", "continue"]), .Escape) == [Msg.StartOver(.LeaveAgain)]
+    let with_account = State { keys_file_there: true, ..plain.clone() }
+    let opened = with_account
+    let _ = update(mut opened, .StartOver(.SetUpAgain))
+    assert opened.again == .Some(.SignIn) && opened.screen is .Setup
+    assert says(opened, at(["setup", "steps"]).index(0).child("name")).contains("Sign in")
+    assert says(opened, at(["setup", "steps"]).index(2).child("name")).contains("A project")
+    let project = State { screen: .Setup, again: .Some(.Project), saved: .Some(c.clone()), settings: draft_of(c), keys: ["p"], places: (Workspaces {}).visit("/Users/pat/code/tidepool", "main", "t1"), tasks: [sov_background()], ..a_state() }
+    assert says(project, at(["setup", "A project", "saved"])).contains("/Users/pat/code/tidepool")
+    assert press(project, at(["setup", "A project", "buttons", "continue"])) == [Msg.StartOver(.ContinueAgain)]
+    assert press(project, at(["setup", "A project", "buttons", "leave"])) == [Msg.StartOver(.LeaveAgain)]
+}
+
+test "Continue and Leave in Set up again write nothing and leave a working task alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-so-again")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let c = sov_modelled()
+        save_config(dir, c.clone())?
+        let before = std.sys.Fs.read("$dir/settings.json")?
+        let s = State { screen: .Settings, saved: .Some(c.clone()), settings: draft_of(c.clone()), tasks: [sov_background()], ..a_state() }
+        let _ = update(mut s, .StartOver(.SetUpAgain))
+        assert s.again == .Some(.Model) && s.screen is .Setup
+        assert update(mut s, .StartOver(.ContinueAgain)).is_empty()
+        assert s.again == .Some(.Project) && s.tasks[0].status is .Running
+        let done = update(mut s, .StartOver(.ContinueAgain))
+        assert !(done.any { c => c is .SaveConfig { .. } || c is .SetYou { .. } || c is .KeepProjectsFolder { .. } })
+        assert s.again is .None && s.screen is .Settings && s.tasks[0].status is .Running
+        assert std.sys.Fs.read("$dir/settings.json")? == before
+        match s.saved {
+            .Some(kept) => assert !kept.skip_sign_in && !kept.skip_model && !kept.skip_project,
+            .None => assert false,
+        }
+        for step in [Step.SignIn, Step.Model, Step.Project] {
+            let one = sov_again_one(c, step)
+            let left = update(mut one, .StartOver(.LeaveAgain))
+            assert !(left.any { c => c is .SaveConfig { .. } || c is .SetYou { .. } || c is .KeepProjectsFolder { .. } })
+            assert one.again is .None && one.screen is .Settings && one.tasks[0].status is .Running
+        }
+    }
+}
+
+priv fn sov_fresh_state(open: bool, tasks: Vec<hades.core.Task>) -> State {
+    let c = sov_modelled()
+    State {
+        screen: .Settings, saved: .Some(c.clone()), settings: draft_of(c), places: (Workspaces {}).visit("/Users/pat/code/tidepool", "main", "t1"),
+        tasks: tasks.clone(), start_over: StartOver { open }, ..a_state()
+    }
+}
+
+test "the Start fresh page says what goes and what stays, names unmerged work, and marks Keep the tasks" {
+    let merged = hades.core.Task { id: "t0", title: "Old finished work", repo: "/r", base_branch: "main", base_commit: "b0", status: .Merged, station: .Merge }
+    let other = hades.core.Task { id: "t2", title: "Shorter onboarding text", repo: "/r", base_branch: "main", base_commit: "b0", station: .Review, status: .WaitingForPerson }
+    let queued = hades.core.Task { id: "t1", title: "Fix the tide table", repo: "/r", base_branch: "main", base_commit: "b0", station: .Build, status: .Queued }
+    let s = sov_fresh_state(true, [merged, queued, other])
+    assert says(s, at(["main", "settings", "end", "heading"])).contains("Start fresh")
+    assert says(s, sov_id(["form", "fresh", "goes", "goes_text"])).contains("Settings, the list of open projects, and all sign-ins and keys Hades keeps on this computer.")
+    assert says(s, sov_id(["form", "fresh", "stays", "stays_text"])).contains("Your projects and everything in them, also the branches Hades made. Anything at GitHub.")
+    assert says(s, sov_id(["form", "fresh", "stays", "branches"])).contains("hades/")
+    assert says(s, sov_id(["form", "fresh", "tasks", "t1"])).contains("Fix the tide table")
+    assert says(s, sov_id(["form", "fresh", "tasks", "t2"])).contains("Shorter onboarding text")
+    assert says(s, sov_id(["form", "fresh", "tasks", "t0"])) == ""
+    let keep = sov_id(["form", "fresh", "choices", "keep"])
+    let del = sov_id(["form", "fresh", "choices", "delete"])
+    assert (sov_flags(s, keep) & ui.SELECTED) != 0 && (sov_flags(s, del) & ui.SELECTED) == 0
+    assert press(s, keep) == [Msg.StartOver(.KeepTasks)]
+    assert press(s, del) == [Msg.StartOver(.DeleteTasks)]
+    assert press(s, sov_id(["form", "fresh", "buttons", "cancel"])) == [Msg.StartOver(.CloseFresh)]
+    assert press(s, sov_id(["form", "fresh", "buttons", "start"])) == [Msg.StartOver(.BeginFresh)]
+    assert sov_key(s, sov_id(["form", "fresh", "buttons", "cancel"]), .Escape) == [Msg.StartOver(.CloseFresh)]
+    let chosen = sov_fresh_state(true, [sov_background()])
+    let _ = update(mut chosen, .StartOver(.DeleteTasks))
+    assert chosen.start_over.delete_tasks && (sov_flags(chosen, del) & ui.SELECTED) != 0 && (sov_flags(chosen, keep) & ui.SELECTED) == 0
+    let _ = update(mut chosen, .StartOver(.CloseFresh))
+    assert !chosen.start_over.open && chosen.screen is .Settings
+}
+
+test "while an agent works Start fresh is off and says why, and a failure names the entry" {
+    let working = sov_fresh_state(true, [sov_background()])
+    assert working.agent_working()
+    let off = sov_id(["form", "fresh", "buttons", "start"])
+    assert press(working, off).is_empty()
+    assert says(working, sov_id(["form", "fresh", "working"])).contains(AGENT_WORKING)
+    let noted = press(working, sov_id(["form", "fresh", "buttons", "cancel"]))
+    assert noted == [Msg.StartOver(.CloseFresh)]
+    let failed = State { start_over: StartOver { open: true, stage: .Failed, failed: "The OpenRouter key could not be removed. Nothing else was changed." }, ..working.clone() }
+    assert says(failed, sov_id(["form", "fresh", "failed"])).contains("OpenRouter")
+    assert says(failed, sov_id(["form", "fresh", "failed"])).contains("could not be removed")
+}
+
+test "the gallery has the Set up again and Start fresh scenes" {
+    for name in ["again-model", "again-project", "fresh", "fresh-working", "fresh-failed"] {
+        let s = hades.app.gallery.scene(name)
+        let x = Shown { s: s.clone() }
+        let w = ui.Scene.open<Msg>(8192, 1360.0, 860.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(x, mut sh, ui.OutlineText {}, show)
+        assert w.node_count() > 10u64
+    }
+    assert says(hades.app.gallery.scene("fresh-working"), sov_id(["form", "fresh", "working"])).contains(AGENT_WORKING)
+    assert says(hades.app.gallery.scene("fresh-failed"), sov_id(["form", "fresh", "failed"])).contains("OpenRouter")
+}
+
+
+priv fn sov_scene(s: State, vw: f32, vh: f32) -> ui.Scene<Msg> {
+    let x = Shown { s: s.clone() }
+    let w = ui.Scene.open<Msg>(8192, vw, vh)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, show)
+    w
+}
+
+priv fn sov_inside(w: ui.Scene<Msg>, id: ui.Id, vw: f32, vh: f32) -> bool {
+    let .Some(r) = w.rect_of(id) else { return false }
+    r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= vw + 0.5 && r.y + r.h <= vh + 0.5
+}
+
+test "the Set up again steps and the Start fresh page stay whole at both sizes" {
+    let sizes: Vec<(f32, f32)> = [(1080.0, 700.0), (1360.0, 860.0)]
+    for name in ["again-model", "again-project"] {
+        let s = hades.app.gallery.scene(name)
+        for sz in sizes {
+            let w = sov_scene(s, sz.0, sz.1)
+            assert sov_inside(w, at(["setup", "steps"]), sz.0, sz.1)
+            let buttons = at(["setup", if name == "again-model" { "A model" } else { "A project" }, "buttons"])
+            assert sov_inside(w, buttons.child("continue"), sz.0, sz.1)
+            assert sov_inside(w, buttons.child("leave"), sz.0, sz.1)
+            for n in w.a11y.curr.nodes {
+                if !(n.role is .Button) { continue }
+                let .Some(r) = w.rect_of(n.id) else { continue }
+                if r.w < 1.0 || r.h < 1.0 { continue }
+                assert r.x >= -0.5 && r.y >= -0.5 && r.x + r.w <= sz.0 + 0.5 && r.y + r.h <= sz.1 + 0.5
+            }
+        }
+    }
+    let fresh = hades.app.gallery.scene("fresh")
+    for sz in sizes {
+        let w = sov_scene(fresh, sz.0, sz.1)
+        for id in [
+            sov_id(["form", "fresh", "choices", "keep"]),
+            sov_id(["form", "fresh", "choices", "delete"]),
+            sov_id(["form", "fresh", "buttons", "cancel"]),
+            sov_id(["form", "fresh", "buttons", "start"]),
+        ] { assert sov_inside(w, id, sz.0, sz.1) }
+    }
+}
+
+test "Start over is reached with a pointer at the end of Settings at both sizes" {
+    let sizes: Vec<(f32, f32)> = [(1080.0, 700.0), (1360.0, 860.0)]
+    let s = sov_settings(sov_modelled())
+    for sz in sizes {
+        let x = Shown { s: s.clone() }
+        let w = ui.Scene.open<Msg>(8192, sz.0, sz.1)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(x, mut sh, ui.OutlineText {}, show)
+        let form = at(["main", "settings", "form"])
+        let .Some(fr) = w.rect_of(form) else { assert false; return }
+        let again = sov_id(["form", "start_over", "body", "buttons", "again"])
+        let reached = false
+        for _ in 0..80u64 {
+            if !reached {
+                if w.rect_of(again) is .Some(r) {
+                    let inside = r.w > 0.0 && r.h > 0.0 && r.x >= fr.x - 0.5 && r.x + r.w <= fr.x + fr.w + 0.5 && r.y >= fr.y - 0.5 && r.y + r.h <= fr.y + fr.h + 0.5 && r.y + r.h <= sz.1 + 0.5
+                    if inside { reached = true }
+                }
+            }
+            if !reached {
+                w.input_with(mut x, .Pan { x: fr.x + fr.w * 0.5, y: fr.y + fr.h * 0.5, dy: fr.h * 0.7 }, show, catch_msg)
+                let _ = w.step_with(x, mut sh, ui.OutlineText {}, show)
+            }
+        }
+        assert reached
+        let .Some(r) = w.rect_of(again) else { assert false; return }
+        let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+        w.input_with(mut x, .Move { x: cx, y: cy }, show, catch_msg)
+        w.input_with(mut x, .Down { x: cx, y: cy }, show, catch_msg)
+        w.input_with(mut x, .Up { x: cx, y: cy }, show, catch_msg)
+        assert x.sent == [Msg.StartOver(.SetUpAgain)]
+    }
+}
