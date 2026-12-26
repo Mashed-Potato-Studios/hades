@@ -121,6 +121,104 @@ test "a live result for a task that is no longer open is dropped" {
     }
 }
 
+test "the work thread looks at a project: facts, then status, then commits and one patch" {
+    provide { WorkRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-work-project")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = wt_repo(tmp.path())?
+        wt_sh("cd '$repo' && printf 'First plain sentence. More.\\n' > README.md && printf 'module x\\n' > go.mod && git add . && git commit -qm docs")?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let head = hades.engine.commit_id(hades.engine.repo_place(repo.clone()), "HEAD")?
+        let w = new_wires()
+        scope {
+            let work = fork { hades.app.run_work(dir, w); true }
+            let _ = w.work.try_send(WorkJob.Project(ProjectAsk.Look { repo: repo.clone(), front: true }))
+            match wt_next(w, 5_000_000_000) {
+                .Some(.Project(.Facts { repo: found, facts })) => {
+                    assert found == repo && facts.head == head && facts.name == "repo"
+                    assert facts.about == "First plain sentence." && facts.tests == "go test ./..." && facts.files == 2u64
+                }
+                _ => std.r#test.fail_msg("no facts came from the project look")
+            }
+            match wt_next(w, 5_000_000_000) {
+                .Some(.Project(.Now { repo: found, now })) => {
+                    assert found == repo && now.head == head && now.branch == "main" && now.changed_total == 0u64
+                }
+                _ => std.r#test.fail_msg("no status came from the project look")
+            }
+            let _ = w.work.try_send(WorkJob.Project(ProjectAsk.Now { repo: repo.clone() }))
+            match wt_next(w, 5_000_000_000) {
+                .Some(.Project(.Now { repo: found, .. })) => assert found == repo,
+                _ => std.r#test.fail_msg("no project status answer")
+            }
+            let _ = w.work.try_send(WorkJob.Project(ProjectAsk.Commits { repo: repo.clone() }))
+            match wt_next(w, 5_000_000_000) {
+                .Some(.Project(.Commits { repo: found, list })) => {
+                    assert found == repo && list.len() == 2u64 && list[0].title == "docs" && list[0].author == "t"
+                }
+                _ => std.r#test.fail_msg("no project commits answer")
+            }
+            let _ = w.work.try_send(WorkJob.Project(ProjectAsk.Patch { repo: repo.clone(), id: head.clone() }))
+            match wt_next(w, 5_000_000_000) {
+                .Some(.Project(.Patch { repo: found, id, text })) => {
+                    assert found == repo && id == head && text.contains("+First plain sentence.")
+                }
+                _ => std.r#test.fail_msg("no project patch answer")
+            }
+            w.work.close()
+            assert work.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+test "a file job in the middle of a slow project look answers first and the look begins again after it" {
+    provide { WorkRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-work-slow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let repo = wt_repo(root.clone())?
+        wt_sh("cd '$repo' && printf 'First plain sentence.\\n' > README.md && git add . && git commit -qm docs")?
+        let dir = "${root}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let fifo = "${root}/attrs"
+        let marker = "${root}/reader"
+        wt_sh("mkfifo '$fifo' && cd '$repo' && git config core.attributesFile '$fifo'")?
+        let head = hades.engine.commit_id(hades.engine.repo_place(repo.clone()), "HEAD")?
+        let w = new_wires()
+        scope {
+            let writer = fork { let _ = try { wt_sh("trap '' PIPE; exec 3>'$fifo'; touch '$marker'; sleep 0.8; printf '\\n' >&3 || true")?; true } catch { std.sys.IoError { .. } => false }; true }
+            let work = fork { hades.app.run_work(dir, w); true }
+            let _ = w.work.try_send(WorkJob.Project(ProjectAsk.Look { repo: repo.clone(), front: true }))
+            assert await_file(marker, 3_000_000_000)
+            let _ = w.work.try_send(WorkJob.ListFiles { task: "", project: repo.clone(), state: .None })
+            match wt_next(w, 5_000_000_000) {
+                .Some(.FileList { project, why, .. }) => assert project == repo && why.is_empty(),
+                _ => std.r#test.fail_msg("the file job did not answer before the slow look"),
+            }
+            let unset_ok = try { wt_sh("cd '$repo' && git config --unset core.attributesFile")?; true } catch { std.sys.IoError { .. } => false }
+            let facts_ok = false
+            let now_ok = false
+            if unset_ok {
+                match wt_next(w, 5_000_000_000) {
+                    .Some(.Project(.Facts { repo: found, facts })) => facts_ok = found == repo && facts.head == head,
+                    _ => {}
+                }
+                match wt_next(w, 5_000_000_000) {
+                    .Some(.Project(.Now { repo: found, now })) => now_ok = found == repo && now.head == head,
+                    _ => {}
+                }
+            }
+            w.work.close()
+            assert work.join_ok()
+            assert writer.join_ok()
+            assert unset_ok && facts_ok && now_ok
+        }
+        drop_wires(move w)
+    }
+}
+
 test "a live git failure is quiet twice and shown as a Problem on the third" {
     provide { WorkRig, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("hades-work")?
@@ -154,6 +252,250 @@ test "a live git failure is quiet twice and shown as a Problem on the third" {
             assert ended && works == 0
             w.work.close()
             assert work.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+test "the work thread tells which part failed for a commit list and a patch" {
+    provide { WorkRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-work-parts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = wt_repo(tmp.path())?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let gone = "${tmp.path()}/gone"
+        let head = hades.engine.commit_id(hades.engine.repo_place(repo), "HEAD")?
+        let w = new_wires()
+        scope {
+            let work = fork { hades.app.run_work(dir, w); true }
+            let _ = w.work.try_send(WorkJob.Project(ProjectAsk.Commits { repo: gone.clone() }))
+            match wt_next(w, 5_000_000_000) {
+                .Some(.Project(.Trouble { repo: found, what, of })) => {
+                    assert found == gone && of == ProjectPart.Commits
+                    match what { .Gone { .. } => {}, _ => assert false }
+                }
+                _ => std.r#test.fail_msg("no failed commits answer"),
+            }
+            let _ = w.work.try_send(WorkJob.Project(ProjectAsk.Patch { repo: gone.clone(), id: head.clone() }))
+            match wt_next(w, 5_000_000_000) {
+                .Some(.Project(.Trouble { repo: found, what, of })) => {
+                    assert found == gone && of == ProjectPart.Patch { id: head.clone() }
+                    match what { .Gone { .. } => {}, _ => assert false }
+                }
+                _ => std.r#test.fail_msg("no failed patch answer"),
+            }
+            w.work.close()
+            assert work.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+test "the work thread answers an ask about the project it names, not the one looked at last" {
+    provide { WorkRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-work-asks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = wt_repo("${tmp.path()}/a")?
+        let b = wt_repo("${tmp.path()}/b")?
+        wt_sh("cd '$a' && printf 'two\\n' > a.txt && git add . && git commit -qm second && printf 'one\\n' > a.txt && git add . && git commit -qm third")?
+        let head_a = hades.engine.commit_id(hades.engine.repo_place(a.clone()), "HEAD")?
+        let head_b = hades.engine.commit_id(hades.engine.repo_place(b.clone()), "HEAD")?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let w = new_wires()
+        scope {
+            let work = fork { hades.app.run_work(dir, w); true }
+            let _ = w.work.try_send(WorkJob.Project(ProjectAsk.Look { repo: a.clone(), front: true }))
+            match wt_next(w, 5_000_000_000) {
+                .Some(.Project(.Facts { repo: found, .. })) => assert found == a,
+                _ => std.r#test.fail_msg("no facts for the first project"),
+            }
+            match wt_next(w, 5_000_000_000) {
+                .Some(.Project(.Now { repo: found, .. })) => assert found == a,
+                _ => std.r#test.fail_msg("no status for the first project"),
+            }
+            let _ = w.work.try_send(WorkJob.Project(ProjectAsk.Look { repo: b.clone(), front: true }))
+            match wt_next(w, 5_000_000_000) {
+                .Some(.Project(.Facts { repo: found, .. })) => assert found == b,
+                _ => std.r#test.fail_msg("no facts for the second project"),
+            }
+            match wt_next(w, 5_000_000_000) {
+                .Some(.Project(.Now { repo: found, .. })) => assert found == b,
+                _ => std.r#test.fail_msg("no status for the second project"),
+            }
+            let _ = w.work.try_send(WorkJob.Project(ProjectAsk.Now { repo: a.clone() }))
+            match wt_next(w, 5_000_000_000) {
+                .Some(.Project(.Now { repo: found, now })) => assert found == a && now.head == head_a,
+                _ => std.r#test.fail_msg("no status answer for the named project"),
+            }
+            let _ = w.work.try_send(WorkJob.Project(ProjectAsk.Commits { repo: a.clone() }))
+            match wt_next(w, 5_000_000_000) {
+                .Some(.Project(.Commits { repo: found, list })) => {
+                    assert found == a && list.len() == 3u64 && list[0].title == "third"
+                }
+                _ => std.r#test.fail_msg("no commits answer for the named project"),
+            }
+            let _ = w.work.try_send(WorkJob.Project(ProjectAsk.Patch { repo: a.clone(), id: head_a.clone() }))
+            match wt_next(w, 5_000_000_000) {
+                .Some(.Project(.Patch { repo: found, id, text })) => {
+                    assert found == a && id == head_a && text.contains("+one")
+                }
+                _ => std.r#test.fail_msg("no patch answer for the named project"),
+            }
+            let _ = w.work.try_send(WorkJob.Project(ProjectAsk.Look { repo: b.clone(), front: true }))
+            match wt_next(w, 5_000_000_000) {
+                .Some(.Project(.Facts { repo: found, facts })) => assert found == b && facts.head == head_b,
+                _ => std.r#test.fail_msg("no facts for the second project again"),
+            }
+            match wt_next(w, 5_000_000_000) {
+                .Some(.Project(.Now { repo: found, .. })) => assert found == b,
+                _ => std.r#test.fail_msg("no status for the second project again"),
+            }
+            w.work.close()
+            assert work.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+test "a real worker answers a project again after a change of tabs dropped its first look" {
+    provide { WorkRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-work-aba")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let a = wt_repo("$root/a")?
+        let b = wt_repo("$root/b")?
+        wt_sh("cd '$a' && printf 'First plain sentence.\\n' > README.md && git add . && git commit -qm docs")?
+        let dir = "${root}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let fifo = "${root}/attrs"
+        let marker = "${root}/reader"
+        wt_sh("mkfifo '$fifo' && cd '$a' && git config core.attributesFile '$fifo'")?
+        let w = new_wires()
+        scope {
+            let writer = fork { let _ = try { wt_sh("trap '' PIPE; exec 3>'$fifo'; touch '$marker'; sleep 0.8; printf '\\n' >&3 || true")?; true } catch { std.sys.IoError { .. } => false }; true }
+            let work = fork { hades.app.run_work(dir, w); true }
+            let places = (Workspaces {}).visit(a.clone(), "main", "").visit(b.clone(), "main", "").visit(a.clone(), "", "")
+            let s = State { places, ..a_state() }
+            s.files.window_focused = true
+            for j in take_project_jobs(mut s, 0u64) { let _ = w.work.try_send(j.clone()) }
+            assert await_file(marker, 3_000_000_000)
+            s.places.open = b.clone()
+            for j in take_project_jobs(mut s, 10_000_000u64) { let _ = w.work.try_send(j.clone()) }
+            let got_b = false
+            let end = std.sys.Clock.now() + 5_000_000_000
+            while !got_b && std.sys.Clock.now() < end {
+                match wt_next(w, 500_000_000) {
+                    .Some(n) => {
+                        if n is .Project(.Now { repo, .. }) && repo == b { got_b = true }
+                        take_news(mut s, n)
+                    }
+                    .None => {}
+                }
+            }
+            assert got_b
+            let unset_ok = try { wt_sh("cd '$a' && git config --unset core.attributesFile")?; true } catch { std.sys.IoError { .. } => false }
+            assert unset_ok
+            s.places.open = a.clone()
+            let jobs = take_project_jobs(mut s, 20_000_000u64)
+            assert jobs == [.Project(.Look { repo: a.clone(), front: true, patient: false })]
+            for j in jobs { let _ = w.work.try_send(j.clone()) }
+            let got_a = false
+            let end = std.sys.Clock.now() + 5_000_000_000
+            while !got_a && std.sys.Clock.now() < end {
+                match wt_next(w, 500_000_000) {
+                    .Some(n) => {
+                        if n is .Project(.Now { repo, .. }) && repo == a { got_a = true }
+                        take_news(mut s, n)
+                    }
+                    .None => {}
+                }
+            }
+            assert got_a
+            match s.project.entry(a.clone()) {
+                .Some(e) => assert !e.waiting,
+                .None => assert false,
+            }
+            w.work.close()
+            assert work.join_ok()
+            assert writer.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+test "a slow project look ends while a watched task at Build keeps sending work" {
+    provide { WorkRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-work-watch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let repo = wt_repo(root.clone())?
+        wt_sh("cd '$repo' && printf 'First plain sentence.\\n' > README.md && git add . && git commit -qm docs")?
+        let dir = "${root}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let base = hades.engine.commit_id(hades.engine.repo_place(repo.clone()), "HEAD")?
+        let t = wt_task(repo.clone(), base)
+        let ws = hades.engine.open_workspace(dir, t.clone())?
+        std.sys.write_text("${ws.worktree}/a.txt", "one\n")?
+        let empty_attrs = "${root}/empty-attrs"
+        std.sys.write_text(empty_attrs.clone(), "")?
+        wt_sh("cd '$repo' && git config extensions.worktreeConfig true && git -C '${ws.worktree}' config --worktree core.attributesFile '$empty_attrs'")?
+        let fifo = "${root}/attrs"
+        let marker = "${root}/reader"
+        let release = "${root}/release"
+        wt_sh("mkfifo '$fifo'")?
+        let script_raw = r#"trap '' PIPE
+exec 3>'FIFO'
+touch 'MARK'
+while [ ! -f 'RELEASE' ]; do sleep 0.05; done
+printf '\n' >&3 2>/dev/null || true
+exec 3>&-
+exit 0"#
+        let script = std.text.replace(std.text.replace(std.text.replace(script_raw, "FIFO", fifo.clone()), "MARK", marker.clone()), "RELEASE", release.clone())
+        let w = new_wires()
+        scope {
+            let writer = fork { let _ = try { wt_sh(script.clone())?; true } catch { std.sys.IoError { .. } => false }; true }
+            let work = fork { hades.app.run_work(dir, w); true }
+            let _ = w.work.try_send(WorkJob.Open { task: "t1", state: .Some(t.clone()) })
+            let _ = w.work.try_send(WorkJob.Watch { task: "t1" })
+            let initial = false
+            match wt_next(w, 3_000_000_000) {
+                .Some(.Work { .. }) => initial = true,
+                _ => {}
+            }
+            assert initial
+            let configured = try { wt_sh("cd '$repo' && git config core.attributesFile '$fifo'")?; true } catch { std.sys.IoError { .. } => false }
+            assert configured
+            let _ = w.work.try_send(WorkJob.Project(ProjectAsk.Look { repo: repo.clone(), front: true }))
+            assert await_file(marker, 3_000_000_000)
+            let got = false
+            let works = 0u64
+            let last_work = std.sys.Clock.now()
+            let released = false
+            let turn = 0u64
+            let end = std.sys.Clock.now() + 8_500_000_000
+            while !got && std.sys.Clock.now() < end {
+                turn += 1u64
+                let _ = try { std.sys.write_text("${ws.worktree}/a.txt", "v$turn\n")?; true } catch { std.sys.IoError { .. } => false }
+                let _ = w.work.try_send(WorkJob.Task { task: t.clone() })
+                match wt_next(w, 100_000_000) {
+                    .Some(.Work { .. }) => { works += 1u64; last_work = std.sys.Clock.now() }
+                    .Some(.Project(.Facts { repo: found, .. })) => if found == repo { got = true },
+                    _ => {}
+                }
+                if works >= 2u64 && !released && std.sys.Clock.now() >= last_work + 2_600_000_000u64 {
+                    let _ = try { std.sys.write_text(release, "go\n")?; true } catch { std.sys.IoError { .. } => false }
+                    released = true
+                }
+            }
+            if !released {
+                let _ = try { std.sys.write_text(release, "go\n")?; true } catch { std.sys.IoError { .. } => false }
+            }
+            w.work.close()
+            assert work.join_ok()
+            assert writer.join_ok()
+            assert released && got
         }
         drop_wires(move w)
     }
