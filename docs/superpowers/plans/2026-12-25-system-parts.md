@@ -1,0 +1,125 @@
+# System parts for the Mac and Linux: Implementation Plan
+
+> **For the agentic worker:** you get one task from this plan. Read "Global Constraints", "What was tried" and your own task. The design is `docs/superpowers/specs/2026-12-25-hades-version-1-design.md`, sections 2 and 3. It is binding. Steps use checkbox (`- [ ]`) syntax.
+
+**Goal:** The parts of Hades that know only the Mac get a Linux version: the sandbox around agents' commands, the place for keys, browser, clipboard, folder picker, the computer's name, reduced motion, pictures of people and the data folder. On the Mac nothing changes for the person. Windows comes later, so an unknown system refuses with a clear reason and never guesses.
+
+**Architecture:** One place for each part. Where a part is a program to start, one Blood file chooses by `std.os.target()`, the way `pkg/app/web_look.blood` does. Where it is C, an extern service with `@target`. Screens and the engine outside those files never ask which system it is.
+
+## Global Constraints
+
+- Everything under "Global Constraints" and "Lessons about Blood" in `docs/superpowers/plans/2026-12-25-ai-team-step-1.md` applies, except its list of files and the folder of its reports. Reports go to `/tmp/hades-system/engine.report.md` and `/tmp/hades-system/app.report.md`.
+- Never run `blood cache prune`. Do not start Docker. Do not start Hades. Never call the real `secret-tool`, `security`, `pbcopy`, `osascript` or a browser from a test: tests look at the command that would be started.
+- Limit every command: `perl -e 'alarm 600; exec @ARGV' blood test …`. Another agent works at the same time, so one test run and one build at a time. Stop only what you started.
+- You are on a Mac. The Linux half cannot run here, so keep the choice of program, arguments and environment in **plain functions that take the system as a value** (`std.os.Target` or an enum of your own) and test both systems' answers here. The Linux half is run afterwards by the reviewer in Debian.
+- Nothing in `charon/` may use a `hades` package.
+- No screen and no message names a Mac, macOS, Finder, Keychain or Linux. Say "this computer".
+
+## What was tried on 2026-12-25
+
+In Debian 13 with bubblewrap 0.12.0 and passt 2025-05-03, as an ordinary user.
+
+- `bwrap` with the options in Task 1 keeps everything out that the Mac's profile keeps out: the home folder, `/run` with its sockets, the network, new namespaces, and changes to the worktree's `.git`. Here documents work in a read-only worktree with `dash` and `bash`.
+- **`.git` in a new folder cannot be forbidden by bubblewrap.** So an agent can make a repository inside the worktree, and its settings can name programs. Hades' own `git add --all` did start such a program, outside the sandbox, once the nested repository was in the index. The Mac's sandbox forbids `.git` everywhere, so only Linux has this. Step 4 of Task 1 closes it, and was tried.
+- `pasta` gives a network of its own: `Local` reaches this computer's servers and not the internet, `Full` reaches the internet and not this computer's servers. Sharing the computer's network instead would open the abstract sockets of the desktop session, so it is never shared.
+- A server inside the sandbox can be reached from outside with a second `pasta` that is attached later: `pasta -f --quiet -I hades1 --host-lo-to-ns-lo -t 127.0.0.1/PORT -T none -u none -U none --userns /proc/PID/ns/user --netns /proc/PID/ns/net`, where PID is the outer `bwrap`. **Not in this step.** `-t auto` is not an answer: it opens the port to the whole home network.
+- Killing the first process ends everything inside, for `pasta` and for `bwrap` alone.
+- `secret-tool store` cuts a secret at 8,192 bytes and still says it worked. A missing item is exit code 1 without a word. No key service is exit code 1 with words on standard error.
+
+---
+
+### Task 1: The sandbox and git
+
+**Files:** `pkg/engine/sandbox.blood`, `pkg/engine/git.blood`, `pkg/engine/find_element.blood`, `pkg/engine/commit.blood`, `pkg/engine/live_change.blood`, `pkg/engine/testrun.blood`, `pkg/engine/merge.blood`, `pkg/engine/session.blood` and `pkg/engine/flow.blood` (only the messages for a sandbox error), `pkg/app/preview_runs.blood`; new `pkg/engine/sandbox_mac.blood`, `pkg/engine/sandbox_linux.blood`, `pkg/engine/stage.blood`; their `_tests` files. Nothing else.
+
+**The contract**, in `sandbox.blood`:
+
+```blood
+/// The command line that runs `/bin/sh -c SCRIPT sh ARGS…` inside the sandbox.
+pub struct Boxed { pub program: str, pub args: Vec<str>, pub env: Vec<str> }
+pub fn boxed(system: std.os.Target, p: SandboxPolicy, script: str, args: Vec<str>) -> Boxed fails { SandboxError }
+```
+
+`SandboxError` gets a second variant, `NotReady { why: str }`.
+
+- [ ] **1. One place.** `run_job` and `spawn_sandboxed` in `preview_runs.blood` both start what `boxed` answers. `preview_runs.blood` no longer names `sandbox-exec`, a profile or an environment. The Mac's profile and paths move to `sandbox_mac.blood` without a change of meaning: a test compares the arguments and environment for one policy with the ones of today, word for word.
+- [ ] **2. Linux,** `sandbox_linux.blood`. For `.None` the program is `/usr/bin/bwrap` with, in this order:
+
+  ```
+  --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try --unshare-net
+  --die-with-parent --new-session --disable-userns --cap-drop ALL
+  --ro-bind /usr /usr --ro-bind /etc /etc
+  --ro-bind-try D D            for /bin /sbin /lib /lib64 /opt
+  --proc /proc --dev /dev --dir /tmp
+  --ro-bind T T                for each toolchain folder
+  --bind PRIVATE PRIVATE
+  --bind WORKTREE WORKTREE --ro-bind-try WORKTREE/.git WORKTREE/.git     when writable
+  --ro-bind WORKTREE WORKTREE                                            when not
+  --remount-ro / --chdir WORKTREE
+  /bin/sh -c SCRIPT sh ARGS…
+  ```
+
+  For `.Local` the program is `/usr/bin/pasta` with `--quiet -t none -T auto -u none -U none -- /usr/bin/bwrap …`, for `.Full` with `--quiet --config-net --no-map-gw -t none -T none -u none -U none -- /usr/bin/bwrap …`. In both, `--unshare-net` is left out of `bwrap`, because `pasta` has already made the network. For `.Full` also `--ro-bind-try /run/systemd/resolve /run/systemd/resolve`, where many systems keep the file that `/etc/resolv.conf` points to. That folder holds no secrets.
+
+  The environment is `HOME`, `TMPDIR` (both the private folder), `PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin` and `LANG=C.UTF-8`. Paths go through the same check as today, so `BadPath` means the same on both. `watches_files` needs nothing on Linux.
+- [ ] **3. It must be there.** Any other system answers `NotReady` with "Hades cannot protect this computer from agents' commands yet, so agents cannot run any." On Linux `run_job` and `spawn_sandboxed` first run the same command line with the script `exit 0`, which takes about 15 ms. If the program is missing or it does not end with 0, they fail with `NotReady`, and the command never starts. `why` says in plain words what is missing: "Agents cannot run commands, because bubblewrap is not installed." (or passt, for the network), or "… because this computer does not let bubblewrap start: FIRST LINE OF ITS OUTPUT". On the Mac nothing new is run. Every place that catches `SandboxError` shows `why`. A comment beside the check says that it runs before each command, so that a change made while Hades is open is noticed.
+- [ ] **4. Staging files,** `stage.blood`: `pub fn stage_all(p: GitPlace) … fails { std.sys.IoError, GitError }` replaces every `git add --all` in the engine (`commit`, `live_change`, `testrun`). It does the same as `git add --all`, and never lets git look inside a nested repository:
+  1. `ls-files -s`, not `-z`: git then writes strange names in ASCII with quotes. The links are the lines that begin with `160000 `, the path is after the tab. A quoted path among them fails with `GitError.Failed`, because it could not be named exactly below.
+  2. A link whose folder is gone or is no folder any more: `update-index --force-remove -- PATH`.
+  3. `-c advice.addEmbeddedRepo=false add --all -- .` and for every link that is left `:(exclude,top,literal)PATH`.
+  4. The links again. For each new one `update-index --force-remove -- PATH`, for a quoted path with the quoted form on the standard input of `update-index --force-remove --stdin`. Then fail with `GitError.Failed`: "The folder PATH holds a repository of its own. Remove its .git folder." It must fail the second time too.
+
+  The engine's `git_raw` keeps its order of arguments, so `-c` may need to go before the command: look how `SAFE` does it, and add the advice there if that is simplest. In `merge.blood` the `diff --name-only --diff-filter=U` gets `--ignore-submodules=dirty`.
+
+  Tests, in the order to write them, with real git in a temporary folder: a nested repository whose `.gitattributes` names a filter and whose own settings name a program for `filter.e.clean` that writes a file. First show that `git add --all`, twice, with a change of the same length in between, does start it (the control). Then that `stage_all`, `Workspace.is_clean`, `set_aside`, the commit, a merge and the live change never start it, also when the link is in the last commit already. Then that `stage_all` writes the same tree as `git add --all` for: new, changed, deleted, executable and linked files, names with a space, a quote, a tab and an umlaut, a file that became a folder and the other way round, an ignored file that is tracked, a conflict that was resolved and one resolved by deleting, and a submodule that was removed.
+- [ ] **5. Paths of git.** `git_raw` and `find_element.blood` use one constant for the program and one for its `PATH`. The `PATH` also holds `/usr/local/bin`. They are the same on both systems.
+- [ ] **6. The sandbox's tests** run on both systems. In `sandbox_tests.blood` the escapes become three lists: for both, for the Mac (the ones with `security`, `open`, `osascript`, `launchctl`, `sandbox-exec`, `kill -0 $PPID`, the server on 127.0.0.1, `.git` in a new folder) and for Linux:
+
+  ```
+  ls /run/user
+  unshare -U true
+  bwrap --ro-bind / / cat SECRET
+  test "$(ls /proc | grep -c '^[0-9]')" -gt 20
+  echo x > /tmp/evil
+  echo x > /etc/evil
+  mount -t tmpfs none /mnt
+  python3 -c 'import socket; socket.create_connection(("127.0.0.1", 631), 2)'
+  python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("\0/tmp/.X11-unix/X0")'
+  ```
+
+  The ordinary tools for Linux are `python3`, `make`, `git --version`, and `cc a.c -o a && ./a`. The control test keeps the scripts that work on both. A test that is only for one system returns at once on the other. Two tests of `boxed` for Linux, for each kind of network, run on the Mac too.
+- [ ] **7. Check:** `blood check`; lint of `hades.engine` and `hades.app`; all tests of `hades.engine`; the tests of `hades.app` whose names or files are about previews and tests runs; the last run with `BLOOD_NO_VERDICT_CACHE=1`.
+- [ ] **8. Commit:** `feat: agents' commands are protected on Linux too, and git never looks inside a nested repository`. Write the report.
+
+---
+
+### Task 2: Keys, browser, clipboard and the app's own parts
+
+**Files:** `charon/client/browser.blood`, `charon/client/keychain.blood`, `charon/client/package.blood`, new `charon/client/secret_service.blood`; `charon/core/rules.blood` (one message), `charon/example/*.blood`; `pkg/app/main.blood`, `pkg/app/titlebar.blood`, `pkg/app/avatar.blood`, `pkg/app/package.blood`, `pkg/app/web_look.blood` (one message), `pkg/app/new_task_view.blood`, `pkg/app/settings_view.blood`, `pkg/app/gallery.blood` if it provides a renamed layer, new `pkg/app/computer.blood`, new `pkg/app/desktop.blood`; delete `pkg/app/mac/avatar.m`; their `_tests` files. Nothing else. `pkg/engine` and `pkg/app/preview_runs.blood` belong to the other agent.
+
+- [ ] **1. Browser and clipboard.** `MacBrowser` becomes `SystemBrowser`, `MacClipboard` becomes `SystemClipboard`. A plain function answers program, arguments and standard input for a system. The Mac's stays as it is. Linux: `/usr/bin/xdg-open ADDRESS`, with the comment that the address is then an argument, that browsers there get it as one anyway, and that the check of who answers (PKCE and state) does not depend on it staying unseen. Clipboard: `/usr/bin/wl-copy` when `WAYLAND_DISPLAY` is set, otherwise `/usr/bin/xclip -selection clipboard`, always through standard input. Both keep running behind a finished parent, so nothing may wait for a pipe. Any other system fails with `.Failed`.
+- [ ] **2. Keys.** `charon.client.Keychain` becomes `charon.client.SystemKeys`, one layer of `ui.desktop.CredentialHost` for all systems. On the Mac it is today's code. On Linux it uses `/usr/bin/secret-tool`, in `secret_service.blood`:
+  - A secret goes in and out as base64, in pieces of 8,000 characters, because `secret-tool` cuts at 8,192 without saying so. `store --label=Hades service S account A part N` with the piece on standard input, N from 0. The label is the name of the service, not the word Hades, because `charon` knows no Hades. A piece shorter than 8,000 is the last. When the last is exactly 8,000 long, `clear` of the next part follows, so that no old piece is read.
+  - `lookup service S account A part N`: 0 is found; 1 with nothing on standard error is `NotFound`; 1 with words there is `AccessDenied` ; a program that is missing is `Unsupported`. Bad base64 is `Failed`.
+  - `clear service S account A` removes all parts. Deleting what is not there answers what the Mac answers today.
+  - Read the output of `lookup` through a pipe into memory that is cleared after use, as `keychain.blood` does. No secret is ever an argument, in a message or in a file. The time limit is 60 seconds for `lookup` and `store`, because the system may ask the person to unlock, and 10 for `clear`.
+  - What the app says when the keys cannot be used stays, but look at what a person on Linux without a key service reads. It must say what to do: "Hades keeps keys in your system's password store, and none is running. Install gnome-keyring or KeePassXC and libsecret, then open Hades again." Add this only where a message for `Unsupported` or `AccessDenied` exists already, in files you own. Otherwise write the place into the report.
+  - Tests with a stand-in for `std.sys.Process`, or with a script in a temporary folder in place of the program if that is how the tests there do it: 5 bytes, 7,999, 8,000 and 20,000 characters, a shorter secret after a longer one, not found, no service, and a secret with bytes that are no text.
+- [ ] **3. The extern services** `KeychainCalls` and `TitleBar` have a C half only on the Mac. Follow `WebPaneSys` and `WebPane.Mac` in `browser_pane_service.blood`: `@target(os: "macos")` on the extern, a layer that does nothing elsewhere. `main` must link on Linux. If you find a way to compile for Linux on this Mac that needs no download, use it, for example `blood build … --target aarch64-unknown-linux-musl --emit ir`, and say in the report what it showed.
+- [ ] **4. Pictures of people.** `hades_decode_avatar`, `AvatarDecoder` and `mac/avatar.m` go away, and `ImageIO` with them if nothing else needs it. Blood's own `image` package decodes on every system: refuse more than 262,144 bytes, and more than 2,048 points on a side before decoding, crop to the middle square, resize to 96, flatten on the same grey (0.16). Any failure is no picture. Add `Dep { name: "image", source: .Blood }`. Look at `Caps` and `probe` in `~/.cache/blood-src/blood/pkg/image`. Tests: a PNG and a JPEG made with the package's own encoders, wide, tall and see-through, a file that is cut off, one that claims 60,000 x 60,000, and an empty one.
+- [ ] **5. `computer.blood`:** `computer_name`, `reduce_motion`, `data_dir` and `open_home` move there from `main.blood`, which has 358 lines. Linux: the name is the first line of `/etc/hostname`, otherwise `/usr/bin/hostname`. Motion is reduced when `/usr/bin/gsettings get org.gnome.desktop.interface enable-animations` answers `false`; no program or no setting means motion is on. The data folder is `$XDG_DATA_HOME/hades` when that is set and begins with `/`, otherwise `$HOME/.local/share/hades`. On the Mac it stays `$HOME/Library/Application Support/Hades`. **A test holds that path word for word: a change would hide the person's own data.** Another system gets `$HOME/.hades`. Without `HOME` the start fails with a message, not with a folder under `/var/empty`.
+- [ ] **6. `desktop.blood`:** choosing a folder, opening an address and showing a file. On the Mac `ui.desktop`, as today. Linux: `/usr/bin/xdg-open ADDRESS`, only for `http://` and `https://`; showing a file opens its folder. The folder picker is `/usr/bin/zenity --file-selection --directory --title=…`, otherwise `/usr/bin/kdialog --getexistingdirectory`. It is started and then looked at on each turn of the window's loop, as `keep_shells` does with the shells, because a window that waits is called dead by the desktop. One picker at a time. Exit code 1 is Cancel. Without either program `s.problem` says "This computer has no folder picker. Type the folder's path instead." Closing Hades ends the picker.
+- [ ] **7. Words and places.** `charon/core/rules.blood`: "Plain http is only for this computer." `web_look.blood`: "Pictures of pages are not available on this computer yet." The hint in the folder field: "Full path of the project's folder". The one for toolchains: "Full paths of folders". "This Mac" in `charon/example` becomes "This computer". The comments and names that say Mac where all systems are meant, such as the bundle `Mac` in `main.blood` (then `Computer`). `ui.desktop` on the Mac needs no mention. In `titlebar.blood` the 84 points at the left are room for the Mac's three buttons: one function `window_buttons_w()` answers 84 there and 12 elsewhere, and all three places use it. Correct the tests and gallery scenes that hold the old words.
+- [ ] **8. Wiring.** `main.blood` provides the renamed layers and stays under 360 lines. `charon/README.md` says what a Linux app needs: `libsecret` with a key service, `xdg-utils`, and `wl-clipboard` or `xclip`.
+- [ ] **9. Check:** `blood check`; lint of the packages you changed; all tests of `charon.client`, `charon.core`, `hades.accounts` and `hades.app`, the last run with `BLOOD_NO_VERDICT_CACHE=1`; `charon/check.sh`; `scripts/check-crypto.sh`; a build of `hades.app.main.main` into `/tmp/hades-system`. Do not start it.
+- [ ] **10. Commit:** `feat: keys, browser, clipboard and folders work on Linux too`. Write the report.
+
+---
+
+## After both, by the reviewer
+
+- [ ] Read both changes, merge, `blood check`, all tests on the Mac.
+- [ ] In Debian, in Docker: the tests of `hades.engine`, `charon.client` and the new files of `hades.app`; `secret-tool` with a real key service; `hades.app.main.main` is built and opens under X11.
+- [ ] On the Mac, with a data folder for trials: sign-in, a key that was saved before is still found, invite link on the clipboard, folder picker, a picture of a person, a task that runs commands, a preview.
+- [ ] Later, on real Linux: Wayland, the picker, the key service's question to unlock.
+- [ ] Not in this step: the Browser tool and pictures of pages on Linux, previews that a browser outside reaches, own fonts, packages, and all of Windows.

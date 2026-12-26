@@ -58,8 +58,10 @@ why. It never runs them unprotected without the person knowing.
   wrapper named in `BLOOD_CC` that leaves that flag out gets past it. To be reported to Blood.
 - The typeface of our headings comes with macOS. Linux fell back to a plain one, so Hades has to bring its own fonts.
 - The folder field still shows `/Users/you/code/project` on every system.
-- (b) **Promising.** In `bubblewrap` a command could write in its folder, and could not read a file in the home folder,
-  write to the system or reach the network. The Mac's full list of escapes is still to be tried.
+- (b) **Yes, with two additions.** `bubblewrap` kept a command away from the home folder, the system, the desktop's sockets
+  and the network. The network choices need `pasta` from the package `passt`. It cannot forbid a new `.git` folder, and such a
+  folder made Hades' own git start a program of the agent. So Hades stages files in a way that never looks inside one, on
+  every system. The full list of escapes runs as a test, see the plan `2026-12-25-system-parts.md`.
 - (c) **Partly**, on Windows 11 x64 with Blood 0.0.21, clang 22 and SDK 10.0.26100. The whole workspace passes `blood check`,
   and small programs run. Of the 670 tests that reach `hades.core`, 68 passed, 71 failed and 531 could not be built.
   - The 531 need window code, and nearly all stop at Blood's issue 214, open since 2026-12-22: clang's `intrin.h` holds
@@ -101,7 +103,7 @@ server's folder opened by another member's Hades goes on as the server.
 | | Mac | Linux | Windows |
 |---|---|---|---|
 | Package | `.dmg`, signed and checked by Apple | `.tar.gz` and an AUR package first, then AppImage | Installer, signed |
-| Needs | macOS 15, Apple chip | x64 or ARM, a Vulkan driver, `git`, `bubblewrap` | Windows 11, `git` |
+| Needs | macOS 15, Apple chip | x64 or ARM, a Vulkan driver, `git`, `bubblewrap`, `passt`, `libsecret` | Windows 11, `git` |
 
 - **First run** looks for what is missing, such as Git, and says how to get it. Nothing needs a developer tool.
 - **Version and updates:** About shows the version. Once a day Hades asks GitHub for the newest one and offers it. A
