@@ -101,6 +101,8 @@ priv fn serve_accounts(dir: str, a: Account, w: hades.app.Wires) needs { hades.a
 /// The client for one server, until it is told to end. The key is only for the server inside this app.
 priv fn work_with(a: Account, server: str, device: str) needs { charon.client.Working } {
     let ours = server == hades.accounts.ADDRESS
+    // The client keeps a sign-in under `Hades sign-in` with the server as its account.
+    // A new name made for it belongs in entries_of in key_shelf.blood.
     let set = charon.client.Settings { app: "Hades", server: server.clone(), device: device.clone(), key: if ours { a.key.clone() } else { "" } }
     if ours { provide { hades.accounts.OnlyOurs(a.up) } { charon.client.work(set, a.wires) } } else { charon.client.work(set, a.wires) }
 }
@@ -143,7 +145,7 @@ priv fn open_outside(mut s: hades.app.State) needs { ui.desktop.Host } {
     try { ui.desktop.open_url(s.browser.address)? } catch { e => s.problem = "The browser did not open: $e" }
 }
 
-priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, avatars: hades.app.Avatars, fonts_dir: str) needs { ui.WindowHost, ui.desktop.Host, hades.app.FolderDialog, hades.app.TitleBar, hades.app.WebPane, Shells, charon.client.Clipboard } {
+priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, avatars: hades.app.Avatars, fonts_dir: str) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, hades.app.FolderDialog, hades.app.TitleBar, hades.app.WebPane, Shells, charon.client.Clipboard } {
     let still = s.still
     let account = a.wires
     let server = hades.app.server_of(s.settings.config)
@@ -170,7 +172,10 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
             let _ = take_outside(mut s, w, account)
             // Nothing is done yet if it would lose text that is not saved: the window asks first.
             if s.gate(m) is .Some(go) {
-                if go is .Quit && s.ask_to_quit() { cmds.quit() }
+                if go is .Quit && s.ask_to_quit() {
+                    if s.ask_to_quit_keys() { cmds.quit() }
+                }
+                if go is .KeyShelf(km) && hades.app.take_key_shelf(mut s, km) { cmds.quit() }
                 if go is .TitleBarDoubleClick { hades.app.TitleBar.double_click() }
                 if go is .Auth(auth_msg) { s.auth.update(auth_msg, account) }
                 if go is .ChooseFolder { hades.app.choose_folder(mut picker, mut s, w) }
@@ -185,7 +190,7 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
                 let msg_focus = go is .MessageMate && s.can_message_mate()
                 for c in hades.app.update(mut s, go) { w.send(c) }
                 if msg_focus && s.peek is .None && s.files.ask is .None && s.screen is .Line { cmds.focus(hades.app.message_field_id()) }
-                if s.take_quit() { cmds.quit() }
+                if s.take_quit() && s.ask_to_quit_keys() { cmds.quit() }
             }
             for j in hades.app.take_file_jobs(mut s) { let _ = w.work.try_send(j.clone()) }
             for j in hades.app.take_preview_jobs(mut s) { let _ = w.preview.try_send(j.clone()) }
@@ -228,8 +233,8 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
 }
 
 /// A window with nothing behind it, for a start that failed. Otherwise the person would see nothing at all.
-priv fn show_stopped(why: str, file: str, fonts_dir: str) needs { ui.WindowHost, ui.desktop.Host, hades.app.TitleBar } {
-    let s = hades.app.State { screen: .Stopped, stopped: hades.app.Stopped { why: why.clone(), file: file.clone() }, settings: hades.app.draft_of(hades.app.default_config("device")) }
+priv fn show_stopped(why: str, file: str, fonts_dir: str, test_folder: bool) needs { ui.WindowHost, ui.desktop.Host, hades.app.TitleBar } {
+    let s = hades.app.State { screen: .Stopped, stopped: hades.app.Stopped { why: why.clone(), file: file.clone() }, settings: hades.app.draft_of(hades.app.default_config("device")), test_folder }
     let r = ui.app.Runner.open<ui.app.Main, hades.app.Msg>()
     r.set_fonts(hades.app.fonts(fonts_dir))
     while r.next(
@@ -251,8 +256,20 @@ priv fn why_stopped(e: std.sys.IoError, dir: str) -> (str, str) {
     ("Hades could not use its data folder. ${if e.path.is_empty() { dir.clone() } else { e.path.clone() }}: ${e.kind}.", dir.clone())
 }
 
+/// Makes `dir` before it is resolved, and resolves the usual folder when there is one. With no
+/// home folder the usual path is empty, so every folder counts as a test folder.
+priv fn prepare_dir(dir: str, usual: Option<str>) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let real = std.path.resolve(dir)?
+    let usual_real = match usual {
+        .Some(found) => std.path.resolve(found)?,
+        .None => "",
+    }
+    (real, usual_real)
+}
+
 /// Opens everything saved and runs until the window closes.
-priv fn run_app(dir: str) needs { Computer, hades.app.WebLook, hades.accounts.Machine, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, hades.app.TitleBar, hades.app.WebPane, hades.app.FolderDialog, hades.app.Typefaces, Shells, charon.crypto.System } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
+priv fn run_app(dir: str, test_folder: bool) needs { Computer, hades.app.WebLook, hades.accounts.Machine, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, hades.app.TitleBar, hades.app.WebPane, hades.app.FolderDialog, hades.app.Typefaces, Shells, charon.crypto.System } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
     let lock = hades.app.open_home(dir)?
     defer std.sys.Fs.close_quiet(move lock)
     let fonts_dir = hades.app.font_dir(dir)
@@ -281,7 +298,7 @@ priv fn run_app(dir: str) needs { Computer, hades.app.WebLook, hades.accounts.Ma
             let accounts = fork { serve_accounts(dir, a, w) }
             let account = fork { keep_account(a, hades.app.server_of(config)) }
             provide { charon.client.SystemClipboard(std.sys.Env.var("WAYLAND_DISPLAY") is .Some(display) && !display.is_empty()) } {
-                open_window(hades.app.State { screen: .Splash, settings: hades.app.draft_of(config), still, keys_file_there, terminal: hades.app.TerminalState { root: dir.clone() } }, w, a, avatars, fonts_dir)
+                open_window(hades.app.State { screen: .Splash, settings: hades.app.draft_of(config), still, keys_file_there, test_folder, terminal: hades.app.TerminalState { root: dir.clone() } }, w, a, avatars, fonts_dir)
             }
             avatars.requests.close()
             hades.app.close_services(w)
@@ -317,30 +334,47 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out(line) ?? ()
             return 0
         }
+        let usual = hades.app.data_dir()
         let dir = if args.len() > 0 { args[0].clone() } else {
-            match hades.app.data_dir() {
+            match usual.clone() {
                 .Some(found) => found,
                 .None => {
                     let why = "HOME is not set, so Hades does not know where its data folder is."
                     std.sys.Stdio.eprintln("Hades could not start: $why")
-                    show_stopped(why, "", "")
+                    show_stopped(why, "", "", false)
                     return 1
                 }
             }
         }
-        let (why, file) = try {
-            run_app(dir)?
-            ("", "")
-        } catch {
-            std.sys.IoError { kind, path } => why_stopped(std.sys.IoError { kind, path: path.clone() }, dir)
-            hades.app.BadConfig.Field(text) => (text.clone(), "$dir/settings.json")
-            e => ("The log at $dir/hades.db cannot be opened ($e). Check that this computer has free space and try again. If that does not help, put back a copy of the file, or move it away to start with no tasks.", "$dir/hades.db")
+        let prepared: std.Result<(str, str), std.sys.IoError> = try { .Ok(prepare_dir(dir, usual)?) } catch { e => .Err(e) }
+        let (real, usual_real) = match prepared {
+            .Ok(found) => found
+            .Err(e) => {
+                let (why, file) = why_stopped(e, dir)
+                std.sys.Stdio.eprintln("Hades could not start: $why")
+                let fonts_dir = hades.app.font_dir(dir)
+                let _ = hades.app.use_typefaces(fonts_dir)
+                show_stopped(why, file, fonts_dir, false)
+                return 1
+            }
         }
-        if why.is_empty() { return 0 }
-        std.sys.Stdio.eprintln("Hades could not start: $why")
-        let fonts_dir = hades.app.font_dir(dir)
-        let _ = hades.app.use_typefaces(fonts_dir)
-        show_stopped(why, file, fonts_dir)
-        1
+        let tail = hades.app.shelf_tail(real.clone(), usual_real)
+        let test_folder = !tail.is_empty()
+        provide { hades.app.TailedKeys(tail) } {
+            let (why, file) = try {
+                run_app(real.clone(), test_folder)?
+                ("", "")
+            } catch {
+                std.sys.IoError { kind, path } => why_stopped(std.sys.IoError { kind, path: path.clone() }, real.clone())
+                hades.app.BadConfig.Field(text) => (text.clone(), "$real/settings.json")
+                e => ("The log at $real/hades.db cannot be opened ($e). Check that this computer has free space and try again. If that does not help, put back a copy of the file, or move it away to start with no tasks.", "$real/hades.db")
+            }
+            if why.is_empty() { return 0 }
+            std.sys.Stdio.eprintln("Hades could not start: $why")
+            let fonts_dir = hades.app.font_dir(real)
+            let _ = hades.app.use_typefaces(fonts_dir)
+            show_stopped(why, file, fonts_dir, test_folder)
+            1
+        }
     }
 }
