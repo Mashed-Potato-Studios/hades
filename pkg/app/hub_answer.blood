@@ -1,6 +1,7 @@
 /// The hub answering, resolving, judging and marking a draft ready, and looking up an unclear answer.
 namespace hades.app
 
+@derive(Eq, Show)
 priv enum WriteEnd { Done, NotSent, Unknown }
 
 @derive(Eq, Show)
@@ -124,6 +125,19 @@ priv fn recent_time(at: str, press_s: u64) -> bool {
 
 priv fn own_recent(item: hades.github.Said, want: str, press_s: u64) -> bool {
     item.mine && item.text == want && recent_time(item.at.clone(), press_s)
+}
+
+/// The time of the first press that may have arrived, if there was one.
+priv fn unclear_since(h: HubRun, key: str) -> Option<u64> {
+    for u in h.unclear {
+        if u.0 == key { return .Some(u.1) }
+    }
+    .None
+}
+
+priv fn keep_unclear(mut h: HubRun, key: str, first_s: u64, end: WriteEnd) {
+    h.unclear = h.unclear.filter { u => u.0 != key }
+    if end != .Done { h.unclear.push((key.clone(), first_s)) }
 }
 
 priv fn found_reply(page: hades.github.PullPage, place: str, want: str, press_s: u64) -> bool {
@@ -273,23 +287,29 @@ pub fn hub_answer_ask(
                 .Ok(p) => p,
                 .Err(e) => { fail_answer(w, mut h, what, press, e); return }
             }
-            let from_unclear = h.unclear_press == press
-            h.unclear_press = ""
+            // The commit is left out: a newer commit does not unsend an answer.
+            let key = answer_press(repo.clone(), to.clone(), number, thread.clone(), "")
+            let since = unclear_since(h, key.clone())
             let stamp = now_s()
-            if from_unclear {
+            if since is .Some(first) {
                 let want = hades.github.pull_text(text.clone(), 20_000u64)
-                if found_reply(page.clone(), thread.clone(), want, stamp) {
+                if found_reply(page.clone(), thread.clone(), want, first) {
+                    keep_unclear(mut h, key.clone(), first, .Done)
                     write_done(w, what, press)
                     return
                 }
             }
             let said = if thread == PULL_EVERYBODY { "comment:" } else { thread.clone() }
             match try hades.github.GitHub.reply(g.clone(), said, page.id.clone(), text.clone()) {
-                .Ok(_) => write_done(w, what, press),
+                .Ok(_) => {
+                    keep_unclear(mut h, key.clone(), stamp, .Done)
+                    write_done(w, what, press)
+                }
                 .Err(e) => {
                     if e is .Unclear {
-                        h.unclear_press = press.clone()
-                        write_failed_end(w, what, press, reply_end(g, owner, name, number, thread, text, stamp))
+                        let end = reply_end(g, owner, name, number, thread, text, stamp)
+                        keep_unclear(mut h, key, since ?? stamp, end)
+                        write_failed_end(w, what, press, end)
                     } else { fail_answer(w, mut h, what, press, e) }
                 }
             }
@@ -314,23 +334,27 @@ pub fn hub_answer_ask(
                 hub_did_press(w, what, "Write what should change first.", press)
                 return
             }
-            let from_unclear = h.unclear_press == press
-            h.unclear_press = ""
+            let since = unclear_since(h, press.clone())
             let stamp = now_s()
-            if from_unclear {
+            if since is .Some(first) {
                 let want = hades.github.pull_text(text.clone(), 20_000u64)
-                if found_judge(page.clone(), approve, want, stamp) {
+                if found_judge(page.clone(), approve, want, first) {
+                    keep_unclear(mut h, press.clone(), first, .Done)
                     write_done(w, what, press)
                     return
                 }
             }
             let g2 = g.clone()
             match try hades.github.GitHub.judge(g2, page.id.clone(), commit.clone(), approve, text.clone()) {
-                .Ok(_) => write_done(w, what, press),
+                .Ok(_) => {
+                    keep_unclear(mut h, press.clone(), stamp, .Done)
+                    write_done(w, what, press)
+                }
                 .Err(e) => {
                     if e is .Unclear {
-                        h.unclear_press = press.clone()
-                        write_failed_end(w, what, press, judge_end(g, owner, name, number, approve, text, stamp))
+                        let end = judge_end(g, owner, name, number, approve, text, stamp)
+                        keep_unclear(mut h, press.clone(), since ?? stamp, end)
+                        write_failed_end(w, what, press, end)
                     } else { fail_answer(w, mut h, what, press, e) }
                 }
             }
@@ -351,12 +375,10 @@ pub fn hub_answer_ask(
                 write_done(w, what, press)
                 return
             }
-            h.unclear_press = ""
             match try hades.github.GitHub.resolve(g.clone(), thread.clone()) {
                 .Ok(_) => write_done(w, what, press),
                 .Err(e) => {
                     if e is .Unclear {
-                        h.unclear_press = press.clone()
                         write_failed_end(w, what, press, resolve_end(g, owner, name, number, thread))
                     } else { fail_answer(w, mut h, what, press, e) }
                 }
@@ -386,12 +408,10 @@ pub fn hub_answer_ask(
                 write_done(w, what, press)
                 return
             }
-            h.unclear_press = ""
             match try hades.github.GitHub.ready(g.clone(), page.id.clone()) {
                 .Ok(_) => write_done(w, what, press),
                 .Err(e) => {
                     if e is .Unclear {
-                        h.unclear_press = press.clone()
                         write_failed_end(w, what, press, ready_end(g, owner, name, number))
                     } else { fail_answer(w, mut h, what, press, e) }
                 }

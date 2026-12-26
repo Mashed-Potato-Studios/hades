@@ -227,7 +227,7 @@ priv fn as_do_review(mut st: AsState, root: std.json.Value, query: str, log: std
         }
         let _ = log.try_send("MADE resolve")
         if st.mode == "lose-resolve-cut" { st.page_cut = true }
-        if st.mode == "lose-resolve-readfail" { st.mode = "fail-page" }
+        if st.mode == "lose-resolve-readfail" { st.mode = "fail-page"; return as_json(502, "{}") }
         if st.mode == "lose-resolve" || st.mode == "lose-resolve-cut" || st.mode == "lose-resolve-readfail" {
             return as_json(502, "{}")
         }
@@ -240,7 +240,7 @@ priv fn as_do_review(mut st: AsState, root: std.json.Value, query: str, log: std
         st.draft = false
         let _ = log.try_send("MADE ready")
         if st.mode == "lose-ready-cut" { st.page_cut = true }
-        if st.mode == "lose-ready-readfail" { st.mode = "fail-page" }
+        if st.mode == "lose-ready-readfail" { st.mode = "fail-page"; return as_json(502, "{}") }
         if st.mode == "lose-ready" || st.mode == "lose-ready-cut" || st.mode == "lose-ready-readfail" {
             return as_json(502, "{}")
         }
@@ -260,7 +260,7 @@ priv fn as_do_review(mut st: AsState, root: std.json.Value, query: str, log: std
     })
     let _ = log.try_send("MADE review $event")
     if st.mode == "lose-review-cut" { st.page_cut = true }
-    if st.mode == "lose-review-readfail" { st.mode = "fail-page" }
+    if st.mode == "lose-review-readfail" { st.mode = "fail-page"; return as_json(502, "{}") }
     if st.mode == "lose-review" || st.mode == "lose-review-cut" || st.mode == "lose-review-readfail" || st.mode == "lose-review-other" {
         return as_json(502, "{}")
     }
@@ -366,14 +366,17 @@ test "a reply sends one comment with the text and commit on show, a lost answer 
             let why1 = as_wait_did_for(w, "answer", 5_000_000_000)
             assert why1 == "GitHub did not answer. Check your connection and try again."
             assert hs_count(hs_drain(log), "addPullRequestReviewThreadReply") == 0u64
-            let _ = control.try_send("mode:lose-reply")
+            let _ = control.try_send("mode:lose-reply-readfail")
             let _ = w.hub.try_send(ask.clone())
             let why2 = as_wait_did_for(w, "answer", 5_000_000_000)
-            assert why2 == ""
+            assert why2 == "Hades does not know whether it was sent. Look on GitHub before you try again."
             let logs = hs_drain(log)
             assert hs_count(logs.clone(), "addPullRequestReviewThreadReply") == 1u64
             assert hs_count(logs.clone(), HS_TOKEN) == 0u64
+            // Another press in between does not make Hades forget.
             let _ = control.try_send("mode:ok")
+            let _ = w.hub.try_send(as_resolve_ask(r.repo.clone(), "thread:T1"))
+            assert as_wait_did_for(w, "resolve", 5_000_000_000) == ""
             let _ = w.hub.try_send(ask.clone())
             let why3 = as_wait_did_for(w, "answer", 5_000_000_000)
             assert why3 == ""
@@ -437,10 +440,10 @@ test "a verdict goes with the commit on show, refuses when the head moved, and i
             assert hs_count(hs_drain(log), "MADE review") == 0u64
 
             let _ = control.try_send("head:h1")
-            let _ = control.try_send("mode:lose-review")
+            let _ = control.try_send("mode:lose-review-readfail")
             let _ = w.hub.try_send(as_judge_ask(r.repo.clone(), "h1", true, "Looks good now."))
             let why3 = as_wait_did_for(w, "judge", 5_000_000_000)
-            assert why3 == ""
+            assert why3 == "Hades does not know whether it was sent. Look on GitHub before you try again."
             assert hs_count(hs_drain(log), "MADE review APPROVE") == 1u64
 
             let _ = control.try_send("mode:ok")
@@ -669,10 +672,10 @@ test "a verdict for a new commit is sent even when the page holds the same recen
             assert logs.any { l => l.contains("MADE review APPROVE") }
 
             let _ = control.try_send("head:h3")
-            let _ = control.try_send("mode:lose-review")
+            let _ = control.try_send("mode:lose-review-readfail")
             let _ = w.hub.try_send(as_judge_ask(r.repo.clone(), "h3", true, "Again."))
             let why2 = as_wait_did_for(w, "judge", 5_000_000_000)
-            assert why2 == ""
+            assert why2 == "Hades does not know whether it was sent. Look on GitHub before you try again."
             assert hs_count(hs_drain(log), "MADE review APPROVE") == 1u64
             let _ = control.try_send("mode:ok")
             let _ = w.hub.try_send(as_judge_ask(r.repo.clone(), "h3", true, "Again."))
@@ -859,4 +862,25 @@ test "a write found on a cut page is done, and a cut page without it is unknown,
         std.sync.Channel.release(move log)
         drop_wires(move w)
     }
+}
+
+test "an unclear press is looked up from its first try, however late the next try comes" {
+    let h = HubRun {
+        look: Look {}, login: "maya", stopped: false, wait_until: 0u64,
+        last_list: .None, last_page: .None, last_page_repo: "", last_page_number: 0u64,
+        last_page_seen_s: 0u64, last_diff: "", diff_of: .None, not_found: [],
+        last_look_s: 0u64, last_problem: "", look_trouble: false
+    }
+    assert unclear_since(h, "a") == .None
+    keep_unclear(mut h, "a", 1_000u64, .Unknown)
+    keep_unclear(mut h, "b", 2_000u64, .NotSent)
+    assert unclear_since(h, "a") == .Some(1_000u64)
+    keep_unclear(mut h, "a", 1_000u64, .NotSent)
+    assert unclear_since(h, "a") == .Some(1_000u64) && h.unclear.len() == 2u64
+    keep_unclear(mut h, "a", 1_000u64, .Done)
+    assert unclear_since(h, "a") == .None && unclear_since(h, "b") == .Some(2_000u64)
+    let sent = "2026-12-26T13:00:00Z"
+    let first = said_time_s(sent) ?? 0u64
+    assert recent_time(sent, first)
+    assert !recent_time(sent, first + 600u64)
 }
