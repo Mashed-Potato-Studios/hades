@@ -85,12 +85,16 @@ priv fn send_list_trouble(w: Wires, mut h: HubRun, repo: str, trouble: HubTroubl
     }
 }
 
-priv fn send_page(w: Wires, mut h: HubRun, repo: str, page: hades.github.PullPage, diff: str, seen_s: u64) {
+priv fn send_page(w: Wires, mut h: HubRun, repo: str, page: hades.github.PullPage, diff: Option<str>, seen_s: u64) {
     h.last_page = .Some(page.clone())
     h.last_page_repo = repo.clone()
     h.last_page_number = page.line.number
     h.last_page_seen_s = seen_s
-    h.last_diff = diff.clone()
+    h.last_diff = match diff { .Some(text) => text.clone(), .None => "" }
+    h.diff_of = match diff {
+        .Some(_) => .Some((page.line.head.clone(), page.base_commit.clone())),
+        .None => .None,
+    }
     let _ = w.news.try_send(.Hub(.Page { repo: repo.clone(), pull: page.clone(), diff: diff.clone(), seen_s }))
 }
 
@@ -104,7 +108,11 @@ priv fn send_no_connection(w: Wires, mut h: HubRun, now: u64) {
     if h.last_page_repo == h.look.repo && h.last_page_number == h.look.number {
         if h.last_page is .Some(page) {
             let p = page.clone()
-            let d = h.last_diff.clone()
+            let owns = match h.diff_of {
+                .Some((head, base)) => head == p.line.head && base == p.base_commit,
+                .None => false,
+            }
+            let d: Option<str> = if owns { .Some(h.last_diff.clone()) } else { .None }
             let seen = h.last_page_seen_s
             let _ = w.news.try_send(.Hub(.Page { repo: h.last_page_repo.clone(), pull: p, diff: d, seen_s: seen }))
         }
@@ -194,7 +202,11 @@ priv fn fetch_page_diff(repo: str, number: u64, page: hades.github.PullPage, r: 
                 hades.engine.GitError.Failed { .. } => .Err(()),
             }
             match diff {
-                .Ok(text) => .Some(text),
+                .Ok(text) => {
+                    if text.len > MAX_PULL_PATCH_BYTES {
+                        .Some(cap_pull_diff(text, diff_files(text).len()))
+                    } else { .Some(text) }
+                }
                 .Err(_) => .None,
             }
         }
@@ -214,20 +226,13 @@ priv fn page_on_show(dir: str, w: Wires, mut h: HubRun, repo: str, number: u64, 
         send_page_seen(w, mut h, repo, number, now)
         return
     }
-    let fresh: Option<str> = if known { .None } else { fetch_page_diff(repo, number, page, r, w) }
+    let fresh: Option<str> = if known { .Some(h.last_diff.clone()) } else { fetch_page_diff(repo, number, page, r, w) }
     let got_fresh = fresh is .Some(_)
-    let diff = match fresh {
-        .Some(d) => {
-            h.diff_of = .Some((page.line.head.clone(), page.base_commit.clone()))
-            d
-        }
-        .None => h.last_diff.clone(),
-    }
     if !changed && !got_fresh {
         send_page_seen(w, mut h, repo, number, now)
         return
     }
-    send_page(w, mut h, repo, page, diff, now)
+    send_page(w, mut h, repo, page, fresh, now)
 }
 
 priv fn desk_for_page(w: Wires, mut h: HubRun, repo: str, number: u64, page: hades.github.PullPage, task: Option<hades.core.Task>, url: str, token: str, remote: HubRemote, dir: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {

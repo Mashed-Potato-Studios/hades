@@ -210,7 +210,7 @@ pub fn copy_project(from: hades.core.CopyFrom, place: str, extra: Vec<str>, on_p
 - [x] With submodules: "NAME uses parts from other projects. They were not copied." An empty project goes on with the form of Task 4.
 - [x] Gallery: `start-copy`, `start-copy-busy`, `start-copy-refused`. Commit `feat: copy a project from the internet`.
 
-Done on 2026-12-26. Copied for real by the main session through `copy_project`, without any saved sign-in: a small and a larger public project, one that is not there, and a server that does not exist. Each said the right sentence and left nothing behind. Not tried by hand yet: the form with a real pointer, over ssh, and a private project.
+Done on 2026-12-26. Copied for real by the main session through `copy_project`, without any saved sign-in: a small and a larger public project, one that is not there, and a server that does not exist. Each said the right sentence and left nothing behind. With real clicks on the Mac: a wrong address, **Stop** at 49 % of a large project (no folder and no Git left), a real copy up to **New task**, and a cancelled folder window, after which the form is still there and the keyboard works. Not tried yet: over ssh, a private project, and the form on Omarchy.
 
 ### Task 6: Set up again, and Start fresh
 
