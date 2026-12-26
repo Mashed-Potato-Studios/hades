@@ -168,6 +168,7 @@ Done by the reviewer, written into "What was tried" before Task 5 is given out.
 - [ ] `fetch_linux(commit, version, …) -> Vec<Made>`: starts it with `gh workflow run`, finds the run by commit and time, waits at most 40 minutes, downloads, and compares each SHA-256 with the one in that job's own log.
 - [ ] `install.sh` as in section 4 of the design, for `sh`, without administrator: checks the system and processor; lists missing programs with one line for Arch, Debian or Fedora; copies to `~/.local/share/hades-app/VERSION`; points `~/.local/bin/hades` at it by renaming a new link over the old; writes the menu entry and the icon; says what to do when `~/.local/bin` is not in `PATH`. `install.sh remove` takes away only what it made and says where the data stays. Run twice, it changes nothing.
 - [ ] Tests of `install.sh` in a temporary home: new, again, a second version, remove, a home with a space in its name, a missing program.
+- [ ] `main` asks `charon.crypto.ready()` before it opens anything, and shows "Hades needs OpenSSL 3 or 4. Install it with your system's packages, then open Hades again." in the window for a failed start.
 - [ ] Commit `feat: Linux builds on GitHub and an installer`.
 
 ### Task 6: One program for OpenSSL 3 and 4
@@ -179,6 +180,8 @@ Done by the reviewer, written into "What was tried" before Task 5 is given out.
 - [ ] Commit `fix: Hades on Linux takes the OpenSSL that is there`.
 
 This C file is small and guards secrets: the main session writes it, not the coding agent.
+
+Done on 2026-12-26: right answers with version 4 and with version 3 alone, "failed" with neither, and all tests pass on Omarchy. `charon.crypto.ready()` tells whether a library is there. **Still open:** the sentence at the start, given to Task 5.
 
 ---
 

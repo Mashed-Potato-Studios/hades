@@ -8,11 +8,14 @@ priv struct SavedRun { state: str = "off", address: str = "", why: str = "" }
 /// One app being followed: its output and state, and the child still producing it.
 priv struct Active {
     track: AppTrack, phase: RunPhase, policy: hades.engine.SandboxPolicy, command: str, install: str, child: std.sys.IoChild,
+    reach: ReachState, forwarders: Vec<Forwarder>,
 }
 /// What is kept about one run between output chunks.
 priv struct AppTrack {
-    task: str, gen: u64, secrets: Vec<str>, run: AppRun, raw: str, scan: str, output: str, last: u64, started: u64, sent: bool, found: bool, sixty: bool, dirty: bool, unread: bool,
+    task: str, gen: u64, secrets: Vec<str>, run: AppRun, raw: str, scan: str, output: str, last: u64, started: u64, sent: bool, found: bool, sixty: bool, dirty: bool, unread: bool, printed: str = "",
 }
+/// Where the Linux half reads process files and which forwarder it starts.
+pub struct ReachEnv { pub on: bool, pub proc: str, pub program: str }
 priv fn preview_dir(dir: str) -> str { "$dir/preview" }
 priv fn status_file(dir: str, task: str) -> str { let bytes: [u8] = task; "$dir/preview/run-${std.enc.hex_str(bytes)}.json" }
 /// The last `max` characters of `s`, without cutting one in half.
@@ -77,7 +80,7 @@ priv fn fail_run(dir: str, w: Wires, task: str, why: str) needs { std.sys.Fs } {
     send_changed(w, task, .Failed { why: why.clone() }, "")
 }
 /// Takes in output, finds the first local address, and reports at most twice a second.
-priv fn push_output(dir: str, w: Wires, mut t: AppTrack, bytes: [u8], installing: bool, now: u64) needs { std.sys.Fs } {
+priv fn push_output(dir: str, w: Wires, mut t: AppTrack, bytes: [u8], installing: bool, linux: bool, now: u64) needs { std.sys.Fs } {
     if bytes.len > 0 {
         let chunk = std.text.from_utf8_lossy(bytes)
         t.raw.push(chunk)
@@ -95,7 +98,12 @@ priv fn push_output(dir: str, w: Wires, mut t: AppTrack, bytes: [u8], installing
         if quiet { t.unread = false }
         let upto = if quiet { t.scan.len } else { t.scan.rfind("\n") ?? 0u64 }
         match hades.engine.printed_address(t.scan[0..upto]) {
-            .Some(address) => { t.found = true; t.run = .Running { address }; report(dir, w, mut t, now); return }
+            .Some(address) => {
+                t.found = true
+                if linux { t.printed = address } else { t.run = .Running { address } }
+                report(dir, w, mut t, now)
+                return
+            }
             .None => {}
         }
     }
@@ -165,26 +173,35 @@ priv fn find_active(a: Vec<Active>, task: str) -> Option<u64> {
     for i in 0..a.len() { if a[i].track.task == task { return .Some(i) } }
     .None
 }
+/// Ends every forwarder a stopped or failed app had.
+priv fn abort_forwarders(move fs: Vec<Forwarder>) needs { std.sys.Process } {
+    std.Vec.drain_with<Forwarder>(move fs) { move f =>
+        let Forwarder { child, .. } = move f
+        child.abort()
+    }
+}
 /// Ends a task's app and every process it started, and forgets it.
 priv fn stop_active(dir: str, w: Wires, mut active: Vec<Active>, task: str, tell_off: bool) needs { Desking } {
     let .Some(ix) = find_active(active, task) else { return }
     let old = try { active.remove(ix)? } catch { std.NotFound { .. } => return }
-    let Active { track, child, .. } = move old
+    let Active { track, child, forwarders, .. } = move old
     child.abort()
+    abort_forwarders(move forwarders)
     save_status(dir, task.clone(), .Off)
     if tell_off { send_changed(w, task.clone(), .Off, track.output.clone()) }
 }
 /// Hands a finished child's exit to its run: an install may lead to the app, and an app ends failed.
 priv fn finish_child(dir: str, w: Wires, mut active: Vec<Active>, move old: Active, exit: std.sys.Exit, now: u64) needs { Desking } {
-    let Active { track, phase, policy, command, install, child } = move old
+    let Active { track, phase, policy, command, install, child, forwarders, .. } = move old
     child.abort()
+    abort_forwarders(move forwarders)
     if phase is .Install {
         match exit {
             .Code { code: 0 } => match spawn_sandboxed(policy, command.clone()) {
                 .Ok(got) => {
-                    track.run = .Starting; track.started = now; track.scan = ""; track.found = false; track.sixty = false
+                    track.run = .Starting; track.started = now; track.scan = ""; track.found = false; track.sixty = false; track.printed = ""
                     report(dir, w, mut track, now)
-                    active.push(Active { track, phase: .App, policy, command, install, child: got })
+                    active.push(Active { track, phase: .App, policy, command, install, child: got, reach: ReachState {}, forwarders: Vec.new_linear<Forwarder>() })
                 }
                 .Err(detail) => { track.run = .Failed { why: "The app could not run: $detail${end_dot(detail)}" }; report(dir, w, mut track, now) }
             }
@@ -217,7 +234,7 @@ priv fn start_task(dir: str, w: Wires, mut active: Vec<Active>, task: hades.core
     report(dir, w, mut track, now)
     let made = if installing { spawn_sandboxed(with_network(policy.clone(), .Full), install.clone()) } else { spawn_sandboxed(policy.clone(), command.clone()) }
     match made {
-        .Ok(child) => active.push(Active { track, phase: if installing { .Install } else { .App }, policy, command: command.clone(), install: install.clone(), child }),
+        .Ok(child) => active.push(Active { track, phase: if installing { .Install } else { .App }, policy, command: command.clone(), install: install.clone(), child, reach: ReachState {}, forwarders: Vec.new_linear<Forwarder>() }),
         .Err(detail) => {
             track.run = .Failed { why: if installing { "The packages could not be installed: $detail${end_dot(detail)}" } else { "The app could not run: $detail${end_dot(detail)}" } }
             report(dir, w, mut track, now)
@@ -229,7 +246,7 @@ priv fn take_active(mut active: Vec<Active>, i: u64) -> Option<Active> {
     try { .Some(active.remove(i)?) } catch { std.NotFound { .. } => .None }
 }
 /// Reads what every active app has printed and ends the ones whose command exited.
-priv fn poll_active(dir: str, w: Wires, mut active: Vec<Active>) needs { Desking } {
+priv fn poll_active(dir: str, w: Wires, mut active: Vec<Active>, env: ReachEnv) needs { Desking, std.sys.Random } {
     let buf = std.bytes.Bytes.new()
     let now = std.sys.Clock.now()
     let i: u64 = 0
@@ -239,21 +256,23 @@ priv fn poll_active(dir: str, w: Wires, mut active: Vec<Active>) needs { Desking
         match reading {
             .Err(detail) => {
                 let old = match take_active(mut active, i) { .Some(a) => a, .None => break }
-                let Active { track, child, .. } = move old
+                let Active { track, child, forwarders, .. } = move old
                 child.abort()
+                abort_forwarders(move forwarders)
                 track.run = .Failed { why: "The app's output could not be read: $detail." }
                 report(dir, w, mut track, now)
                 continue
             }
             .Ok(_) => {}
         }
-        push_output(dir, w, mut active[i].track, buf.view_of(), active[i].phase is .Install, now)
+        push_output(dir, w, mut active[i].track, buf.view_of(), active[i].phase is .Install, env.on, now)
         let waited: std.Result<Option<std.sys.Exit>, std.sys.IoError> = try { active[i].child.try_wait()? }
         match waited {
             .Err(e) => {
                 let old = match take_active(mut active, i) { .Some(a) => a, .None => break }
-                let Active { track, child, .. } = move old
+                let Active { track, child, forwarders, .. } = move old
                 child.abort()
+                abort_forwarders(move forwarders)
                 track.run = .Failed { why: "The app could not be watched: ${e.path}: ${e.kind}." }
                 report(dir, w, mut track, now)
                 continue
@@ -262,16 +281,46 @@ priv fn poll_active(dir: str, w: Wires, mut active: Vec<Active>) needs { Desking
             .Ok(.Some(exit)) => {
                 buf.clear()
                 let _ = read_child(mut active[i].child, mut buf, 128u64)
-                if buf.len() > 0 { push_output(dir, w, mut active[i].track, buf.view_of(), active[i].phase is .Install, now) }
+                if buf.len() > 0 { push_output(dir, w, mut active[i].track, buf.view_of(), active[i].phase is .Install, env.on, now) }
                 let old = match take_active(mut active, i) { .Some(a) => a, .None => break }
                 finish_child(dir, w, mut active, move old, exit, now)
                 continue
             }
         }
+        if env.on && active[i].phase is .App && active[i].track.found && !active[i].track.printed.is_empty() {
+            if active[i].reach.address.is_empty() {
+                active[i].reach = start_reach(active[i].track.printed.clone(), now)
+            }
+            let pid = active[i].child.pid()
+            let task = active[i].track.task.clone()
+            let step = step_reach(env.proc, env.program, task, pid.to_u64(), now, mut active[i].reach, mut active[i].forwarders)
+            match step {
+                .Wait => {}
+                .Ready { address } => {
+                    active[i].track.run = .Running { address }
+                    report(dir, w, mut active[i].track, now)
+                }
+                .Failed { why } => {
+                    let old = match take_active(mut active, i) { .Some(a) => a, .None => break }
+                    let Active { track, child, forwarders, .. } = move old
+                    child.abort()
+                    abort_forwarders(move forwarders)
+                    track.run = .Failed { why: why.clone() }
+                    report(dir, w, mut track, now)
+                    continue
+                }
+            }
+        }
         i += 1
     }
 }
-pub fn run_previews(dir: str, w: Wires) needs { Desking } {
+/// The reach work starts when the address was found, not when the app was started.
+pub fn run_previews(dir: str, w: Wires) needs { Desking, std.sys.Random } {
+    let env = ReachEnv { on: std.os.target() is .Linux, proc: "/proc", program: "/usr/bin/pasta" }
+    run_previews_env(dir, w, env)
+}
+/// Runs previews with the read folder and forwarder program as values, so the Linux path can be driven.
+pub fn run_previews_env(dir: str, w: Wires, env: ReachEnv) needs { Desking, std.sys.Random } {
     let _ = try { std.sys.Fs.remove_tree(preview_dir(dir))?; true } catch { std.sys.IoError { .. } => false }
     let _ = try { std.sys.Fs.make_dir_all(preview_dir(dir))?; true } catch { std.sys.IoError { .. } => false }
     let active: Vec<Active> = Vec.new_linear<Active>()
@@ -306,15 +355,16 @@ pub fn run_previews(dir: str, w: Wires) needs { Desking } {
             .Err(.Timeout) => {}
             .Err(.Closed) => keep = false,
         }
-        poll_active(dir, w, mut active)
+        poll_active(dir, w, mut active, env)
     }
     while active.len() > 0 {
         let task = active[0].track.task.clone()
         stop_active(dir, w, mut active, task, false)
     }
     std.Vec.drain_with<Active>(move active) { move a => {
-        let Active { child, .. } = move a
+        let Active { child, forwarders, .. } = move a
         child.abort()
+        abort_forwarders(move forwarders)
     } }
     let _ = try { std.sys.Fs.remove_tree(preview_dir(dir))?; true } catch { std.sys.IoError { .. } => false }
 }

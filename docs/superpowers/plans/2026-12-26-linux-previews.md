@@ -16,6 +16,7 @@ Read "Global Constraints" and "Lessons about Blood" in `2026-12-25-ai-team-step-
 - An app that listens on `::1` only, as Vite often does, needs `-t ::1/HOST:APP` instead: through 127.0.0.1 the page stays empty.
 - `/proc/KID/net/tcp` and `/proc/KID/net/tcp6` list what listens in the app's network: the second field is ADDRESS:PORT in hexadecimal, the fourth is `0A` for a listener. An app on `::1` is `00000000000000000000000001000000:PORT`, on every address `00000000000000000000000000000000:PORT`, on 127.0.0.1 `0100007F:PORT`.
 - The forwarder ends by itself when the app has ended.
+- `pasta` runs with `-T auto`, which opens inside every sandbox each port that somebody listens on outside; so a forwarder on an app's own port makes that app fail with "Address already in use" inside its own network.
 
 ## Task 1: The app can be reached
 
@@ -28,7 +29,7 @@ Read "Global Constraints" and "Lessons about Blood" in `2026-12-25-ai-team-step-
   - `reached_address(address, host_port, six) -> str`: the printed address with the new port. `localhost` stays. `127.0.0.1` becomes `[::1]` when `six`, and `[::1]` becomes `127.0.0.1` when not. Scheme, path, query and fragment stay as they are. When nothing changes the text is the same to the letter.
 - [ ] **In the preview thread, only on Linux.** After `printed_address` finds an address, the run stays `.Starting` until the app can be reached, and only then becomes `.Running` with `reached_address`. At every turn of `poll_active`, without ever waiting there:
   1. read KID from the `children` file, then the two `net` files, until something listens on the port. After 10 seconds go on as if it were `Four`, or `SixOnly` when the printed host is `[::1]`;
-  2. start the forwarder with the same port outside. If it ends within 300 ms, start it with a free port instead: 5 tries, from 49152 upwards at a random place. A forwarder still alive after 300 ms counts;
+  2. start the forwarder with `first_port(task, app_port)` outside: a stable port in 49152..=65535, never the app's port (when the hash lands on it, the next in the range). If it ends within 300 ms, start it with a free port instead: 5 tries, from 49152 upwards at a random place, never the app's own port. A forwarder still alive after 300 ms counts;
   3. when all fail: `.Failed` with "The app runs, but Hades could not open a way to it: " and the first line the forwarder said. The app is then ended too.
 - [ ] The forwarder belongs to `Active`. It ends with the app, on Stop, when the app fails, when a new run replaces it, and when Hades closes. If it ends while the app still runs, start it again once with the same port; the second time, `.Failed` as above.
 - [ ] The Mac does not change: no forwarder, the same turns, the same address. A test fixes that.

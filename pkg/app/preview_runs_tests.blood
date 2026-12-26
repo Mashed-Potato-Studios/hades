@@ -74,6 +74,19 @@ priv fn pv_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(pa
 
 priv fn pv_pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
 
+/// On Linux the app's own network must hear a listener before its address is reached.
+priv fn pv_linux_listen(port: u64) -> str {
+    if std.os.target() is .Linux { "python3 -m http.server $port --bind 0.0.0.0 >/dev/null 2>&1 & " } else { "" }
+}
+
+priv fn pv_shown(task: str, printed: str) -> str {
+    if std.os.target() is .Linux {
+        reached_address(printed, first_port(task, address_port(printed) ?? 0u64), false)
+    } else {
+        printed
+    }
+}
+
 priv fn pv_look(task: str, path: str, width: u64) -> std.Result<hades.engine.PageLook, str> needs { hades.engine.Page } {
     try { .Ok(hades.engine.Page.look(task, path, width)?) } catch {
         hades.engine.PageError.Failed { why } => .Err(why.clone())
@@ -115,13 +128,15 @@ test "Run installs first, reads an address from two pieces, and Stop leaves no p
         let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
-        let script = r#"(trap '' TERM HUP; sleep 30) &
+        let listen = pv_linux_listen(4781)
+        let body = r#"(trap '' TERM HUP; sleep 30) &
 echo $! > child.pid
 echo $$ > main.pid
 printf 'Local: http://localhost:'
 sleep 0.2
 printf '4781/\n'
 while true; do sleep 1; done"#
+        let script = "${listen}${body}"
         let (repo, base) = pv_repo(root, "{}", script)?
         let dir = "$root/data"
         std.sys.Fs.make_dir_all(dir)?
@@ -133,7 +148,7 @@ while true; do sleep 1; done"#
             match pv_wait(w, "t1", "installing", "") { .Changed { run: .Installing, .. } => {}, _ => std.r#test.fail_msg("did not start installing") }
             match pv_wait(w, "t1", "running", "") {
                 .Changed { run: .Running { address }, output, .. } => {
-                    assert address == "http://localhost:4781/"
+                    assert address == pv_shown("t1", "http://localhost:4781/")
                     assert output.contains("installed") && output.contains("Local: http://localhost:4781/")
                 }
                 _ => std.r#test.fail_msg("did not reach running")
@@ -163,13 +178,13 @@ test "a new Run ends the old app, an ending app fails with its exit code, and a 
         scope {
             let pv = fork { hades.app.run_previews(dir, w); true }
             let t = pv_task("t1", repo.clone(), base.clone())
-            let one = "echo $$$$ > old.pid; printf 'http://localhost:5001/\\n'; while true; do sleep 1; done"
+            let one = "${pv_linux_listen(5001)}echo $$$$ > old.pid; printf 'http://localhost:5001/\\n'; while true; do sleep 1; done"
             let _ = w.preview.try_send(PreviewJob.Run { task: t.clone(), command: one, install: "" })
-            match pv_wait(w, "t1", "running", "5001") { .Changed { run: .Running { address }, .. } => assert address == "http://localhost:5001/", _ => std.r#test.fail_msg("first run did not start") }
+            match pv_wait(w, "t1", "running", "5001") { .Changed { run: .Running { address }, .. } => assert address == pv_shown("t1", "http://localhost:5001/"), _ => std.r#test.fail_msg("first run did not start") }
             let old = pv_pid("${dir}/worktrees/t1/old.pid")
-            let two = "echo $$$$ > new.pid; printf 'http://localhost:5002/\\n'; while true; do sleep 1; done"
+            let two = "${pv_linux_listen(5002)}echo $$$$ > new.pid; printf 'http://localhost:5002/\\n'; while true; do sleep 1; done"
             let _ = w.preview.try_send(PreviewJob.Run { task: t.clone(), command: two, install: "" })
-            match pv_wait(w, "t1", "running", "5002") { .Changed { run: .Running { address }, .. } => assert address == "http://localhost:5002/", _ => std.r#test.fail_msg("second run did not start") }
+            match pv_wait(w, "t1", "running", "5002") { .Changed { run: .Running { address }, .. } => assert address == pv_shown("t1", "http://localhost:5002/"), _ => std.r#test.fail_msg("second run did not start") }
             pv_gone(old)
             let fresh = pv_pid("${dir}/worktrees/t1/new.pid")
             let _ = w.preview.try_send(PreviewJob.Run { task: t.clone(), command: "echo bye; exit 7", install: "" })
@@ -196,9 +211,11 @@ test "keys never reach the output, and five apps leave no process when the chann
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
         let key = "sk-preview-secret-0123456789"
-        let script = r#"printf 'key %s\n' sk-preview-secret-0123456789
+        let listen = pv_linux_listen(5199)
+        let body = r#"printf 'key %s\n' sk-preview-secret-0123456789
 printf 'http://localhost:5199/\n'
 while true; do sleep 1; done"#
+        let script = "${listen}${body}"
         let (repo, base) = pv_repo(root, "{}", script)?
         let dir = "$root/data"
         std.sys.Fs.make_dir_all(dir)?
@@ -234,11 +251,13 @@ test "closing the channel ends a silent app and all it started" {
         let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
-        let script = r#"(trap '' TERM HUP; sleep 30) &
+        let listen = pv_linux_listen(5200)
+        let body = r#"(trap '' TERM HUP; sleep 30) &
 echo $! > child.pid
 echo $$ > main.pid
 printf 'http://localhost:5200/\n'
 while true; do sleep 1; done"#
+        let script = "${listen}${body}"
         let (repo, base) = pv_repo(root, "{}", script)?
         let dir = "$root/data"
         std.sys.Fs.make_dir_all(dir)?
@@ -300,10 +319,12 @@ test "AgentPage looks at the running app, starts an agreed command, and checks t
         let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
-        let script = r#"printf 'Local: http://localhost:'
+        let listen = pv_linux_listen(4781)
+        let body = r#"printf 'Local: http://localhost:'
 sleep 0.2
 printf '4781/\n'
 sleep 30"#
+        let script = "${listen}${body}"
         let (repo, base) = pv_repo(root, r#"{"scripts":{"dev":"vite"}}"#, script)?
         let dir = "$root/data"
         std.sys.Fs.make_dir_all(dir)?
@@ -329,8 +350,8 @@ sleep 30"#
                 let bad2 = match pv_look("t1", "page", 1280u64) { .Ok(_) => "", .Err(why) => why.clone() }
                 assert !bad2.is_empty() && bad2.contains("path")
             }
-            match log.try_recv() { .Ok(line) => assert line == "http://localhost:4781/deep/page 820", _ => std.r#test.fail_msg("no shot was asked for") }
-            match log.try_recv() { .Ok(line) => assert line == "http://localhost:4781/ 1280", _ => std.r#test.fail_msg("no second shot was asked for") }
+            match log.try_recv() { .Ok(line) => assert line == "${pv_shown("t1", "http://localhost:4781/deep/page")} 820", _ => std.r#test.fail_msg("no shot was asked for") }
+            match log.try_recv() { .Ok(line) => assert line == "${pv_shown("t1", "http://localhost:4781/")} 1280", _ => std.r#test.fail_msg("no second shot was asked for") }
             assert log.try_recv() is .Err(_)
             std.sync.Channel.close(w.preview)
             assert pv.join_ok()
@@ -435,8 +456,10 @@ test "AgentPage gives the browser's sentence when a picture cannot be taken" {
         let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path().clone()
-        let script = r#"printf 'http://localhost:4782/\n'
+        let listen = pv_linux_listen(4782)
+        let body = r#"printf 'http://localhost:4782/\n'
 sleep 30"#
+        let script = "${listen}${body}"
         let (repo, base) = pv_repo(root, "{}", script)?
         let dir = "$root/data"
         std.sys.Fs.make_dir_all(dir)?
@@ -471,15 +494,15 @@ test "a port that arrives in two pieces is never opened half" {
             task: "t1", gen: 1, secrets: [], run: .Starting, raw: "", scan: "", output: "",
             last: 0, started: 1, sent: true, found: false, sixty: false, dirty: false, unread: false,
         }
-        push_output(dir, w, mut t, "Local: http://localhost:51", false, 2)
+        push_output(dir, w, mut t, "Local: http://localhost:51", false, false, 2)
         assert t.run is .Starting
-        push_output(dir, w, mut t, "73/\n", false, 3)
+        push_output(dir, w, mut t, "73/\n", false, false, 3)
         assert t.run == .Running { address: "http://localhost:5173/" }
         // An app that never ends its line is believed once it is quiet.
         let q = AppTrack { run: .Starting, raw: "", scan: "", output: "", found: false, ..t }
-        push_output(dir, w, mut q, "http://localhost:4000", false, 4)
+        push_output(dir, w, mut q, "http://localhost:4000", false, false, 4)
         assert q.run is .Starting
-        push_output(dir, w, mut q, [], false, 5)
+        push_output(dir, w, mut q, [], false, false, 5)
         assert q.run == .Running { address: "http://localhost:4000" }
         drop_wires(move w)
     }
@@ -517,5 +540,381 @@ while true; do sleep 0.1; done"#
         pv_pause(300)
         assert (std.sys.Fs.read_text(growth) ?? "").len() == stopped
         child.abort()
+    }
+}
+
+priv fn pv_reach_active(root: str, track: AppTrack, move child: std.sys.IoChild) -> Active {
+    Active {
+        track: track.clone(), phase: .App, policy: hades.engine.SandboxPolicy { worktree: root.clone(), private_dir: root.clone() },
+        command: "", install: "", child, reach: ReachState {}, forwarders: Vec.new_linear<Forwarder>(),
+    }
+}
+
+priv fn pv_reach_track() -> AppTrack {
+    AppTrack {
+        task: "t1", gen: 1u64, secrets: [], run: .Starting, raw: "", scan: "", output: "",
+        last: 0u64, started: 1u64, sent: true, found: false, sixty: false, dirty: false, unread: false, printed: "",
+    }
+}
+
+priv fn pv_reach_close(move active: Vec<Active>) needs { std.sys.Process } {
+    std.Vec.drain_with<Active>(move active) { move a =>
+        let Active { child, forwarders, .. } = move a
+        child.abort()
+        abort_forwarders(move forwarders)
+    }
+}
+
+priv fn pv_reach_proc(proc: str, pid: u64, tcp: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$proc/$pid/task/$pid")?
+    std.sys.write_text("$proc/$pid/task/$pid/children", "777\n")?
+    std.sys.Fs.make_dir_all("$proc/777/net")?
+    std.sys.write_text("$proc/777/net/tcp", tcp)?
+    std.sys.write_text("$proc/777/net/tcp6", "")?
+}
+
+priv fn pv_reach_news(w: Wires, task: str, want: str, needle: str, mut out: Option<PreviewNews>) {
+    while w.news.try_recv() is .Ok(n) {
+        match n {
+            .Preview(ch) => match ch.clone() {
+                PreviewNews.Changed { task: t, run, output } => if t == task {
+                    let name = pv_state_name(run)
+                    let said = match run.clone() { .Failed { why } => why.contains(needle) || output.contains(needle), _ => output.contains(needle) }
+                    if name == want && (needle.is_empty() || said) { out = .Some(ch) }
+                },
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+priv fn pv_reach_wait(dir: str, w: Wires, mut active: Vec<Active>, env: ReachEnv, task: str, want: str, needle: str) -> Option<PreviewNews> needs { Desking, std.sys.Random } {
+    let end = std.sys.Clock.now() + 6_000_000_000u64
+    let got: Option<PreviewNews> = .None
+    while std.sys.Clock.now() < end && got is .None {
+        poll_active(dir, w, mut active, env)
+        pv_reach_news(w, task, want, needle, mut got)
+        if got is .None { pv_pause(10) }
+    }
+    got
+}
+
+test "on Linux the address waits for the forwarder, falls back to a free port, and Stop ends it" {
+    provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-reach")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let dir = "$root/data"
+        let proc = "$root/proc"
+        let fake = "$root/fake-pasta"
+        std.sys.Fs.make_dir_all("$dir/preview")?
+        let first = first_port("t1", 8080u64)
+        let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "ROOT/forwarder.log"
+case "$*" in
+  *"127.0.0.1/FIRST:8080"*) echo "Address already in use" >&2; exit 1 ;;
+esac
+echo "$$" > "ROOT/forwarder.pid"
+sleep 30
+"#
+        let script = std.text.replace(script, "ROOT", root)
+        let script = std.text.replace(script, "FIRST", "${first}")
+        std.sys.write_text(fake, script)?
+        pv_sh(root, "chmod 755 fake-pasta")?
+        let app_script = "printf 'http://localhost:8080/\\n'; while true; do sleep 1; done"
+        let policy = hades.engine.SandboxPolicy { worktree: root.clone(), private_dir: root.clone() }
+        let child = match spawn_sandboxed(policy, app_script) { .Ok(c) => c, .Err(why) => { std.r#test.fail_msg(why); return } }
+        let app_pid = child.pid().to_u64()
+        let tcp = "  sl  local_address rem_address   st\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 1\n"
+        let prepared = try { pv_reach_proc(proc, app_pid, tcp)?; true } catch { std.sys.IoError { .. } => false }
+        let active: Vec<Active> = Vec.new_linear<Active>()
+        active.push(pv_reach_active(root, pv_reach_track(), move child))
+        let env = ReachEnv { on: true, proc: proc.clone(), program: fake.clone() }
+        let w = new_wires()
+        let got = pv_reach_wait(dir, w, mut active, env, "t1", "running", "")
+        let log = std.sys.Fs.read_text("$root/forwarder.log") ?? ""
+        let fwd = std.sys.Fs.read_text("$root/forwarder.pid") ?? ""
+        stop_active(dir, w, mut active, "t1", true)
+        assert prepared && active.len() == 0u64
+        match got {
+            .Some(PreviewNews.Changed { run: .Running { address }, .. }) => {
+                let port = address_port(address) ?? 0u64
+                assert address.starts_with("http://localhost:")
+                assert port >= 49152u64 && port <= 65535u64 && port != 8080u64
+                assert first >= 49152u64 && first <= 65535u64 && first != 8080u64
+                assert log.contains("127.0.0.1/${first}:8080") && log.contains("127.0.0.1/${port}:8080")
+                assert !fwd.trim().is_empty()
+                pv_gone(fwd.trim().clone())
+                pv_gone("$app_pid")
+            }
+            _ => std.r#test.fail_msg("the app did not reach a free port"),
+        }
+        pv_reach_close(move active)
+        drop_wires(move w)
+    }
+}
+
+test "when every forwarder fails the app fails with its first line and is ended" {
+    provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-reach-fail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let dir = "$root/data"
+        let proc = "$root/proc"
+        let fake = "$root/fake-pasta"
+        std.sys.Fs.make_dir_all("$dir/preview")?
+        let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "ROOT/forwarder.log"
+echo "Address already in use" >&2
+exit 1
+"#
+        std.sys.write_text(fake, std.text.replace(script, "ROOT", root))?
+        pv_sh(root, "chmod 755 fake-pasta")?
+        let policy = hades.engine.SandboxPolicy { worktree: root.clone(), private_dir: root.clone() }
+        let child = match spawn_sandboxed(policy, "printf 'http://localhost:8080/\\n'; while true; do sleep 1; done") { .Ok(c) => c, .Err(why) => { std.r#test.fail_msg(why); return } }
+        let app_pid = child.pid().to_u64()
+        let prepared = try { pv_reach_proc(proc, app_pid, " 0: 0100007F:1F90 00000000:0000 0A\n")?; true } catch { std.sys.IoError { .. } => false }
+        let active: Vec<Active> = Vec.new_linear<Active>()
+        active.push(pv_reach_active(root, pv_reach_track(), move child))
+        let env = ReachEnv { on: true, proc: proc.clone(), program: fake.clone() }
+        let w = new_wires()
+        let got = pv_reach_wait(dir, w, mut active, env, "t1", "failed", "Address already in use")
+        let log = std.sys.Fs.read_text("$root/forwarder.log") ?? ""
+        assert prepared && active.len() == 0u64
+        pv_gone("$app_pid")
+        let lines = std.text.lines(log)
+        assert lines.len() == 6u64
+        let first = first_port("t1", 8080u64)
+        assert lines[0].contains("127.0.0.1/${first}:8080")
+        match got {
+            .Some(PreviewNews.Changed { run: .Failed { why }, .. }) => {
+                assert why == "The app runs, but Hades could not open a way to it: Address already in use"
+            }
+            _ => std.r#test.fail_msg("the failure was not reported"),
+        }
+        pv_reach_close(move active)
+        drop_wires(move w)
+    }
+}
+
+test "a forwarder that ends while the app runs starts once with the same port, then the second failure is shown" {
+    provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-reach-restart")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let dir = "$root/data"
+        let proc = "$root/proc"
+        let fake = "$root/fake-pasta"
+        std.sys.Fs.make_dir_all("$dir/preview")?
+        let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> "ROOT/forwarder.log"
+echo "the forwarder ended" >&2
+sleep 0.5
+exit 9
+"#
+        std.sys.write_text(fake, std.text.replace(script, "ROOT", root))?
+        pv_sh(root, "chmod 755 fake-pasta")?
+        let policy = hades.engine.SandboxPolicy { worktree: root.clone(), private_dir: root.clone() }
+        let child = match spawn_sandboxed(policy, "printf 'http://localhost:8080/\\n'; while true; do sleep 1; done") { .Ok(c) => c, .Err(why) => { std.r#test.fail_msg(why); return } }
+        let app_pid = child.pid().to_u64()
+        let prepared = try { pv_reach_proc(proc, app_pid, " 0: 0100007F:1F90 00000000:0000 0A\n")?; true } catch { std.sys.IoError { .. } => false }
+        let active: Vec<Active> = Vec.new_linear<Active>()
+        active.push(pv_reach_active(root, pv_reach_track(), move child))
+        let env = ReachEnv { on: true, proc: proc.clone(), program: fake.clone() }
+        let w = new_wires()
+        let got = pv_reach_wait(dir, w, mut active, env, "t1", "failed", "the forwarder ended")
+        let log = std.sys.Fs.read_text("$root/forwarder.log") ?? ""
+        assert prepared && active.len() == 0u64
+        pv_gone("$app_pid")
+        let lines: Vec<str> = [l.clone() for l in std.text.lines(log) if !l.trim().is_empty()]
+        let first = first_port("t1", 8080u64)
+        assert lines.len() == 2u64 && lines[0] == lines[1] && lines[0].contains("127.0.0.1/${first}:8080")
+        match got {
+            .Some(PreviewNews.Changed { run: .Failed { why }, .. }) => {
+                assert why == "The app runs, but Hades could not open a way to it: the forwarder ended"
+            }
+            _ => std.r#test.fail_msg("the second forwarder failure was not shown"),
+        }
+        pv_reach_close(move active)
+        drop_wires(move w)
+    }
+}
+
+test "on the Mac the printed address is running at once, unchanged" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-mac-run")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let script = "printf 'http://127.0.0.1:5311/map?x=1\\n'; while true; do sleep 1; done"
+        let (repo, base) = pv_repo(root, "{}", script)?
+        let dir = "$root/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let w = new_wires()
+        scope {
+            let pv = fork { hades.app.run_previews(dir.clone(), w); true }
+            let t = pv_task("t1", repo, base)
+            let _ = w.preview.try_send(PreviewJob.Run { task: t, command: "sh start.sh", install: "" })
+            match pv_wait(w, "t1", "running", "") {
+                .Changed { run: .Running { address }, .. } => assert address == "http://127.0.0.1:5311/map?x=1",
+                _ => std.r#test.fail_msg("the Mac's address did not arrive unchanged"),
+            }
+            std.sync.Channel.close(w.preview)
+            assert pv.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+priv fn pv_http(url: str) -> (bool, str) needs { std.sys.Process, std.sys.Clock } {
+    let script = r#"import socket, sys, urllib.parse
+u = urllib.parse.urlsplit(sys.argv[1])
+host = u.hostname
+port = u.port or (443 if u.scheme == "https" else 80)
+path = u.path or "/"
+if u.query:
+    path += "?" + u.query
+try:
+    s = socket.create_connection((host, port), 2)
+    s.sendall(("GET %s HTTP/1.0\r\nHost: %s\r\n\r\n" % (path, host)).encode())
+    data = b""
+    while True:
+        b = s.recv(65536)
+        if not b:
+            break
+        data += b
+    s.close()
+    sys.stdout.write(data.decode("utf-8", "replace"))
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+"#
+    let spec = hades.engine.RunSpec {
+        program: "/usr/bin/python3", args: ["-c", script, url.clone()],
+        env: ["PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp", "LANG=C.UTF-8"]
+    }
+    let out = std.bytes.Bytes.new()
+    let end = hades.engine.run_streaming(spec) { b =>
+        out.push_bytes(b)
+        true
+    } catch { std.sys.IoError { .. } => return (false, "") }
+    (end == .Exited(0), std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn pv_no_answer(url: str, ms: i64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let end = std.sys.Clock.now() + ms.to_u64() * 1_000_000u64
+    while std.sys.Clock.now() < end {
+        let (ok, _) = pv_http(url)
+        if !ok { return true }
+        pv_pause(50)
+    }
+    false
+}
+
+test "on Linux a real app is reached on IPv4 and IPv6, two apps share a port, and Stop closes it" {
+    if !(std.os.target() is .Linux) { return }
+    provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-reach-real")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let dir = "$root/data"
+        let server = r#"#!/bin/sh
+exec python3 -u - <<'PY'
+import http.server, os, socket
+host = os.environ.get("APP_HOST", "127.0.0.1")
+port = int(os.environ.get("APP_PORT", "5311"))
+mark = os.environ.get("MARK", "page")
+family = socket.AF_INET6 if ":" in host else socket.AF_INET
+class S(http.server.HTTPServer):
+    address_family = family
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = (mark + "\n").encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+s = S((host, port), H)
+shown = ("[%s]" % host) if ":" in host else host
+print("http://%s:%d/" % (shown, port), flush=True)
+s.serve_forever()
+PY
+"#
+        let (repo, base) = pv_repo(root, "{}", server)?
+        let w = new_wires()
+        scope {
+            let pv = fork { hades.app.run_previews(dir.clone(), w); true }
+            let t1 = pv_task("t1", repo, base)
+            let _ = w.preview.try_send(PreviewJob.Run { task: t1, command: "APP_HOST=127.0.0.1 APP_PORT=5311 MARK=one sh start.sh", install: "" })
+            let addr1 = match pv_wait(w, "t1", "running", "") {
+                PreviewNews.Changed { run: .Running { address }, .. } => address.clone(),
+                _ => "",
+            }
+            let (ok1, page1) = pv_http(addr1)
+            assert ok1 && page1.contains("one")
+            let _ = w.preview.try_send(PreviewJob.Stop { task: "t1" })
+            let _ = pv_wait(w, "t1", "off", "")
+            assert pv_no_answer(addr1, 3000i64)
+
+            let t2 = pv_task("t2", repo, base)
+            let _ = w.preview.try_send(PreviewJob.Run { task: t2, command: "APP_HOST=::1 APP_PORT=5312 MARK=six sh start.sh", install: "" })
+            let addr2 = match pv_wait(w, "t2", "running", "") {
+                PreviewNews.Changed { run: .Running { address }, .. } => address.clone(),
+                _ => "",
+            }
+            assert addr2.starts_with("http://[::1]:")
+            let (ok2, page2) = pv_http(addr2)
+            assert ok2 && page2.contains("six")
+            let _ = w.preview.try_send(PreviewJob.Stop { task: "t2" })
+            let _ = pv_wait(w, "t2", "off", "")
+            assert pv_no_answer(addr2, 3000i64)
+
+            let t3 = pv_task("t3", repo, base)
+            let t4 = pv_task("t4", repo, base)
+            let _ = w.preview.try_send(PreviewJob.Run { task: t3.clone(), command: "APP_HOST=127.0.0.1 APP_PORT=5313 MARK=alpha sh start.sh", install: "" })
+            let addr3 = match pv_wait(w, "t3", "running", "") {
+                PreviewNews.Changed { run: .Running { address }, .. } => address.clone(),
+                _ => "",
+            }
+            let _ = w.preview.try_send(PreviewJob.Run { task: t4, command: "APP_HOST=127.0.0.1 APP_PORT=5313 MARK=beta sh start.sh", install: "" })
+            let addr4 = match pv_wait(w, "t4", "running", "") {
+                PreviewNews.Changed { run: .Running { address }, .. } => address.clone(),
+                _ => "",
+            }
+            assert addr3 != addr4
+            let port3 = address_port(addr3) ?? 0u64
+            let port4 = address_port(addr4) ?? 0u64
+            assert port3 >= 49152u64 && port4 >= 49152u64
+            let (ok3, page3) = pv_http(addr3)
+            let (ok4, page4) = pv_http(addr4)
+            assert ok3 && page3.contains("alpha") && ok4 && page4.contains("beta")
+            // Stopping and starting the same task keeps its address.
+            let _ = w.preview.try_send(PreviewJob.Stop { task: "t3" })
+            let _ = pv_wait(w, "t3", "off", "")
+            assert pv_no_answer(addr3, 3000i64)
+            let _ = w.preview.try_send(PreviewJob.Run { task: t3, command: "APP_HOST=127.0.0.1 APP_PORT=5313 MARK=alpha sh start.sh", install: "" })
+            let addr3_again = match pv_wait(w, "t3", "running", "") {
+                PreviewNews.Changed { run: .Running { address }, .. } => address.clone(),
+                _ => "",
+            }
+            assert addr3_again == addr3
+            let (ok3_again, page3_again) = pv_http(addr3_again)
+            assert ok3_again && page3_again.contains("alpha")
+            let _ = w.preview.try_send(PreviewJob.Stop { task: "t3" })
+            let _ = pv_wait(w, "t3", "off", "")
+            assert pv_no_answer(addr3, 3000i64)
+            let (still, page4b) = pv_http(addr4)
+            assert still && page4b.contains("beta")
+            let _ = w.preview.try_send(PreviewJob.Stop { task: "t4" })
+            let _ = pv_wait(w, "t4", "off", "")
+            assert pv_no_answer(addr4, 3000i64)
+
+            std.sync.Channel.close(w.preview)
+            assert pv.join_ok()
+        }
+        drop_wires(move w)
     }
 }
