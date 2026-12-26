@@ -1,0 +1,92 @@
+/// The macOS sandbox profile and the command that applies it.
+namespace hades.engine
+
+/// The developer tools' own `bin` folders come first so commands skip the `xcrun` shims, which
+/// want to write a cache outside the sandbox.
+pub const SANDBOX_PATH: str = "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+/// Folders any command may read: the system, Apple's developer tools and Homebrew.
+priv const READABLE: [str; 12] = [
+    "/usr", "/bin", "/sbin", "/System", "/dev", "/opt/homebrew", "/Library/Developer",
+    "/Applications/Xcode.app", "/private/etc", "/private/var/select",
+    "/private/var/db/xcode_select_link", "/Library/Preferences/com.apple.dt.Xcode.plist",
+]
+
+priv const BASE: str = """
+    (version 1)
+    (deny default)
+    (import "system.sb")
+    (allow process-fork)
+    (allow process-exec)
+    (allow signal (target same-sandbox))
+    (allow process-info* (target same-sandbox))
+    (allow sysctl-read)
+    (allow file-read-metadata)
+    (allow file-read* (literal "/"))
+    (allow file-write* (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper"))
+
+    """
+
+/// Last, because the final matching rule wins.
+priv const DENIES: str = """
+    (deny appleevent-send)
+    (deny mach-lookup
+        (global-name "com.apple.SecurityServer")
+        (global-name "com.apple.securityd.xpc")
+        (global-name "com.apple.coreservices.launchservicesd")
+        (global-name "com.apple.coreservices.appleevents"))
+
+    """
+
+priv fn quoted(path: str) -> str fails { SandboxError } {
+    check_path(path)?
+    "\"$path\""
+}
+
+priv fn network_rules(n: NetworkAccess) -> str {
+    match n {
+        .None => "(deny network*)\n"
+        .Local => """
+            (deny network*)
+            (allow network-bind network-inbound (local ip "localhost:*"))
+            (allow network-outbound (remote ip "localhost:*"))
+
+            """
+        .Full => "(allow network*)\n(allow system-socket)\n(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\") (global-name \"com.apple.trustd.agent\"))\n"
+    }
+}
+
+pub fn sandbox_profile(p: SandboxPolicy) -> str fails { SandboxError } {
+    let out = BASE.clone()
+    for r in READABLE { out.push("(allow file-read* (subpath ${quoted(r)?}))\n") }
+    for r in p.toolchains { out.push("(allow file-read* (subpath ${quoted(r)?}))\n") }
+    let wt = quoted(p.worktree)?
+    let home = quoted(p.private_dir)?
+    out.push("(allow file-read* file-write* (subpath $home))\n")
+    out.push("(allow file-read* (subpath $wt))\n")
+    // `/bin/sh` keeps a here document in a file `sh-thd-NUMBER` in the current folder, whatever `TMPDIR`
+    // says, and removes it at once. Without this, `cat <<EOF` fails for agents that may only read.
+    out.push(if p.worktree_writable { "(allow file-write* (subpath $wt))\n" }
+        else { "(allow file-write* (require-all (vnode-type REGULAR-FILE) (subpath $wt) (regex #\"/sh-thd-[0-9]+$$\")))\n" })
+    // No `.git` in any folder an agent can write to. A repository's own settings can name programs
+    // for git to run, and one built in the private folder could be moved into the worktree.
+    out.push("(deny file-write* (require-all (require-any (subpath $wt) (subpath $home)) (regex #\"/\\.[gG][iI][tT](/|$)\")))\n")
+    out.push(network_rules(p.network))
+    if p.watches_files { out.push("(allow mach-lookup (global-name \"com.apple.FSEvents\"))\n") }
+    out.push(DENIES)
+    out
+}
+
+pub fn mac_boxed(p: SandboxPolicy, script: str, args: Vec<str>) -> Boxed fails { SandboxError } {
+    let profile = sandbox_profile(p)?
+    let all: Vec<str> = ["-p", profile, "/bin/sh", "-c", script.clone(), "sh"]
+    for a in args { all.push(a.clone()) }
+    Boxed {
+        program: "/usr/bin/sandbox-exec", args: all
+        env: [
+            "HOME=${p.private_dir}", "TMPDIR=${p.private_dir}", "PATH=$SANDBOX_PATH", "LANG=en_US.UTF-8",
+            "SDKROOT=/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+            "CLANG_MODULE_CACHE_PATH=${p.private_dir}/clang-modules",
+        ]
+    }
+}

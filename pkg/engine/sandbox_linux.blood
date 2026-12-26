@@ -1,0 +1,84 @@
+/// The Linux sandbox: bubblewrap, with pasta for the network choices.
+namespace hades.engine
+
+priv const LINUX_PATH: str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+priv const BWRAP: str = "/usr/bin/bwrap"
+priv const PASTA: str = "/usr/bin/pasta"
+
+priv const PASTA_LOCAL: [str; 11] = ["--quiet", "-t", "none", "-T", "auto", "-u", "none", "-U", "none", "--", BWRAP]
+// `--dns none` keeps pasta from writing its advice about name servers into the app's output.
+priv const PASTA_FULL: [str; 15] = [
+    "--quiet", "--config-net", "--dns", "none", "--no-map-gw", "-t", "none", "-T", "none", "-u", "none", "-U", "none", "--", BWRAP,
+]
+
+/// Adds a flag and its one value.
+priv fn add_flag(mut xs: Vec<str>, flag: str, value: str) {
+    xs.push(flag.clone())
+    xs.push(value.clone())
+}
+
+/// Adds a flag and its value twice, for `--bind PATH PATH` and its kind.
+priv fn add_pair(mut xs: Vec<str>, flag: str, value: str) {
+    xs.push(flag.clone())
+    xs.push(value.clone())
+    xs.push(value.clone())
+}
+
+priv fn bwrap_args(p: SandboxPolicy, worktree: str, private_dir: str) -> Vec<str> {
+    let xs: Vec<str> = []
+    for a in ["--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try"] {
+        xs.push(a.clone())
+    }
+    if p.network is .None { xs.push("--unshare-net") }
+    for a in ["--die-with-parent", "--new-session", "--disable-userns", "--cap-drop", "ALL"] {
+        xs.push(a.clone())
+    }
+    add_pair(mut xs, "--ro-bind", "/usr")
+    add_pair(mut xs, "--ro-bind", "/etc")
+    if p.network is .Full {
+        // `/etc/resolv.conf` is often a link to one of these; the whole folder holds a socket.
+        xs.push("--ro-bind-try")
+        xs.push("/run/systemd/resolve/resolv.conf")
+        xs.push("/run/systemd/resolve/stub-resolv.conf")
+        add_pair(mut xs, "--ro-bind-try", "/run/NetworkManager/resolv.conf")
+        add_pair(mut xs, "--ro-bind-try", "/run/resolvconf/resolv.conf")
+    }
+    for d in ["/bin", "/sbin", "/lib", "/lib64", "/opt"] { add_pair(mut xs, "--ro-bind-try", d) }
+    add_flag(mut xs, "--proc", "/proc")
+    add_flag(mut xs, "--dev", "/dev")
+    add_flag(mut xs, "--dir", "/tmp")
+    for t in p.toolchains { add_pair(mut xs, "--ro-bind", t) }
+    add_pair(mut xs, "--bind", private_dir)
+    if p.worktree_writable {
+        add_pair(mut xs, "--bind", worktree)
+        add_pair(mut xs, "--ro-bind-try", "${worktree}/.git")
+    } else {
+        add_pair(mut xs, "--ro-bind", worktree)
+    }
+    add_flag(mut xs, "--remount-ro", "/")
+    add_flag(mut xs, "--chdir", worktree)
+    xs
+}
+
+/// Builds bubblewrap's command line, wrapped in pasta when the command may use the network.
+pub fn linux_boxed(p: SandboxPolicy, script: str, args: Vec<str>) -> Boxed fails { SandboxError } {
+    check_path(p.worktree)?
+    check_path(p.private_dir)?
+    for t in p.toolchains { check_path(t)? }
+    let command: Vec<str> = ["/bin/sh", "-c", script.clone(), "sh"]
+    for a in args { command.push(a.clone()) }
+    let bwrap = bwrap_args(p, p.worktree, p.private_dir)
+    let all: Vec<str> = []
+    if p.network is .Local { for s in PASTA_LOCAL { all.push(s.clone()) } }
+    if p.network is .Full { for s in PASTA_FULL { all.push(s.clone()) } }
+    for s in bwrap { all.push(s.clone()) }
+    for s in command { all.push(s.clone()) }
+    let program = if p.network is .None { BWRAP } else { PASTA }
+    Boxed {
+        program: program.clone(), args: all
+        env: [
+            "HOME=${p.private_dir}", "TMPDIR=${p.private_dir}", "PATH=$LINUX_PATH", "LANG=C.UTF-8",
+        ]
+    }
+}

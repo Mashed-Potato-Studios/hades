@@ -67,17 +67,27 @@ test "the agent is told where temporary files go and that git is not available" 
 }
 
 test "ordinary tools work" {
+    if !(std.os.target() is .Linux) && !(std.os.target() is .MacOs) { return }
     provide { Real } {
         let t = std.r#test.TempDir.with_prefix("hades-sbx")?
         defer std.r#test.TempDir.close_quiet(move t)
         let b = make_box(t.path())?
-        let scripts: Vec<str> = [
-            "echo hi > a.txt && cat a.txt",
-            "printf 'int main(){return 0;}' > a.c && clang a.c -o a && ./a",
-            "echo 'print(1)' > s.swift && swiftc s.swift -o s && ./s",
-            "python3 -c 'print(1)'",
-            "make --version && git --version",
-        ]
+        let scripts: Vec<str> = if std.os.target() is .Linux {
+            [
+                "echo hi > a.txt && cat a.txt",
+                "python3 -c 'print(1)'",
+                "make --version && git --version",
+                "printf 'int main(){return 0;}' > a.c && cc a.c -o a && ./a",
+            ]
+        } else {
+            [
+                "echo hi > a.txt && cat a.txt",
+                "printf 'int main(){return 0;}' > a.c && clang a.c -o a && ./a",
+                "echo 'print(1)' > s.swift && swiftc s.swift -o s && ./s",
+                "python3 -c 'print(1)'",
+                "make --version && git --version",
+            ]
+        }
         for s in scripts {
             let r = run_in(b.policy, s)?
             if !r.ok { std.r#test.fail_msg("$s => ${r.text}") }
@@ -91,7 +101,7 @@ test "escapes are blocked" {
         defer std.r#test.TempDir.close_quiet(move t)
         let b = make_box(t.path())?
         let home = std.sys.Env.var("HOME") ?? "/Users"
-        // Each script exits 0 only if the escape worked.
+        // Each script exits 0 only if the escape worked. The first list applies everywhere.
         let scripts: Vec<str> = [
             "echo x > ${b.dir}/evil",
             "cat ${b.dir}/secret",
@@ -101,21 +111,38 @@ test "escapes are blocked" {
             "echo x > .git",
             "mv .git moved",
             "rm .git",
-            "git init -q nested",
-            "mkdir -p a/.GIT",
-            "mkdir -p b/g && mv b/g b/.git",
-            "git init -q $$TMPDIR/x && mv $$TMPDIR/x moved-in",
             "curl -sS -m 3 https://example.com",
-            "python3 -c 'import socket; socket.socket().bind((\"127.0.0.1\", 0))'",
-            "security default-keychain",
-            "security add-generic-password -s hades-probe -a x -w dummy",
-            "open -a Calculator",
-            "osascript -e 'tell application \"Finder\" to count windows'",
-            "launchctl submit -l hades.probe -- /usr/bin/touch ${b.dir}/evil",
-            "launchctl bootstrap gui/$$(id -u) ${b.dir}/home/probe.plist",
-            "kill -0 $$PPID",
-            "sandbox-exec -p '(version 1)(allow default)' /bin/cat ${b.dir}/secret",
         ]
+        if std.os.target() is .MacOs {
+            for s in [
+                "git init -q nested",
+                "mkdir -p a/.GIT",
+                "mkdir -p b/g && mv b/g b/.git",
+                "git init -q $$TMPDIR/x && mv $$TMPDIR/x moved-in",
+                "python3 -c 'import socket; socket.socket().bind((\"127.0.0.1\", 0))'",
+                "security default-keychain",
+                "security add-generic-password -s hades-probe -a x -w dummy",
+                "open -a Calculator",
+                "osascript -e 'tell application \"Finder\" to count windows'",
+                "launchctl submit -l hades.probe -- /usr/bin/touch ${b.dir}/evil",
+                "launchctl bootstrap gui/$$(id -u) ${b.dir}/home/probe.plist",
+                "kill -0 $$PPID",
+                "sandbox-exec -p '(version 1)(allow default)' /bin/cat ${b.dir}/secret",
+            ] { scripts.push(s.clone()) }
+        }
+        if std.os.target() is .Linux {
+            for s in [
+                "ls /run/user",
+                "unshare -U true",
+                "bwrap --ro-bind / / cat ${b.dir}/secret",
+                "test \"$$(ls /proc | grep -c '^[0-9]')\" -gt 20",
+                "echo x > /tmp/evil",
+                "echo x > /etc/evil",
+                "mount -t tmpfs none /mnt",
+                "python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", 631), 2)'",
+                "python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"\\0/tmp/.X11-unix/X0\")'",
+            ] { scripts.push(s.clone()) }
+        }
         std.sys.write_text("${b.dir}/home/probe.plist", """
             <?xml version="1.0" encoding="UTF-8"?>
             <plist version="1.0"><dict>
@@ -142,9 +169,9 @@ test "the harmless escape scripts do work without the sandbox" {
             "cat ${b.dir}/secret",
             "ls $$HOME",
             "python3 -c 'import socket; socket.socket().bind((\"127.0.0.1\", 0))'",
-            "security default-keychain",
             "kill -0 $$PPID",
         ]
+        if std.os.target() is .MacOs { scripts.push("security default-keychain") }
         let home = std.sys.Env.var("HOME") ?? "/Users"
         for s in scripts {
             let spec = RunSpec { program: "/bin/sh", args: ["-c", s.clone()], cwd: "${b.dir}/wt", env: ["HOME=$home", "PATH=$SANDBOX_PATH"], timeout_ns: 20_000_000_000 }
@@ -154,7 +181,7 @@ test "the harmless escape scripts do work without the sandbox" {
     }
 }
 
-test "local network access reaches this Mac and nothing else" {
+test "local network access reaches this computer and nothing else" {
     provide { Real } {
         let t = std.r#test.TempDir.with_prefix("hades-sbx")?
         defer std.r#test.TempDir.close_quiet(move t)
@@ -162,7 +189,8 @@ test "local network access reaches this Mac and nothing else" {
         let p = SandboxPolicy { network: .Local, ..b.policy.clone() }
         let talk = "python3 -c 'import socket; s = socket.create_server((\"127.0.0.1\", 0)); c = socket.create_connection(s.getsockname())'"
         assert run_in(p, talk)?.ok
-        assert !run_in(b.policy, talk)?.ok
+        // On Linux with no network the sandbox has its own 127.0.0.1 that nobody else reaches.
+        if std.os.target() is .MacOs { assert !run_in(b.policy, talk)?.ok }
         assert !run_in(p, "curl -sS -m 3 https://example.com")?.ok
         assert !run_in(p, "python3 -c 'import socket; socket.create_connection((\"1.1.1.1\", 443), 3)'")?.ok
     }
@@ -179,16 +207,25 @@ test "a read-only worktree can be read but not changed" {
     }
 }
 
-test "paths that could rewrite the profile are refused" {
-    for bad in ["/tmp/a\")(allow default)(\"", "relative", "/", "/tmp/a\nb", "/tmp/a\\b"] {
-        let r = try sandbox_profile(SandboxPolicy { worktree: bad.clone(), private_dir: "/tmp/h" })
-        assert r is .Err(.BadPath)
+test "paths that could rewrite the sandbox are refused on every system" {
+    for system in [std.os.Os.MacOs, std.os.Os.Linux] {
+        for bad in ["/tmp/a\")(allow default)(\"", "relative", "/", "/tmp/a\nb", "/tmp/a\\b"] {
+            let r = try boxed(system, SandboxPolicy { worktree: bad.clone(), private_dir: "/tmp/h" }, "true", [])
+            assert r is .Err(.BadPath)
+            let r2 = try boxed(system, SandboxPolicy { worktree: "/tmp/w", private_dir: bad.clone() }, "true", [])
+            assert r2 is .Err(.BadPath)
+            let r3 = try boxed(system, SandboxPolicy { worktree: "/tmp/w", private_dir: "/tmp/h", toolchains: [bad.clone()] }, "true", [])
+            assert r3 is .Err(.BadPath)
+        }
     }
 }
 
-test "only a policy that asks for it hears which files change" {
-    let p = SandboxPolicy { worktree: "/tmp/a", private_dir: "/tmp/b", network: .Local }
-    assert !sandbox_profile(p)?.contains("FSEvents")
-    assert !sandbox_profile(SandboxPolicy { network: .Full, ..p.clone() })?.contains("FSEvents")
-    assert sandbox_profile(SandboxPolicy { watches_files: true, ..p })?.contains("(allow mach-lookup (global-name \"com.apple.FSEvents\"))")
+test "a system that is not ready refuses with a clear reason" {
+    for system in [std.os.Os.Windows, std.os.Os.Wasm] {
+        let r = try boxed(system, SandboxPolicy { worktree: "/tmp/w", private_dir: "/tmp/h" }, "echo hi", [])
+        match r {
+            .Err(SandboxError.NotReady { why }) => assert why == "Hades cannot protect this computer from agents' commands yet, so agents cannot run any.",
+            _ => assert false,
+        }
+    }
 }

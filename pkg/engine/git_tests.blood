@@ -123,11 +123,79 @@ test "a planted repository cannot make the engine run its programs" {
         let w = open_workspace(l.data, t)?
         let marker = "${l.root}/ran-outside"
         let job = SandboxJob { script: PLANT, args: [marker.clone(), w.worktree.clone()], timeout_ns: COMMAND_TIMEOUT_NS }
-        let _ = run_job(policy_of(w, t, []), job) { _ => true }?
+        let end = run_job(policy_of(w, t, []), job) { _ => true }?
         std.sys.write_text("${w.worktree}/b.txt", "b\n")?
-        let _ = commit_work(w, t.base_commit, "Work", builder())?
-        let _ = w.is_clean()?
+        if std.os.target() is .Linux {
+            assert end == .Exited(0)
+            let detail = try { let _ = commit_work(w, t.base_commit, "Work", builder())?; "" } catch {
+                GitError.Failed { command: _, detail } => detail.clone()
+                std.sys.IoError { .. } => "commit failed with an I/O error"
+            }
+            assert detail == "The folder sub holds a repository of its own. Remove its .git folder."
+        } else {
+            let _ = commit_work(w, t.base_commit, "Work", builder())?
+            let _ = w.is_clean()?
+        }
         assert !std.sys.Fs.exists(marker)?
+    }
+}
+
+test "the engine's commit, merge and saved leftovers need no git name, and fill only what is missing" {
+    provide { LabHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-noname")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        std.sys.Env.Test.set("HOME", "")
+        l.run("git config user.useConfigOnly true")?
+        let t = task_in(l, head_of(l, "main")?)
+        let w = open_workspace(l.data, t)?
+        std.sys.write_text("${w.worktree}/b.txt", "b\n")?
+        let c = commit_work(w, t.base_commit, "Add b", builder())? ?? ""
+        assert c.len() == 40
+        let who = git_read(w.place(), ["log", "-1", "--format=%an <%ae>|%cn <%ce>", c])?.trim().clone()
+        assert who == "Hades builder <builder@hades.invalid>|Hades <hades@hades.invalid>"
+        assert git_raw(w.place(), ["config", "--local", "--get", "user.name"])?.code != 0
+        assert git_raw(w.place(), ["config", "--local", "--get", "user.email"])?.code != 0
+        l.run("echo c > c.txt && git add . && git commit -qm c")?
+        let synced = sync_base(w, "main")?
+        assert synced is .Merged(_)
+        let m = commit_id(w.place(), "HEAD")?
+        let merged = git_read(w.place(), ["log", "-1", "--format=%cn <%ce>", m.clone()])?.trim().clone()
+        assert merged == "Hades <hades@hades.invalid>"
+        assert land(l.repo, "main", m)? == .Done
+        std.sys.write_text("${w.worktree}/left.txt", "left\n")?
+        let saved = set_aside(w)? ?? ""
+        assert saved.len() == 40
+        let left = git_read(w.place(), ["log", "-1", "--format=%an <%ae>|%cn <%ce>", saved.clone()])?.trim().clone()
+        assert left == "Hades <hades@hades.invalid>|Hades <hades@hades.invalid>"
+
+        l.run("git config user.name 'Local Name'")?
+        std.sys.write_text("${w.worktree}/d.txt", "d\n")?
+        let named = commit_work(w, m, "Add d", hades.core.person("me"))? ?? ""
+        let named_who = git_read(w.place(), ["log", "-1", "--format=%an <%ae>|%cn <%ce>", named.clone()])?.trim().clone()
+        assert named_who == "Local Name <hades@hades.invalid>|Local Name <hades@hades.invalid>"
+        assert git_raw(w.place(), ["config", "--local", "--get", "user.email"])?.code != 0
+        l.run("git config --unset user.name && git config user.email local@example.invalid")?
+        std.sys.write_text("${w.worktree}/e.txt", "e\n")?
+        let mailed = commit_work(w, named, "Add e", hades.core.person("me"))? ?? ""
+        let mailed_who = git_read(w.place(), ["log", "-1", "--format=%an <%ae>|%cn <%ce>", mailed])?.trim().clone()
+        assert mailed_who == "Hades <local@example.invalid>|Hades <local@example.invalid>"
+    }
+}
+
+test "a name in the person's git settings always wins" {
+    provide { LabHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-gitname")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        std.sys.Env.Test.set("HOME", "${l.root}/home")
+        l.run("git config user.useConfigOnly true")?
+        let t = task_in(l, head_of(l, "main")?)
+        let w = open_workspace(l.data, t)?
+        std.sys.write_text("${w.worktree}/b.txt", "b\n")?
+        let c = commit_work(w, t.base_commit, "Add b", hades.core.person("me"))? ?? ""
+        let who = git_read(w.place(), ["log", "-1", "--format=%an <%ae>|%cn <%ce>", c])?.trim().clone()
+        assert who == "Pat <pat@example.com>|Pat <pat@example.com>"
     }
 }
 

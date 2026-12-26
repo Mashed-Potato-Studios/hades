@@ -1,0 +1,76 @@
+/// Stages files the way `git add --all` does, without ever letting git look inside a nested repository.
+namespace hades.engine
+
+@derive(Eq, Show)
+priv struct StageLink { path: str, quoted: bool }
+
+/// Whether a gitlink's folder is still a folder. A symlink, a file or nothing is not.
+priv fn folder_is_dir(p: GitPlace, path: str) -> bool needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let full = if p.work_tree.ends_with("/") { "${p.work_tree}$path" } else { "${p.work_tree}/$path" }
+    let spec = RunSpec {
+        program: "/bin/sh", args: ["-c", "test -d \"$$1\" && test ! -L \"$$1\"", "sh", full]
+        env: ["PATH=/usr/bin:/bin"], timeout_ns: 5_000_000_000u64
+    }
+    let end = run_streaming(spec) { _ => true }?
+    end == .Exited(0)
+}
+
+/// Index entries with mode 160000, the folders that are repositories of their own.
+priv fn stage_links(p: GitPlace, strict: bool) -> Vec<StageLink> needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let text = git_read(p, ["ls-files", "-s"])?
+    let out: Vec<StageLink> = []
+    for line in text.lines() {
+        if !line.starts_with("160000 ") { continue }
+        let tab = line.find("\t") ?? line.len
+        if tab < line.len {
+            let path = line[tab + 1u64..].clone()
+            let quoted = path.starts_with("\"")
+            if quoted && strict {
+                fail GitError.Failed { command: "ls-files -s", detail: "A tracked folder has a name git quotes: $path" }
+            }
+            out.push(StageLink { path, quoted })
+        }
+    }
+    out
+}
+
+/// Takes one link out of the index, using the quoted form through stdin when git quoted its name.
+priv fn unlink_stage(p: GitPlace, link: StageLink) needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    if !link.quoted {
+        let _ = git(p, ["update-index", "--force-remove", "--", link.path.clone()])?
+        return
+    }
+    let r = git_raw(p, ["update-index", "--force-remove", "--stdin"], false, "${link.path}\n")?
+    if r.code != 0 {
+        fail GitError.Failed { command: "update-index --force-remove --stdin", detail: r.text.trim() }
+    }
+}
+
+/// Stages everything like `git add --all`, leaving every nested repository's inside alone.
+pub fn stage_all(p: GitPlace) -> () needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let before = stage_links(p, true)?
+    let kept: Vec<str> = []
+    for link in before {
+        if folder_is_dir(p, link.path)? {
+            kept.push(link.path.clone())
+        } else {
+            let _ = git(p, ["update-index", "--force-remove", "--", link.path.clone()])?
+        }
+    }
+    let add_args: Vec<str> = ["add", "--all", "--", "."]
+    for path in kept { add_args.push(":(exclude,top,literal)$path") }
+    let _ = git(p, add_args)?
+    let after = stage_links(p, false)?
+    let fresh: Vec<StageLink> = []
+    for link in after {
+        let seen = false
+        for old in before { if old.path == link.path { seen = true } }
+        if !seen { fresh.push(link.clone()) }
+    }
+    if fresh.len() > 0u64 {
+        for link in fresh { unlink_stage(p, link)? }
+        let shown = fresh[0u64].path.clone()
+        fail GitError.Failed { command: "add", detail: "The folder $shown holds a repository of its own. Remove its .git folder." }
+    }
+    ()
+}
