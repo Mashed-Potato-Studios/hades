@@ -153,12 +153,12 @@ Done on 2026-12-26. The try with a real pointer in the real window is Task 6.
 
 **Files:** modify `view.blood`, `panels.blood`, `panels_view.blood`, `titlebar.blood`, `workspaces.blood`, `files_state.blood`, `files_view.blood`, `terminal_view.blood`, `diff_view.blood`; tests beside them.
 
-- [ ] **Step 1: Failing tests:** on the page only Files and Terminal are there, Browser while the project's app runs, Change after a press on a commit; closed until opened; the page's setting and the task's are kept apart and both survive a restart; an old `workspaces.json` without the new field loads; the button's words are true on the page, in a task, in Settings and with a filled tool; `auto_tool` never picks a tool that is not there; a shell in the project and one in a task both go on while the person changes between them; the place in a file stays, too.
-- [ ] **Step 2:** a pure function `tools_here(s) -> Vec<Tool>` decides what there is (with a pull request open: Change, Files and Terminal of the project, and nothing of the task that was open before), and every place that lists, opens or moves tools asks it. The kept order of a task's tools is not changed by it.
-- [ ] **Step 3:** Files shows the project's folder without **Edit**. The refusal in `files_jobs.blood` ("Open a task to change files.") stays as the second lock.
-- [ ] **Step 4:** Terminal opens in the project's folder with the head "Your project, not a copy".
-- [ ] **Step 5:** Change shows a commit's patch with its first line, author and time, and none of a task's buttons (no decision, no comment, no "Ask for changes").
-- [ ] **Step 6:** check, lint, build, tests, commit `feat: files and a terminal for the project itself`.
+- [x] **Step 1: Failing tests:** on the page only Files and Terminal are there, Browser while the project's app runs, Change after a press on a commit; closed until opened; the page's setting and the task's are kept apart and both survive a restart; an old `workspaces.json` without the new field loads; the button's words are true on the page, in a task, in Settings and with a filled tool; `auto_tool` never picks a tool that is not there; a shell in the project and one in a task both go on while the person changes between them; the place in a file stays, too.
+- [x] **Step 2:** a pure function `tools_here(s) -> Vec<Tool>` decides what there is (with a pull request open: Change, Files and Terminal of the project, and nothing of the task that was open before), and every place that lists, opens or moves tools asks it. The kept order of a task's tools is not changed by it.
+- [x] **Step 3:** Files shows the project's folder without **Edit**. The refusal in `files_jobs.blood` ("Open a task to change files.") stays as the second lock.
+- [x] **Step 4:** Terminal opens in the project's folder with the head "Your project, not a copy".
+- [x] **Step 5:** Change shows a commit's patch with its first line, author and time, and none of a task's buttons (no decision, no comment, no "Ask for changes").
+- [x] **Step 6:** check, lint, build, tests, commit `feat: files and a terminal for the project itself`.
 
 ### Task 6: By hand (the main session)
 
