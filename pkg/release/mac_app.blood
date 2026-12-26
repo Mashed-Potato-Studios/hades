@@ -4,57 +4,9 @@ namespace hades.release
 /// One built app's version facts.
 pub struct Build { pub version: str, pub commit: str, pub built: str, pub number: str }
 
-/// Whether bytes are ASCII letter or digit or a dash.
-priv fn ma_ident_char(b: u8) -> bool {
-    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45
-}
-
-/// One dot-separated SemVer identifier. Numeric pre-release identifiers have no leading zero.
-priv fn ma_valid_ident(part: str, build: bool) -> bool {
-    if part.is_empty() { return false }
-    let bs: [u8] = part
-    let all_digits = true
-    for b in bs {
-        if !ma_ident_char(b) { return false }
-        if b < 48 || b > 57 { all_digits = false }
-    }
-    if !build && all_digits && bs.len() > 1 && bs[0] == 48 { return false }
-    true
-}
-
-/// A dot-separated run of identifiers, none empty.
-priv fn ma_valid_dotted(rest: str, build: bool) -> bool {
-    if rest.is_empty() { return false }
-    for part in std.text.split(rest, ".") {
-        if !ma_valid_ident(part, build) { return false }
-    }
-    true
-}
-
-/// A SemVer numeric identifier: digits, no leading zero, and small enough for u64.
-priv fn ma_valid_number(part: str) -> bool {
-    if part.is_empty() { return false }
-    let bs: [u8] = part
-    if bs.len() > 1 && bs[0] == 48 { return false }
-    for b in bs { if b < 48 || b > 57 { return false } }
-    let parsed: Option<u64> = try { .Some(std.text.parse_u64(part)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
-    parsed is .Some(_)
-}
-
 /// Strict SemVer 2.0.0, the versions macOS and the update file both accept.
 pub fn valid_version(version: str) -> bool {
-    let plus = std.text.find_sub_in(version, 0, version.len, "+") ?? version.len
-    let head = version[0..plus].clone()
-    let build = version[plus..version.len].clone()
-    if plus < version.len && !ma_valid_dotted(build[1..build.len()].clone(), true) { return false }
-    let minus = std.text.find_sub_in(head, 0, head.len, "-") ?? head.len
-    let core = head[0..minus].clone()
-    let pre = head[minus..head.len].clone()
-    if minus < head.len && !ma_valid_dotted(pre[1..pre.len()].clone(), false) { return false }
-    let parts = std.text.split(core, ".")
-    if parts.len() != 3 { return false }
-    for part in parts { if !ma_valid_number(part) { return false } }
-    true
+    (try semver.Version.parse(version)) is .Ok(_)
 }
 
 /// "0.1.0" for "0.1.0-nightly.20261227", since macOS takes only numbers there.
@@ -89,15 +41,6 @@ pub fn version_file(b: Build) -> str {
         "pub const COMMIT: str = \"${ma_blood_literal(b.commit)}\"",
         "/// The day it was built, as 2026-12-27, or empty.",
         "pub const BUILT: str = \"${ma_blood_literal(b.built)}\"",
-        "",
-        "/// One line for `--version`: \"Hades 0.1.0-dev\", or \"Hades 0.1.0 (9d9ac87ac076, 2026-12-27)\".",
-        "pub fn version_line(version: str, commit: str, built: str) -> str {",
-        "    if commit.is_empty() && built.is_empty() { return \"Hades $$version\" }",
-        "    let short = if commit.len() > 12 { commit[0..12].clone() } else { commit.clone() }",
-        "    if commit.is_empty() { return \"Hades $$version ($$built)\" }",
-        "    if built.is_empty() { return \"Hades $$version ($$short)\" }",
-        "    \"Hades $$version ($$short, $$built)\"",
-        "}",
         "",
     ], "\n")
 }
@@ -173,9 +116,8 @@ pub fn sign_args(signer: str, app: str) -> Vec<str> {
 
 /// What the built program should answer to `--version`.
 priv fn ma_version_line(b: Build) -> str {
-    if b.commit.is_empty() && b.built.is_empty() { return "Hades ${b.version}" }
-    let short = if b.commit.len() > 12 { b.commit[0..12].clone() } else { b.commit.clone() }
-    if b.commit.is_empty() { return "Hades ${b.version} (${b.built})" }
+    if b.commit.is_empty() { return "Hades ${b.version}" }
+    let short = if b.commit.len() > 12u64 { b.commit[0..12].clone() } else { b.commit.clone() }
     if b.built.is_empty() { return "Hades ${b.version} ($short)" }
     "Hades ${b.version} ($short, ${b.built})"
 }
@@ -230,23 +172,18 @@ pub fn make_mac_app(root: str, out: str, b: Build, signer: str, t: Tools) -> str
     errdefer ma_remove_quiet(new_dir)
 
     let version_path = "$root/pkg/app/version.blood"
-    try { std.sys.write_text(version_path, version_file(Build { version: b.version.clone(), commit: b.commit.clone(), built: b.built.clone(), number: b.number.clone() }))? } catch {
+    errdefer ma_restore_quiet(root, logs, t.git)
+    try { std.sys.write_text(version_path, version_file(b))? } catch {
         e => fail ma_io_why("write pkg/app/version.blood", e)
     }
 
     let build_args: Vec<str> = ["build", "hades.app.main.main", "--release", "-o", "$new_dir/Hades"]
-    let built_text = match try run_step("build", t.blood, build_args, root, logs) {
-        .Ok(text) => text,
-        .Err(e) => {
-            ma_restore_quiet(root, logs, t.git)
-            fail e
-        }
-    }
+    let built_text = run_step("build", t.blood, build_args, root, logs)?
     let _ = built_text
     let _ = run_step("restore version file", t.git, ["checkout", "--", "pkg/app/version.blood"], root, logs)?
 
     let answered = run_step("check version", "$new_dir/Hades", ["--version"], root, logs)?
-    let want = ma_version_line(Build { version: b.version.clone(), commit: b.commit.clone(), built: b.built.clone(), number: b.number.clone() })
+    let want = ma_version_line(b)
     if answered.trim() != want {
         fail .Refused { why: "The built program answered \"${answered.trim()}\" to --version, but it should answer \"$want\". Check that it is the program from this checkout." }
     }
@@ -263,7 +200,7 @@ pub fn make_mac_app(root: str, out: str, b: Build, signer: str, t: Tools) -> str
         .Err(e) => fail ma_io_why("read the app icon at $icon_path (run scripts/make-icon.swift to make it)", e),
     }
     try { std.sys.Fs.write("$contents/Resources/Hades.icns".clone(), icon)? } catch { e => fail ma_io_why("write the app icon", e) }
-    try { std.sys.write_text("$contents/Info.plist".clone(), info_plist(Build { version: b.version.clone(), commit: b.commit.clone(), built: b.built.clone(), number: b.number.clone() }))? } catch {
+    try { std.sys.write_text("$contents/Info.plist".clone(), info_plist(b))? } catch {
         e => fail ma_io_why("write Info.plist", e)
     }
 

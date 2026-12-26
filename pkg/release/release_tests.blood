@@ -28,6 +28,10 @@ priv fn rl_fail(got: Result<str, ReleaseError>) -> str {
     }
 }
 
+priv fn rl_ok_blood(out: str, expected_line: str) -> str {
+    "#!/bin/sh\nmkdir -p '$out/.new-20261227'\ncat > '$out/.new-20261227/Hades' <<'END'\n#!/bin/sh\necho '$expected_line'\nEND\nchmod +x '$out/.new-20261227/Hades'\nexit 0\n"
+}
+
 struct CmdLab { root: str, repo: str, out: str, home: str, head: str, log: str, tools: Tools, settings: ReleaseSettings }
 
 priv fn rl_lab(tmp: str, version: str) -> CmdLab needs { std.r#test.Asserts, std.sys.Fs, std.sys.Env.TestControl, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
@@ -38,6 +42,7 @@ priv fn rl_lab(tmp: str, version: str) -> CmdLab needs { std.r#test.Asserts, std
     for d in [repo.clone(), "$repo/pkg/app/icon".clone(), out.clone(), home.clone()] { std.sys.Fs.make_dir_all(d)? }
     let vf = "/// The version of this build. The release program writes this file in its own checkout; here it stays `-dev`.\nnamespace hades.app\n\npub const VERSION: str = \"$version\"\n/// The commit it was built from, or empty for a build by hand.\npub const COMMIT: str = \"\"\n/// The day it was built, as 2026-12-27, or empty.\npub const BUILT: str = \"\"\n"
     std.sys.write_text("$repo/pkg/app/version.blood", vf)?
+    std.sys.write_text("$repo/.gitignore", "build/\n")?
     std.sys.Fs.write("$repo/pkg/app/icon/hades.icns", [1u8, 2u8, 3u8])?
     std.sys.Env.Test.set("HOME", home)
     rl_shell(repo, home, "git init -q -b main; git config user.name Pat; git config user.email pat@example.com; git add .; git commit -qm one; git rev-parse HEAD > '$root/head'")?
@@ -132,5 +137,72 @@ test "--unsigned builds without a signer and runs no codesign" {
         let _ = mac_app_command(l.repo, l.out, true, settings, l.tools, "2026-12-27")?
         assert std.sys.Fs.exists("${l.out}/Hades.app/Contents/Info.plist")?
         assert !std.sys.Fs.exists("${l.root}/codesigned")?
+    }
+}
+
+test "a relative OUT is resolved against the current folder and printed full" {
+    provide { CmdHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-release-relative")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = rl_lab(tmp.path(), "0.1.0-nightly.20261227")?
+        let target = "${l.root}/relative/out"
+        let cwd = std.path.resolve(".")?
+        let rel = std.path.relative(cwd, target)
+        let expected_line = "Hades 0.1.0-nightly.20261227 (${l.head[0..12]}, 2026-12-27)"
+        rl_script(l.root, "blood", rl_ok_blood(target, expected_line))?
+        let settings = ReleaseSettings { signer: "", notary_profile: "hades" }
+        let app = mac_app_command(l.repo, rel, true, settings, l.tools, "2026-12-27")?
+        assert app == "$target/Hades.app"
+        assert std.sys.Fs.exists("$target/Hades.app/Contents/Info.plist")?
+        assert std.sys.Fs.exists("$target/logs/build.log")?
+        assert std.sys.Fs.read_text("${l.repo}/pkg/app/version.blood")?.contains("pub const BUILT: str = \"\"")
+    }
+}
+
+test "an absolute OUT outside the checkout works" {
+    provide { CmdHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-release-outside")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = rl_lab(tmp.path(), "0.1.0-nightly.20261227")?
+        let target = "${l.root}/sibling-out"
+        let expected_line = "Hades 0.1.0-nightly.20261227 (${l.head[0..12]}, 2026-12-27)"
+        rl_script(l.root, "blood", rl_ok_blood(target, expected_line))?
+        let settings = ReleaseSettings { signer: "", notary_profile: "hades" }
+        let app = mac_app_command(l.repo, target, true, settings, l.tools, "2026-12-27")?
+        assert app == "$target/Hades.app"
+        assert std.sys.Fs.exists("$target/Hades.app/Contents/Info.plist")?
+    }
+}
+
+test "an OUT inside the checkout is allowed when git ignores it" {
+    provide { CmdHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-release-ignored")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = rl_lab(tmp.path(), "0.1.0-nightly.20261227")?
+        let target = "${l.repo}/build/out"
+        let expected_line = "Hades 0.1.0-nightly.20261227 (${l.head[0..12]}, 2026-12-27)"
+        rl_script(l.root, "blood", rl_ok_blood(target, expected_line))?
+        let settings = ReleaseSettings { signer: "", notary_profile: "hades" }
+        let app = mac_app_command(l.repo, target, true, settings, l.tools, "2026-12-27")?
+        assert app == "$target/Hades.app"
+        assert std.sys.Fs.exists("$target/Hades.app/Contents/Info.plist")?
+        assert std.sys.Fs.read_text("${l.repo}/pkg/app/version.blood")?.contains("pub const BUILT: str = \"\"")
+    }
+}
+
+test "an OUT inside the checkout but not ignored is refused before building" {
+    provide { CmdHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-release-inside")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = rl_lab(tmp.path(), "0.1.0-nightly.20261227")?
+        let target = "${l.repo}/out"
+        rl_script(l.root, "blood", "touch '${l.root}/ran'\nexit 0\n")?
+        let settings = ReleaseSettings { signer: "", notary_profile: "hades" }
+        let words = rl_fail(try mac_app_command(l.repo, target, true, settings, l.tools, "2026-12-27"))
+        assert words.contains("inside the checkout")
+        assert words.contains("ignore")
+        assert words.contains("look changed")
+        assert !std.sys.Fs.exists("${l.root}/ran")?
+        assert std.sys.Fs.read_text("${l.repo}/pkg/app/version.blood")?.contains("pub const BUILT: str = \"\"")
     }
 }

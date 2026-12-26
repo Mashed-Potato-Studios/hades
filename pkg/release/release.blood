@@ -81,9 +81,46 @@ priv fn signing_help(root: str, out: str, t: Tools) -> str needs { std.sys.Proce
     "$head\n$steps"
 }
 
+/// Whether `path` is the checkout `root` itself or lies inside it.
+priv fn ma_inside_checkout(root: str, path: str) -> bool {
+    if path == root { return true }
+    path.starts_with("$root/")
+}
+
+/// Whether git ignores `path` inside the checkout at `root`.
+priv fn ma_git_ignores(root: str, path: str, t: Tools, logs: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    match try run_step("check ignored", t.git, ["check-ignore", "-q", "--", path.clone()], root, logs) {
+        .Ok(_) => true,
+        .Err(e) => match e {
+            .Failed { code: 1, .. } => false,
+            _ => fail e,
+        }
+    }
+}
+
 /// Runs `release mac-app OUT [--unsigned]` against `root` with the given day, for tests and the command.
 pub fn mac_app_command(root: str, out: str, unsigned: bool, settings: ReleaseSettings, t: Tools, today: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
-    let version_path = "$root/pkg/app/version.blood"
+    let had_out = match try std.sys.Fs.exists(out) {
+        .Ok(yes) => yes,
+        .Err(e) => fail ma_io_why("look for the output folder", e),
+    }
+    try { std.sys.Fs.make_dir_all(out)? } catch { e => fail ma_io_why("make the output folder", e) }
+    let full_out = match try std.path.resolve(out) {
+        .Ok(path) => path,
+        .Err(e) => fail ma_io_why("resolve the output folder", e),
+    }
+    let checkout = match try std.path.resolve(root) {
+        .Ok(path) => path,
+        .Err(e) => fail ma_io_why("resolve the checkout", e),
+    }
+    let logs = "$full_out/logs"
+    if ma_inside_checkout(checkout, full_out) {
+        if !ma_git_ignores(checkout, full_out, t, logs)? {
+            if !had_out { ma_remove_quiet(full_out) }
+            fail .Refused { why: "The output folder $full_out is inside the checkout $checkout, and git does not ignore it. Its files would make the checkout look changed. Write OUT outside the checkout or add it to .gitignore." }
+        }
+    }
+    let version_path = "$checkout/pkg/app/version.blood"
     let text = try {
         std.sys.Fs.read_text(version_path)?
     } catch {
@@ -96,16 +133,15 @@ pub fn mac_app_command(root: str, out: str, unsigned: bool, settings: ReleaseSet
     }
     let signer = if unsigned { "" } else { settings.signer.clone() }
     if !unsigned && signer.trim().is_empty() {
-        fail .Refused { why: signing_help(root, out, Tools { blood: t.blood.clone(), git: t.git.clone(), codesign: t.codesign.clone(), security: t.security.clone(), ditto: t.ditto.clone() }) }
+        fail .Refused { why: signing_help(checkout, full_out, Tools { blood: t.blood.clone(), git: t.git.clone(), codesign: t.codesign.clone(), security: t.security.clone(), ditto: t.ditto.clone() }) }
     }
-    let logs = "$out/logs"
-    let head = run_step("read commit", t.git, ["rev-parse", "HEAD"], root, logs)?.trim().clone()
+    let head = run_step("read commit", t.git, ["rev-parse", "HEAD"], checkout, logs)?.trim().clone()
     if head.is_empty() {
         fail .Refused { why: "Git did not give a commit for HEAD. Check out the commit you want to release." }
     }
     let number = build_number(today, count_in_version(version))
     let b = Build { version: version.clone(), commit: head, built: today.clone(), number }
-    make_mac_app(root, out, b, signer, t)?
+    make_mac_app(checkout, full_out, b, signer, t)?
 }
 
 /// Prints one line to standard output, returning false if it could not be written.
