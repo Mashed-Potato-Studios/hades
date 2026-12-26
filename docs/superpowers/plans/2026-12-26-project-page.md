@@ -141,13 +141,13 @@ Done on 2026-12-26. The try with a real pointer in the real window is Task 6.
 
 **Files:** create `pkg/app/bottom_line.blood`, `bottom_panel.blood` and their tests; modify `view.blood`, `panels_view.blood` (the height that is left), `gallery.blood`.
 
-- [ ] **Step 1: Failing tests** with a pointer at 1080 x 700 and 1360 x 860: the bar is on the page, a task, a pull request, a new task and a filled tool, and not in setup, Settings or without a project; nothing else is under it (the dock, the sidebar, a session's last line and the field for a message end above it); each part opens its panel; the same part, Escape and a press elsewhere close it and the focus goes back; another part changes the panel; a press on a task opens it, also one of a goal's parts; under 900 and under 700 points as designed.
-- [ ] **Step 2:** `surface_of` takes the bar's 44 points off the height, in one place.
-- [ ] **Step 3:** draw the bar. Each part is a real button with the words for a screen reader from the design. A station is a ring with its number; red `blood()` for waiting, `bright()` for work, an empty ring for none. Words and signs come from `station_name` and the icons in use. Colour is never the only sign: the waiting ring is filled.
-- [ ] **Step 4:** the three panels, at most 320 by 360, inside the window also at its smallest size, drawn over the content and below the dialogs. They scroll inside. The panel of files says "Commit them in the Terminal or in your editor." and has no button that changes anything.
-- [ ] **Step 5:** a number that changes fades over once, and not with Reduce Motion.
-- [ ] **Step 6:** a measurement: drawing the bar with 500 tasks takes under one millisecond. `line_counts` runs when tasks change, not for each frame.
-- [ ] **Step 7: Scenes** `line-empty`, `line-busy`, `line-files`, `line-station`, `line-tokens`, `line-narrow`, `line-200`. Check, lint, build, tests, commit `feat: the whole line at the bottom of the window`.
+- [x] **Step 1: Failing tests** with a pointer at 1080 x 700 and 1360 x 860: the bar is on the page, a task, a pull request, a new task and a filled tool, and not in setup, Settings or without a project; nothing else is under it (the dock, the sidebar, a session's last line and the field for a message end above it); each part opens its panel; the same part, Escape and a press elsewhere close it and the focus goes back; another part changes the panel; a press on a task opens it, also one of a goal's parts; under 900 and under 700 points as designed.
+- [x] **Step 2:** `surface_of` takes the bar's 44 points off the height, in one place.
+- [x] **Step 3:** draw the bar. Each part is a real button with the words for a screen reader from the design. A station is a ring with its number; red `blood()` for waiting, `bright()` for work, an empty ring for none. Words and signs come from `station_name` and the icons in use. Colour is never the only sign: the waiting ring is filled.
+- [x] **Step 4:** the three panels, at most 320 by 360, inside the window also at its smallest size, drawn over the content and below the dialogs. They scroll inside. The panel of files says "Commit them in the Terminal or in your editor." and has no button that changes anything.
+- [x] **Step 5:** a number that changes fades over once, and not with Reduce Motion.
+- [x] **Step 6:** a measurement: drawing the bar with 500 tasks takes under one millisecond. `line_counts` runs when tasks change, not for each frame.
+- [x] **Step 7: Scenes** `line-empty`, `line-busy`, `line-files`, `line-station`, `line-tokens`, `line-narrow`, `line-200`. Check, lint, build, tests, commit `feat: the whole line at the bottom of the window`.
 
 ### Task 5: Tools without a task
 
