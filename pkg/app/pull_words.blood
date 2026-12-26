@@ -5,9 +5,16 @@ namespace hades.app
 @derive(Eq, Show)
 pub struct OpenPull { pub repo: str, pub number: u64 }
 
-/// One measured row height for a page text and a width.
+/// The measured row heights for one page at one width, kept by the row's place.
 @derive(Eq, Show)
-pub struct PullMeasure { pub key: str = "", pub width_key: u64 = 0, pub height: f32 = 0.0 }
+pub struct PullMeasure {
+    pub page_rev: u64 = 0
+    pub width_key: u64 = 0
+    pub folds: u64 = 0
+    pub probe: f32 = -1.0
+    pub heights: Vec<f32> = []
+    pub measured: u64 = 0
+}
 
 /// What the window keeps while it looks at pull requests: the open one, folds, scroll and row heights.
 pub struct PullState {
@@ -37,8 +44,8 @@ impl std.Show for PullState {
 
 /// A box for the row heights measured once for a state. It is kept in a hot box so drawing can reuse it.
 priv fn new_pull_cache() -> u64 {
-    let empty: Vec<PullMeasure> = []
-    std.hot.box_new<Vec<PullMeasure>>(move empty)
+    let empty = PullMeasure {}
+    std.hot.box_new<PullMeasure>(move empty)
 }
 
 /// The most urgent thing that holds in a pull request's second line, or empty when nothing does.
@@ -66,6 +73,82 @@ pub fn pull_state_words(page: hades.github.PullPage) -> str {
         .Closed => "Closed",
         .Open => if page.line.draft { "Draft" } else { "Open" },
     }
+}
+
+priv fn wrap_line_count(mut v: ui.View<Msg>, line: str, font: ui.Font, limit: f32, space_w: f32) -> u64 {
+    if line.is_empty() { return 1u64 }
+    if v.measure_text(line, font) <= limit { return 1u64 }
+    let lines = 1u64
+    let cur = 0.0f32
+    let i = 0u64
+    let n = line.len
+    let saw_word = false
+    while i < n {
+        let spaces = 0u64
+        while i < n && line.byte(i) == ' ' { spaces += 1u64; i += 1u64 }
+        if i >= n { break }
+        saw_word = true
+        let w0 = i
+        while i < n && line.byte(i) != ' ' { i = std.text.next_grapheme(line, i) }
+        let word_w = v.measure_text(line[w0..i], font)
+        if word_w <= limit {
+            let gap = spaces.to_f32() * space_w
+            if cur > 0.0 {
+                if cur + gap + word_w <= limit {
+                    cur = cur + gap + word_w
+                } else {
+                    lines += 1u64
+                    cur = word_w
+                }
+            } else {
+                cur = if gap + word_w <= limit { gap + word_w } else { word_w }
+            }
+        } else {
+            if cur > 0.0 {
+                lines += 1u64
+                cur = 0.0
+            }
+            let p = w0
+            let seg_w = 0.0f32
+            let has = false
+            while p < i {
+                let q = std.text.next_grapheme(line, p)
+                let cw = v.measure_text(line[p..q], font)
+                if has && seg_w + cw > limit {
+                    lines += 1u64
+                    seg_w = 0.0
+                    has = false
+                }
+                seg_w = seg_w + cw
+                has = true
+                p = q
+            }
+            cur = seg_w
+        }
+    }
+    if !saw_word {
+        let tw = v.measure_text(line, font)
+        let more = (tw / limit).to_u64()
+        return if more > 1u64 { more } else { 1u64 }
+    }
+    lines
+}
+
+/// The number of drawn lines in `text` at `width`, breaking at words and inside a word wider than the row.
+pub fn pull_wrapped_lines(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> u64 {
+    let clean = safe_pull_text(text, 20_000u64)
+    let limit = std.num.max(1.0, width - 4.0)
+    let space_w = v.measure_text(" ", font)
+    let total = 0u64
+    for part in clean.split("\n") {
+        total += wrap_line_count(mut v, part, font, limit, space_w)
+    }
+    if total == 0u64 { 1u64 } else { total }
+}
+
+/// The height of `text` wrapped in `width`, with `pad` added.
+pub fn wrapped_height(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32, line_h: f32, pad: f32) -> f32 {
+    pull_wrapped_lines(mut v, text, font, width).to_f32() * line_h + pad
 }
 
 /// Text from outside on one safe line, cut to `longest` bytes.
@@ -196,6 +279,25 @@ pub fn pull_page_matches(s: State, open: OpenPull) -> bool {
     }
 }
 
+/// The page with its comments in time order, sorted stably once on arrival.
+pub fn sort_pull_page(page: hades.github.PullPage) -> hades.github.PullPage {
+    let list = page.said.clone()
+    list.sort_by(|a: hades.github.Said, b: hades.github.Said| -> std.Ordering { a.at.cmp(b.at) })
+    hades.github.PullPage { said: list, ..page.clone() }
+}
+
+priv fn pull_cache_total(s: State) -> f32 {
+    let box = s.pulls.cache
+    if box == 0u64 { return 0.0 }
+    let cache = std.hot.box_take<PullMeasure>(box)
+    let total = 0.0
+    if cache.page_rev == s.hub.page_rev {
+        for h in cache.heights { total += h }
+    }
+    std.hot.box_put(box, move cache)
+    total
+}
+
 /// What messages about pull requests do to the state.
 pub fn State.pull_msg(mut s: State, msg: Msg) -> Vec<Command> {
     match msg {
@@ -205,10 +307,6 @@ pub fn State.pull_msg(mut s: State, msg: Msg) -> Vec<Command> {
             s.pulls.scroll = 0.0
             s.pulls.view_h = 0.0
             s.pulls.place_note = ""
-            s.change.dirty = true
-            s.change.folded = []
-            s.change.rows_scroll = 0.0
-            s.change.scroll_x = 0.0
         }
         .ClosePull => {
             s.pulls.open = .None
@@ -216,8 +314,6 @@ pub fn State.pull_msg(mut s: State, msg: Msg) -> Vec<Command> {
             s.pulls.scroll = 0.0
             s.pulls.view_h = 0.0
             s.pulls.place_note = ""
-            s.change.dirty = true
-            s.change.folded = []
         }
         .OpenPullPlace { path, line } => {
             if s.pulls.open is .None { return [] }
@@ -256,8 +352,15 @@ pub fn State.pull_msg(mut s: State, msg: Msg) -> Vec<Command> {
             let vh = if view_h.is_finite() && view_h > 0.0 { view_h } else { s.pulls.view_h }
             s.pulls.view_h = vh
             let d = if dy.is_finite() { dy } else { 0.0 }
-            let y = s.pulls.scroll + d
-            s.pulls.scroll = if y < 0.0 { 0.0 } else { y }
+            let total = pull_cache_total(s)
+            if total > 0.0 {
+                let max_y = clamp_f32(total - vh, 0.0, total)
+                let y0 = clamp_f32(s.pulls.scroll, 0.0, max_y)
+                s.pulls.scroll = clamp_f32(y0 + d, 0.0, max_y)
+            } else {
+                let y = s.pulls.scroll + d
+                s.pulls.scroll = if y < 0.0 { 0.0 } else { y }
+            }
         }
         .ShowAllPulls => { s.pulls.all = true }
         .OpenOnGitHub { .. } => {}

@@ -25,6 +25,14 @@ pub enum ChangeMsg {
 @derive(Copy, Eq, Show)
 pub enum DiffRowKind { File, Hunk, Line }
 
+/// What the rows of the Change tool were built from.
+@derive(Eq, Show)
+pub enum ChangeSource {
+    None
+    Task { id: str }
+    Pull { repo: str, number: u64 }
+}
+
 /// One row of the change's flat list.
 @derive(Eq, Show)
 pub struct DiffRow {
@@ -68,6 +76,8 @@ pub struct ChangeState {
     pub built: bool = false
     pub dirty: bool = true
     pub live: bool = false
+    /// Where the rows came from: nothing, a task by ID, or a pull request by project and number.
+    pub source: ChangeSource = ChangeSource.None
     pub rows: Vec<DiffRow> = []
     pub offsets: Vec<f32> = []
     pub entries: Vec<FileEntry> = []
@@ -155,35 +165,83 @@ pub fn ChangeState.cleared(st: ChangeState) -> ChangeState {
 
 pub fn ChangeState.rebuilt(st: ChangeState, text: str, live: bool) -> ChangeState {
     let out = build_change(text, live, st.folded)
-    ChangeState { watching: st.watching.clone(), rows_scroll: st.rows_scroll, scroll_x: st.scroll_x, view_h: st.view_h, ..out }
+    ChangeState {
+        source: st.source.clone(), watching: st.watching.clone(), rows_scroll: st.rows_scroll,
+        scroll_x: st.scroll_x, view_h: st.view_h, ..out
+    }
 }
 
-/// Rebuilds the rows only when the source text, station or a fold needs it.
+priv fn shown_change_source(s: State) -> ChangeSource {
+    match s.pulls.open {
+        .Some(open) => ChangeSource.Pull { repo: open.repo.clone(), number: open.number },
+        .None => match s.task() {
+            .Some(t) => ChangeSource.Task { id: t.id.clone() },
+            .None => ChangeSource.None,
+        },
+    }
+}
+
+/// Rebuilds the rows when what is on show changed, or when the source text, station or a fold needs it.
 pub fn State.sync_change(mut s: State) {
-    if s.pulls.open is .Some(_) {
-        if !s.change.dirty && s.change.built && !s.change.live { return }
-        match pull_change_text(s) {
-            .Some(text) => { s.change = s.change.rebuilt(text, false) }
-            .None => {
-                let out = build_change("", false, s.change.folded.clone())
-                s.change = ChangeState {
-                    watching: s.change.watching.clone(), rows_scroll: s.change.rows_scroll,
-                    scroll_x: s.change.scroll_x, view_h: s.change.view_h, ..out
+    let want = shown_change_source(s)
+    if s.change.source != want {
+        let body = match want.clone() {
+            ChangeSource.Pull { .. } => match pull_change_text(s) {
+                .Some(text) => text,
+                .None => "",
+            },
+            ChangeSource.Task { .. } => match s.task() {
+                .Some(t) => if !t.is_finished() && t.station is .Build { s.work.clone() } else { s.diff.clone() },
+                .None => "",
+            },
+            ChangeSource.None => "",
+        }
+        let live = match want.clone() {
+            ChangeSource.Task { .. } => match s.task() {
+                .Some(t) => !t.is_finished() && t.station is .Build,
+                .None => false,
+            },
+            _ => false,
+        }
+        let out = build_change(body, live, [])
+        s.change = ChangeState {
+            source: want, watching: s.change.watching.clone(), view_h: s.change.view_h, ..out
+        }
+        return
+    }
+    match want {
+        ChangeSource.Pull { .. } => {
+            if !s.change.dirty && s.change.built && !s.change.live { return }
+            match pull_change_text(s) {
+                .Some(text) => { s.change = s.change.rebuilt(text, false) }
+                .None => {
+                    let out = build_change("", false, s.change.folded.clone())
+                    s.change = ChangeState {
+                        source: s.change.source.clone(), watching: s.change.watching.clone(),
+                        rows_scroll: s.change.rows_scroll, scroll_x: s.change.scroll_x,
+                        view_h: s.change.view_h, ..out
+                    }
                 }
             }
         }
-        return
-    }
-    let .Some(t) = s.task() else {
-        if s.change.built || !s.change.rows.is_empty() || s.change.dirty {
-            s.change = ChangeState { watching: s.change.watching.clone(), dirty: false }
+        ChangeSource.Task { .. } => {
+            let .Some(t) = s.task() else {
+                if s.change.built || !s.change.rows.is_empty() || s.change.dirty {
+                    s.change = ChangeState { source: want, watching: s.change.watching.clone(), dirty: false }
+                }
+                return
+            }
+            let live = !t.is_finished() && t.station is .Build
+            if !s.change.dirty && s.change.built && s.change.live == live { return }
+            let out = if live { s.change.rebuilt(s.work, live) } else { s.change.rebuilt(s.diff, live) }
+            s.change = out
         }
-        return
+        ChangeSource.None => {
+            if s.change.built || !s.change.rows.is_empty() || s.change.dirty {
+                s.change = ChangeState { watching: s.change.watching.clone(), dirty: false }
+            }
+        }
     }
-    let live = !t.is_finished() && t.station is .Build
-    if !s.change.dirty && s.change.built && s.change.live == live { return }
-    let out = if live { s.change.rebuilt(s.work, live) } else { s.change.rebuilt(s.diff, live) }
-    s.change = out
 }
 
 /// Applies a Change message to the state in place, without copying the rows.
