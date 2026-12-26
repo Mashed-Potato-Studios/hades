@@ -78,7 +78,7 @@ test "with GitHub at Merge both choices show, last used first, and each sends it
 test "the choices remember in the project whether Open or Merge was used last" {
     let s = sd_decide(true, true, false)
     let opened = update(mut s.clone(), .Send(.Open))
-    assert opened.any { c => c is .KeepSends { repo, sends } && repo == "/r" && sends }
+    assert !opened.any { c => c is .KeepSends { .. } }
     let merged = update(mut s.clone(), .Approve)
     assert merged.any { c => c is .KeepSends { repo, sends } && repo == "/r" && !sends }
 }
@@ -104,7 +104,7 @@ test "the form preview comes from the commit that will be sent, with its counts,
             ..a_state()
         }
         let sent = update(mut s, .Send(.Open))
-        assert sent.any { c => c is .KeepSends { repo: r, sends } && r == repo && sends }
+        assert !sent.any { c => c is .KeepSends { .. } }
         fill_send_preview(mut s)
         assert s.send.show && s.send.title == "Show today's tides"
         assert s.send.body == "Let people see today's tides.\n\n- It shows the height\n- It shows the time"
@@ -151,7 +151,7 @@ test "the form shows its words, sends exactly what is shown, and keeps what was 
     assert s.send.busy
     assert sent == [.Hub(.Open {
         task: "t1", commit: "abcdef1234567890", title: "Show tides now", body: "A new body",
-        branch: "show-tides-now", draft: true, ticked: true
+        branch: "show-tides-now", draft: true, ticked: true, to: "you/tidepool", private: true
     })]
     let again = s.clone()
     assert update(mut again, .Send(.Submit { draft: false })).is_empty()
@@ -161,7 +161,12 @@ test "the form shows its words, sends exactly what is shown, and keeps what was 
     let _ = update(mut s, .Send(.Close))
     assert !s.send.show && s.send.title == "Show tides now" && s.send.body == "A new body"
     let back = update(mut s, .Send(.Open))
-    assert back.len() == 1u64 && s.send.show && s.send.title == "Show tides now"
+    assert back.is_empty() && s.send.show && s.send.title == "Show tides now"
+    assert press(s, at(["layer", "window", "send", "middle", "panel", "buttons", "open"])).is_empty()
+    take_news(mut s, .SendFacts {
+        task: "t1", commit: "abcdef1234567890", taken: ["show-tides-now"], files: 3u64, commits: 2u64,
+        automation: [".github/workflows/ci.yml"], base_branch: "main", why: "",
+    })
     assert press(s, at(["layer", "window", "send", "middle", "panel", "buttons", "open"])) == [Msg.Send(.Submit { draft: false })]
     assert press(s, at(["layer", "window", "send", "middle", "panel", "buttons", "draft"])) == [Msg.Send(.Submit { draft: true })]
     assert press(s, at(["layer", "window", "send", "middle", "panel", "buttons", "back"])) == [Msg.Send(.Close)]
@@ -182,4 +187,240 @@ test "the public word on the form is red and the text typed stays when looking a
     both.tasks.push(other)
     let _ = update(mut both, .OpenTask { id: "t2" })
     assert both.send.title == s.send.title && both.send.body == s.send.body
+}
+
+priv fn sd_key_at(s: State, id: ui.Id, key: ui.KeyIn) -> Vec<Msg> {
+    let x = Shown { s: s.clone() }
+    let w = ui.Scene.open<Msg>(4096, 1360.0, 860.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, show)
+    w.input_with(mut x, .Focus { id }, show, catch_msg)
+    w.input_with(mut x, .Key { key, mods: ui.Mods {} }, show, catch_msg)
+    x.sent.clone()
+}
+
+priv fn sd_on_github(t: hades.core.Task, url: str) -> hades.core.Task {
+    hades.core.Task {
+        status: .OnGitHub,
+        pull: .Some(hades.core.Pull { number: 44u64, url: url.clone(), branch: "show-today" }),
+        ..t.clone()
+    }
+}
+
+test "the send form opens only for the project on show and never guesses private" {
+    let other = sd_decide(true, true, false)
+    other.hub.repo = "/other"
+    assert update(mut other, .Send(.Open)).is_empty() && !other.send.show
+    assert says(other, sd_decide_id("open_pull")).is_empty()
+    let none_repo = sd_decide(true, true, false)
+    none_repo.hub.repo = ""
+    assert update(mut none_repo, .Send(.Open)).is_empty() && !none_repo.send.show
+    assert says(none_repo, sd_decide_id("open_pull")).is_empty()
+
+    let public = sd_decide(true, true, false)
+    public.hub.project = .Some(hades.github.Project { private: false, ..sd_project() })
+    let _ = update(mut public, .Send(.Open))
+    assert public.send.show && public.send.project == "you/tidepool" && !public.send.private && !public.send.loaded
+    assert public.send.task == "t1" && public.send.commit == "abcdef1234567890"
+}
+
+test "the send form shows reading until its facts arrive and drops an old answer" {
+    let s = sd_decide(true, true, false)
+    let _ = update(mut s, .Send(.Open))
+    assert s.send.show && !s.send.ready && !s.send.loaded
+    let jobs = take_send_jobs(mut s)
+    assert jobs.len() == 1u64
+    match jobs[0] {
+        .SendFacts { task } => assert task == "t1",
+        other => { std.r#test.fail_msg("expected SendFacts, got ${other}"); assert false },
+    }
+    let panel = at(["layer", "window", "send", "middle", "panel"])
+    let form = panel.child("form")
+    assert says(s, form.child("work")).starts_with("Reading the change")
+    assert press(s, panel.child("buttons").child("open")).is_empty()
+    assert press(s, panel.child("buttons").child("draft")).is_empty()
+    assert sd_key_at(s.clone(), panel.child("buttons").child("open"), .Enter).is_empty()
+
+    take_news(mut s, .SendFacts {
+        task: "t1", commit: "another", taken: ["show-tides"], files: 9u64, commits: 9u64,
+        automation: [], base_branch: "main", why: "",
+    })
+    assert !s.send.ready && s.send.files == 0u64 && s.send.problem.is_empty()
+    take_news(mut s, .SendFacts {
+        task: "t1", commit: "abcdef1234567890", taken: ["show-todays-tides"], files: 3u64, commits: 2u64,
+        automation: [".github/workflows/ci.yml"], base_branch: "main", why: "",
+    })
+    assert s.send.ready && s.send.loaded && s.send.files == 3u64 && s.send.commits == 2u64
+    assert s.send.branch == "show-todays-tides-2" && s.send.automation == [".github/workflows/ci.yml"]
+    assert says(s, form.child("work")).contains("3 files, 2 commits")
+    assert press(s, panel.child("buttons").child("open")) == [Msg.Send(.Submit { draft: false })]
+
+    let empty = sd_decide(true, true, false)
+    empty.tasks[0].head = ""
+    empty.tasks[0].reviewed_commit = ""
+    let _ = update(mut empty, .Send(.Open))
+    empty.send.ready = true
+    empty.send.loaded = true
+    assert update(mut empty, .Send(.Submit { draft: false })).is_empty()
+    assert empty.send.problem == "This project has no commit yet."
+}
+
+test "a missing Git object makes the send form say Git could not read and sends nothing" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-send-missing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = "${tmp.path()}/repo"
+        std.sys.Fs.make_dir_all(repo.clone())?
+        assert sd_sh("cd '$repo' && git init -q -b main && git config user.name t && git config user.email t@t.invalid && printf 'base\\n' > a.txt && git add . && git commit -qm base && printf 'two\\n' > b.txt && git add . && git commit -qm second")?
+        let head = hades.engine.commit_id(hades.engine.repo_place(repo.clone()), "HEAD")?
+        let base = hades.engine.commit_id(hades.engine.repo_place(repo.clone()), "HEAD~1")?
+        std.sys.Fs.remove("$repo/.git/objects/${head[0..2]}/${head[2..head.len]}")?
+        let t = hades.core.Task {
+            id: "t1", title: "Show today's tides", repo: repo.clone(), base_branch: "main", base_commit: base,
+            station: .Merge, status: .WaitingForPerson, head: head.clone(), reviewed_commit: head,
+            goal: "Let people see today's tides.", criteria: ["It shows the height"],
+        }
+        let s = State {
+            tasks: [t], open: "t1",
+            hub: Hub { login: "maya", repo: repo.clone(), project: .Some(sd_project()) },
+            places: Workspaces { open: repo.clone(), list: [Workspace { repo: repo.clone(), task: "t1" }] },
+            ..a_state()
+        }
+        let _ = update(mut s, .Send(.Open))
+        fill_send_preview(mut s)
+        assert !s.send.ready && s.send.problem == "Git could not read this change."
+        let panel = at(["layer", "window", "send", "middle", "panel"])
+        assert says(s, panel.child("form").child("problem")).contains("Git could not read this change.")
+        assert press(s, panel.child("buttons").child("open")).is_empty()
+        assert update(mut s, .Send(.Submit { draft: false })).is_empty()
+    }
+}
+
+test "the description is a multi-line field about eight lines high and sends exactly its text" {
+    let s = sd_decide(true, true, false)
+    let _ = update(mut s, .Send(.Open))
+    let lines: Vec<str> = []
+    for i in 0..14u64 { lines.push("line $i of the description") }
+    let text: str = ""
+    for i in 0..lines.len() {
+        if i > 0u64 { text.push("\n") }
+        text.push(lines[i].clone())
+    }
+    let _ = update(mut s, .Send(.DraftBody { text: text.clone() }))
+    s.send.ready = true
+    s.send.loaded = true
+    let panel = at(["layer", "window", "send", "middle", "panel"])
+    let body = panel.child("form").child("body")
+    assert says(s, body.child("box").child("input")).contains("line 0 of the description")
+    assert says(s, body.child("box").child("input")).contains("line 13 of the description")
+    let w = sd_scene(s.clone())
+    let r = w.rect_of(body.child("box")) ?? ui.Rect.zero()
+    assert r.h >= 90.0 && r.h <= 190.0
+    let sent = update(mut s, .Send(.Submit { draft: false }))
+    assert sent.len() == 1u64
+    match sent[0].clone() {
+        .Hub(.Open { body: got, .. }) => assert got == text,
+        other => { std.r#test.fail_msg("expected Open, got ${other}"); assert false },
+    }
+}
+
+test "the title, text and branch typed for a task stay until its pull request is open" {
+    let t1 = sd_merge_task()
+    let t2 = hades.core.Task { id: "t2", title: "Other work", repo: "/r", base_branch: "main", base_commit: "b0", station: .Merge, status: .WaitingForPerson, head: "fedcba0987654321", reviewed_commit: "fedcba0987654321", goal: "Other", criteria: ["It works"] }
+    let s = sd_decide(true, true, false)
+    s.tasks.push(t2)
+    let _ = update(mut s, .Send(.Open))
+    let _ = update(mut s, .Send(.DraftTitle { text: "Show tides at noon" }))
+    let _ = update(mut s, .Send(.DraftBody { text: "First line\n\nSecond line" }))
+    let _ = update(mut s, .Send(.DraftBranch { text: "my-branch" }))
+    let _ = update(mut s, .Send(.Close))
+    let _ = update(mut s, .OpenTask { id: "t2" })
+    let _ = update(mut s, .Send(.Open))
+    assert s.send.task == "t2" && s.send.title == "Other work" && s.send.body == "Other\n\n- It works" && s.send.branch != "my-branch"
+    let _ = update(mut s, .Send(.DraftTitle { text: "Other title" }))
+    let _ = update(mut s, .Send(.Close))
+    let _ = update(mut s, .OpenTask { id: "t1" })
+    let _ = update(mut s, .Send(.Open))
+    assert s.send.task == "t1" && s.send.title == "Show tides at noon"
+    assert s.send.body == "First line\n\nSecond line" && s.send.branch == "my-branch"
+    // Once its pull request is open, the saved words are gone.
+    let opened = sd_on_github(t1.clone(), "https://github.com/you/tidepool/pull/44")
+    take_news(mut s, .TaskChanged { task: opened, added: [] })
+    assert !s.send.show
+    s.tasks[0] = t1
+    let _ = update(mut s, .Send(.Open))
+    assert s.send.title == "Show today's tides" && s.send.branch != "my-branch"
+}
+
+test "KeepSends is written after a pull request opens and after a merge only where both are offered" {
+    let s = sd_decide(true, true, false)
+    let opened = update(mut s, .Send(.Open))
+    assert !opened.any { c => c is .KeepSends { .. } }
+    assert s.send.show && !s.send.ready
+    let task = sd_on_github(sd_merge_task(), "https://github.com/you/tidepool/pull/44")
+    take_news(mut s, .TaskChanged { task, added: [] })
+    assert !s.send.show
+    let after = update(mut s, .Tick)
+    assert after.any { c => c is .KeepSends { repo, sends } && repo == "/r" && sends }
+    assert after.any { c => c is .Hub(.Refresh) }
+
+    let merge_first = sd_decide(true, true, false)
+    let merged = update(mut merge_first, .Approve)
+    assert merged.any { c => c is .KeepSends { repo, sends } && repo == "/r" && !sends }
+
+    let off = sd_decide(false, false, false)
+    let merged_off = update(mut off, .Approve)
+    assert !merged_off.any { c => c is .KeepSends { .. } }
+
+    let read_only = sd_decide(true, false, false)
+    let merged_ro = update(mut read_only, .Approve)
+    assert !merged_ro.any { c => c is .KeepSends { .. } }
+}
+
+test "the last used choice is first and is the only red button" {
+    let merge_first = sd_decide(true, true, false)
+    let w = sd_scene(merge_first.clone())
+    let approve = sd_decide_id("approve")
+    let open = sd_decide_id("open_pull")
+    let ai = w.slab.shown.find(approve) ?? 9999u64
+    let oi = w.slab.shown.find(open) ?? 9999u64
+    assert ai < 9999u64 && oi < 9999u64
+    assert w.slab.shown.style[ai].bg == .Some(blood())
+    assert w.slab.shown.style[oi].bg != .Some(blood())
+    let open_first = sd_decide(true, true, true)
+    let w2 = sd_scene(open_first)
+    let ai2 = w2.slab.shown.find(approve) ?? 9999u64
+    let oi2 = w2.slab.shown.find(open) ?? 9999u64
+    assert ai2 < 9999u64 && oi2 < 9999u64
+    assert w2.slab.shown.style[oi2].bg == .Some(blood())
+    assert w2.slab.shown.style[ai2].bg != .Some(blood())
+}
+
+test "the Open form closes on the task's OnGitHub news, not on the hub's first success, and a dropped event is said" {
+    let s = sd_decide(true, true, false)
+    let _ = update(mut s, .Send(.Open))
+    s.send.ready = true
+    s.send.loaded = true
+    assert update(mut s, .Send(.Submit { draft: false })).len() == 1u64
+    assert s.send.busy
+    take_news(mut s, .Hub(.Did { what: "open", why: "" }))
+    assert s.send.show && s.send.busy
+    // Without OnGitHub it is not an opened one.
+    take_news(mut s, .TaskChanged { task: sd_merge_task(), added: [] })
+    assert s.send.show && s.send.busy
+    let opened = sd_on_github(sd_merge_task(), "https://github.com/you/tidepool/pull/44")
+    take_news(mut s, .TaskChanged { task: opened, added: [] })
+    assert !s.send.show && !s.send.busy
+
+    let lost = sd_decide(true, true, false)
+    let _ = update(mut lost, .Send(.Open))
+    lost.send.ready = true
+    lost.send.loaded = true
+    let _ = update(mut lost, .Send(.Submit { draft: false }))
+    take_news(mut lost, .Hub(.Did { what: "open", why: "" }))
+    assert lost.send.show && lost.send.busy
+    take_news(mut lost, .Notice { text: "The pull request is open at GitHub, but the task has moved on. https://github.com/you/tidepool/pull/43" })
+    assert lost.notice.contains("The pull request is open at GitHub, but the task has moved on.")
+    assert lost.notice.contains("https://github.com/you/tidepool/pull/43")
+    assert !lost.send.busy
 }

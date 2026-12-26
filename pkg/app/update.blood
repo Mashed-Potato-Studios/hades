@@ -58,7 +58,7 @@ priv fn State.about_task(mut s: State, msg: Msg) -> Vec<Command> {
                 return []
             }
             let out: Vec<Command> = [.Approve { task, station: t.station, commit: t.head.clone() }]
-            if t.station is .Merge { out.push(.KeepSends { repo: t.repo.clone(), sends: false }) }
+            if github_merge_choice(s, t.clone()) { out.push(.KeepSends { repo: t.repo.clone(), sends: false }) }
             out
         }
         .Reject => {
@@ -235,6 +235,7 @@ pub fn update(mut s: State, msg: Msg) -> Vec<Command> {
     for c in s.want_work() { commands.push(c.clone()) }
     s.sync_change()
     s.proof_watch()
+    for c in take_send_commands(mut s) { commands.push(c.clone()) }
     commands
 }
 
@@ -316,7 +317,12 @@ priv fn State.apply(mut s: State, msg: Msg) -> Vec<Command> {
         .Start(m) => {
             let copy = m.clone() is .Open { form: .Copy }
             let out = s.starting_msg(m)
-            if copy && !s.hub.login.is_empty() { out.push(.Hub(.Projects { search: "" })) }
+            if copy && !s.hub.login.is_empty() {
+                s.hub.projects_loaded = false
+                s.hub.projects = []
+                s.send.copy_problem = ""
+                out.push(.Hub(.Projects { search: "" }))
+            }
             out
         }
         _ => s.draft_task(msg)
@@ -387,6 +393,17 @@ pub fn take_news(mut s: State, news: News) {
                 .None => false,
             }
             if task.id == s.open && !can_give(task) { s.give = .None }
+            if task.id == s.send.task && task.status is .OnGitHub {
+                s.clear_send_draft(task.id.clone())
+                if s.send.show {
+                    let search = s.send.copy_search.clone()
+                    let saved = s.send.saved.clone()
+                    let copy_problem = s.send.copy_problem.clone()
+                    s.send = SendState { copy_search: search, saved, copy_problem }
+                    s.send_cmds.push(.KeepSends { repo: task.repo.clone(), sends: true })
+                    s.send_cmds.push(.Hub(.Refresh))
+                }
+            }
             s.put_task(task)
             if now_finished && !was_finished { s.stop_preview_task(id) }
             if task.id == s.open {
@@ -426,7 +443,12 @@ pub fn take_news(mut s: State, news: News) {
         }
         .AskRemove { task } => s.ask_remove = task.clone()
         .Day { used } => s.day_used = used
-        .Notice { text } => s.notice = text.clone()
+        .Notice { text } => {
+            s.notice = text.clone()
+            if s.send.busy && text.starts_with("The pull request is open at GitHub, but the task has moved on.") {
+                s.send.busy = false
+            }
+        }
         .Problem { text } => {
             s.problem = s.team().words(text)
             s.creating = false
@@ -438,7 +460,13 @@ pub fn take_news(mut s: State, news: News) {
             let _ = s.start_look(folder);
         }
         .FileList { .. } | .FileRead { .. } | .FileSaved { .. } => s.files_news(news.clone())
-        .Hub(n) => s.take_hub_news(n)
+        .Hub(n) => s.take_hub_news(n),
+        .SendFacts { task, commit, taken, files, commits, automation, base_branch, why } => {
+            s.take_send_facts(task, commit, taken, files, commits, automation, base_branch, why)
+        }
+        .PutOnFacts { repo, branch, commit, commits, files, secrets, why } => {
+            s.take_put_on_facts(repo, branch, commit, commits, files, secrets, why)
+        },
     }
     if !s.peek_valid() { s.peek = .None }
     s.files_watch()

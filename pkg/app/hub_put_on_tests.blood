@@ -14,6 +14,11 @@ priv fn hp_repo(root: str, secret_last: bool) -> (str, str) needs { std.r#test.A
     (repo, bare)
 }
 
+priv fn hp_head(repo: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let got: std.Result<str, bool> = try { .Ok(hades.engine.commit_id(hades.engine.repo_place(repo.clone()), "refs/heads/main")?) } catch { e => .Err(false) }
+    match got { .Ok(v) => v, .Err(_) => "" }
+}
+
 priv fn hp_dir_empty(path: str) -> bool needs { std.sys.Fs } {
     let got: std.Result<Vec<std.sys.DirEntry>, bool> = try { .Ok(std.sys.Fs.list(path)?) } catch { e => .Err(false) }
     match got { .Ok(v) => v.is_empty(), .Err(_) => false }
@@ -50,7 +55,8 @@ test "Put on GitHub makes the project, pushes the whole branch and adds origin w
         scope {
             let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
             let _ = w.hub.try_send(HubAsk.PutOn {
-                repo: repo.clone(), owner: "maya", name: "tidepool", private: true, ticked: true
+                repo: repo.clone(), owner: "maya", name: "tidepool", private: true,
+                branch: "main", commit: hp_head(repo.clone()), ticked: true
             })
             let (what, why) = hp_wait_did(w, 6_000_000_000)
             assert what == "put_on" && why.is_empty()
@@ -93,7 +99,8 @@ test "Put on GitHub refuses a taken name and sends nothing else" {
             let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
             let _ = control.try_send("mode:taken")
             let _ = w.hub.try_send(HubAsk.PutOn {
-                repo: repo.clone(), owner: "maya", name: "tidepool", private: true, ticked: true
+                repo: repo.clone(), owner: "maya", name: "tidepool", private: true,
+                branch: "main", commit: hp_head(repo.clone()), ticked: true
             })
             let (what, why) = hp_wait_did(w, 5_000_000_000)
             assert what == "put_on_taken"
@@ -101,7 +108,7 @@ test "Put on GitHub refuses a taken name and sends nothing else" {
             assert !hs_sh("git --git-dir='$bare' show-ref --verify --quiet refs/heads/main")
             assert !hs_sh("cd '$repo' && git remote get-url origin > /dev/null 2>&1")
             let logs = hs_drain(log)
-            assert hs_count(logs.clone(), "MAKE maya/tidepool") == 1u64
+            assert hs_count(logs.clone(), "MAKE maya/tidepool") == 0u64
             assert hs_count(logs.clone(), "git-receive-pack") == 0u64
             close_hub(w)
             assert hub.join_ok()
@@ -129,7 +136,7 @@ test "Put on GitHub keeps an existing origin, and a failure after making the pro
         let log = std.sync.Channel.unbounded<str>()
         let places = hs_places(4515)
         let hr = HubRemote { url: "file://$bare", allow_file: true }
-        let ask = HubAsk.PutOn { repo: repo.clone(), owner: "maya", name: "tidepool", private: true, ticked: true }
+        let ask = HubAsk.PutOn { repo: repo.clone(), owner: "maya", name: "tidepool", private: true, branch: "main", commit: hp_head(repo.clone()), ticked: true }
         scope {
             let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
             let _ = w.hub.try_send(ask.clone())
@@ -170,7 +177,8 @@ test "Put on GitHub leaves an existing origin alone and refuses secret-looking f
         scope {
             let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
             let _ = w.hub.try_send(HubAsk.PutOn {
-                repo: repo.clone(), owner: "maya", name: "tidepool", private: true, ticked: false
+                repo: repo.clone(), owner: "maya", name: "tidepool", private: true,
+                branch: "main", commit: hp_head(repo.clone()), ticked: false
             })
             let (what1, why1) = hp_wait_did(w, 4_000_000_000)
             assert what1 == "put_on" && why1.contains("These files look like they hold passwords or keys")
@@ -178,7 +186,8 @@ test "Put on GitHub leaves an existing origin alone and refuses secret-looking f
             let logs1 = hs_drain(log)
             assert hs_count(logs1.clone(), "MAKE maya/tidepool") == 0u64
             let _ = w.hub.try_send(HubAsk.PutOn {
-                repo: repo.clone(), owner: "maya", name: "tidepool", private: true, ticked: true
+                repo: repo.clone(), owner: "maya", name: "tidepool", private: true,
+                branch: "main", commit: hp_head(repo.clone()), ticked: true
             })
             let (what2, why2) = hp_wait_did(w, 6_000_000_000)
             assert what2 == "put_on" && why2.is_empty()
@@ -236,6 +245,392 @@ test "lists projects and accounts from GitHub, and Copy sends starts the address
             assert hs_drain_cmds(w).is_empty()
             assert hs_count(logs.clone(), "mutation") == 0u64
             assert hs_count(logs.clone(), HS_TOKEN) == 0u64
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "Put on GitHub refuses when GitHub made the project public though private was asked" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-puton-wrongpriv")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, bare) = hp_repo(tmp.path(), false)?
+        let head = hp_head(repo.clone())
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4530)
+        let hr = HubRemote { url: "file://$bare", allow_file: true }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            let _ = control.try_send("mode:wrong-private")
+            let _ = w.hub.try_send(HubAsk.PutOn {
+                repo: repo.clone(), owner: "maya", name: "tidepool", private: true,
+                branch: "main", commit: head.clone(), ticked: true
+            })
+            let (what, why) = hp_wait_did(w, 6_000_000_000)
+            assert what == "put_on"
+            assert why == "GitHub made maya/tidepool public. Nothing was sent. Change that at GitHub or choose another name."
+            assert !hs_sh("git --git-dir='$bare' show-ref --verify --quiet refs/heads/main")
+            assert !hs_sh("cd '$repo' && git remote get-url origin > /dev/null 2>&1")
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "Put on GitHub refuses when a project found after an unclear answer has the wrong visibility" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-puton-unclearpriv")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, bare) = hp_repo(tmp.path(), false)?
+        let head = hp_head(repo.clone())
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4531)
+        let hr = HubRemote { url: "file://$bare", allow_file: true }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            let _ = control.try_send("mode:lose-make-wrong")
+            let _ = w.hub.try_send(HubAsk.PutOn {
+                repo: repo.clone(), owner: "maya", name: "tidepool", private: true,
+                branch: "main", commit: head.clone(), ticked: true
+            })
+            let (what, why) = hp_wait_did(w, 6_000_000_000)
+            assert what == "put_on"
+            assert why == "GitHub made maya/tidepool public. Nothing was sent. Change that at GitHub or choose another name."
+            assert !hs_sh("git --git-dir='$bare' show-ref --verify --quiet refs/heads/main")
+            let logs = hs_drain(log)
+            assert hs_count(logs.clone(), "POST /user/repos") == 1u64
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "Put on GitHub does not use a public project kept for retry after Private was turned on" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-puton-retrypriv")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, bare) = hp_repo(tmp.path(), false)?
+        std.sys.Fs.make_dir_all("$repo/.git/hooks".clone())?
+        std.sys.write_text("${bare}/hooks/pre-receive", "#!/bin/sh\nif [ ! -f '${tmp.path()}/tried' ]; then\n  touch '${tmp.path()}/tried'\n  echo 'not yet' >&2\n  exit 1\nfi\nexit 0\n")?
+        assert hs_sh("chmod +x '${bare}/hooks/pre-receive'")
+        let head = hp_head(repo.clone())
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4532)
+        let hr = HubRemote { url: "file://$bare", allow_file: true }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(HubAsk.PutOn {
+                repo: repo.clone(), owner: "maya", name: "tidepool", private: false,
+                branch: "main", commit: head.clone(), ticked: true
+            })
+            let (what1, why1) = hp_wait_did(w, 6_000_000_000)
+            assert what1 == "put_on" && !why1.is_empty()
+            let _ = w.hub.try_send(HubAsk.PutOn {
+                repo: repo.clone(), owner: "maya", name: "tidepool", private: true,
+                branch: "main", commit: head.clone(), ticked: true
+            })
+            let (what2, why2) = hp_wait_did(w, 6_000_000_000)
+            assert what2 == "put_on_taken"
+            assert why2 == "maya/tidepool is there already. Choose another name."
+            assert !hs_sh("git --git-dir='$bare' show-ref --verify --quiet refs/heads/main")
+            assert !hs_sh("cd '$repo' && git remote get-url origin > /dev/null 2>&1")
+            let logs = hs_drain(log)
+            assert hs_count(logs.clone(), "MAKE maya/tidepool") == 1u64
+            assert hs_count(logs.clone(), "POST /user/repos") == 1u64
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "Put on GitHub stops before making a project when the name check fails and goes on after a clear NotFound" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-puton-check")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, bare) = hp_repo(tmp.path(), false)?
+        let head = hp_head(repo.clone())
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4533)
+        let hr = HubRemote { url: "file://$bare", allow_file: true }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            let _ = control.try_send("mode:fail-list")
+            let _ = w.hub.try_send(HubAsk.PutOn {
+                repo: repo.clone(), owner: "maya", name: "tidepool", private: true,
+                branch: "main", commit: head.clone(), ticked: true
+            })
+            let (what1, why1) = hp_wait_did(w, 5_000_000_000)
+            assert what1 == "put_on" && why1 == "GitHub did not answer. Check your connection and try again."
+            let logs1 = hs_drain(log)
+            assert hs_count(logs1.clone(), "MAKE maya/tidepool") == 0u64
+            let _ = control.try_send("mode:lose-make")
+            let _ = w.hub.try_send(HubAsk.PutOn {
+                repo: repo.clone(), owner: "maya", name: "tidepool", private: true,
+                branch: "main", commit: head.clone(), ticked: true
+            })
+            let (what2, why2) = hp_wait_did(w, 6_000_000_000)
+            assert what2 == "put_on" && why2.is_empty()
+            assert hs_sh("git --git-dir='$bare' show-ref --verify --quiet refs/heads/main")
+            assert hs_sh("cd '$repo' && test \"$(git remote get-url origin)\" = 'https://github.com/maya/tidepool.git'")
+            let logs2 = hs_drain(log)
+            assert hs_count(logs2.clone(), "MAKE maya/tidepool") == 1u64
+            assert hs_count(logs2.clone(), "POST /user/repos") == 1u64
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "Put on GitHub refuses a repository whose branch or commit moved on" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-puton-movedhub")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, bare) = hp_repo(tmp.path(), false)?
+        let head = hp_head(repo.clone())
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4534)
+        let hr = HubRemote { url: "file://$bare", allow_file: true }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(HubAsk.PutOn {
+                repo: repo.clone(), owner: "maya", name: "tidepool", private: true,
+                branch: "main", commit: "0000000000000000", ticked: true
+            })
+            let (what1, why1) = hp_wait_did(w, 4_000_000_000)
+            assert what1 == "put_on" && why1 == "The project has moved on. Look at it again before you send it."
+            let _ = w.hub.try_send(HubAsk.PutOn {
+                repo: repo.clone(), owner: "maya", name: "tidepool", private: true,
+                branch: "other", commit: head.clone(), ticked: true
+            })
+            let (what2, why2) = hp_wait_did(w, 4_000_000_000)
+            assert what2 == "put_on" && why2 == "The project has moved on. Look at it again before you send it."
+            assert hs_drain(log).is_empty()
+            assert !hs_sh("cd '$repo' && git remote get-url origin > /dev/null 2>&1")
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "Put on GitHub refuses a detached head at the hub" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-puton-detachedhub")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, bare) = hp_repo(tmp.path(), false)?
+        let head = hp_head(repo.clone())
+        assert hs_sh("cd '$repo' && git checkout -q --detach")
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4535)
+        let hr = HubRemote { url: "file://$bare", allow_file: true }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(HubAsk.PutOn {
+                repo: repo.clone(), owner: "maya", name: "tidepool", private: true,
+                branch: "main", commit: head.clone(), ticked: true
+            })
+            let (what, why) = hp_wait_did(w, 4_000_000_000)
+            assert what == "put_on" && why == "No branch is checked out in this project. Check one out first."
+            assert hs_drain(log).is_empty()
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "Put on GitHub refuses a secret file that only ever existed in an earlier commit" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-puton-oldsecret")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = "${tmp.path()}/repo"
+        std.sys.Fs.make_dir_all(repo.clone())?
+        assert hs_sh("cd '$repo' && git init -q -b main && git config user.name t && git config user.email t@t.invalid && printf 'KEY=1\\n' > .env && git add . && git commit -qm one && git rm -q .env && printf 'b\\n' > b.txt && git add . && git commit -qm two")
+        let head = hp_head(repo.clone())
+        let bare = "${tmp.path()}/bare.git"
+        std.sys.Fs.make_dir_all(bare.clone())?
+        assert hs_sh("git init -q --bare -b main '$bare'")
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4536)
+        let hr = HubRemote { url: "file://$bare", allow_file: true }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(HubAsk.PutOn {
+                repo: repo.clone(), owner: "maya", name: "tidepool", private: true,
+                branch: "main", commit: head.clone(), ticked: false
+            })
+            let (what, why) = hp_wait_did(w, 4_000_000_000)
+            assert what == "put_on" && why.contains("These files look like they hold passwords or keys")
+            assert hs_drain(log).is_empty()
+            assert !hs_sh("git --git-dir='$bare' show-ref --verify --quiet refs/heads/main")
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "Put on GitHub refuses a missing Git object and says nothing was sent" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-puton-object")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, bare) = hp_repo(tmp.path(), false)?
+        let head = hp_head(repo.clone())
+        std.sys.Fs.remove("$repo/.git/objects/${head[0..2]}/${head[2..head.len]}")?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4537)
+        let hr = HubRemote { url: "file://$bare", allow_file: true }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(HubAsk.PutOn {
+                repo: repo.clone(), owner: "maya", name: "tidepool", private: true,
+                branch: "main", commit: head.clone(), ticked: true
+            })
+            let (what, why) = hp_wait_did(w, 4_000_000_000)
+            assert what == "put_on" && why == "Git could not read this change, so nothing was sent."
+            assert hs_drain(log).is_empty()
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "Put on GitHub refuses a project whose origin is another host and keeps only the host" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-puton-otherhost")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, bare) = hp_repo(tmp.path(), false)?
+        let head = hp_head(repo.clone())
+        assert hs_sh("cd '$repo' && git remote add origin https://user:secret@gitlab.example/team/shop.git")
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4538)
+        let hr = HubRemote { url: "file://$bare", allow_file: true }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(HubAsk.PutOn {
+                repo: repo.clone(), owner: "maya", name: "tidepool", private: true,
+                branch: "main", commit: head.clone(), ticked: true
+            })
+            let (what, why) = hp_wait_did(w, 4_000_000_000)
+            assert what == "put_on"
+            assert why == "This project already has an address: gitlab.example. Hades does not change it."
+            assert !why.contains("secret") && !why.contains("user") && !why.contains("team") && !why.contains("shop")
+            assert hs_drain(log).is_empty()
+            assert hs_sh("cd '$repo' && test \"$(git remote get-url origin)\" = 'https://user:secret@gitlab.example/team/shop.git'")
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "after Put on GitHub the Pull requests group is read again at once" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-puton-list")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (repo, bare) = hp_repo(tmp.path(), false)?
+        let head = hp_head(repo.clone())
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4539)
+        let hr = HubRemote { url: "file://$bare", allow_file: true }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(HubAsk.Look { repo: repo.clone(), number: 0u64, front: true })
+            let _ = w.hub.try_send(HubAsk.PutOn {
+                repo: repo.clone(), owner: "maya", name: "tidepool", private: true,
+                branch: "main", commit: head.clone(), ticked: true
+            })
+            let (what, why) = hp_wait_did(w, 6_000_000_000)
+            assert what == "put_on" && why.is_empty()
+            let seen = hs_take_news(w, 2_000_000_000)
+            assert seen.any { n => n is .Hub(.List { repo: r, project: .Some(_), .. }) && r == repo }
             close_hub(w)
             assert hub.join_ok()
         }

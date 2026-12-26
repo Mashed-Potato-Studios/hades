@@ -63,10 +63,15 @@ priv fn current_task(id: str) -> Option<hades.core.Task> needs { sql.Db } {
     got
 }
 
+priv fn git_form_words(why: str) -> str {
+    if why == GIT_UNREAD { GIT_UNREAD_HUB.clone() } else { why }
+}
+
 /// The source project's GitHub name and address, from origin or its one GitHub remote.
 priv fn send_open(
     dir: str, places: hades.connect.Places, w: Wires, mut h: HubRun, remote: HubRemote,
-    task: str, commit: str, title: str, body: str, branch: str, draft: bool, ticked: bool
+    task: str, commit: str, title: str, body: str, branch: str, draft: bool, ticked: bool,
+    to: str, private: bool
 ) needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call, ui.desktop.CredentialHost, charon.crypto.System } {
     let .Some(t) = current_task(task.clone()) else {
         hub_did(w, "open", "This task is not here any more.")
@@ -83,7 +88,10 @@ priv fn send_open(
         hub_did(w, "open", "The task has moved on. Look at it again before you send it.")
         return
     }
-    let auto = send_automation(t.repo.clone(), t.base_commit.clone(), commit.clone())
+    let auto = match send_automation(t.repo.clone(), t.base_commit.clone(), commit.clone()) {
+        .Ok(files) => files,
+        .Err(_) => { hub_did(w, "open", GIT_UNREAD_HUB.clone()); return }
+    }
     if auto.len() > 0u64 && !ticked {
         hub_did(w, "open", "These files run on GitHub and may use this project's passwords. Read them before you send.")
         return
@@ -93,6 +101,10 @@ priv fn send_open(
         return
     }
     let (owner, name) = owner_name(rg.name.clone())
+    if std.text.lower(rg.name.clone()) != std.text.lower(to.clone()) {
+        hub_did(w, "open", ADDRESS_CHANGED.clone())
+        return
+    }
     let .Some(token) = ask_token(places.clone(), w, mut h, "open") else { return }
     let g = hades.github.GitHub { api: places.github_api.clone(), token: token.clone() }
     let project = match try hades.github.GitHub.list(g.clone(), owner.clone(), name.clone()) {
@@ -101,6 +113,10 @@ priv fn send_open(
             fail_github(w, mut h, "open", e)
             return
         }
+    }
+    if project.private != private {
+        hub_did(w, "open", ADDRESS_CHANGED.clone())
+        return
     }
     if !project.may_write {
         hub_did(w, "open", "Hades may not write to ${rg.name}.")
@@ -158,7 +174,6 @@ priv fn send_open(
         task: t.id.clone(), person: true, why: "",
         body: .PullOpened { number: opened.number, url: opened.url.clone(), branch: branch.clone(), commit: commit.clone() }
     })
-    hub_did(w, "open", "")
 }
 
 priv fn ensure_origin(repo: str, owner: str, name: str) -> std.Result<(), str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
@@ -201,6 +216,13 @@ priv enum MakeEnd {
 priv fn put_on_make(
     g: hades.github.GitHub, owner: str, name: str, private: bool
 ) -> MakeEnd needs { http.Call, std.sys.Clock } {
+    let seen: std.Result<(hades.github.Project, Vec<hades.github.PullLine>), hades.github.GitHubError> = try {
+        .Ok(hades.github.GitHub.list(g.clone(), owner.clone(), name.clone())?)
+    } catch { e => .Err(e) }
+    match seen {
+        .Ok(_) => return .Taken,
+        .Err(e) => if !(e is .NotFound) { return .Failed { e } },
+    }
     let attempt: std.Result<hades.github.Project, hades.github.GitHubError> = try {
         .Ok(hades.github.GitHub.make_project(g.clone(), owner.clone(), name.clone(), private)?)
     } catch { e => .Err(e) }
@@ -235,15 +257,28 @@ priv fn put_on_make(
 
 priv fn send_put_on(
     dir: str, places: hades.connect.Places, w: Wires, mut h: HubRun, remote: HubRemote,
-    repo: str, owner: str, name: str, private: bool, ticked: bool
+    repo: str, owner: str, name: str, private: bool, branch: str, commit: str, ticked: bool
 ) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call, ui.desktop.CredentialHost, charon.crypto.System } {
-    let branch = branch_on_show(repo.clone())
-    let commit = commit_on_show(repo.clone(), branch.clone())
-    if commit.is_empty() {
-        hub_did(w, "put_on", "This project has no commit yet.")
+    match origin_host_sentence(repo.clone()) {
+        .Err(_) => { hub_did(w, "put_on", GIT_UNREAD_HUB.clone()); return }
+        .Ok(.Some(sentence)) => { hub_did(w, "put_on", sentence); return }
+        .Ok(.None) => {}
+    }
+    let branch_now = branch_on_show(repo.clone())
+    if branch_now.is_empty() { hub_did(w, "put_on", NO_BRANCH.clone()); return }
+    let commit_now = match commit_on_show_result(repo.clone(), branch_now.clone()) {
+        .Ok(c) => c,
+        .Err(why) => { hub_did(w, "put_on", git_form_words(why)); return }
+    }
+    if commit_now.is_empty() { hub_did(w, "put_on", NO_COMMIT.clone()); return }
+    if branch_now != branch || commit_now != commit {
+        hub_did(w, "put_on", SEND_MOVED.clone())
         return
     }
-    let secrets = secret_files_in_commit(repo.clone(), commit.clone())
+    let secrets = match secret_files_in_commit(repo.clone(), commit.clone()) {
+        .Ok(list) => list,
+        .Err(_) => { hub_did(w, "put_on", GIT_UNREAD_HUB.clone()); return }
+    }
     if secrets.len() > 0u64 && !ticked {
         hub_did(w, "put_on", "These files look like they hold passwords or keys. Everybody who can see the project can read them.")
         return
@@ -251,13 +286,18 @@ priv fn send_put_on(
     let .Some(token) = ask_token(places.clone(), w, mut h, "put_on") else { return }
     let g = hades.github.GitHub { api: places.github_api.clone(), token: token.clone() }
     let known = match h.put_on_made.clone() {
-        .Some(old) => old.0 == repo && old.1 == owner && old.2 == name,
+        .Some(old) => old.0 == repo && old.1 == owner && old.2 == name && old.3 == private,
         .None => false,
     }
     if !known {
         match put_on_make(g, owner.clone(), name.clone(), private) {
             .Made { project } => {
-                h.put_on_made = .Some((repo.clone(), owner.clone(), name.clone(), project.id.clone()))
+                if project.private != private {
+                    let word = if project.private { "private" } else { "public" }
+                    hub_did(w, "put_on", "GitHub made $owner/$name $word. Nothing was sent. Change that at GitHub or choose another name.")
+                    return
+                }
+                h.put_on_made = .Some((repo.clone(), owner.clone(), name.clone(), private, project.id.clone()))
             }
             .Taken => { hub_did(w, "put_on_taken", "$owner/$name is there already. Choose another name."); return }
             .BadName => { hub_did(w, "put_on_taken", "That name cannot be used."); return }
@@ -355,11 +395,11 @@ pub fn hub_send_ask(
         return
     }
     match ask {
-        .Open { task, commit, title, body, branch, draft, ticked } => {
-            send_open(dir, places.clone(), w, mut h, remote.clone(), task, commit, title, body, branch, draft, ticked)
+        .Open { task, commit, title, body, branch, draft, ticked, to, private } => {
+            send_open(dir, places.clone(), w, mut h, remote.clone(), task, commit, title, body, branch, draft, ticked, to, private)
         }
-        .PutOn { repo, owner, name, private, ticked } => {
-            send_put_on(dir, places.clone(), w, mut h, remote.clone(), repo, owner, name, private, ticked)
+        .PutOn { repo, owner, name, private, branch, commit, ticked } => {
+            send_put_on(dir, places.clone(), w, mut h, remote.clone(), repo, owner, name, private, branch, commit, ticked)
         }
         .Projects { search: _ } => send_projects(places.clone(), w, mut h),
         .Accounts => send_accounts(places.clone(), w, mut h),

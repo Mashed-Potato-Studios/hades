@@ -76,9 +76,10 @@ test "Put on GitHub shows the branch, counts and secret-looking files from the l
         let sent = update(mut s, .PutOn(.Submit))
         assert s.put_on.busy
         assert sent == [.Hub(.PutOn {
-            repo: repo.clone(), owner: "tidepool", name: "tidepool", private: false, ticked: true
+            repo: repo.clone(), owner: "tidepool", name: "tidepool", private: false,
+            branch: "main", commit: commit.clone(), ticked: true
         })]
-        assert press(s, panel.child("buttons").child("submit")) == [Msg.PutOn(.Submit)]
+        assert press(s, panel.child("buttons").child("submit")).is_empty()
         assert press(s, panel.child("buttons").child("back")) == [Msg.PutOn(.Close)]
         assert press(s, panel.child("private").child("action")) == [Msg.PutOn(.Private { on: true })]
     }
@@ -121,18 +122,17 @@ test "a bad project name is refused beside the field and sends nothing" {
 
 test "Copy one from the internet lists projects when connected, searches them and presses one into a Copy with its token path" {
     let s = po_state()
-    s.hub = Hub {
-        login: "maya",
-        projects: [
-            hades.github.Project { id: "R1", name: "you/newest", private: true, main: "main", may_write: true, merge: true, squash: true, squash_first: false },
-            hades.github.Project { id: "R2", name: "you/older", private: false, main: "main", may_write: true, merge: true, squash: true, squash_first: false },
-        ],
-    }
+    s.hub = Hub { login: "maya" }
     let opened = update(mut s, .Start(.Open { form: .Copy }))
     assert opened.any { c => c is .Hub(.Projects { .. }) }
     assert s.starting.form is .Copy && s.starting.place == "/home/ada/Projects"
+    assert !s.hub.projects_loaded
+    take_news(mut s, .Hub(.Projects { all: [
+        hades.github.Project { id: "R1", name: "you/newest", private: true, main: "main", may_write: true, merge: true, squash: true, squash_first: false },
+        hades.github.Project { id: "R2", name: "you/older", private: false, main: "main", may_write: true, merge: true, squash: true, squash_first: false },
+    ] }))
     let projects = po_copy_panel().child("projects")
-    assert says(s, projects.child("projects_title")).contains("Projects")
+    assert says(s, projects.child("projects_title")).contains("Your projects")
     assert says(s, projects.child("list").child("copy_0")).contains("you/newest")
     assert says(s, projects.child("list").child("copy_1")).contains("you/older")
     assert !says(s, po_copy_panel().child("form").child("address")).is_empty()
@@ -179,4 +179,237 @@ test "the gallery send and Put on GitHub scenes draw with their words" {
     assert says(taken, po_panel().child("name_problem")).contains("you/tidepool is there already")
     let list = hades.app.gallery.scene("start-copy-list")
     assert says(list, at(["starting", "center", "middle", "panel", "projects", "list", "copy_0"])).contains("you/newest")
+}
+
+test "Put on GitHub carries the branch and commit shown and reads facts again when the project moved on" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-puton-moved")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = "${tmp.path()}/tidepool"
+        std.sys.Fs.make_dir_all(repo.clone())?
+        assert po_sh("cd '$repo' && git init -q -b main && git config user.name t && git config user.email t@t.invalid && printf 'one\\n' > a.txt && git add . && git commit -qm first")?
+        let head = hades.engine.commit_id(hades.engine.repo_place(repo.clone()), "HEAD")?
+        let s = State {
+            places: Workspaces { open: repo.clone(), list: [Workspace { repo: repo.clone(), task: "" }] },
+            hub: Hub { login: "maya", accounts: ["maya", "tidepool"] },
+            ..po_state()
+        }
+        let _ = update(mut s, .PutOn(.Open))
+        fill_put_on_preview(mut s)
+        assert s.put_on.branch == "main" && s.put_on.commit == head && s.put_on.ready
+        let sent = update(mut s, .PutOn(.Submit))
+        assert s.put_on.busy
+        let expected: Vec<Command> = [.Hub(.PutOn {
+            repo: repo.clone(), owner: "maya", name: "tidepool", private: true,
+            branch: "main", commit: head.clone(), ticked: false,
+        })]
+        assert sent == expected
+        take_news(mut s, .Hub(.Did { what: "put_on", why: "The project has moved on. Look at it again before you send it." }))
+        assert !s.put_on.busy && s.put_on.show && !s.put_on.ready && !s.put_on.loaded
+        assert s.put_on.problem == "The project has moved on. Look at it again before you send it."
+        let jobs = take_send_jobs(mut s)
+        assert jobs.any { j => j is .PutOnFacts { repo: r } && r == repo }
+    }
+}
+
+test "Put on GitHub refuses a detached head and says no branch is checked out" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-puton-detached")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = "${tmp.path()}/tidepool"
+        std.sys.Fs.make_dir_all(repo.clone())?
+        assert po_sh("cd '$repo' && git init -q -b main && git config user.name t && git config user.email t@t.invalid && printf 'one\\n' > a.txt && git add . && git commit -qm first && git checkout -q --detach")?
+        assert branch_on_show(repo.clone()).is_empty()
+        let s = State {
+            places: Workspaces { open: repo.clone(), list: [Workspace { repo: repo.clone(), task: "" }] },
+            hub: Hub { login: "maya", accounts: ["maya"] },
+            ..po_state()
+        }
+        let _ = update(mut s, .PutOn(.Open))
+        fill_put_on_preview(mut s)
+        assert !s.put_on.ready && s.put_on.branch.is_empty()
+        assert s.put_on.problem == "No branch is checked out in this project. Check one out first."
+        assert says(s, po_panel().child("problem")).contains("No branch is checked out in this project. Check one out first.")
+        assert press(s, po_panel().child("buttons").child("submit")).is_empty()
+        assert update(mut s, .PutOn(.Submit)).is_empty()
+    }
+}
+
+test "a secret file deleted before the tip is still named and held in the history" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-puton-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = "${tmp.path()}/tidepool"
+        std.sys.Fs.make_dir_all(repo.clone())?
+        assert po_sh("cd '$repo' && git init -q -b main && git config user.name t && git config user.email t@t.invalid && printf 'KEY=1\\n' > .env && git add . && git commit -qm first && git rm -q .env && printf 'two\\n' > b.txt && git add . && git commit -qm second")?
+        let s = State {
+            places: Workspaces { open: repo.clone(), list: [Workspace { repo: repo.clone(), task: "" }] },
+            hub: Hub { login: "maya", accounts: ["maya"] },
+            ..po_state()
+        }
+        let _ = update(mut s, .PutOn(.Open))
+        fill_put_on_preview(mut s)
+        assert s.put_on.secrets.len() == 1u64
+        assert s.put_on.secrets[0] == ".env (deleted, still in the history)"
+        assert says(s, po_panel().child("secrets").index(0)).contains(".env (deleted, still in the history)")
+    }
+}
+
+test "a project whose origin is another host says its host and never its address or password" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-puton-host")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = "${tmp.path()}/tidepool"
+        std.sys.Fs.make_dir_all(repo.clone())?
+        assert po_sh("cd '$repo' && git init -q -b main && git config user.name t && git config user.email t@t.invalid && printf 'one\\n' > a.txt && git add . && git commit -qm first && git remote add origin https://user:secret@gitlab.example/team/shop.git")?
+        let s = State {
+            places: Workspaces { open: repo.clone(), list: [Workspace { repo: repo.clone(), task: "" }] },
+            hub: Hub { login: "maya", accounts: ["maya"] },
+            ..po_state()
+        }
+        let _ = update(mut s, .PutOn(.Open))
+        fill_put_on_preview(mut s)
+        let want = "This project already has an address: gitlab.example. Hades does not change it."
+        assert s.put_on.problem == want
+        assert !s.put_on.problem.contains("secret") && !s.put_on.problem.contains("user") && !s.put_on.problem.contains("team") && !s.put_on.problem.contains("shop")
+        assert !s.put_on.ready
+        assert says(s, po_panel().child("problem")).contains(want)
+        assert press(s, po_panel().child("buttons").child("submit")).is_empty()
+        assert update(mut s, .PutOn(.Submit)).is_empty()
+    }
+}
+
+test "turning Private off says in bright ink that everybody on the internet can read it" {
+    let s = po_state()
+    s.places = Workspaces { open: "/r", list: [Workspace { repo: "/r", task: "" }] }
+    s.hub = Hub { login: "maya", accounts: ["maya"] }
+    let _ = update(mut s, .PutOn(.Open))
+    let note = po_panel().child("public_note")
+    assert says(s, note) == ""
+    let _ = update(mut s, .PutOn(.Private { on: false }))
+    assert says(s, note).contains("Everybody on the internet can read it, with its whole history.")
+    let w = sc_scene(s, 1360.0, 860.0)
+    let ix = w.slab.shown.find(note) ?? 9999u64
+    assert ix < 9999u64 && w.slab.shown.style[ix].color == .Some(bright())
+}
+
+test "the Put on GitHub form marks the chosen account and chooses the first when the login is not among the accounts" {
+    let s = po_state()
+    s.places = Workspaces { open: "/r", list: [Workspace { repo: "/r", task: "" }] }
+    s.hub = Hub { login: "maya", accounts: ["tidepool", "you"] }
+    let _ = update(mut s, .PutOn(.Open))
+    assert s.put_on.account == "tidepool"
+    take_news(mut s, .Hub(.Accounts { all: ["you", "maya"] }))
+    assert s.put_on.account == "maya"
+    take_news(mut s, .Hub(.Accounts { all: ["tidepool", "you"] }))
+    assert s.put_on.account == "tidepool"
+
+    let put = hades.app.gallery.scene("put-on")
+    assert put.put_on.account == "maya" && put.hub.accounts.contains("maya")
+    let taken = hades.app.gallery.scene("put-on-taken")
+    assert taken.hub.accounts.contains(taken.put_on.account)
+}
+
+test "the Copy list has its heading, one unlabelled search field, quiet rows, private at the right, and its three states" {
+    let base = po_state()
+    base.places = Workspaces { open: "/r", list: [Workspace { repo: "/r", task: "" }] }
+    let empty = base.clone()
+    empty.hub = Hub { login: "maya", projects: [], projects_loaded: false }
+    empty.starting = Starting { form: .Copy, home: "/home/ada", place: "/home/ada/Projects" }
+    let projects = po_copy_panel().child("projects")
+    assert says(empty, projects.child("projects_title")).contains("Your projects")
+    assert says(empty, projects.child("loading")).starts_with("Reading your projects")
+    assert says(empty, projects.child("none")) == ""
+    let loaded = empty.clone()
+    loaded.hub.projects_loaded = true
+    assert says(loaded, projects.child("none")).contains("No projects to copy yet.")
+    assert says(loaded, projects.child("search").child("label")) == ""
+    assert type_in(loaded.clone(), projects.child("search").child("box").child("input"), "old") == [Msg.Send(.CopySearch { text: "old" })]
+
+    let full = base.clone()
+    full.hub = Hub {
+        login: "maya", projects_loaded: true,
+        projects: [
+            hades.github.Project { id: "R1", name: "you/newest", private: true, main: "main", may_write: true, merge: true, squash: true, squash_first: false },
+            hades.github.Project { id: "R2", name: "you/older", private: false, main: "main", may_write: true, merge: true, squash: true, squash_first: false },
+        ],
+    }
+    full.starting = Starting { form: .Copy, home: "/home/ada", place: "/home/ada/Projects" }
+    let list = po_copy_panel().child("projects").child("list")
+    assert says(full, list.child("copy_0")).contains("you/newest")
+    assert says(full, list.child("copy_0").child("private")).contains("private")
+    assert says(full, list.child("copy_1")).contains("you/older")
+    assert says(full, list.child("copy_1").child("private")) == ""
+    let wf = sc_scene(full.clone(), 1360.0, 860.0)
+    let pi = wf.slab.shown.find(list.child("copy_0").child("private")) ?? 9999u64
+    assert pi < 9999u64 && wf.slab.shown.style[pi].color == .Some(muted())
+    assert press(full, list.child("copy_0")) == [Msg.Send(.CopyPick { name: "you/newest" })]
+    let _ = update(mut full, .Send(.CopySearch { text: "zzz" }))
+    assert says(full, po_copy_panel().child("projects").child("none")).contains("Nothing found.")
+    let _ = update(mut full, .Send(.CopySearch { text: "" }))
+    assert says(full, po_copy_panel().child("projects").child("none")) == ""
+}
+
+test "the work thread reads Put on GitHub facts and sends them as news" {
+    provide { WorkRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-puton-worker")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = "${tmp.path()}/tidepool"
+        std.sys.Fs.make_dir_all(repo.clone())?
+        assert po_sh("cd '$repo' && git init -q -b main && git config user.name t && git config user.email t@t.invalid && printf 'one\\n' > a.txt && git add . && git commit -qm first")?
+        let head = hades.engine.commit_id(hades.engine.repo_place(repo.clone()), "HEAD")?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let w = new_wires()
+        scope {
+            let work = fork { hades.app.run_work(dir.clone(), w); true }
+            let _ = w.work.try_send(WorkJob.PutOnFacts { repo: repo.clone() })
+            let got = false
+            let end = std.sys.Clock.now() + 5_000_000_000
+            while !got && std.sys.Clock.now() < end {
+                match w.news.recv_timeout(50_000_000) {
+                    .Ok(.PutOnFacts { repo: r, branch, commit, commits, files, secrets, why }) => {
+                        assert r == repo && branch == "main" && commit == head && commits == 1u64 && files == 1u64
+                        assert secrets.is_empty() && why.is_empty()
+                        got = true
+                    }
+                    .Ok(_) => {}
+                    .Err(.Timeout) => {}
+                    .Err(.Closed) => break,
+                }
+            }
+            assert got
+            w.work.close()
+            assert work.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+test "the Put on GitHub form shows reading until its facts arrive and drops an old answer" {
+    let s = po_state()
+    s.places = Workspaces { open: "/r", list: [Workspace { repo: "/r", task: "" }] }
+    s.hub = Hub { login: "maya", accounts: ["maya"] }
+    let _ = update(mut s, .PutOn(.Open))
+    assert s.put_on.show && !s.put_on.loaded && !s.put_on.ready
+    let jobs = take_send_jobs(mut s)
+    assert jobs.len() == 1u64
+    match jobs[0] {
+        .PutOnFacts { repo } => assert repo == "/r",
+        other => { std.r#test.fail_msg("expected PutOnFacts, got ${other}"); assert false },
+    }
+    let panel = po_panel()
+    assert says(s, panel.child("counts")).starts_with("Reading the change")
+    assert press(s, panel.child("buttons").child("submit")).is_empty()
+    take_news(mut s, .PutOnFacts {
+        repo: "/other", branch: "main", commit: "c1", commits: 9u64, files: 9u64, secrets: [], why: "",
+    })
+    assert !s.put_on.ready && s.put_on.problem.is_empty()
+    take_news(mut s, .PutOnFacts {
+        repo: "/r", branch: "main", commit: "c1", commits: 2u64, files: 3u64, secrets: [], why: "",
+    })
+    assert s.put_on.loaded && s.put_on.ready && s.put_on.problem.is_empty()
+    assert s.put_on.branch == "main" && s.put_on.commit == "c1" && s.put_on.commits == 2u64 && s.put_on.files == 3u64
+    assert says(s, panel.child("counts")).contains("Sends 2 commits and 3 files of main")
+    assert press(s, panel.child("buttons").child("submit")) == [Msg.PutOn(.Submit)]
 }

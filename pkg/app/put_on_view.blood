@@ -31,6 +31,7 @@ pub struct PutOnState {
     pub problem: str = ""
     pub name_problem: str = ""
     pub ready: bool = false
+    pub loaded: bool = false
 }
 
 /// A GitHub project name made from a folder's name: letters, digits, -, _ and ., at most 100.
@@ -70,61 +71,220 @@ pub fn github_name_ok(name: str) -> bool {
     true
 }
 
-/// The branch checked out in the project, or main when Git cannot say.
+/// The host in a Git address, never a user name, password or path.
+priv fn host_from_remote(raw: str) -> str {
+    let text = raw.trim()
+    let at_scheme = text.find("://") ?? text.len
+    let rest = if at_scheme < text.len { text[at_scheme + 3u64..text.len].clone() } else { text.clone() }
+    let slash = rest.find("/") ?? rest.len
+    let q = rest.find("?") ?? rest.len
+    let hash = rest.find("#") ?? rest.len
+    let end = slash
+    if q < end { end = q }
+    if hash < end { end = hash }
+    let authority = rest[0..end].clone()
+    let at = authority.rfind("@") ?? authority.len
+    let hostport = if at < authority.len { authority[at + 1u64..authority.len].clone() } else { authority.clone() }
+    let host = if hostport.starts_with("[") {
+        let close = hostport.find("]") ?? hostport.len
+        if close < hostport.len { hostport[0..close + 1u64].clone() } else { hostport }
+    } else {
+        let colon = hostport.find(":") ?? hostport.len
+        if colon < hostport.len { hostport[0..colon].clone() } else { hostport }
+    }
+    let clean = charon.core.one_line(std.text.lower(host), 200u64)
+    clean
+}
+
+/// The sentence for a project whose origin already leads somewhere other than GitHub.
+pub fn origin_host_sentence(repo: str) -> std.Result<Option<str>, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let place = hades.engine.repo_place(repo.clone())
+    let got: std.Result<hades.engine.GitOut, bool> = try {
+        .Ok(hades.engine.git_raw(place, ["remote", "get-url", "origin"], true)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(false),
+        hades.engine.GitError.Failed { .. } => .Err(false),
+    }
+    let out = match got {
+        .Err(_) => return .Err(GIT_UNREAD.clone()),
+        .Ok(out) => out,
+    }
+    if out.code != 0u8 { return .Ok(.None) }
+    let raw = out.text.trim().clone()
+    if raw.is_empty() { return .Ok(.None) }
+    if hades.core.github_name(raw.clone()) is .Some(_) { return .Ok(.None) }
+    let host = host_from_remote(raw)
+    let named = if host.is_empty() { "this computer" } else { host }
+    .Ok(.Some("This project already has an address: $named. Hades does not change it."))
+}
+
+/// The branch checked out in the project, or why there is none.
+pub fn branch_on_show_result(repo: str) -> std.Result<str, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let place = hades.engine.repo_place(repo)
+    let got: std.Result<hades.engine.GitOut, bool> = try {
+        .Ok(hades.engine.git_raw(place, ["symbolic-ref", "--short", "HEAD"], true)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(false),
+        hades.engine.GitError.Failed { .. } => .Err(false),
+    }
+    match got {
+        .Err(_) => .Err(NO_BRANCH.clone()),
+        .Ok(out) => {
+            if out.code != 0u8 { return .Err(NO_BRANCH.clone()) }
+            let name = out.text.trim().clone()
+            if name.is_empty() || name == "HEAD" { .Err(NO_BRANCH.clone()) } else { .Ok(name) }
+        }
+    }
+}
+
+/// The branch checked out in the project, or empty when there is none.
 pub fn branch_on_show(repo: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let name = git_side_text(repo, ["rev-parse", "--abbrev-ref", "HEAD"]).trim().clone()
-    if name.is_empty() || name == "HEAD" { "main" } else { name }
+    match branch_on_show_result(repo) {
+        .Ok(name) => name,
+        .Err(_) => "",
+    }
+}
+
+/// The commit at the tip of the branch on show, or why Git could not read it.
+pub fn commit_on_show_result(repo: str, branch: str) -> std.Result<str, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if branch.is_empty() { return .Ok("") }
+    let place = hades.engine.repo_place(repo)
+    let ref = "refs/heads/$branch"
+    let show: std.Result<hades.engine.GitOut, bool> = try {
+        .Ok(hades.engine.git_raw(place.clone(), ["show-ref", "--verify", "--quiet", ref.clone()], true)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(false),
+        hades.engine.GitError.Failed { .. } => .Err(false),
+    }
+    match show {
+        .Err(_) => return .Err(GIT_UNREAD.clone()),
+        .Ok(out) => {
+            if out.code == 1u8 { return .Ok("") }
+            if out.code != 0u8 { return .Err(GIT_UNREAD.clone()) }
+        }
+    }
+    let got: std.Result<str, bool> = try { .Ok(hades.engine.commit_id(place, ref)?) } catch {
+        std.sys.IoError { .. } => .Err(false),
+        hades.engine.GitError.Failed { .. } => .Err(false),
+    }
+    match got { .Ok(c) => .Ok(c), .Err(_) => .Err(GIT_UNREAD.clone()) }
 }
 
 /// The commit at the tip of the branch on show, or empty when there is none.
 pub fn commit_on_show(repo: str, branch: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let got: std.Result<str, bool> = try { .Ok(hades.engine.commit_id(hades.engine.repo_place(repo), "refs/heads/$branch")?) } catch {
-        std.sys.IoError { .. } => .Err(false),
-        hades.engine.GitError.Failed { .. } => .Err(false),
+    match commit_on_show_result(repo, branch) {
+        .Ok(c) => c,
+        .Err(_) => "",
     }
-    match got { .Ok(c) => c, .Err(_) => "" }
 }
 
 /// How many commits and files a project has in all, from its first commit to its tip.
-pub fn put_on_counts(repo: str, commit: str) -> (u64, u64) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
-    if commit.is_empty() { return (0u64, 0u64) }
-    let count_text = git_side_text(repo, ["rev-list", "--count", commit.clone()])
+pub fn put_on_counts(repo: str, commit: str) -> std.Result<(u64, u64), str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if commit.is_empty() { return .Ok((0u64, 0u64)) }
+    let count_text = git_side_text(repo.clone(), ["rev-list", "--count", commit.clone()])?
     let commits = std.text.parse_u64(count_text.trim()) ?? 0u64
-    let files_text = git_side_text(repo, ["ls-tree", "-r", "--name-only", "-z", commit.clone()])
+    let files_text = git_side_text(repo, ["ls-tree", "-r", "--name-only", "-z", commit.clone()])?
     let files = 0u64
     for raw in files_text.split("\0") {
         if !raw.is_empty() { files += 1u64 }
     }
-    (commits, files)
+    .Ok((commits, files))
 }
 
-/// Files in the last commit that look like they hold passwords or keys.
-pub fn secret_files_in_commit(repo: str, commit: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
-    if commit.is_empty() { return [] }
-    let text = git_side_text(repo, ["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", commit.clone()])
+/// Files in the whole history of `commit` that look like they hold passwords or keys.
+pub fn secret_files_in_commit(repo: str, commit: str) -> std.Result<Vec<str>, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if commit.is_empty() { return .Ok([]) }
+    let text = git_side_text(repo.clone(), [
+        "log", "--format=", "--name-only", "-z", "--no-renames", "-m", "--root", commit.clone()
+    ])?
+    let tree_text = git_side_text(repo, ["ls-tree", "-r", "--name-only", "-z", commit.clone()])?
+    let tree: Vec<str> = []
+    for raw in tree_text.split("\0") {
+        if !raw.is_empty() { tree.push(raw.clone()) }
+    }
+    let seen: Vec<str> = []
     let out: Vec<str> = []
     for raw in text.split("\0") {
         let path = raw.clone()
-        if !path.is_empty() && hades.core.is_secret_file(path.clone()) && !out.contains(path.clone()) {
-            out.push(path)
+        if path.is_empty() || seen.contains(path.clone()) { continue }
+        seen.push(path.clone())
+        if hades.core.is_secret_file(path.clone()) {
+            if tree.contains(path.clone()) { out.push(path.clone()) }
+            else { out.push("$path (deleted, still in the history)") }
         }
     }
-    out
+    .Ok(out)
+}
+
+@derive(Eq, Show)
+pub struct PutOnFactsData {
+    pub branch: str,
+    pub commit: str,
+    pub commits: u64,
+    pub files: u64,
+    pub secrets: Vec<str>,
+}
+
+/// Reads the facts for the Put on GitHub form on the work thread.
+pub fn put_on_facts_data(repo: str) -> std.Result<PutOnFactsData, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match origin_host_sentence(repo.clone())? {
+        .Some(sentence) => return .Err(sentence),
+        .None => {}
+    }
+    let branch = branch_on_show_result(repo.clone())?
+    let commit = commit_on_show_result(repo.clone(), branch.clone())?
+    if commit.is_empty() { return .Err(NO_COMMIT.clone()) }
+    let (commits, files) = put_on_counts(repo.clone(), commit.clone())?
+    let secrets = secret_files_in_commit(repo, commit.clone())?
+    .Ok(PutOnFactsData { branch, commit, commits, files, secrets })
+}
+
+/// Takes the facts the work thread read, if they are still for the form on show.
+pub fn State.take_put_on_facts(
+    mut s: State, repo: str, branch: str, commit: str, commits: u64, files: u64, secrets: Vec<str>, why: str
+) {
+    if !s.put_on.show || s.put_on.repo != repo { return }
+    if !s.put_on.commit.is_empty() && s.put_on.commit != commit { return }
+    s.put_on.loaded = true
+    s.put_on.branch = branch.clone()
+    s.put_on.commit = commit.clone()
+    s.put_on.commits = commits
+    s.put_on.files = files
+    s.put_on.secrets = secrets.clone()
+    if !why.is_empty() {
+        s.put_on.ready = false
+        s.put_on.problem = why.clone()
+        return
+    }
+    if commit.is_empty() {
+        s.put_on.ready = false
+        s.put_on.problem = NO_COMMIT.clone()
+        return
+    }
+    s.put_on.ready = true
+    s.put_on.problem = ""
 }
 
 /// Fills the Put on GitHub form's branch, counts and secret-looking files.
 pub fn fill_put_on_preview(mut s: State) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     if !s.put_on.show { return }
     let repo = s.put_on.repo.clone()
-    let branch = branch_on_show(repo.clone())
-    let commit = commit_on_show(repo.clone(), branch.clone())
-    let (commits, files) = put_on_counts(repo.clone(), commit.clone())
-    s.put_on.branch = branch
-    s.put_on.commit = commit.clone()
-    s.put_on.commits = commits
-    s.put_on.files = files
-    s.put_on.secrets = secret_files_in_commit(repo, commit)
-    s.put_on.ready = true
+    match put_on_facts_data(repo.clone()) {
+        .Ok(d) => s.take_put_on_facts(repo, d.branch, d.commit, d.commits, d.files, d.secrets, ""),
+        .Err(why) => {
+            let branch = branch_on_show(repo.clone())
+            let commit = if branch.is_empty() { "" } else { commit_on_show(repo.clone(), branch.clone()) }
+            s.take_put_on_facts(repo, branch, commit, 0u64, 0u64, [], why)
+        }
+    }
+}
+
+/// The account to choose: the current one if present, else the login, else the first.
+pub fn pick_account(login: str, current: str, all: Vec<str>) -> str {
+    if all.is_empty() { return if current.is_empty() { login.clone() } else { current } }
+    if all.contains(current.clone()) { return current.clone() }
+    if all.contains(login.clone()) { return login.clone() }
+    all[0].clone()
 }
 
 /// Applies one message about the Put on GitHub form.
@@ -138,11 +298,12 @@ pub fn State.put_on_msg(mut s: State, msg: PutOnMsg) -> Vec<Command> {
             }
             if repo.is_empty() { return [] }
             if s.put_on.show && s.put_on.repo == repo { return [] }
-            let account = if s.hub.login.is_empty() { "" } else { s.hub.login.clone() }
+            let account = pick_account(s.hub.login.clone(), "", s.hub.accounts.clone())
             s.put_on = PutOnState {
-                show: true, repo: repo.clone(), name: github_project_name(repo),
+                show: true, repo: repo.clone(), name: github_project_name(repo.clone()),
                 account, private: true,
             }
+            s.send_jobs.push(WorkJob.PutOnFacts { repo: repo.clone() })
             if s.hub.login.is_empty() { [] } else { [.Hub(.Accounts)] }
         }
         .Close => {
@@ -182,6 +343,11 @@ pub fn State.put_on_msg(mut s: State, msg: PutOnMsg) -> Vec<Command> {
                 s.put_on.name_problem = "Use letters, digits, - _ or . for the name, at most 100 characters."
                 return []
             }
+            if !s.put_on.ready { return [] }
+            if s.put_on.commit.is_empty() {
+                s.put_on.problem = NO_COMMIT.clone()
+                return []
+            }
             if s.put_on.account.is_empty() {
                 s.put_on.problem = "Choose an account first."
                 return []
@@ -195,7 +361,8 @@ pub fn State.put_on_msg(mut s: State, msg: PutOnMsg) -> Vec<Command> {
             s.put_on.name_problem = ""
             [.Hub(.PutOn {
                 repo: s.put_on.repo.clone(), owner: s.put_on.account.clone(), name: s.put_on.name.clone(),
-                private: s.put_on.private, ticked: s.put_on.secret_ok
+                private: s.put_on.private, branch: s.put_on.branch.clone(), commit: s.put_on.commit.clone(),
+                ticked: s.put_on.secret_ok,
             })]
         }
     }
@@ -216,10 +383,23 @@ pub fn State.take_put_on_did(mut s: State, what: str, why: str) {
         s.put_on.problem = ""
         s.put_on.name_problem = ""
         s.put_on.secret_ok = false
+        s.put_on.ready = false
+        s.put_on.loaded = false
+        s.send_cmds.push(.Hub(.Refresh))
     } else {
         s.put_on.busy = false
         s.put_on.tried = true
         s.put_on.problem = why.clone()
+        if why == SEND_MOVED {
+            s.put_on.ready = false
+            s.put_on.loaded = false
+            s.put_on.branch = ""
+            s.put_on.commit = ""
+            s.put_on.commits = 0u64
+            s.put_on.files = 0u64
+            s.put_on.secrets = []
+            s.send_jobs.push(WorkJob.PutOnFacts { repo: s.put_on.repo.clone() })
+        }
     }
 }
 
@@ -229,21 +409,38 @@ pub fn draw_copy_projects(s: State, mut v: ui.View<Msg>) {
     let quiet = quiet_ink(mut v)
     let red = ink(mut v, bright(), 13.0, ui.FACE_REGULAR)
     v.col("projects", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-        v.text("projects_title", "Projects", quiet)
-        entry(mut v, "search", "Search", "Find a project", s.send.copy_search.clone(), |move text| Msg.Send(.CopySearch { text }))
+        v.text("projects_title", "Your projects", quiet)
+        entry(mut v, "search", "", "Find a project", s.send.copy_search.clone(), |move text| Msg.Send(.CopySearch { text }))
         let q = std.text.lower(s.send.copy_search.trim())
-        let list: Vec<hades.github.Project> = []
-        for p in s.hub.projects {
-            if q.is_empty() || std.text.lower(p.name.clone()).contains(q) { list.push(p.clone()) }
-        }
-        if list.is_empty() {
-            v.text("none", "No projects to copy yet.", quiet)
+        let loaded = s.hub.projects_loaded || !s.hub.projects.is_empty()
+        if !loaded {
+            v.text("loading", "Reading your projects…", quiet)
         } else {
-            v.scroll("list", ui.Box { w: .Fill, h: .Hug, max_h: 150.0, gap: 2.0 }) { mut v =>
-                for i in 0..list.len() {
-                    let p = list[i].clone()
-                    let shown = safe_pull_line(p.name.clone(), 200u64)
-                    action(mut v, "copy_${i}", shown, .Plain, Msg.Send(.CopyPick { name: p.name.clone() }), .Fill)
+            let list: Vec<hades.github.Project> = []
+            for p in s.hub.projects {
+                if q.is_empty() || std.text.lower(p.name.clone()).contains(q) { list.push(p.clone()) }
+            }
+            if s.hub.projects.is_empty() {
+                v.text("none", "No projects to copy yet.", quiet)
+            } else if list.is_empty() {
+                v.text("none", "Nothing found.", quiet)
+            } else {
+                v.scroll("list", ui.Box { w: .Fill, h: .Hug, max_h: 150.0, gap: 2.0 }) { mut v =>
+                    for i in 0..list.len() {
+                        let p = list[i].clone()
+                        let shown = safe_pull_line(p.name.clone(), 200u64)
+                        let row_st = v.style(ui.Style {
+                            font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(text())
+                            bg: .Some(raised().with_alpha(0.0)), hover_bg: .Some(raised())
+                            pressed_bg: .Some(raised().with_alpha(0.7)), radius: 6.0
+                            pad: ui.Insets.xy(8.0, 5.0), text_align: .Some(.Left), animate: true
+                        })
+                        v.row("copy_${i}", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, style: row_st }) { mut v =>
+                            v.text_box("name", shown, .Fill, .Hug, ink(mut v, text(), 12.5, ui.FACE_REGULAR))
+                            if p.private { v.text_box("private", "private", .Hug, .Hug, quiet_ink(mut v)) }
+                        }
+                        v.on_click(Msg.Send(.CopyPick { name: p.name.clone() }))
+                    }
                 }
             }
         }
@@ -289,7 +486,16 @@ pub fn draw_put_on(s: State, mut v: ui.View<Msg>) {
                     }
                 }
                 toggle(mut v, "private", "Private", s.put_on.private, Msg.PutOn(.Private { on: !s.put_on.private }))
-                let counts = "Sends ${sentence_files(s.put_on.commits, "commit", "commits")} and ${sentence_files(s.put_on.files, "file", "files")} of ${s.put_on.branch}"
+                if !s.put_on.private {
+                    v.text_box("public_note", PUBLIC_READ.clone(), .Fill, .Hug, ink(mut v, bright(), 13.0, ui.FACE_MEDIUM))
+                }
+                let counts = if !s.put_on.loaded && !s.put_on.ready {
+                    "Reading the change…"
+                } else if s.put_on.commit.is_empty() {
+                    ""
+                } else {
+                    "Sends ${sentence_files(s.put_on.commits, "commit", "commits")} and ${sentence_files(s.put_on.files, "file", "files")} of ${s.put_on.branch}"
+                }
                 v.text_box("counts", counts, .Fill, .Hug, body)
                 if s.put_on.secrets.len() > 0u64 {
                     v.text_box("secret_note", "These files look like they hold passwords or keys. Everybody who can see the project can read them.", .Fill, .Hug, ink(mut v, bright(), 13.0, ui.FACE_MEDIUM))
@@ -307,7 +513,9 @@ pub fn draw_put_on(s: State, mut v: ui.View<Msg>) {
                 v.row("buttons", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
                     action(mut v, "back", "Back", .Quiet, Msg.PutOn(.Close))
                     let label = if s.put_on.tried { "Try again" } else { "Put on GitHub" }
-                    action(mut v, "submit", label, .Main, Msg.PutOn(.Submit))
+                    let can_send = s.put_on.ready && !s.put_on.commit.is_empty() && !s.put_on.busy
+                    action(mut v, "submit", label, if can_send { .Main } else { .Plain }, Msg.PutOn(.Submit))
+                    if !can_send { v.describe(ui.DISABLED, "") }
                 }
             }
         }
