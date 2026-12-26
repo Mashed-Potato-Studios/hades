@@ -1,0 +1,377 @@
+/// Looking at a project with Git, without changing a byte of it.
+namespace hades.engine
+
+/// One file that differs from the last commit. `path` is the true name; `shown` is safe to show.
+@derive(Eq, Show)
+pub struct ChangedFile {
+    pub path: str, pub shown: str, pub added: Option<u64>, pub removed: Option<u64>, pub conflict: bool = false
+}
+
+/// One commit as the page shows it.
+@derive(Eq, Show)
+pub struct LastCommit { pub id: str, pub title: str, pub author: str, pub at_s: u64 }
+
+/// What belongs to one commit. Read again only when HEAD moved.
+@derive(Eq, Show)
+pub struct ProjectFacts {
+    pub head: str = "", pub name: str = "", pub about: str = ""
+    pub commits: Vec<LastCommit> = []    // five
+    pub languages: Vec<str> = []         // up to three
+    pub files: u64 = 0
+    pub tests: str = ""                  // a command, or empty
+}
+
+/// What `git status` alone can say. Cheap enough for every ten seconds.
+@derive(Eq, Show)
+pub struct ProjectNow {
+    pub head: str = ""              // empty before the first commit
+    pub branch: str = ""            // empty between branches
+    pub changed: Vec<ChangedFile> = [] // the first 200; the numbers below count all
+    pub changed_total: u64 = 0
+    pub fresh: Vec<str> = []        // the first 200, already safe to show
+    pub fresh_total: u64 = 0
+    pub ahead: Option<u64> = .None  // none without an upstream
+}
+
+/// A look at a project failed.
+@derive(Eq, Show)
+pub enum LookError {
+    TooSlow
+    Gone { why: str }
+    NoGit { why: str }
+}
+
+pub const LOOK_DEADLINE_NS: u64 = 5_000_000_000
+priv const BRANCH_CUT: u64 = 120
+priv const SHOWN_CUT: u64 = 200
+priv const TITLE_CUT: u64 = 200
+priv const AUTHOR_CUT: u64 = 80
+priv const CHANGED_LIST_MAX: u64 = 200
+priv const FRESH_LIST_MAX: u64 = 200
+priv const DIFF_FILE_MAX: u64 = 500
+priv const COMMITS_MAX: u64 = 200
+priv const PATCH_MAX_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+priv const PATCH_READ_MAX: u64 = PATCH_MAX_BYTES + 65_536u64
+priv const PATCH_NOTE: str = "This change is too large to show in full.\n"
+
+priv fn look_go(keep_going: () -> bool, deadline: u64) -> bool needs { std.sys.Clock } {
+    keep_going() && std.sys.Clock.now() < deadline
+}
+
+priv fn look_repo_ready(repo: str, keep_going: () -> bool, deadline: u64) -> std.Result<(), LookError> needs { std.sys.Clock, std.sys.Fs } {
+    if !look_go(keep_going, deadline) { return .Err(.TooSlow) }
+    if repo.is_empty() { return .Err(.Gone { why: "The project folder is gone." }) }
+    match stat_at(repo.clone()) {
+        .Ok(.Some(st)) => if !(st.kind is .Dir) { return .Err(.Gone { why: "${repo} is not a folder." }) },
+        .Ok(.None) => return .Err(.Gone { why: "${repo} is gone." }),
+        .Err(_) => return .Err(.Gone { why: "${repo} cannot be read." })
+    }
+    match stat_at("$repo/.git") {
+        .Ok(.Some(_)) => .Ok(()),
+        .Ok(.None) => .Err(.NoGit { why: "${repo} is not a Git project." }),
+        .Err(_) => .Err(.Gone { why: "${repo} cannot be read." })
+    }
+}
+
+priv fn look_run(
+    repo: str, args: Vec<str>, keep_going: () -> bool, deadline: u64, read_max: u64 = 0u64
+) -> std.Result<GitOut, LookError> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if !look_go(keep_going, deadline) { return .Err(.TooSlow) }
+    let place = GitPlace { git_dir: "", work_tree: repo.clone() }
+    let extra = GitExtra { env: ["GIT_LITERAL_PATHSPECS=1"] }
+    let got: std.Result<GitOut, LookError> = try {
+        .Ok(if read_max == 0u64 {
+            git_raw_going(place, args, true, "", extra, { => look_go(keep_going, deadline) })?
+        } else {
+            git_raw_going_head(place, args, true, "", extra, { => look_go(keep_going, deadline) }, read_max)?
+        })
+    } catch {
+        GitError.Failed { detail, .. } => .Err(.Gone { why: detail }),
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { .Err(.NoGit { why: "Git is not installed on this computer." }) }
+            else { .Err(.Gone { why: "${repo} cannot be read." }) }
+        },
+    }
+    let out = match got { .Ok(o) => o, .Err(e) => return .Err(e) }
+    if out.stopped || !look_go(keep_going, deadline) { return .Err(.TooSlow) }
+    if out.code != 0u8 { return .Err(.Gone { why: "Git could not read ${repo}." }) }
+    .Ok(out)
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_commit_id(s: str) -> bool {
+    if s.len != 40u64 && s.len != 64u64 { return false }
+    let bytes: [u8] = s
+    for b in bytes { if !is_hex_digit(b) { return false } }
+    true
+}
+
+priv fn find_at(s: str, needle: str) -> Option<u64> {
+    let at = s.find(needle) ?? s.len
+    if at < s.len { .Some(at) } else { .None }
+}
+
+priv fn look_u64(s: str) -> Option<u64> {
+    let got: Option<u64> = try {
+        .Some(std.text.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    got
+}
+
+priv fn skip_fields(s: str, count: u64) -> Option<u64> {
+    let seen = 0u64
+    let i = 0u64
+    while i < s.len {
+        if s.byte(i) == 32u8 {
+            seen += 1u64
+            if seen == count { return .Some(i + 1u64) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn look_changed(path: str, conflict: bool) -> ChangedFile {
+    ChangedFile { path: path.clone(), shown: charon.core.one_line(path, SHOWN_CUT), added: .None, removed: .None, conflict }
+}
+
+/// Reads `git status --porcelain=v2 --branch -z` output alone, without Git or the file system.
+pub fn parse_status(text: str) -> ProjectNow {
+    let head = ""
+    let branch = ""
+    let ahead: Option<u64> = .None
+    let changed: Vec<ChangedFile> = []
+    let changed_total = 0u64
+    let fresh: Vec<str> = []
+    let fresh_total = 0u64
+    let parts = text.split("\0")
+    let i = 0u64
+    while i < parts.len() {
+        let part = parts[i].clone()
+        i += 1u64
+        if part.is_empty() { continue }
+        if part.starts_with("# branch.oid ") {
+            let value = part[13u64..].clone()
+            if value != "(initial)" && is_commit_id(value.clone()) { head = value }
+        } else if part.starts_with("# branch.head ") {
+            let value = part[14u64..].clone()
+            if value != "(detached)" && value != "(unknown)" { branch = charon.core.one_line(value, BRANCH_CUT) }
+        } else if part.starts_with("# branch.ab ") {
+            let value = part[12u64..].clone()
+            let bits = value.split(" ")
+            if bits.len() >= 1u64 {
+                let plus = bits[0].clone()
+                if plus.starts_with("+") && plus.len > 1u64 {
+                    match look_u64(plus[1u64..].clone()) { .Some(n) => ahead = .Some(n), .None => {} }
+                }
+            }
+        } else if part.starts_with("1 ") {
+            changed_total += 1u64
+            match skip_fields(part.clone(), 8u64) {
+                .Some(at) => if changed.len() < CHANGED_LIST_MAX { changed.push(look_changed(part[at..].clone(), false)) },
+                .None => {}
+            }
+        } else if part.starts_with("2 ") {
+            changed_total += 1u64
+            match skip_fields(part.clone(), 9u64) {
+                .Some(at) => if changed.len() < CHANGED_LIST_MAX { changed.push(look_changed(part[at..].clone(), false)) },
+                .None => {}
+            }
+            if i < parts.len() { i += 1u64 } // the old name is an entry of its own
+        } else if part.starts_with("u ") {
+            changed_total += 1u64
+            match skip_fields(part.clone(), 10u64) {
+                .Some(at) => if changed.len() < CHANGED_LIST_MAX { changed.push(look_changed(part[at..].clone(), true)) },
+                .None => {}
+            }
+        } else if part.starts_with("? ") {
+            fresh_total += 1u64
+            if fresh.len() < FRESH_LIST_MAX { fresh.push(charon.core.one_line(part[2u64..].clone(), SHOWN_CUT)) }
+        }
+    }
+    ProjectNow { head, branch, changed, changed_total, fresh, fresh_total, ahead }
+}
+
+@derive(Eq, Show)
+priv struct NumStat { path: str, added: Option<u64>, removed: Option<u64> }
+
+priv fn parse_numstat(text: str) -> Vec<NumStat> {
+    let out: Vec<NumStat> = []
+    let parts = text.split("\0")
+    let i = 0u64
+    while i < parts.len() {
+        let token = parts[i].clone()
+        i += 1u64
+        if token.is_empty() { continue }
+        let first = match find_at(token.clone(), "\t") { .Some(v) => v, .None => continue }
+        let rest = token[first + 1u64..].clone()
+        let second = match find_at(rest.clone(), "\t") { .Some(v) => v, .None => continue }
+        let added_s = token[0..first].clone()
+        let removed_s = rest[0..second].clone()
+        let path = rest[second + 1u64..].clone()
+        let added: Option<u64> = if added_s == "-" { .None } else { look_u64(added_s) }
+        let removed: Option<u64> = if removed_s == "-" { .None } else { look_u64(removed_s) }
+        if path.is_empty() {
+            if i < parts.len() { i += 1u64 } // the old name
+            let new_path = if i < parts.len() { parts[i].clone() } else { "" }
+            if i < parts.len() { i += 1u64 }
+            if !new_path.is_empty() { out.push(NumStat { path: new_path, added, removed }) }
+        } else {
+            out.push(NumStat { path, added, removed })
+        }
+    }
+    out
+}
+
+priv fn attach_numstat(changed: Vec<ChangedFile>, stats: Vec<NumStat>) -> Vec<ChangedFile> {
+    let out: Vec<ChangedFile> = []
+    for c in changed {
+        let added: Option<u64> = .None
+        let removed: Option<u64> = .None
+        for s in stats {
+            if s.path == c.path {
+                added = s.added
+                removed = s.removed
+                break
+            }
+        }
+        out.push(ChangedFile { path: c.path.clone(), shown: c.shown.clone(), added, removed, conflict: c.conflict })
+    }
+    out
+}
+
+priv fn wants_diff(changed_total: u64) -> bool { changed_total > 0u64 && changed_total <= DIFF_FILE_MAX }
+
+/// What Git says of the working tree and the branch, without writing anything.
+pub fn project_now(repo: str, keep_going: () -> bool) -> ProjectNow needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { LookError } {
+    let deadline = std.sys.Clock.now() + LOOK_DEADLINE_NS
+    look_repo_ready(repo.clone(), keep_going, deadline)?
+    let out = look_run(repo.clone(), ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal"], keep_going, deadline)?
+    let now = parse_status(out.text)
+    if !now.head.is_empty() && wants_diff(now.changed_total) {
+        let diff = look_run(repo.clone(), ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "HEAD", "--"], keep_going, deadline)?
+        let changed = attach_numstat(now.changed.clone(), parse_numstat(diff.text))
+        return ProjectNow { changed, ..now }
+    }
+    now
+}
+
+priv fn parse_commits(text: str, most: u64) -> Vec<LastCommit> {
+    let out: Vec<LastCommit> = []
+    let sep = "\u{001f}"
+    for entry in text.split("\0") {
+        if out.len() >= most { break }
+        if entry.is_empty() { continue }
+        let p1 = match find_at(entry, sep) { .Some(v) => v, .None => continue }
+        let rest1 = entry[p1 + 1u64..].clone()
+        let p2 = match find_at(rest1, sep) { .Some(v) => v, .None => continue }
+        let rest2 = rest1[p2 + 1u64..].clone()
+        let p3 = match find_at(rest2, sep) { .Some(v) => v, .None => continue }
+        let id = entry[0..p1].clone()
+        if !is_commit_id(id.clone()) { continue }
+        let raw_author = rest1[0..p2].clone()
+        let raw_at = rest2[0..p3].clone()
+        let raw_title = rest2[p3 + 1u64..].clone()
+        match look_u64(raw_at) {
+            .Some(at_s) => out.push(LastCommit {
+                id, title: charon.core.one_line(raw_title, TITLE_CUT),
+                author: charon.core.one_line(raw_author, AUTHOR_CUT), at_s
+            }),
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn commits_of(repo: str, head: str, most: u64, keep_going: () -> bool, deadline: u64) -> Vec<LastCommit> needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { LookError } {
+    if head.is_empty() { return [] }
+    if !is_commit_id(head.clone()) { fail .Gone { why: "That is not a commit ID." } }
+    if most == 0u64 { return [] }
+    let count = if most > COMMITS_MAX { COMMITS_MAX } else { most }
+    let args: Vec<str> = ["log", "-$count", "-z", "--format=%H%x1f%an%x1f%at%x1f%s", head.clone(), "--"]
+    let out = look_run(repo.clone(), args, keep_going, deadline)?
+    parse_commits(out.text, count)
+}
+
+/// The last `most` commits ending at `head`, newest first, at most 200.
+pub fn project_commits(repo: str, head: str, most: u64, keep_going: () -> bool) -> Vec<LastCommit> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { LookError } {
+    let deadline = std.sys.Clock.now() + LOOK_DEADLINE_NS
+    look_repo_ready(repo.clone(), keep_going, deadline)?
+    commits_of(repo, head, most, keep_going, deadline)?
+}
+
+/// Cuts a patch to 8 MB at the end of a line and says that it is cut.
+priv fn patch_within_limit(text: str) -> str {
+    if text.len <= PATCH_MAX_BYTES { return text.clone() }
+    let room = PATCH_MAX_BYTES - PATCH_NOTE.len
+    let last: Option<u64> = .None
+    let i = 0u64
+    while i < room {
+        if text.byte(i) == 10u8 { last = .Some(i) }
+        i += 1u64
+    }
+    match last {
+        .None => PATCH_NOTE.clone(),
+        .Some(at) => {
+            let out = text[0..at + 1u64].clone()
+            out.push(PATCH_NOTE.clone())
+            out
+        }
+    }
+}
+
+/// The patch of one commit. Only a 40 or 64 hex digit ID is ever passed to Git.
+pub fn commit_patch(repo: str, id: str, keep_going: () -> bool) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { LookError } {
+    let deadline = std.sys.Clock.now() + LOOK_DEADLINE_NS
+    look_repo_ready(repo.clone(), keep_going, deadline)?
+    if !is_commit_id(id.clone()) { fail .Gone { why: "That is not a commit ID." } }
+    let out = look_run(repo.clone(), ["show", "--no-ext-diff", "--no-textconv", "--format=", "--patch", "--root", "-m", "--first-parent", id.clone(), "--"], keep_going, deadline, PATCH_READ_MAX)?
+    patch_within_limit(out.text)
+}
+
+/// What the last commit is: its readme, files, languages and test command.
+pub fn project_facts(repo: str, head: str, keep_going: () -> bool) -> ProjectFacts needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { LookError } {
+    let deadline = std.sys.Clock.now() + LOOK_DEADLINE_NS
+    look_repo_ready(repo.clone(), keep_going, deadline)?
+    let name = facts_name(repo.clone())
+    if head.is_empty() {
+        return ProjectFacts { name, ..ProjectFacts {} }
+    }
+    if !is_commit_id(head.clone()) { fail .Gone { why: "That is not a commit ID." } }
+    let top_out = look_run(repo.clone(), ["ls-tree", "-z", "-l", head.clone(), "--"], keep_going, deadline)?
+    let top = parse_top_tree(top_out.text)
+    let about = facts_about(repo.clone(), top.clone(), keep_going, deadline)?
+    let list_out = look_run(repo.clone(), ["ls-tree", "-r", "-z", "--name-only", head.clone(), "--"], keep_going, deadline)?
+    let files = 0u64
+    let counts: Vec<LangCount> = []
+    for path in list_out.text.split("\0") {
+        if path.is_empty() { continue }
+        files += 1u64
+        let lang = language_of_path(path.clone())
+        if !lang.is_empty() {
+            let found = false
+            for c in mut counts {
+                if c.name == lang { c.count += 1u64; found = true; break }
+            }
+            if !found { counts.push(LangCount { name: lang.clone(), count: 1u64 }) }
+        }
+    }
+    counts.sort_by(|a: LangCount, b: LangCount| -> std.Ordering {
+        let by = b.count.cmp(a.count)
+        if by != .Equal { by } else { std.text.cmp(a.name, b.name) }
+    })
+    let languages: Vec<str> = []
+    for c in counts {
+        if languages.len() >= 3u64 { break }
+        languages.push(c.name.clone())
+    }
+    let tests = facts_tests(repo.clone(), top.clone(), keep_going, deadline)?
+    let commits = commits_of(repo, head.clone(), 5u64, keep_going, deadline)?
+    ProjectFacts { head: head.clone(), name, about, commits, languages, files, tests }
+}
