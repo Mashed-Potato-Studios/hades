@@ -122,8 +122,32 @@ pub fn boxed(system: std.os.Target, p: SandboxPolicy, script: str, args: Vec<str
 **After tasks 1 and 2 are merged.** On 2026-12-25 the workspace before this plan checked there in 14 seconds. All tests of the accounts, the server, the connections and the core passed. 581 of the window's 598 passed, and the 17 others need the sandbox. OpenSSL 4 works as well.
 
 - [ ] **1. The folder dialog** comes from the desktop portal and not from `zenity` or `kdialog`, which Omarchy does not have. `pkg/app/linux/folder.c` is written and tried: `/tmp/hades-system/folder/folder.c`, with a stand-in for the portal beside it. Do not change its meaning. `hades_folder_start` once, `hades_folder_poll` on each turn of the loop, `hades_folder_stop` when Hades closes. It needs `<dbus/dbus.h>`, which Blood's window needs too. Without a portal the message about typing the path stays.
-- [ ] **2. Names for the internet inside the sandbox:** the three files named in step 2 of Task 1 now, if the agent had read an earlier version of it with the whole folder `/run/systemd/resolve`.
-- [ ] **3. A person without a name in Git.** On a new computer `git commit`, `git merge` and `git commit-tree` stop with "Author identity unknown", on every system. Before each of these the engine asks `git config --get user.name` and `user.email`. For what is missing it adds `-c user.name=Hades` or `-c user.email=hades@hades.invalid`. A name that is there always wins, and nothing is written into the person's settings. A test runs a task from build to merge with an empty `HOME`.
+- [ ] The folder dialog was opened on Omarchy itself, and closed when the program that asked was killed. Choosing a folder there is still to be tried by hand.
+
+### Task 4: Corrections to the sandbox and git
+
+**Files:** those of Task 1. Report: `/tmp/hades-system/engine2.report.md`. Found by running Task 1 on Omarchy: every escape was blocked and the ordinary tools worked.
+
+- [ ] **1. The network choices do not start.** `PASTA_LOCAL` and `PASTA_FULL` end with `/usr/bin/bwrap`, and `linux_boxed` adds it again, so `bwrap` is asked to run `bwrap`: "execvp /usr/bin/bwrap: No such file or directory". It must be there once. Your test had the same mistake. Write its expected list by hand, from the plan, not from the code.
+- [ ] **2. Names for the internet:** not the folder `/run/systemd/resolve`, which holds a socket. For `.Full`: `--ro-bind-try /run/systemd/resolve/resolv.conf /run/systemd/resolve/stub-resolv.conf`, `--ro-bind-try /run/NetworkManager/resolv.conf /run/NetworkManager/resolv.conf`, `--ro-bind-try /run/resolvconf/resolv.conf /run/resolvconf/resolv.conf`.
+- [ ] **3. A person without a name in Git.** On a new computer `git commit`, `git merge` and `git commit-tree` stop with "Author identity unknown", on every system. Before each of these the engine asks `git config --get user.name` and `user.email` in the same place. For what is missing it adds `-c user.name=Hades` or `-c user.email=hades@hades.invalid`. A name that is there always wins, and nothing is written into the person's settings. Tests: the engine's work with an empty `HOME` and `GIT_CONFIG_NOSYSTEM=1`, or whatever the tests' way of having no name is on a Mac, where git may invent one: check with `user.useConfigOnly=true` in the test's own settings.
+- [ ] **4. The test "a planted repository cannot make the engine run its programs"** gets the right answer for Linux: there the script does plant it, `commit_work` refuses with the sentence from `stage_all`, and the marker is not there. On the Mac it stays as it is.
+- [ ] **5.** Checks as in Task 1, and commit: `fix: the network choices start on Linux, and Git needs no name`.
+
+### Task 5: Icons and headings that are ours
+
+**After tasks 2 and 3 are merged. Files:** new `pkg/app/icons.blood`, new `pkg/app/font_files.blood` (made by a script, like `face_pictures.blood`), `pkg/app/look.blood`, `pkg/app/main.blood`, `pkg/app/gallery.blood`, and every file that calls `v.system_symbol`; their tests. Report: `/tmp/hades-system/icons.report.md`.
+
+Apple's symbols exist only on the Mac. Elsewhere they are empty boxes. `pkg/app/fonts` holds two small fonts, both free to ship: `hades-icons.ttf` with 28 icons cut from Lucide, and `hades-headings.ttf`, Barlow Condensed Medium, in place of Avenir Next Condensed. Long text keeps the system's own typeface on every system.
+
+- [ ] **1.** `font_files.blood` holds both as base64, as the faces are held. `scripts/` or the comment at its top says how it is made.
+- [ ] **2.** `font_dir(dir)`: on a system that is not the Mac, the two files are written to `DATA FOLDER/fonts` when they are missing or differ, before the window opens. `fonts()` takes that folder and registers `FACE_SIGN` and a new `FACE_ICON` (`ui.FACE_USER + 1`) by their paths. A path with a slash is a file for Blood. On the Mac it stays Avenir, and no file is written. If writing fails, Hades starts with the system's typeface and without icons, and does not stop. The gallery and `show_stopped` use the same.
+- [ ] **3.** `icon(mut v, key, name, box, pt, weight, color)` in `icons.blood` is the only place that draws an icon. On the Mac it calls `v.system_symbol` with the arguments of today, so not one point moves. Elsewhere it draws the character of that name in `FACE_ICON`, centred in the same box, as decoration that no screen reader reads and no pointer hits. All 18 calls of `v.system_symbol` go through it. The table of names, a test for each: every name that any screen can ask for is in it, and an unknown name draws the wrench.
+
+  ```
+  {"arrow.clockwise": 57673, "arrow.up": 57418, "checkmark": 57452, "checkmark.circle": 57894, "checkmark.circle.fill": 57468, "chevron.down": 57453, "chevron.left": 57454, "chevron.right": 57455, "circle": 57462, "clock": 57479, "doc.text": 57548, "exclamationmark.triangle.fill": 57747, "eye": 57530, "folder": 57559, "gearshape": 57684, "globe": 57576, "info.circle.fill": 57593, "lightbulb": 57794, "magnifyingglass": 57681, "pencil": 57849, "person": 57759, "plusminus": 58124, "sidebar.left": 57642, "terminal": 57729, "tray.and.arrow.up": 57758, "wrench": 57777, "xmark": 57778, "xmark.circle": 57476}
+  ```
+- [ ] **4.** Checks: as in Task 2. Commit: `feat: Hades brings its own icons and heading typeface where Apple's are missing`.
 
 ---
 
@@ -133,5 +157,5 @@ pub fn boxed(system: std.os.Target, p: SandboxPolicy, script: str, args: Vec<str
 - [ ] In Debian, in Docker: the tests of `hades.engine`, `charon.client` and the new files of `hades.app`; `secret-tool` with a real key service; `hades.app.main.main` is built and opens under X11.
 - [ ] On the Mac, with a data folder for trials: sign-in, a key that was saved before is still found, invite link on the clipboard, folder picker, a picture of a person, a task that runs commands, a preview.
 - [ ] Later, on real Linux: Wayland, the picker, the key service's question to unlock.
-- [ ] Next step: own icons and fonts, because Apple's symbols are empty boxes on Linux, and a look at a window 626 points wide.
+- [ ] Every screen in a window 626 points wide, as Omarchy gives it.
 - [ ] Not in this step: the Browser tool and pictures of pages on Linux, previews that a browser outside reaches, packages, and all of Windows.
