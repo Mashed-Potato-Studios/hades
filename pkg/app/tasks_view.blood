@@ -54,11 +54,13 @@ pub fn task_groups(tasks: Vec<hades.core.Task>) -> Vec<TaskGroup> {
     let out: Vec<TaskGroup> = []
     let waiting: Vec<hades.core.Task> = []
     let going: Vec<hades.core.Task> = []
+    let github: Vec<hades.core.Task> = []
     let done: Vec<hades.core.Task> = []
     for t in top {
         if task_finished(t, tasks) { done.push(t.clone()) }
         else if wants_person(t, tasks) { waiting.push(t.clone()) }
         else if goal_approved(t) { going.push(t.clone()) }
+        else if t.status is .OnGitHub { github.push(t.clone()) }
     }
     if !waiting.is_empty() {
         out.push(TaskGroup { title: "Waiting for you", tasks: with_parts(waiting, tasks) })
@@ -68,13 +70,14 @@ pub fn task_groups(tasks: Vec<hades.core.Task>) -> Vec<TaskGroup> {
     for st in order {
         let group: Vec<hades.core.Task> = []
         for t in top.clone() {
-            if task_finished(t, tasks) || wants_person(t, tasks) || goal_approved(t) || t.station != st { continue }
+            if task_finished(t, tasks) || wants_person(t, tasks) || goal_approved(t) || t.status is .OnGitHub || t.station != st { continue }
             group.push(t.clone())
         }
         if !group.is_empty() {
             out.push(TaskGroup { title: station_name(st), tasks: with_parts(group, tasks) })
         }
     }
+    if !github.is_empty() { out.push(TaskGroup { title: "On GitHub", tasks: with_parts(github, tasks) }) }
     if !done.is_empty() {
         out.push(TaskGroup { title: "Finished", tasks: with_parts(done, tasks) })
     }
@@ -197,14 +200,20 @@ priv fn draw_row_face(team: Team, task: hades.core.Task, worker: Option<hades.co
     }
 }
 
-priv fn draw_face(team: Team, task: hades.core.Task, still: bool, open: bool, finished: bool, w: f32, mut seen: Vec<str>, mut v: ui.View<Msg>) {
+priv fn draw_face(s: State, team: Team, task: hades.core.Task, still: bool, open: bool, finished: bool, w: f32, mut seen: Vec<str>, mut v: ui.View<Msg>) {
     let title_st = ink(mut v, if finished { muted() } else { text() }, 13.0, ui.FACE_MEDIUM)
     let folder_st = quiet_ink(mut v)
     let status_st = ink(mut v, move_color(task), 12.0, ui.FACE_REGULAR)
     let font = ui.Font.sized(13.0, ui.FACE_MEDIUM)
     let title = fit_title(mut v, safe_text(task.title, 1000u64), w, font)
     let folder = folder_name(task.repo)
-    let status = status_words(task)
+    let on_github = task.status is .OnGitHub && task.pull is .Some(_)
+    let status = if on_github {
+        match pull_line_for_task(s, task) {
+            .Some(line) => pull_second_line(line),
+            .None => status_words(task),
+        }
+    } else { status_words(task) }
     v.text("title", title, title_st)
     v.decorative()
     let worker: Option<hades.core.Actor> = if task.is_finished() { .None } else { worker_of(task) }
@@ -220,8 +229,10 @@ priv fn draw_face(team: Team, task: hades.core.Task, still: bool, open: bool, fi
     let static_who: Option<hades.core.Actor> = if worker is .Some(_) && first { Option<hades.core.Actor>.None } else if worker is .Some(_) { worker.clone() } else { waiting.clone() }
     v.row("meta", ui.Box { gap: 0.0, h: .Fixed { pt: 20.0 }, align: .Center }) { mut v =>
         if static_who is .Some(a) { v.describe(0u8, team.spoken(a)) }
-        v.text("folder", "$folder, ", folder_st)
-        v.decorative()
+        if !on_github {
+            v.text("folder", "$folder, ", folder_st)
+            v.decorative()
+        }
         v.text("status", status, status_st)
         v.decorative()
         v.spacer("who_gap", .Fill, .Fixed { pt: 0.0 })
@@ -233,7 +244,16 @@ priv fn draw_face(team: Team, task: hades.core.Task, still: bool, open: bool, fi
 
 priv fn draw_task_item(s: State, index: u64, task: hades.core.Task, w: f32, team: Team, mut seen: Vec<str>, mut v: ui.View<Msg>) {
     let opened = task.id == s.open
-    let label = task_label(task)
+    let base_label = task_label(task)
+    let label = if task.status is .OnGitHub && task.pull is .Some(_) {
+        match pull_line_for_task(s, task) {
+            .Some(line) => {
+                let second = pull_second_line(line)
+                if second.starts_with("#") && second.len > 1u64 && !second.contains(",") { base_label } else { "$base_label $second." }
+            }
+            .None => base_label,
+        }
+    } else { base_label }
     let hit = v.style(ui.Style {
         bg: .Some(raised().with_alpha(0.0))
         hover_bg: .Some(raised().with_alpha(0.5))
@@ -259,7 +279,7 @@ priv fn draw_task_item(s: State, index: u64, task: hades.core.Task, w: f32, team
         let flags = if opened { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
         v.describe(flags, "")
         v.col("face", ui.Box { h: .Hug, pad: row_pad, style: face_st }) { mut v =>
-            draw_face(team, task, s.still, opened, finished, w - 20.0 - indent, mut seen, mut v)
+            draw_face(s, team, task, s.still, opened, finished, w - 20.0 - indent, mut seen, mut v)
         }
     }
 }
@@ -294,5 +314,6 @@ pub fn draw_tasks(s: State, mut v: ui.View<Msg>, w: f32 = 240.0) {
             let group = groups[g].clone()
             draw_group(s, g, group, w, team, mut seen, mut v)
         }
+        draw_pulls(s, w, mut v)
     }
 }

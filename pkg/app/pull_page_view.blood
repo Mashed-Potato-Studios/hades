@@ -1,0 +1,358 @@
+/// The read-only middle page of one pull request: state, checks, conversation and places.
+namespace hades.app
+
+priv const PULL_TITLE_PT: f32 = 24.0
+priv const PULL_TITLE_LINE: f32 = 32.0
+priv const PULL_BODY_PT: f32 = 13.0
+priv const PULL_BODY_LINE: f32 = 18.0
+priv const PULL_META_H: f32 = 18.0
+priv const PULL_CHECK_H: f32 = 26.0
+priv const PULL_FOLD_H: f32 = 28.0
+priv const PULL_TOP_H: f32 = 36.0
+priv const PULL_GAP: f32 = 8.0
+
+@derive(Copy, Eq, Show)
+priv enum PullRowKind {
+    Title, Meta, State,
+    Check { check: u64 },
+    PassedSummary { count: u64 },
+    PassedCheck { check: u64 },
+    Description,
+    SaidRoot { said: u64 },
+    SaidReply { said: u64, reply: u64 },
+    Resolved { said: u64 },
+}
+
+@derive(Eq, Show)
+priv struct PullRow {
+    pub kind: PullRowKind,
+    pub key: str = "",
+    pub height: f32 = 0.0,
+}
+
+priv fn said_order(page: hades.github.PullPage) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..page.said.len() { out.push(i) }
+    let sorted = for i in 1..out.len() {
+        if page.said[out[i - 1u64]].at > page.said[out[i]].at { break false }
+    } else { true }
+    if !sorted && out.len() > 1u64 {
+        for i in 1..out.len() {
+            let cur = out[i]
+            let at = page.said[cur].at.clone()
+            let j = i
+            while j > 0u64 && page.said[out[j - 1u64]].at > at {
+                out[j] = out[j - 1u64]
+                j -= 1u64
+            }
+            out[j] = cur
+        }
+    }
+    out
+}
+
+priv fn rows_of(s: State, page: hades.github.PullPage) -> Vec<PullRow> {
+    let rev = s.hub.page_rev
+    let rows: Vec<PullRow> = []
+    rows.push(PullRow { kind: .Title, key: "$rev:t:${page.id}:${page.line.title.len}" })
+    rows.push(PullRow { kind: .Meta, key: "$rev:m:${page.id}:${page.line.author.len}:${page.line.base.len}" })
+    rows.push(PullRow { kind: .State, key: "$rev:s:${page.id}:$rev", height: 22.0 })
+    for i in 0..page.checks.len() {
+        if page.checks[i].state is .Failed {
+            rows.push(PullRow { kind: .Check { check: i }, key: "$rev:c:$i:${page.checks[i].id}:${page.checks[i].name.len}", height: PULL_CHECK_H })
+        }
+    }
+    for i in 0..page.checks.len() {
+        if page.checks[i].state is .Waiting {
+            rows.push(PullRow { kind: .Check { check: i }, key: "$rev:c:$i:${page.checks[i].id}:${page.checks[i].name.len}", height: PULL_CHECK_H })
+        }
+    }
+    let passed: Vec<u64> = []
+    for i in 0..page.checks.len() {
+        if page.checks[i].state is .Passed { passed.push(i) }
+    }
+    if passed.len() > 0u64 {
+        rows.push(PullRow { kind: .PassedSummary { count: passed.len() }, key: "$rev:ps:${page.id}:${passed.len()}", height: PULL_FOLD_H })
+        if s.pulls.open_folds.contains("passed") {
+            for i in passed {
+                let c = page.checks[i]
+                rows.push(PullRow { kind: .PassedCheck { check: i }, key: "$rev:pc:$i:${c.id}:${c.name.len}", height: PULL_CHECK_H })
+            }
+        }
+    }
+    if !page.body.trim().is_empty() {
+        rows.push(PullRow { kind: .Description, key: "$rev:d:${page.id}:${page.body.len}" })
+    }
+    for si in said_order(page) {
+        let item = page.said[si]
+        let fold_key = item.id.clone()
+        if item.id.starts_with("thread:") && item.resolved && !s.pulls.open_folds.contains(fold_key) {
+            rows.push(PullRow { kind: .Resolved { said: si }, key: "$rev:r:${item.id}:${item.who.len}", height: PULL_FOLD_H })
+        } else {
+            rows.push(PullRow { kind: .SaidRoot { said: si }, key: "$rev:root:$si:${item.id}:${item.text.len}" })
+            for ri in 0..item.more.len() {
+                let r = item.more[ri]
+                rows.push(PullRow { kind: .SaidReply { said: si, reply: ri }, key: "$rev:reply:$si:$ri:${r.id}:${r.text.len}" })
+            }
+        }
+    }
+    rows
+}
+
+priv fn wrapped_height(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32, line_h: f32, pad: f32) -> f32 {
+    let tw = if text.is_empty() { 0.0 } else { v.measure_text(text, font) }
+    let explicit = std.text.lines(text).len()
+    let base = if explicit == 0u64 { 1u64 } else { explicit }
+    let usable = if width > 20.0 { width * 0.85 } else { 80.0 }
+    let by_width = if tw <= width { 1u64 } else { (tw / usable).to_u64() + 1u64 }
+    let lines = std.num.max<u64>(base, by_width)
+    lines.to_f32() * line_h + pad
+}
+
+priv fn measure_row(
+    mut v: ui.View<Msg>, mut cache: Vec<PullMeasure>, key: str, width_key: u64,
+    text: str, font: ui.Font, width: f32, line_h: f32, pad: f32
+) -> f32 {
+    for m in cache {
+        if m.width_key == width_key && m.key == key { return m.height }
+    }
+    let h = wrapped_height(mut v, text, font, width, line_h, pad)
+    cache.push(PullMeasure { key: key.clone(), width_key, height: h })
+    h
+}
+
+priv fn say_meta(safe_who: str, when: str, member: bool, mut v: ui.View<Msg>) {
+    let who_st = ink(mut v, text(), 12.0, ui.FACE_MEDIUM)
+    let quiet = quiet_ink(mut v)
+    v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.text("who", safe_who, who_st)
+        if !when.is_empty() { v.text("when", when, quiet) }
+        if !member { v.text("member", "Not a member of this project", quiet) }
+    }
+}
+
+priv fn place_label(path: str, line: u64) -> str {
+    let shown = safe_pull_line(path, 300)
+    if line > 0u64 { "$shown:$line" } else { shown }
+}
+
+priv fn draw_place(path: str, line: u64, mut v: ui.View<Msg>) {
+    if path.is_empty() { return }
+    let label = place_label(path, line)
+    let st = v.style(ui.Style {
+        color: .Some(text()), font: ui.Font.sized(12.0, ui.FACE_MONO)
+        bg: .Some(raised().with_alpha(0.0)), hover_bg: .Some(raised()), radius: 4.0
+        pad: ui.Insets.xy(3.0, 2.0), text_align: .Some(.Left), animate: true
+    })
+    let safe_path = safe_pull_line(path, 1_000)
+    v.button_box("place", label, .Hug, .Hug, st, .OpenPullPlace { path: safe_path, line })
+}
+
+priv fn draw_comment(item: hades.github.Said, width: f32, mut v: ui.View<Msg>) {
+    let who = safe_pull_line(item.who, 120)
+    let (day, hm) = pull_time_parts(item.at)
+    let when = if day.is_empty() { "" } else { "$day $hm" }
+    say_meta(who, when, item.member, mut v)
+    if !item.path.is_empty() {
+        v.row("place_row", ui.Box { w: .Hug, h: .Hug }) { mut v => draw_place(item.path.clone(), item.line, mut v) }
+    }
+    let empty_review = item.id.starts_with("review:") && item.text.trim().is_empty()
+    if empty_review {
+        let line = if item.asks { "$who asked for changes" } else { "$who approved" }
+        v.text_box("text", line, .Fill, .Hug, body_ink(mut v))
+    } else {
+        let text = safe_pull_text(item.text, 20_000u64)
+        if !text.is_empty() { v.text_box("text", text, .Fill, .Hug, body_ink(mut v)) }
+    }
+    let _ = width
+}
+
+priv fn draw_pull_row_body(s: State, page: hades.github.PullPage, row: PullRow, width: f32, mut v: ui.View<Msg>) {
+    match row.kind {
+        .Title => {
+            let title = safe_pull_line(page.line.title, 300)
+            v.text_box("title", title, .Fill, .Hug, ink(mut v, text(), PULL_TITLE_PT, FACE_SIGN))
+        }
+        .Meta => {
+            let author = safe_pull_line(page.line.author, 120)
+            let base = safe_pull_line(page.line.base, 120)
+            let meta = "#${page.line.number} by $author into $base"
+            v.text_box("meta", meta, .Fill, .Hug, quiet_ink(mut v))
+        }
+        .State => {
+            v.row("state_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.text_box("state", pull_state_words(page), .Hug, .Hug, ink(mut v, text(), 13.0, ui.FACE_MEDIUM))
+                v.text_box("zone", "Times are UTC.", .Fill, .Hug, quiet_ink(mut v))
+            }
+        }
+        .Check { check } => {
+            let c = page.checks[check]
+            let name = safe_pull_line(c.name, 300)
+            let suffix = match c.state { .Failed => "failed", .Waiting => "waiting", _ => "" }
+            let label = if suffix.is_empty() { name } else { "$name, $suffix" }
+            let color = if c.state is .Failed { bright() } else if c.state is .Waiting { changed() } else { muted() }
+            let shown = fit_title(mut v, label, width, ui.Font.sized(13.0, ui.FACE_MEDIUM))
+            v.text_box("name", shown, .Fill, .Hug, ink(mut v, color, 13.0, ui.FACE_MEDIUM))
+        }
+        .PassedSummary { count } => {
+            let label = "$count passed"
+            let st = v.style(ui.Style {
+                bg: .Some(raised().with_alpha(0.0)), hover_bg: .Some(raised()), radius: 6.0
+                font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(muted())
+                pad: ui.Insets.xy(6.0, 4.0), text_align: .Some(.Left), animate: true
+            })
+            v.button_box("fold", label, .Hug, .Hug, st, .TogglePullFold { key: "passed" })
+        }
+        .PassedCheck { check } => {
+            let c = page.checks[check]
+            let name = safe_pull_line(c.name, 300)
+            let shown = fit_title(mut v, name, width, ui.Font.sized(13.0, ui.FACE_REGULAR))
+            v.text_box("name", shown, .Fill, .Hug, quiet_ink(mut v))
+        }
+        .Description => {
+            let who = safe_pull_line(page.line.author, 120)
+            let (day, hm) = pull_time_parts(page.line.updated)
+            let when = if day.is_empty() { "" } else { "$day $hm" }
+            say_meta(who, when, true, mut v)
+            let body = safe_pull_text(page.body, 20_000u64)
+            if !body.is_empty() { v.text_box("text", body, .Fill, .Hug, body_ink(mut v)) }
+        }
+        .SaidRoot { said } => draw_comment(page.said[said], width, mut v),
+        .SaidReply { said, reply } => draw_comment(page.said[said].more[reply], width, mut v),
+        .Resolved { said } => {
+            let item = page.said[said]
+            let who = safe_pull_line(item.who, 120)
+            let label = if item.path.is_empty() { "Resolved thread from $who" } else { "Resolved thread from $who at ${place_label(item.path, item.line)}" }
+            let st = v.style(ui.Style {
+                bg: .Some(raised().with_alpha(0.0)), hover_bg: .Some(raised()), radius: 6.0
+                font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(muted())
+                pad: ui.Insets.xy(6.0, 4.0), text_align: .Some(.Left), animate: true
+            })
+            let _ = s
+            v.button_box("fold", label, .Hug, .Hug, st, .TogglePullFold { key: "${item.id}" })
+        }
+    }
+}
+
+priv fn folds_stamp(open: Vec<str>) -> u64 {
+    let h = 0x9911u64
+    for k in open { h = ui.stamp_mix(h, ui.Stamp.stamp(k.clone())) }
+    h
+}
+
+priv fn draw_pull_row(s: State, page: hades.github.PullPage, row: PullRow, i: u64, width: f32, base_stamp: u64, mut v: ui.View<Msg>) {
+    let clip = v.style(ui.Style { clip_children: true })
+    let pad = if row.kind is .Title || row.kind is .Meta || row.kind is .State { 0.0 } else { 4.0 }
+    v.col_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: row.height }, gap: 2.0, style: clip, pad: ui.Insets { left: 0.0, top: pad, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(i))
+        if v.begin_memo("row", stamp) is .Some(g) {
+            draw_pull_row_body(s, page, row.clone(), width, mut v)
+            v.end_memo(move g)
+        }
+    }
+}
+
+priv fn page_top(s: State, open: OpenPull, url: str, mut v: ui.View<Msg>) {
+    v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: PULL_TOP_H }, gap: 8.0, align: .Center }) { mut v =>
+        action(mut v, "back", "Back", .Quiet, .ClosePull)
+        action(mut v, "refresh", "Refresh", .Plain, .Hub(.RefreshPulls))
+        let project = pull_project_name(s, open.repo.clone())
+        if pull_url_allowed(url.clone(), project) {
+            action(mut v, "open", "Open on GitHub", .Plain, Msg.OpenOnGitHub { url: url.clone() })
+        }
+    }
+}
+
+priv fn draw_pull_waiting(s: State, open: OpenPull, w: f32, mut v: ui.View<Msg>) {
+    let line = pull_list_line(s, open)
+    let url = match line { .Some(l) => l.url.clone(), .None => "" }
+    let root = v.style(ui.Style { pad: ui.Insets { left: PAGE_PAD, top: 8.0, right: PAGE_PAD, bottom: 16.0 } })
+    let width = std.num.max(80.0, w - PAGE_PAD * 2.0)
+    v.col("pull_page", ui.Box { w: .Fill, h: .Fill, gap: PULL_GAP, style: root }) { mut v =>
+        page_top(s, open, url, mut v)
+        let title = match line { .Some(l) => safe_pull_line(l.title, 300), .None => "Pull request #${open.number}" }
+        v.text_box("title", title, .Fill, .Hug, ink(mut v, text(), PULL_TITLE_PT, FACE_SIGN))
+        if line is .Some(l) { v.text_box("second", pull_second_line(l), .Fill, .Hug, quiet_ink(mut v)) }
+        v.text_box("asking", "Asking GitHub…", .Fill, .Hug, body_ink(mut v))
+    }
+    let _ = width
+}
+
+/// Draws the open pull request's page in the middle. Until its own page arrives, the line from the list shows.
+pub fn draw_pull_page(s: State, open: OpenPull, w: f32, h: f32, mut v: ui.View<Msg>) {
+    if !pull_page_matches(s, open) {
+        draw_pull_waiting(s, open, w, mut v)
+        return
+    }
+    let .Some(page) = s.hub.page else { draw_pull_waiting(s, open, w, mut v); return }
+    let root = v.style(ui.Style { pad: ui.Insets { left: PAGE_PAD, top: 8.0, right: PAGE_PAD, bottom: 16.0 } })
+    let width = std.num.max(80.0, w - PAGE_PAD * 2.0)
+    let width_key = (width * 4.0).to_u64()
+    v.col("pull_page", ui.Box { w: .Fill, h: .Fill, gap: PULL_GAP, style: root }) { mut v =>
+        page_top(s, open, page.line.url.clone(), mut v)
+        let files_missing = s.hub.diff is .None
+        let notes = (if s.pulls.place_note.is_empty() { 0.0 } else { 24.0 })
+            + (if page.cut { 24.0 } else { 0.0 }) + (if files_missing { 24.0 } else { 0.0 })
+        if !s.pulls.place_note.is_empty() {
+            v.text_box("place_note", s.pulls.place_note.clone(), .Fill, .Hug, ink(mut v, bright(), 13.0, ui.FACE_MEDIUM))
+        }
+        if page.cut {
+            v.text_box("cut", "Older ones are on GitHub.", .Fill, .Hug, quiet_ink(mut v))
+        }
+        if files_missing {
+            v.text_box("files_missing", "The files could not be fetched. Trying again.", .Fill, .Hug, quiet_ink(mut v))
+        }
+        let rows = rows_of(s, page)
+        let cache_box = s.pulls.cache
+        let use_box = cache_box != 0u64
+        let cache: Vec<PullMeasure> = if use_box { std.hot.box_take<Vec<PullMeasure>>(cache_box) } else { [] }
+        for i in 0..rows.len() {
+            let r = rows[i]
+            let font = ui.Font.sized(PULL_BODY_PT, ui.FACE_REGULAR)
+            match r.kind {
+                .Title => {
+                    let title = safe_pull_line(page.line.title, 300)
+                    rows[i].height = measure_row(mut v, mut cache, r.key.clone(), width_key, title, ui.Font.sized(PULL_TITLE_PT, FACE_SIGN), width, PULL_TITLE_LINE, 6.0)
+                }
+                .Meta => {
+                    let meta = "#${page.line.number} by ${safe_pull_line(page.line.author, 120)} into ${safe_pull_line(page.line.base, 120)}"
+                    rows[i].height = measure_row(mut v, mut cache, r.key.clone(), width_key, meta, font, width, PULL_BODY_LINE, 6.0)
+                }
+                .Description => {
+                    rows[i].height = measure_row(mut v, mut cache, r.key.clone(), width_key, page.body, font, width, PULL_BODY_LINE, 4.0) + PULL_META_H + 4.0
+                }
+                .SaidRoot { said } => {
+                    rows[i].height = measure_row(mut v, mut cache, r.key.clone(), width_key, page.said[said].text, font, width, PULL_BODY_LINE, 4.0) + PULL_META_H + 8.0
+                }
+                .SaidReply { said, reply } => {
+                    rows[i].height = measure_row(mut v, mut cache, r.key.clone(), width_key, page.said[said].more[reply].text, font, width, PULL_BODY_LINE, 4.0) + PULL_META_H + 8.0
+                }
+                _ => {}
+            }
+        }
+        if use_box { std.hot.box_put(cache_box, move cache) }
+        let offsets: Vec<f32> = [0.0]
+        let total = 0.0
+        for r in rows {
+            total += r.height
+            offsets.push(total)
+        }
+        let room = std.num.max(0.0, h - 8.0 - 16.0 - PULL_TOP_H - PULL_GAP - notes - (if !s.pulls.place_note.is_empty() || page.cut || files_missing { PULL_GAP } else { 0.0 }))
+        let (at, _y) = list_window(offsets, s.pulls.scroll, room, room)
+        let base_stamp = ui.stamp_mix(0x7411u64, ui.Stamp.stamp(s.hub.page_rev))
+        let base_stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(open.number))
+        let base_stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(width_key))
+        let base_stamp = ui.stamp_mix(base_stamp, folds_stamp(s.pulls.open_folds.clone()))
+        v.list("rows", ui.Box { w: .Fill, h: .Fill }, at, |mut v| {
+            for i in at.first..at.end {
+                draw_pull_row(s, page, rows[i].clone(), i, width, base_stamp, mut v)
+            }
+        })
+        v.on_input { move e =>
+            match e.kind {
+                .Wheel { dy, .. } => .Send(.ScrollPull { dy, view_h: e.rect.h }),
+                _ => .Pass,
+            }
+        }
+    }
+}

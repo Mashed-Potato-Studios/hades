@@ -1,0 +1,299 @@
+/// Plain words, safe text and small decisions about a project's pull requests.
+namespace hades.app
+
+/// Which pull request is open in the middle, and its project.
+@derive(Eq, Show)
+pub struct OpenPull { pub repo: str, pub number: u64 }
+
+/// One measured row height for a page text and a width.
+@derive(Eq, Show)
+pub struct PullMeasure { pub key: str = "", pub width_key: u64 = 0, pub height: f32 = 0.0 }
+
+/// What the window keeps while it looks at pull requests: the open one, folds, scroll and row heights.
+pub struct PullState {
+    pub open: Option<OpenPull> = .None
+    pub all: bool = false
+    pub open_folds: Vec<str> = []
+    pub scroll: f32 = 0.0
+    pub view_h: f32 = 0.0
+    pub place_note: str = ""
+    pub cache: u64 = new_pull_cache()
+}
+
+impl std.Eq for PullState {
+    fn eq(a: Self, b: Self) -> bool {
+        a.open == b.open && a.all == b.all && a.open_folds == b.open_folds
+            && a.scroll == b.scroll && a.view_h == b.view_h && a.place_note == b.place_note
+    }
+}
+
+impl std.Show for PullState {
+    fn show(x: Self, mut s: str) {
+        s.push("PullState(")
+        s.push(std.text.show(x.open))
+        s.push(")")
+    }
+}
+
+/// A box for the row heights measured once for a state. It is kept in a hot box so drawing can reuse it.
+priv fn new_pull_cache() -> u64 {
+    let empty: Vec<PullMeasure> = []
+    std.hot.box_new<Vec<PullMeasure>>(move empty)
+}
+
+/// The most urgent thing that holds in a pull request's second line, or empty when nothing does.
+pub fn pull_urgency(line: hades.github.PullLine) -> str {
+    if line.checks is .Failed { return "a check failed" }
+    if line.changes_asked { return "changes asked for" }
+    if line.checks is .Waiting { return "waits for checks" }
+    if line.comments == 1u64 { return "1 comment" }
+    if line.comments > 1u64 { return "${line.comments} comments" }
+    if line.approved { return "approved" }
+    if line.draft { return "draft" }
+    ""
+}
+
+/// The number and the most urgent thing that holds, or only the number.
+pub fn pull_second_line(line: hades.github.PullLine) -> str {
+    let urgency = pull_urgency(line)
+    if urgency.is_empty() { "#${line.number}" } else { "#${line.number}, $urgency" }
+}
+
+/// The page's state word. A closed or merged page keeps its word while it is still on show.
+pub fn pull_state_words(page: hades.github.PullPage) -> str {
+    match page.end {
+        .Merged { .. } => "Merged",
+        .Closed => "Closed",
+        .Open => if page.line.draft { "Draft" } else { "Open" },
+    }
+}
+
+/// Text from outside on one safe line, cut to `longest` bytes.
+pub fn safe_pull_line(text: str, longest: u64) -> str {
+    charon.core.one_line(text, longest)
+}
+
+/// Text from outside with its line breaks kept, every line safe and the whole cut to `longest` bytes.
+pub fn safe_pull_text(text: str, longest: u64) -> str {
+    if text.is_empty() || longest == 0u64 { return "" }
+    let out = ""
+    let first = true
+    for raw in text.split("\n") {
+        let sep = if first { "" } else { "\n" }
+        if out.len + sep.len > longest { break }
+        let room = longest - out.len - sep.len
+        let piece = charon.core.one_line(raw, room)
+        if !first { out.push("\n") }
+        out.push(piece)
+        first = false
+    }
+    out
+}
+
+/// Whether an address begins exactly with the project's own GitHub address.
+pub fn pull_url_allowed(url: str, project: str) -> bool {
+    if project.is_empty() { return false }
+    url.starts_with("https://github.com/$project/")
+}
+
+/// The project's GitHub name for `repo`, when the hub's list for it is on hand.
+pub fn pull_project_name(s: State, repo: str) -> str {
+    if !s.hub.repo.is_empty() && s.hub.repo != repo { return "" }
+    match s.hub.project {
+        .Some(p) => p.name.clone(),
+        .None => "",
+    }
+}
+
+/// The GitHub project's path in the state: the list's repo, or the project on show before a list arrives.
+pub fn github_repo(s: State) -> str {
+    if !s.hub.repo.is_empty() { s.hub.repo.clone() } else { s.places.open.clone() }
+}
+
+/// One moment from GitHub as the day and time the window writes, in UTC like History.
+pub fn pull_time_parts(at: str) -> (str, str) {
+    let ts = try { std.time.parse_rfc3339(at)? } catch { std.Malformed { .. } => return ("", "") }
+    let dt = std.time.utc(ts)
+    let day = std.text.trim(std.time.format_civil(dt, "%e %B %Y"))
+    let hm = std.time.format_civil(dt, "%H:%M")
+    (day, hm)
+}
+
+/// "Seen at 14:02" in UTC for when GitHub last gave the list, or empty before it did.
+pub fn pull_seen_words(seen_s: u64) -> str {
+    if seen_s == 0u64 { return "" }
+    let ns = (seen_s * 1_000_000_000u64).to_i64()
+    let dt = std.time.utc(std.time.Timestamp { ns })
+    "Seen at ${std.time.format_civil(dt, "%H:%M")}"
+}
+
+/// At most this many bytes of a pull request's diff are shown in the Change tool.
+pub const MAX_PULL_PATCH_BYTES: u64 = 8 * 1024 * 1024
+
+/// A diff over the limit says the same sentence a task's over-limit patch says.
+pub fn cap_pull_diff(text: str, files: u64) -> str {
+    if text.len <= MAX_PULL_PATCH_BYTES { return text.clone() }
+    let tenths = (text.len * 10 + 524_288) / 1_048_576
+    let size = if tenths % 10 == 0 { "${tenths / 10} MB" } else { "${tenths / 10}.${tenths % 10} MB" }
+    let count = if files == 1 { "1 file" } else { "$files files" }
+    "The patch is $size across $count, too large to show here."
+}
+
+/// The GitHub section on a page of its own, opened from outside Settings.
+pub fn State.show_github_page(mut s: State) -> Vec<Command> {
+    s.screen = .Settings
+    s.hub.github_page = true
+    s.pulls.open = .None
+    s.peek = .None
+    s.folder_field = false
+    s.copied_version = false
+    []
+}
+
+/// Closes the GitHub page and goes back to the line.
+pub fn State.close_github_page(mut s: State) -> Vec<Command> {
+    s.hub.github_page = false
+    s.screen = .Line
+    s.peek = .None
+    s.folder_field = false
+    []
+}
+
+/// The pull request line from the project's list for the open page, or none before it arrives.
+pub fn pull_list_line(s: State, open: OpenPull) -> Option<hades.github.PullLine> {
+    if !s.hub.repo.is_empty() && s.hub.repo != open.repo { return .None }
+    for line in s.hub.lines {
+        if line.number == open.number { return .Some(line.clone()) }
+    }
+    .None
+}
+
+/// The line a task with a pull request shows: the list's line when it is there, else only its number.
+pub fn pull_line_for_task(s: State, t: hades.core.Task) -> Option<hades.github.PullLine> {
+    let .Some(p) = t.pull else { return .None }
+    if s.hub.repo.is_empty() || s.hub.repo == t.repo {
+        for line in s.hub.lines {
+            if line.number == p.number { return .Some(line.clone()) }
+        }
+    }
+    match s.hub.page {
+        .Some(page) => if s.hub.page_repo == t.repo && page.line.number == p.number { return .Some(page.line.clone()) },
+        .None => {}
+    }
+    .Some(hades.github.PullLine {
+        number: p.number, title: t.title.clone(), author: "", url: p.url.clone(), draft: false,
+        head: "", branch: p.branch.clone(), base: t.base_branch.clone(), outside: false, checks: .None,
+        changes_asked: false, approved: false, comments: 0u64, updated: ""
+    })
+}
+
+/// Whether the page on hand is exactly the pull request that is open, for its project.
+pub fn pull_page_matches(s: State, open: OpenPull) -> bool {
+    if s.hub.page_repo != open.repo { return false }
+    match s.hub.page {
+        .Some(page) => page.line.number == open.number,
+        .None => false,
+    }
+}
+
+/// What messages about pull requests do to the state.
+pub fn State.pull_msg(mut s: State, msg: Msg) -> Vec<Command> {
+    match msg {
+        .OpenPull { repo, number } => {
+            s.pulls.open = .Some(OpenPull { repo: repo.clone(), number })
+            s.pulls.open_folds = []
+            s.pulls.scroll = 0.0
+            s.pulls.view_h = 0.0
+            s.pulls.place_note = ""
+            s.change.dirty = true
+            s.change.folded = []
+            s.change.rows_scroll = 0.0
+            s.change.scroll_x = 0.0
+        }
+        .ClosePull => {
+            s.pulls.open = .None
+            s.pulls.open_folds = []
+            s.pulls.scroll = 0.0
+            s.pulls.view_h = 0.0
+            s.pulls.place_note = ""
+            s.change.dirty = true
+            s.change.folded = []
+        }
+        .OpenPullPlace { path, line } => {
+            if s.pulls.open is .None { return [] }
+            s.sync_change()
+            let fi = s.change.entries.find_index { e => e.path == path }
+            if fi is .None {
+                s.pulls.place_note = "This place is not in the newest change."
+                return []
+            }
+            let fi = fi ?? 0u64
+            let out: Vec<str> = []
+            for p in s.change.folded { if p != path { out.push(p.clone()) } }
+            if out.len() != s.change.folded.len() {
+                s.change.folded = out
+                s.change.dirty = true
+                s.sync_change()
+            }
+            let entry2 = s.change.entries[fi]
+            let row = entry2.row
+            for i in 0..s.change.rows.len() {
+                let r = s.change.rows[i]
+                if r.kind is .Line && r.file == fi && (r.new_no == line || r.old_no == line) { row = i; break }
+            }
+            if row < s.change.offsets.len() { s.change.rows_scroll = s.change.offsets[row] }
+            s.pulls.place_note = ""
+            s.show_tool(.Change)
+        }
+        .TogglePullFold { key } => {
+            let keep: Vec<str> = []
+            let had = s.pulls.open_folds.contains(key.clone())
+            for k in s.pulls.open_folds { if k != key { keep.push(k.clone()) } }
+            if !had { keep.push(key.clone()) }
+            s.pulls.open_folds = keep
+        }
+        .ScrollPull { dy, view_h } => {
+            let vh = if view_h.is_finite() && view_h > 0.0 { view_h } else { s.pulls.view_h }
+            s.pulls.view_h = vh
+            let d = if dy.is_finite() { dy } else { 0.0 }
+            let y = s.pulls.scroll + d
+            s.pulls.scroll = if y < 0.0 { 0.0 } else { y }
+        }
+        .ShowAllPulls => { s.pulls.all = true }
+        .OpenOnGitHub { .. } => {}
+        _ => {}
+    }
+    []
+}
+
+/// The pull request change as a diff text, when the right page and its files are on hand.
+pub fn pull_change_text(s: State) -> Option<str> {
+    let .Some(open) = s.pulls.open else { return .None }
+    if !pull_page_matches(s, open) { return .None }
+    match s.hub.diff {
+        .Some(text) => {
+            if text.len > MAX_PULL_PATCH_BYTES {
+                let files = diff_files(text).len()
+                return .Some(cap_pull_diff(text, files))
+            }
+            .Some(text.clone())
+        }
+        .None => .None,
+    }
+}
+
+/// Whether the Change tool is empty for the open pull request, and the sentence it says.
+pub fn pull_change_words(s: State) -> (bool, bool, str) {
+    let .Some(open) = s.pulls.open else { return (false, true, "Select a task to see its change.") }
+    if !pull_page_matches(s, open) { return (false, true, "Asking GitHub…") }
+    match s.hub.diff {
+        .None => (false, true, "The files could not be fetched. Trying again."),
+        .Some(text) => {
+            let empty = s.change.rows.is_empty()
+            let message = if !empty { "" } else if text.trim().is_empty() { "No changes yet." } else {
+                if text.len > MAX_PULL_PATCH_BYTES { cap_pull_diff(text, diff_files(text).len()) } else { text.clone() }
+            }
+            (false, empty, message)
+        }
+    }
+}
