@@ -1,0 +1,556 @@
+/// The Folder form: looking at a folder, ticking secrets, showing the files, and stopping the job.
+namespace hades.app
+
+priv fn sf_cfg() -> Config { Config { skip_model: true, ..default_config("mac-1") } }
+
+priv fn sf_setup(starting: Starting) -> State {
+    let c = sf_cfg()
+    State { screen: .Setup, saved: .Some(c.clone()), keys: ["p"], starting: starting.clone(), ..a_state() }
+}
+
+priv fn sf_look(folder: str, files: Vec<hades.engine.SeenFile>, inner: Vec<str>, has_ignore: bool, left_out: Vec<str>) -> hades.engine.FolderLook {
+    let total = 0u64
+    for f in files { total += f.size }
+    hades.engine.FolderLook { folder: folder.clone(), files: files.clone(), total, inner: inner.clone(), has_ignore, has_git: false, left_out: left_out.clone() }
+}
+
+priv fn sf_regular() -> hades.engine.FolderLook {
+    sf_look("/Users/pat/Projects/tide-shop", [
+        hades.engine.SeenFile { path: "big.txt", size: 12u64 * 1024u64 * 1024u64, secret: false },
+        hades.engine.SeenFile { path: "small.txt", size: 1, secret: false },
+        hades.engine.SeenFile { path: ".env", size: 100, secret: true },
+    ], ["inner"], true, [])
+}
+
+priv fn sf_panel() -> ui.Id { at(["starting", "center", "middle", "panel"]) }
+
+priv fn sf_scene(s: State, vw: f32, vh: f32) -> ui.Scene<Msg> {
+    let x = Shown { s: s.clone() }
+    let w = ui.Scene.open<Msg>(8192, vw, vh)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, show)
+    w
+}
+
+priv fn sf_has_text(s: State, text: str) -> bool {
+    let x = Shown { s: s.clone() }
+    let w = ui.Scene.open<Msg>(8192, 1360.0, 860.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, show)
+    for n in w.a11y.curr.nodes {
+        if w.a11y.speak(n.id).contains(text) { return true }
+    }
+    false
+}
+
+priv fn sf_open(path: str) -> std.Result<OpenOutcome, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    try { .Ok(open_project(path)?) } catch {
+        BadConfig.Field { why } => .Err(why.clone()),
+        std.sys.IoError { kind, .. } => .Err("${kind}"),
+    }
+}
+
+priv layer sf_probe(log: std.sync.Channel<str>, ok: bool): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let line = cmd.program.clone()
+        for a in cmd.args { line.push(" "); line.push(a.clone()) }
+        let _ = log.try_send(line)
+        let code: u8 = if ok { 0u8 } else { 1u8 }
+        std.sys.Output { status: std.sys.Exit.Code { code }, stdout: "", stderr: "" }
+    }
+    ..
+}
+
+priv layer sf_refuse_exists(blocked: str): std.sys.Fs needs { std.sys.Fs } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        if path == blocked { fail std.sys.io(std.sys.IoKind.Denied, path) }
+        std.sys.Fs.exists(path)?
+    }
+    ..
+}
+
+priv fn sf_log(log: std.sync.Channel<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    while log.try_recv() is .Ok(line) { out.push(line.clone()) }
+    out
+}
+
+priv fn sf_sent(w: Wires) -> Vec<Command> {
+    let out: Vec<Command> = []
+    while w.commands.try_recv() is .Ok(c) { out.push(c) }
+    out
+}
+
+priv fn sf_draw_ns(s: State) -> u64 {
+    let w = ui.Scene.open<Msg>(16_384u64, 1360.0, 860.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let shown = Shown { s: s.clone() }
+    let _ = w.step_with(shown, mut sh, ui.OutlineText {}, show)
+    let best: u64 = 1_000_000_000
+    for _ in 0..3u64 {
+        w.invalidate()
+        let t0 = std.perf.now_ns()
+        let _ = w.step_with(shown, mut sh, ui.OutlineText {}, show)
+        best = std.num.min(best, std.perf.now_ns() - t0)
+    }
+    best
+}
+
+test "the Folder form says what the first commit holds, what is left out, and ticks secrets off" {
+    let folder = "/Users/pat/Projects/tide-shop"
+    let look = sf_regular()
+    let s = sf_setup(Starting { form: .Folder, home: "/Users/pat", place: folder.clone(), found: .Some(look.clone()) })
+    assert says(s, sf_panel().child("heading")).contains("Start Git in tide-shop?")
+    assert says(s, sf_panel().child("words")).contains("first commit")
+    assert says(s, sf_panel().child("summary")).contains("First commit 2 files, 12 MB")
+    assert says(s, sf_panel().child("inner")).contains("Not included, because it has its own Git: inner")
+    assert says(s, sf_panel().child("secret_note")).contains("These usually hold passwords.")
+    let tick = sf_panel().child("secrets").child("secret_0").child("action")
+    assert says(s, tick).contains(".env")
+    assert press(s, tick) == [Msg.Start(StartMsg.Tick { path: ".env" })]
+    let _ = update(mut s, .Start(.Tick { path: ".env" }))
+    assert s.starting.ticked == [".env"]
+    assert says(s, sf_panel().child("summary")).contains("First commit 3 files")
+    assert press(s, sf_panel().child("buttons").child("start_git")) == [Msg.Start(StartMsg.StartGit)]
+    assert press(s, sf_panel().child("buttons").child("back")) == [Msg.Start(StartMsg.Close)]
+    assert press(s, sf_panel().child("folder_actions").child("show_files")) == [Msg.Start(StartMsg.ShowFiles)]
+    assert press(s, sf_panel().child("folder_actions").child("choose_another")) == [Msg.ChooseFolder]
+    let sent = update(mut s, .Start(.StartGit))
+    assert sent == [.Start(StartJob.StartGit {
+        folder, files: ["big.txt", "small.txt", ".env"], write_ignore: false
+    })]
+    assert s.starting.busy == START_GIT_BUSY
+}
+
+test "without a .gitignore the written file is shown and committed, and a ticked secret goes in" {
+    let folder = "/Users/pat/new"
+    let look = sf_look(folder, [
+        hades.engine.SeenFile { path: "a.txt", size: 4, secret: false },
+        hades.engine.SeenFile { path: ".gitignore", size: 120, secret: false },
+        hades.engine.SeenFile { path: "deep/Key.PEM", size: 2, secret: true },
+    ], [], false, ["node_modules/", ".env"])
+    let s = sf_setup(Starting { form: .Folder, home: "/Users/pat", place: folder.clone(), found: .Some(look.clone()) })
+    assert says(s, sf_panel().child("left_out")).contains("Left out node_modules, .env")
+    assert !s.starting.ticked.contains("deep/Key.PEM")
+    let plain = update(mut s, .Start(.StartGit))
+    assert plain == [.Start(StartJob.StartGit {
+        folder: folder.clone(), files: ["a.txt", ".gitignore"], write_ignore: true
+    })]
+    let s2 = sf_setup(Starting {
+        form: .Folder, home: "/Users/pat", place: folder.clone(), found: .Some(look),
+        ticked: ["deep/Key.PEM"],
+    })
+    let ticked = update(mut s2, .Start(.StartGit))
+    assert ticked == [.Start(StartJob.StartGit {
+        folder, files: ["a.txt", ".gitignore", "deep/Key.PEM"], write_ignore: true
+    })]
+}
+
+test "a folder that is very large or has a big file warns, and Start Git waits for I want all of them" {
+    let folder = "/Users/pat/huge"
+    let files: Vec<hades.engine.SeenFile> = []
+    for i in 0..(hades.engine.MANY_FILES + 1u64) {
+        files.push(hades.engine.SeenFile { path: "f$i.txt", size: 1, secret: false })
+    }
+    let many = sf_look(folder, files, [], true, [])
+    let s = sf_setup(Starting { form: .Folder, home: "/Users/pat", place: folder, found: .Some(many) })
+    assert says(s, sf_panel().child("large_warning")).contains("20,000")
+    assert says(s, sf_panel().child("all_ok").child("action")).contains("I want all of them")
+    assert update(mut s, .Start(.StartGit)).len() == 0 && s.starting.busy.is_empty()
+    assert !s.starting.problem.is_empty()
+    assert press(s, sf_panel().child("all_ok").child("action")) == [Msg.Start(StartMsg.AllowLarge { on: true })]
+    let _ = update(mut s, .Start(.AllowLarge { on: true }))
+    assert update(mut s, .Start(.StartGit)).len() == 1
+
+    let big = sf_look("/Users/pat/big", [hades.engine.SeenFile { path: "huge.bin", size: hades.engine.LARGE_FILE + 1u64, secret: false }], [], true, [])
+    let b = sf_setup(Starting { form: .Folder, home: "/Users/pat", place: "/Users/pat/big", found: .Some(big) })
+    assert says(b, sf_panel().child("large_warning")).contains("50 MB")
+    assert update(mut b, .Start(.StartGit)).len() == 0 && b.starting.problem.contains("I want all of them")
+}
+
+test "Back stops looking or committing and closes the form, and later news is ignored" {
+    let look = sf_regular()
+    let s = sf_setup(Starting { form: .Folder, home: "/Users/pat", place: look.folder.clone(), busy: START_LOOK_BUSY })
+    assert update(mut s, .Start(.Close)) == [.StopStart]
+    assert s.starting.form is .Closed && s.starting.busy.is_empty()
+    take_news(mut s, .Start(StartNews.Busy { text: "late" }))
+    take_news(mut s, .Start(StartNews.Looked { look: look.clone() }))
+    take_news(mut s, .Start(StartNews.Failed { why: "late" }))
+    take_news(mut s, .Start(StartNews.Done { repo: look.folder.clone(), branch: "main" }))
+    assert s.starting.form is .Closed && s.starting.found is .None && s.starting.problem.is_empty()
+
+    let t = sf_setup(Starting { form: .Folder, home: "/Users/pat", place: look.folder.clone(), found: .Some(look.clone()), busy: START_GIT_BUSY })
+    assert update(mut t, .Start(.Close)) == [.StopStart]
+    take_news(mut t, .Start(StartNews.Done { repo: look.folder.clone(), branch: "main" }))
+    assert t.starting.form is .Closed && t.screen is .Setup
+}
+
+test "Looked fills the offer, Failed shows the problem, and the files list scrolls with 20,000 entries" {
+    let look = sf_regular()
+    let s = sf_setup(Starting { form: .Folder, home: "/Users/pat", place: look.folder.clone(), busy: START_LOOK_BUSY })
+    take_news(mut s, .Start(StartNews.Looked { look: look.clone() }))
+    assert s.starting.busy.is_empty() && s.starting.found is .Some(_)
+    let _ = update(mut s, .Start(.ShowFiles))
+    assert s.starting.show_files
+    assert press(s, sf_panel().child("buttons").child("back")) == [Msg.Start(StartMsg.ShowFiles)]
+    let _ = update(mut s, .Start(.ShowFiles))
+    assert !s.starting.show_files
+    let failed = sf_setup(Starting { form: .Folder, home: "/Users/pat", place: "/x", busy: START_LOOK_BUSY })
+    take_news(mut failed, .Start(StartNews.Failed { why: "This folder is very large. Choose a smaller one." }))
+    assert failed.starting.busy.is_empty() && failed.starting.found is .None
+    assert says(failed, sf_panel().child("problem").child("text")).contains("very large")
+    assert press(failed, sf_panel().child("buttons").child("choose_another")) == [Msg.ChooseFolder]
+
+    let huge: Vec<hades.engine.SeenFile> = []
+    for i in 0..20_000u64 {
+        huge.push(hades.engine.SeenFile { path: "dir/file-$i.txt", size: 100u64 + i, secret: false })
+    }
+    let big_look = sf_look("/Users/pat/a-very-long-folder-name", huge, [], true, [])
+    let many = sf_setup(Starting {
+        form: .Folder, home: "/Users/pat", place: big_look.folder.clone(),
+        found: .Some(big_look.clone()), show_files: true,
+    })
+    let sizes: Vec<(f32, f32)> = [(1080.0, 700.0), (1360.0, 860.0)]
+    for sz in sizes {
+        let w = sf_scene(many, sz.0, sz.1)
+        assert w.node_count() < 400u64
+        let r = w.rect_of(sf_panel()) ?? ui.Rect.zero()
+        assert r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= sz.0 && r.y + r.h <= sz.1
+        let back = w.rect_of(sf_panel().child("buttons").child("back")) ?? ui.Rect.zero()
+        assert back.w > 0.0 && back.x >= 0.0 && back.y >= 0.0 && back.x + back.w <= sz.0 && back.y + back.h <= sz.1
+    }
+    let _ = update(mut many, .Start(.ScrollFiles { dy: 500.0, max: 20_000.0 * 24.0 }))
+    assert many.starting.files_scroll == 500.0
+    assert sf_has_text(many, "file-20.txt")
+    let _ = update(mut many, .Start(.ScrollFiles { dy: 10_000_000.0, max: 20_000.0 * 24.0 }))
+    assert many.starting.files_scroll == 20_000.0 * 24.0
+    assert sf_has_text(many, "file-19999.txt")
+}
+
+test "a long folder name, 20,000 files and many secrets keep every Folder button in the window" {
+    let huge: Vec<hades.engine.SeenFile> = []
+    for i in 0..20_000u64 { huge.push(hades.engine.SeenFile { path: "file-$i.txt", size: 1, secret: false }) }
+    let secrets: Vec<hades.engine.SeenFile> = []
+    for i in 0..120u64 { secrets.push(hades.engine.SeenFile { path: "deep/secret-$i/.ENV", size: 1, secret: true }) }
+    let all: Vec<hades.engine.SeenFile> = []
+    for f in huge { all.push(f.clone()) }
+    for f in secrets { all.push(f.clone()) }
+    let long_name = "/Users/pat/${std.text.repeat("very-long-folder-name-", 8u64)}"
+    let look = sf_look(long_name.clone(), all, ["inner-one", "inner-two"], true, [])
+    let s = sf_setup(Starting {
+        form: .Folder, home: "/Users/pat", place: long_name, found: .Some(look),
+    })
+    let sizes: Vec<(f32, f32)> = [(1080.0, 700.0), (1360.0, 860.0)]
+    for sz in sizes {
+        let w = sf_scene(s, sz.0, sz.1)
+        let r = w.rect_of(sf_panel()) ?? ui.Rect.zero()
+        assert r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= sz.0 && r.y + r.h <= sz.1
+        for key in ["back", "start_git"] {
+            let b = w.rect_of(sf_panel().child("buttons").child(key)) ?? ui.Rect.zero()
+            assert b.w > 0.0 && b.h > 0.0 && b.x >= 0.0 && b.y >= 0.0 && b.x + b.w <= sz.0 && b.y + b.h <= sz.1
+        }
+        for key in ["show_files", "choose_another"] {
+            let b = w.rect_of(sf_panel().child("folder_actions").child(key)) ?? ui.Rect.zero()
+            assert b.w > 0.0 && b.h > 0.0 && b.x >= 0.0 && b.y >= 0.0 && b.x + b.w <= sz.0 && b.y + b.h <= sz.1
+        }
+    }
+}
+
+test "the Folder form uses the start panel style and hides the setup step behind it" {
+    let look = sf_regular()
+    let s = sf_setup(Starting { form: .Folder, home: "/Users/pat", place: look.folder.clone(), found: .Some(look) })
+    let w = sf_scene(s, 1360.0, 860.0)
+    let ix = w.slab.shown.find(sf_panel()) ?? 0u64
+    assert w.slab.shown.style[ix].border_w == 1.0 && w.slab.shown.style[ix].border == .Some(edge())
+    assert w.slab.v.decl.find(at(["setup", "A project", "heading"])) is .None
+    assert w.slab.v.decl.find(at(["setup", "A project", "words"])) is .None
+    assert w.slab.v.decl.find(at(["setup", "A project", "buttons"])) is .None
+}
+
+test "open_project tells no Git and no commit apart from other refusals" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-open-outcome")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/home")?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let plain = "$root/plain"
+        let unborn = "$root/unborn"
+        let repo = "$root/repo"
+        std.sys.Fs.make_dir_all(plain.clone())?
+        std.sys.Fs.make_dir_all(unborn.clone())?
+        std.sys.Fs.make_dir_all(repo.clone())?
+        let sh = hades.engine.RunSpec { program: "/bin/sh", args: ["-ec", "git init -q --template= -b main && printf hi > a.txt && git add a.txt && git -c user.name=t -c user.email=t@t.invalid commit -qm start"], cwd: repo.clone(), env: ["PATH=/usr/bin:/bin", "HOME=$root/home"] }
+        assert hades.engine.run_streaming(sh, { _ => true })? == .Exited(0)
+        let sh2 = hades.engine.RunSpec { program: "/bin/sh", args: ["-ec", "git init -q --template= -b trunk"], cwd: unborn.clone(), env: ["PATH=/usr/bin:/bin", "HOME=$root/home"] }
+        assert hades.engine.run_streaming(sh2, { _ => true })? == .Exited(0)
+        match sf_open(plain) {
+            .Ok(.NoGit { folder }) => assert folder == plain,
+            _ => assert false,
+        }
+        match sf_open(unborn) {
+            .Ok(.NoCommit { folder }) => assert folder == unborn,
+            _ => assert false,
+        }
+        match sf_open(repo) {
+            .Ok(.Opened { repo: r, branch }) => assert r == repo && branch == "main",
+            _ => assert false,
+        }
+        let inside = "$repo/deep"
+        std.sys.Fs.make_dir_all(inside.clone())?
+        match sf_open(inside) {
+            .Err(why) => assert why.contains("is inside the project"),
+            _ => assert false,
+        }
+        let missing = "$root/missing"
+        match sf_open(missing) {
+            .Err(why) => assert why.contains("is not a Git project") && why.contains(missing),
+            _ => assert false,
+        }
+    }
+}
+
+test "Start Git here asks whether Git is there and StartLook sends the Look job" {
+    assert asks_for_git(Msg.Start(StartMsg.StartGit))
+    let s = sf_setup(Starting { home: "/home/ada" })
+    let sent = s.start_look("/home/ada/shop")
+    assert sent == [.Start(.Look { folder: "/home/ada/shop" })]
+    assert s.starting.form is .Folder && s.starting.busy == START_LOOK_BUSY
+    assert s.starting.place == "/home/ada/shop"
+}
+
+test "a folder chosen for a new task without Git opens the Folder offer" {
+    let w = new_wires()
+    defer drop_wires(move w)
+    let s = State { screen: .NewTask, starting: Starting { home: "/home/ada" }, ..a_state() }
+    let log = std.sync.Channel.unbounded<str>()
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, sf_probe(log, true) } {
+        accept_folder(mut s, w, "/picked/plain")
+    }
+    std.sync.Channel.release(move log)
+    let sent: Vec<Command> = []
+    while w.commands.try_recv() is .Ok(c) { sent.push(c) }
+    assert sent.any { c => c is .OpenProject { path } && path == "/picked/plain" }
+    take_news(mut s, .NeedsGit { folder: "/picked/plain" })
+    assert s.starting.form is .Folder && s.starting.place == "/picked/plain"
+    assert s.starting.busy == START_LOOK_BUSY
+}
+
+test "Done after Start Git opens the new task form without remembering the parent as a projects folder" {
+    let look = sf_look("/Users/pat/work/old", [hades.engine.SeenFile { path: "a.txt", size: 1, secret: false }], [], true, [])
+    let s = sf_setup(Starting {
+        form: .Folder, home: "/Users/pat", place: look.folder.clone(), found: .Some(look.clone()),
+        busy: START_GIT_BUSY,
+    })
+    take_news(mut s, .Start(StartNews.Done { repo: look.folder.clone(), branch: "main" }))
+    assert s.starting.form is .Closed && s.starting.busy.is_empty()
+    assert s.screen is .NewTask && s.settings.config.projects_folder.is_empty()
+}
+
+test "names with line breaks show as one safe line in the Folder form and its files list" {
+    let look = sf_look("/Users/pat/odd\nfolder", [
+        hades.engine.SeenFile { path: "dir/bad\nname.txt", size: 4, secret: true },
+        hades.engine.SeenFile { path: "ok\nline.txt", size: 2, secret: false },
+    ], [], true, [])
+    let s = sf_setup(Starting {
+        form: .Folder, home: "/Users/pat", place: "/Users/pat/odd\nfolder", found: .Some(look.clone()),
+    })
+    let heading = says(s, sf_panel().child("heading"))
+    assert heading.contains("odd folder") && !heading.contains("\n")
+    let tick = says(s, sf_panel().child("secrets").child("secret_0").child("action"))
+    assert tick.contains("bad name.txt") && !tick.contains("\n")
+    let listed = sf_setup(Starting {
+        form: .Folder, home: "/Users/pat", place: "/Users/pat/odd\nfolder", found: .Some(look), show_files: true,
+    })
+    assert sf_has_text(listed, "ok line.txt")
+    assert !sf_has_text(listed, "ok\nline.txt")
+}
+
+test "open_project refuses a broken .git and a branch without a commit when other branches have commits" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-open-more")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/home")?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let broken = "$root/broken"
+        std.sys.Fs.make_dir_all(broken.clone())?
+        std.sys.write_text("$broken/.git", "not a git file\n")?
+        let otherbranch = "$root/otherbranch"
+        std.sys.Fs.make_dir_all(otherbranch.clone())?
+        let sh = hades.engine.RunSpec { program: "/bin/sh", args: ["-ec", "git init -q --template= -b main && printf hi > a.txt && git add a.txt && git -c user.name=t -c user.email=t@t.invalid commit -qm start && git checkout -q --orphan empty && git rm -q -rf --cached . && rm -f a.txt"], cwd: otherbranch.clone(), env: ["PATH=/usr/bin:/bin", "HOME=$root/home"] }
+        assert hades.engine.run_streaming(sh, { _ => true })? == .Exited(0)
+        match sf_open(broken.clone()) {
+            .Err(why) => assert why == "$broken has a .git that Git cannot read. Repair it, or choose another folder.",
+            _ => assert false,
+        }
+        match sf_open(otherbranch.clone()) {
+            .Err(why) => assert why == "$otherbranch has no commit on the branch that is checked out. Check out another branch, then choose it again.",
+            _ => assert false,
+        }
+    }
+}
+
+test "open_project lets an IoError stay an IoError" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-open-io")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/home")?
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let broken = "$root/broken"
+        std.sys.Fs.make_dir_all(broken.clone())?
+        std.sys.write_text("$broken/.git", "not a git file\n")?
+        provide { sf_refuse_exists("$broken/.git") } {
+            let stayed = try { let _ = open_project(broken.clone())?; false } catch {
+                BadConfig.Field { .. } => false,
+                std.sys.IoError { kind, .. } => kind is .Denied,
+            }
+            assert stayed
+        }
+    }
+}
+
+test "a late Looked for another folder does not fill the form" {
+    let a = "/Users/pat/a"
+    let b = "/Users/pat/b"
+    let s = sf_setup(Starting { home: "/Users/pat" })
+    let _ = s.start_look(a.clone())
+    assert update(mut s, .Start(.Close)) == [.StopStart]
+    let _ = s.start_look(b.clone())
+    assert s.starting.form is .Folder && s.starting.place == b && s.starting.busy == START_LOOK_BUSY
+    let look_a = sf_look(a.clone(), [hades.engine.SeenFile { path: "a.txt", size: 1, secret: false }], [], true, [])
+    take_news(mut s, .Start(StartNews.Looked { look: look_a }))
+    assert s.starting.form is .Folder && s.starting.place == b && s.starting.found is .None && s.starting.busy == START_LOOK_BUSY
+    let look_b = sf_look(b.clone(), [hades.engine.SeenFile { path: "b.txt", size: 2, secret: false }], [], true, [])
+    take_news(mut s, .Start(StartNews.Looked { look: look_b }))
+    match s.starting.found {
+        .Some(found) => assert found.folder == b && found.files.len() == 1u64,
+        .None => assert false,
+    }
+    assert s.starting.busy.is_empty()
+}
+
+test "Show the files marks a secret left out until its tick is on" {
+    let look = sf_look("/Users/pat/shop", [
+        hades.engine.SeenFile { path: "a.txt", size: 12, secret: false },
+        hades.engine.SeenFile { path: ".env", size: 100, secret: true },
+    ], [], true, [])
+    let s = sf_setup(Starting {
+        form: .Folder, home: "/Users/pat", place: "/Users/pat/shop", found: .Some(look), show_files: true,
+    })
+    assert sf_has_text(s.clone(), "left out")
+    assert !sf_has_text(s.clone(), "100 bytes")
+    let _ = update(mut s, .Start(.Tick { path: ".env" }))
+    assert sf_has_text(s.clone(), "100 bytes")
+    assert !sf_has_text(s.clone(), "left out")
+}
+
+test "opening a folder asks Git first and Try again opens it once Git is there" {
+    let log = std.sync.Channel.unbounded<str>()
+    let s = sf_setup(Starting { home: "/Users/pat" })
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, sf_probe(log, false) } {
+        let sent = s.open_folder_with_git_check("/Users/pat/shop")
+        assert sent.is_empty()
+        let want: hades.engine.GitThere = if std.os.target() is .MacOs { .OffersInstall } else { .No }
+        assert s.starting.git == .Some(want)
+        assert says(s, sf_panel().child("words")).contains("Hades needs Git")
+    }
+    let calls = sf_log(log)
+    std.sync.Channel.release(move log)
+    assert calls.len() == 1u64
+    if std.os.target() is .MacOs {
+        assert calls[0] == "/usr/bin/xcode-select -p"
+        assert !calls[0].starts_with(hades.engine.GIT_PROGRAM)
+    }
+    let log2 = std.sync.Channel.unbounded<str>()
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, sf_probe(log2, true) } {
+        let sent = s.try_git()
+        assert sent.any { c => c is .OpenProject { path } && path == "/Users/pat/shop" }
+        assert s.starting.git is .None
+    }
+    assert sf_log(log2).len() == 1u64
+    std.sync.Channel.release(move log2)
+}
+
+test "NeedsGit asks Git first and Try again starts the look for the same folder" {
+    let log = std.sync.Channel.unbounded<str>()
+    let s = sf_setup(Starting { home: "/Users/pat" })
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, sf_probe(log, false) } {
+        let sent = s.take_needs_git("/Users/pat/plain")
+        assert sent.is_empty()
+        let want: hades.engine.GitThere = if std.os.target() is .MacOs { .OffersInstall } else { .No }
+        assert s.starting.git == .Some(want)
+        assert s.starting.form is .Closed
+        assert says(s, sf_panel().child("words")).contains("Hades needs Git")
+    }
+    let calls = sf_log(log)
+    std.sync.Channel.release(move log)
+    assert calls.len() == 1u64
+    let log2 = std.sync.Channel.unbounded<str>()
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, sf_probe(log2, true) } {
+        let sent = s.try_git()
+        assert sent == [.Start(.Look { folder: "/Users/pat/plain" })]
+        assert s.starting.form is .Folder && s.starting.place == "/Users/pat/plain"
+        assert s.starting.busy == START_LOOK_BUSY && s.starting.git is .None
+    }
+    assert sf_log(log2).len() == 1u64
+    std.sync.Channel.release(move log2)
+}
+
+test "accepting a folder without Git sends no OpenProject and shows the advice" {
+    let w = new_wires()
+    defer drop_wires(move w)
+    let s = sf_setup(Starting { home: "/Users/pat" })
+    let log = std.sync.Channel.unbounded<str>()
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, sf_probe(log, false) } {
+        accept_folder(mut s, w, "/picked/shop")
+    }
+    assert s.problem.is_empty()
+    let want: hades.engine.GitThere = if std.os.target() is .MacOs { .OffersInstall } else { .No }
+    assert s.starting.git == .Some(want)
+    assert says(s, sf_panel().child("words")).contains("Hades needs Git")
+    assert sf_sent(w).is_empty()
+    assert sf_log(log).len() == 1u64
+    std.sync.Channel.release(move log)
+}
+
+test "the Folder form and the files list draw within 16 ms with 20,000 files and 200 secret" {
+    let files: Vec<hades.engine.SeenFile> = []
+    for i in 0..20_000u64 {
+        let secret = i < 200u64
+        let name = if secret { ".env-$i" } else { "file-$i.txt" }
+        files.push(hades.engine.SeenFile { path: name, size: 100u64 + i, secret })
+    }
+    let look = sf_look("/Users/pat/huge", files, [], true, [])
+    let form = sf_setup(Starting { form: .Folder, home: "/Users/pat", place: look.folder.clone(), found: .Some(look.clone()) })
+    let list = sf_setup(Starting {
+        form: .Folder, home: "/Users/pat", place: look.folder.clone(), found: .Some(look), show_files: true,
+    })
+    let form_ns = sf_draw_ns(form)
+    let list_ns = sf_draw_ns(list)
+    assert form_ns < 16_000_000u64
+    assert list_ns < 16_000_000u64
+}
+
+test "the Folder form stands in the middle of the main window with Back at both sizes" {
+    let look = sf_regular()
+    let base = State { screen: .NewTask, ..a_state() }
+    let s = State {
+        starting: Starting { form: .Folder, home: "/Users/pat", place: look.folder.clone(), found: .Some(look) },
+        ..base.clone()
+    }
+    let sizes: Vec<(f32, f32)> = [(1080.0, 700.0), (1360.0, 860.0)]
+    for sz in sizes {
+        let w = sf_scene(s, sz.0, sz.1)
+        let panel = at(["layer", "window", "starting", "middle", "panel"])
+        let r = w.rect_of(panel) ?? ui.Rect.zero()
+        assert r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= sz.0 && r.y + r.h <= sz.1
+        let back = w.rect_of(panel.child("buttons").child("back")) ?? ui.Rect.zero()
+        assert back.w > 0.0 && back.h > 0.0 && back.x >= 0.0 && back.y >= 0.0 && back.x + back.w <= sz.0 && back.y + back.h <= sz.1
+    }
+    let back = at(["layer", "window", "starting", "middle", "panel", "buttons", "back"])
+    assert press(s, back) == [Msg.Start(StartMsg.Close)]
+}

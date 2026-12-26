@@ -299,24 +299,72 @@ priv fn Desk.remember(mut d: Desk, next: Workspaces) needs { std.sys.Fs } fails 
     d.places = next.clone()
 }
 
-/// The repository and the branch at `path`, or a sentence that says why it cannot be used.
-priv fn open_project(path: str) -> (str, str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, BadConfig } {
-    let repo = try { hades.engine.find_repo(path)? } catch {
-        hades.engine.GitError.Failed { .. } => fail BadConfig.Field("$path is not a Git project. Choose a folder that has its own .git folder.")
-        _ => ?
+/// What opening a folder led to: an open project, a folder that needs Git, or a refusal.
+@derive(Eq, Show)
+pub enum OpenOutcome {
+    Opened { repo: str, branch: str }
+    NoGit { folder: str }
+    NoCommit { folder: str }
+}
+
+/// The repository and the branch at `path`, or why it cannot be opened yet.
+priv fn open_project(path: str) -> OpenOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, BadConfig } {
+    let real = std.path.resolve(path.clone())?
+    let as_dir: std.Result<bool, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat(real.clone())?.kind is .Dir)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { .Ok(false) } else { .Err(std.sys.IoError { kind, path: real.clone() }) },
+    }
+    if !(as_dir?) { fail BadConfig.Field("$path is not a Git project. Choose a folder that has its own .git folder.") }
+    let repo = try {
+        hades.engine.find_repo(real.clone())?
+    } catch {
+        hades.engine.GitError.Failed { .. } => if std.sys.Fs.exists("$real/.git")? {
+            fail BadConfig.Field("$path has a .git that Git cannot read. Repair it, or choose another folder.")
+        } else {
+            return .NoGit { folder: real.clone() }
+        },
+        _ => ?,
     }
     // A home folder kept in Git would otherwise be opened whole, for any folder inside it.
-    if std.path.resolve(path)?.starts_with("$repo/") { fail BadConfig.Field("$path is inside the project $repo. Choose that folder if you mean the whole project.") }
-    let place = hades.engine.repo_place(repo)
-    let branch = try {
-        let _ = hades.engine.commit_id(place, "HEAD")?
-        hades.engine.git_read(place, ["rev-parse", "--abbrev-ref", "HEAD"])?.trim().clone()
+    if real.starts_with("$repo/") { fail BadConfig.Field("$path is inside the project $repo. Choose that folder if you mean the whole project.") }
+    let place = hades.engine.repo_place(repo.clone())
+    let branch_got: std.Result<str, ()> = try {
+        let _ = hades.engine.commit_id(place.clone(), "HEAD")?;
+        .Ok(hades.engine.git_read(place.clone(), ["rev-parse", "--abbrev-ref", "HEAD"])?.trim().clone())
     } catch {
-        hades.engine.GitError.Failed { .. } => fail BadConfig.Field("$repo has no commits yet. Make the first one, then choose it again.")
-        _ => ?
+        hades.engine.GitError.Failed { .. } => .Err(()),
+        _ => ?,
+    }
+    let branch = match branch_got {
+        .Ok(b) => b,
+        .Err(_) => {
+            let refs: std.Result<hades.engine.GitOut, ()> = try {
+                .Ok(hades.engine.git_raw(place.clone(), ["for-each-ref", "--count=1"], true)?)
+            } catch {
+                hades.engine.GitError.Failed { .. } => .Err(()),
+                _ => ?,
+            }
+            let any_ref = match refs {
+                .Ok(out) => out.code == 0u8 && !out.text.trim().is_empty(),
+                .Err(_) => false,
+            }
+            let sym: std.Result<hades.engine.GitOut, ()> = try {
+                .Ok(hades.engine.git_raw(place.clone(), ["symbolic-ref", "--quiet", "HEAD"], true)?)
+            } catch {
+                hades.engine.GitError.Failed { .. } => .Err(()),
+                _ => ?,
+            }
+            let unborn = match sym {
+                .Ok(out) => out.code == 0u8 && !out.text.trim().is_empty(),
+                .Err(_) => false,
+            }
+            if !any_ref && unborn { return .NoCommit { folder: repo.clone() } }
+            fail BadConfig.Field("$repo has no commit on the branch that is checked out. Check out another branch, then choose it again.")
+        }
     }
     // Between branches git answers "HEAD". The branch can be typed in the task then.
-    (repo, if branch == "HEAD" { "" } else { branch })
+    .Opened { repo: repo.clone(), branch: if branch == "HEAD" { "" } else { branch.clone() } }
 }
 
 /// Reads the saved projects, and adds those of tasks made before projects were saved.
@@ -459,10 +507,10 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
             .Model => d.adopt(w, Config { skip_model: true, ..d.config.clone() })?
             .Project => d.adopt(w, Config { skip_project: true, ..d.config.clone() })?
         }
-        .OpenProject { path } => {
-            let (repo, branch) = open_project(path)?
-            d.visit(w, repo, branch, "")?
-        }
+        .OpenProject { path } => match open_project(path)? {
+            .Opened { repo, branch } => d.visit(w, repo, branch, "")?,
+            .NoGit { folder } | .NoCommit { folder } => tell(w, .NeedsGit { folder }),
+        },
         .KeepService { .. } | .DropService { .. } | .AddModel { .. } | .RemoveModel { .. } | .UseModel { .. } => d.act_on_models(w, c)?
         // The window has these already, so no news goes back that could be older than what it shows.
         .KeepLayout { repo, layout } => d.remember(d.places.keep_layout(repo, layout))?

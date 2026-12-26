@@ -130,7 +130,7 @@ priv fn keep_account(a: Account, first: str) needs { ui.desktop.CredentialHost, 
 }
 
 /// Takes in what the other threads have told since the last turn. Returns whether there was anything.
-pub fn take_outside(mut s: hades.app.State, w: hades.app.Wires, account: charon.client.Wires) -> bool needs { ui.desktop.CredentialHost, std.sys.Clock } {
+pub fn take_outside(mut s: hades.app.State, w: hades.app.Wires, account: charon.client.Wires) -> bool needs { ui.desktop.CredentialHost, std.sys.Process, std.sys.Clock } {
     let ns = std.sys.Clock.wall().ns
     let next_now = if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
     let any = false
@@ -145,12 +145,25 @@ pub fn take_outside(mut s: hades.app.State, w: hades.app.Wires, account: charon.
             .Start(hades.app.StartNews.Done { repo, .. }) => repo.clone(),
             _ => "",
         }
+        let need_folder = match n.clone() {
+            .NeedsGit { folder } => folder.clone(),
+            _ => "",
+        }
         let was_done = !done_repo.is_empty()
-        hades.app.take_news(mut s, n)
-        if was_done {
+        let was_create = was_done && s.starting.form is .Create
+        let takes_done = was_done && s.start_done_fits(done_repo.clone())
+        if !need_folder.is_empty() {
+            for c in s.take_needs_git(need_folder.clone()) { w.send(c) }
+        } else {
+            hades.app.take_news(mut s, n)
+        }
+        if takes_done {
             // The desk stays the only one that keeps the list of projects and the folder used last.
-            let folder = hades.app.parent_folder(done_repo.clone())
-            if !folder.is_empty() { w.send(.KeepProjectsFolder { folder }) }
+            // A folder that was opened is not a new project, so its parent is not remembered as such.
+            if was_create {
+                let folder = hades.app.parent_folder(done_repo.clone())
+                if !folder.is_empty() { w.send(.KeepProjectsFolder { folder }) }
+            }
             for c in hades.app.open_project_cmd(mut s, done_repo.clone()) { w.send(c) }
         }
         any = true
@@ -240,7 +253,30 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
                 }
                 // Git is asked for before a project is made, and before Git or a copy is started.
                 let blocked = false
-                let wants_name = hades.app.asks_for_git(go)
+                // A folder that is opened waits here for Git, so `/usr/bin/git` is never started without it.
+                let opens_folder = (go is .OpenProject) || (go is .Start(.OpenInstead))
+                if opens_folder {
+                    let produced = hades.app.update(mut s, go)
+                    let open_path = ""
+                    for c in produced {
+                        match c {
+                            .OpenProject { path } => open_path = path.clone(),
+                            _ => w.send(c),
+                        }
+                    }
+                    if !open_path.is_empty() {
+                        let got = hades.engine.git_there()
+                        if got is .Yes {
+                            let _ = s.learn_git(got)
+                            w.send(.OpenProject { path: open_path.clone() })
+                        } else {
+                            let _ = s.learn_git(got)
+                            s.starting.after_git = hades.app.AfterGit.Open { folder: open_path.clone() }
+                        }
+                    }
+                    blocked = true
+                }
+                let wants_name = !opens_folder && hades.app.asks_for_git(go)
                 if wants_name {
                     let got = hades.engine.git_there()
                     if got is .Yes {
@@ -255,8 +291,11 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
                     let got = hades.engine.git_there()
                     let _ = s.learn_git(got)
                     blocked = true
-                    if got is .Yes && s.starting.form is .Create {
-                        cmds.focus(hades.app.starting_name_id(s.clone()))
+                    if got is .Yes {
+                        for c in s.after_git_ready(got) { w.send(c) }
+                        if s.starting.form is .Create {
+                            cmds.focus(hades.app.starting_name_id(s.clone()))
+                        }
                     }
                 }
                 if go is .Start(.InstallGit) {
