@@ -30,7 +30,7 @@ test "main writes the site with the real files" {
         let tmp = std.r#test.TempDir.with_prefix("hades-site")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let out = tmp.path()
-        let (warnings, count) = build_site("", out, .None)?
+        let (warnings, count) = build_site("", out, .None, false)?
         assert count > 0u64
         assert std.sys.Fs.exists(std.path.join(out, "index.html"))?
         assert std.sys.Fs.exists(std.path.join(out, "404.html"))?
@@ -55,7 +55,7 @@ test "main includes the window picture when a path is given" {
         let window = std.path.join(tmp.path(), "window.png")
         std.sys.Fs.write(window, std.bytes.of_str("png"))?
         let out = std.path.join(tmp.path(), "site")
-        let (warnings, _) = build_site("", out, .Some(window))?
+        let (warnings, _) = build_site("", out, .Some(window), false)?
         assert warnings.len() == 0u64
         assert std.sys.Fs.exists(std.path.join(out, "site-window.png"))?
         let index = std.sys.Fs.read_text(std.path.join(out, "index.html"))?
@@ -93,7 +93,7 @@ test "main writes the real text pages, invites and rules" {
         let tmp = std.r#test.TempDir.with_prefix("hades-site-all")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let out = tmp.path()
-        let (_, _) = build_site("", out, .None)?
+        let (_, _) = build_site("", out, .None, true)?
         for path in [
             "help/index.html", "safety/index.html", "privacy/index.html", "licences/index.html",
             "new/index.html", "i/samplepreview/index.html", "i/samplenightly/index.html",
@@ -119,11 +119,181 @@ test "main writes api/ask.mjs with the contact filled in" {
         let tmp = std.r#test.TempDir.with_prefix("hades-site-ask")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let out = tmp.path()
-        let (_, _) = build_site("", out, .None)?
+        let (_, _) = build_site("", out, .None, false)?
         let js = std.sys.Fs.read_text(std.path.join(out, "api/ask.mjs"))?
         assert js.contains("mpslabs@proton.me")
         assert !js.contains("__CONTACT__")
         let template = std.sys.Fs.read_text("site/ask.mjs")?
         assert template.contains("__CONTACT__")
+    }
+}
+
+priv fn write_fake_root(root: str, settings: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<(str, str)> = [
+        ("pkg/app/version.blood", "namespace hades.app\n\npub const VERSION: str = \"0.1.0\"\n"),
+        ("pkg/app/icon/hades.svg", "<svg></svg>"),
+        ("pkg/app/fonts/hades-headings.ttf", "h"),
+        ("pkg/app/fonts/hades-text-regular.ttf", "r"),
+        ("pkg/app/fonts/hades-text-semibold.ttf", "s"),
+        ("pkg/app/fonts/hades-mono.ttf", "m"),
+        ("pkg/app/face_pictures.blood", "pub const FACE_PICTURES: [str; 5] = [\n    \"aGVsbG8=\",\n    \"aGVsbG8=\",\n    \"aGVsbG8=\",\n    \"aGVsbG8=\",\n    \"aGVsbG8=\",\n]\n"),
+        ("site/settings.json", settings.clone()),
+        ("site/style.css", "body{}"),
+        ("site/ask.mjs", "const to = '__CONTACT__';\n"),
+        ("site/help.md", "# Help\n\nText.\n"),
+        ("site/safety.md", "# Safety\n\nText.\n"),
+        ("site/privacy.md", "# Privacy\n\nText.\n"),
+        ("site/licences.md", "# Licences\n\nText.\n"),
+    ]
+    for file in files {
+        let path = std.path.join(root, file.0.clone())
+        let parent = parent_dir(path)
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(file.1.clone()).view_of())?
+    }
+}
+
+priv fn all_output_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        let path = std.path.join(dir, entry.name)
+        if entry.kind is .Dir {
+            for file in all_output_files(path)? { out.push(file.clone()) }
+        } else {
+            out.push(path)
+        }
+    }
+    out
+}
+
+test "settings read contact, home and date once with warnings for defaults" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-site-settings")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let missing_warnings: Vec<str> = []
+        let missing = read_settings(root, mut missing_warnings)?
+        assert missing.contact == "hello@hades.example"
+        assert missing.home == "https://hades.example"
+        assert missing.date == ""
+        assert missing_warnings.len() == 1u64
+        assert missing_warnings[0].contains("missing") && missing_warnings[0].contains("https://hades.example")
+
+        let site_dir = std.path.join(root, "site")
+        std.sys.Fs.make_dir_all(site_dir)?
+        let path = std.path.join(root, "site/settings.json")
+        std.sys.Fs.write(path, std.bytes.of_str("{\"contact\":\"a@b.co\",\"home\":\"\",\"date\":\"2026-12-26\"}"))?
+        let empty_warnings: Vec<str> = []
+        let fallback = read_settings(root, mut empty_warnings)?
+        assert fallback.contact == "a@b.co"
+        assert fallback.home == "https://hades.example"
+        assert fallback.date == "2026-12-26"
+        assert empty_warnings.len() == 1u64
+        assert empty_warnings[0].contains("home") && empty_warnings[0].contains("https://hades.example")
+
+        std.sys.Fs.write(path, std.bytes.of_str("{\"contact\":\" a@b.co \",\"home\":\" https://hades-mps.vercel.app \",\"date\":\" 2026-12-26 \"}"))?
+        let clean_warnings: Vec<str> = []
+        let all = read_settings(root, mut clean_warnings)?
+        assert clean_warnings.is_empty()
+        assert all.contact == "a@b.co"
+        assert all.home == "https://hades-mps.vercel.app"
+        assert all.date == "2026-12-26"
+    }
+}
+
+test "an empty date is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-site-date")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.join(tmp.path(), "root")
+        write_fake_root(root, "{\"contact\":\"a@b.co\",\"home\":\"https://hades-mps.vercel.app\",\"date\":\"\"}")?
+        let out = std.path.join(tmp.path(), "out")
+        let got = try {
+            let _ = build_site(root, out, .None, false)?
+            "built"
+        } catch {
+            SiteError.BadInput { what } => what,
+            SiteError.NoContact => "NoContact",
+            std.sys.IoError { .. } => "IoError",
+            std.Malformed { .. } => "Malformed",
+            std.json.Bad { .. } => "BadJson",
+        }
+        assert got == "date"
+        assert !(std.sys.Fs.exists(out)?)
+    }
+}
+
+test "arguments read folder, window picture and --samples anywhere after folder" {
+    assert parse_args([]) is .None
+    assert parse_args(["--samples"]) is .None
+    assert parse_args(["out", "--other"]) is .None
+    assert parse_args(["out", "win.png", "extra"]) is .None
+    assert parse_args(["out", "win.png", "extra", "--samples"]) is .None
+    assert parse_args(["out", "--samples", "--bad"]) is .None
+    assert parse_args(["out"]) is .Some(a) && a.out == "out" && a.window is .None && !a.samples
+    assert parse_args(["out", "win.png"]) is .Some(b) && b.out == "out" && b.window is .Some(w) && w == "win.png" && !b.samples
+    assert parse_args(["out", "--samples"]) is .Some(c) && c.out == "out" && c.window is .None && c.samples
+    assert parse_args(["out", "--samples", "win.png"]) is .Some(d) && d.out == "out" && d.window is .Some(x) && x == "win.png" && d.samples
+    assert parse_args(["out", "win.png", "--samples"]) is .Some(e) && e.out == "out" && e.window is .Some(y) && y == "win.png" && e.samples
+}
+
+test "the usage line names --samples and says it is only for looking on this computer" {
+    assert USAGE.contains("--samples")
+    assert USAGE.contains("only for looking at it on this computer")
+}
+
+test "a public build has no invites, no sample words and the settings home in the sitemap" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-site-public")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let out = std.path.join(tmp.path(), "site")
+        let (_, count) = build_site("", out, .None, false)?
+        assert count > 0u64
+        assert !(std.sys.Fs.exists(std.path.join(out, "i"))?)
+        let files = all_output_files(out)?
+        assert !files.is_empty()
+        for path in files {
+            let bytes = std.sys.Fs.read(path)?
+            for word in ["samplepreview", "samplenightly", "hades.example"] {
+                assert std.bytes.rfind(bytes.view_of(), word) is .None
+            }
+        }
+        let warnings: Vec<str> = []
+        let settings = read_settings("", mut warnings)?
+        assert settings.home == "https://hades-mps.vercel.app"
+        assert settings.date == "2026-12-26"
+        let sitemap = std.sys.Fs.read_text(std.path.join(out, "sitemap.xml"))?
+        for path in ["", "new/", "ask/", "help/", "safety/", "privacy/", "licences/"] {
+            assert sitemap.contains("<loc>${settings.home}/${path}</loc>")
+        }
+        assert !sitemap.contains("https://hades.example")
+    }
+}
+
+test "a public build refuses a folder that still holds invites and deletes nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-site-old-invites")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let out = std.path.join(tmp.path(), "site")
+        let old = std.path.join(out, "i/old/index.html")
+        std.sys.Fs.make_dir_all(std.path.join(out, "i/old"))?
+        std.sys.Fs.write(old, std.bytes.of_str("old invite"))?
+        let keep = std.path.join(out, "keep.txt")
+        std.sys.Fs.write(keep, std.bytes.of_str("keep"))?
+        let got = try {
+            let _ = build_site("", out, .None, false)?
+            "built"
+        } catch {
+            SiteError.BadInput { what } => what,
+            SiteError.NoContact => "NoContact",
+            std.sys.IoError { .. } => "IoError",
+            std.Malformed { .. } => "Malformed",
+            std.json.Bad { .. } => "BadJson",
+        }
+        assert got == "${out} still holds invites from an earlier build"
+        assert std.sys.Fs.read_text(old)? == "old invite"
+        assert std.sys.Fs.read_text(keep)? == "keep"
+        assert !(std.sys.Fs.exists(std.path.join(out, "index.html"))?)
     }
 }
