@@ -26,7 +26,7 @@ Without `bubblewrap` agents cannot run commands. There is no way around that, be
 1. **Say who you are.** A name and a colour are enough. An account is optional.
 2. **Connect a model.** Agents need one to work. See below.
 3. **Open a project.** Choose a folder that uses Git. Agents work in a copy of their own, so your files stay as they are until you merge.
-4. **Create a task.** Say what should be done, as you would to a colleague. Check the test command, because Hades uses it to test the work.
+4. **Create a task.** Say what should be done, as you would to a colleague. An agent then writes the spec, which also names the command that tests your project. Check that command before you approve, because Hades tests the work with it.
 
 Hades does not run Git hooks. If your project relies on checks in hooks, put them in the test command too.
 
