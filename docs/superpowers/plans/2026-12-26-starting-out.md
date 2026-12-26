@@ -186,7 +186,9 @@ pub fn start_git(folder: str, files: Vec<str>, write_ignore: bool, name: str) ->
 - [x] **Show the files** opens a list that scrolls and draws only the rows on show; test it with 20,000.
 - [x] Gallery: `start-folder`, `start-folder-secrets`, `start-folder-files`, `start-folder-large`. Commit `feat: open a folder that does not use Git yet`.
 
-Merged 2026-12-26 with corrections from the review: the first commit uses an index of its own, so nothing that was staged before slips in. The try with a real pointer is still open.
+Merged 2026-12-26 with corrections from the review: the first commit uses an index of its own, so nothing that was staged before slips in. Tried with a real pointer on the Mac the same day: the folder window, the list, the secret's tick, the commit and a restart are right.
+
+Left from that try, to do after Task 5: cancelling the folder window after **Choose another folder** must bring the form back (`.ChooseFolder` closes it first); a step that was skipped must not show the tick of a finished one.
 
 ### Task 5: Copy one from the internet
 
