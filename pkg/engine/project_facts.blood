@@ -67,39 +67,112 @@ priv fn facts_name(repo: str) -> str {
     charon.core.one_line(picked, NAME_CUT)
 }
 
+priv fn match_bracket(s: str, open: u64) -> Option<u64> {
+    let b: [u8] = s
+    let depth = 0u64
+    let i = open
+    while i < b.len {
+        if b[i] == 92u8 { i += 2u64; continue }
+        if b[i] == 91u8 { depth += 1u64 } else if b[i] == 93u8 {
+            if depth == 1u64 { return .Some(i) }
+            depth -= 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Where a link destination and its optional title end, after the opening `(`.
+priv fn link_end(s: str, start: u64) -> Option<u64> {
+    let b: [u8] = s
+    let depth = 1u64
+    let quote = 0u8
+    let i = start
+    while i < b.len {
+        let c = b[i]
+        if c == 92u8 { i += 2u64; continue }
+        if quote != 0u8 {
+            if c == quote { quote = 0u8 }
+            i += 1u64; continue
+        }
+        if c == 34u8 || c == 39u8 { quote = c; i += 1u64; continue }
+        if c == 40u8 { depth += 1u64; i += 1u64; continue }
+        if c == 41u8 {
+            depth -= 1u64
+            if depth == 0u64 { return .Some(i + 1u64) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
 priv fn strip_links(s: str) -> str {
     let out = ""
-    let rest = s.clone()
-    let more = true
-    while more {
-        match find_at(rest.clone(), "[") {
-            .None => { out.push(rest.clone()); more = false }
-            .Some(open) => {
-                out.push(rest[0..open].clone())
-                let inner = rest[open + 1u64..rest.len].clone()
-                match find_at(inner.clone(), "](") {
-                    .Some(close) => {
-                        let after = inner[close + 2u64..inner.len].clone()
-                        match find_at(after.clone(), ")") {
-                            .Some(end) => {
-                                out.push(inner[0..close].clone())
-                                rest = after[end + 1u64..after.len].clone()
-                            }
-                            .None => { out.push("["); rest = inner }
-                        }
-                    }
-                    .None => { out.push("["); rest = inner }
-                }
+    let b: [u8] = s
+    let i = 0u64
+    while i < b.len {
+        if b[i] == 96u8 {
+            let rest = s[i + 1u64..].clone()
+            match find_at(rest, "`") {
+                .Some(at) => { out.push(s[i..i + at + 2u64].clone()); i = i + at + 2u64 }
+                .None => { out.push("`"); i += 1u64 }
             }
+            continue
         }
+        let image = b[i] == 33u8 && i + 1u64 < b.len && b[i + 1u64] == 91u8
+        if b[i] != 91u8 && !image {
+            let start = i
+            while i < b.len {
+                let c = b[i]
+                if c == 91u8 || c == 96u8 || (c == 33u8 && i + 1u64 < b.len && b[i + 1u64] == 91u8) { break }
+                i += 1u64
+            }
+            out.push(s[start..i].clone()); continue
+        }
+        let open = if image { i + 1u64 } else { i }
+        let close = match match_bracket(s, open) { .Some(v) => v, .None => { out.push(s[i..open + 1u64].clone()); i = open + 1u64; continue } }
+        let after = close + 1u64
+        let label = s[open + 1u64..close].clone()
+        if after < b.len && b[after] == 40u8 {
+            match link_end(s, after + 1u64) { .Some(end) => { out.push(strip_links(label)); i = end; continue }, .None => {} }
+        }
+        if after < b.len && b[after] == 91u8 {
+            match match_bracket(s, after) { .Some(end) => { out.push(strip_links(label)); i = end + 1u64; continue }, .None => {} }
+        }
+        out.push(s[i..open + 1u64].clone()); i = open + 1u64
     }
     out
 }
 
+priv fn mark_word(b: u8) -> bool { (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b >= 128u8 }
+
 priv fn strip_marks(s: str) -> str {
-    let a = std.text.replace(s.clone(), "*", "")
-    let b = std.text.replace(a, "_", "")
-    std.text.replace(b, "`", "")
+    let out = ""
+    let b: [u8] = s
+    let i = 0u64
+    while i < b.len {
+        if b[i] == 96u8 {
+            let rest = s[i + 1u64..].clone()
+            match find_at(rest, "`") {
+                .Some(at) => { out.push(rest[0..at].clone()); i = i + at + 2u64 }
+                .None => { i += 1u64 }
+            }
+            continue
+        }
+        if b[i] == 42u8 || b[i] == 95u8 {
+            let mark = b[i]
+            let start = i
+            while i < b.len && b[i] == mark { i += 1u64 }
+            let before = start > 0u64 && mark_word(b[start - 1u64])
+            let after = i < b.len && mark_word(b[i])
+            if before == after { out.push(s[start..i].clone()) }
+            continue
+        }
+        let start = i
+        while i < b.len && b[i] != 96u8 && b[i] != 42u8 && b[i] != 95u8 { i += 1u64 }
+        out.push(s[start..i].clone())
+    }
+    out
 }
 
 priv fn starts_list(t: str) -> bool {
@@ -142,14 +215,12 @@ priv fn has_html(s: str) -> bool {
     false
 }
 
-priv fn plain_line_ok(line: str) -> bool {
+priv fn block_line(line: str) -> bool {
     let t = line.trim()
-    if t.is_empty() { return true }
-    if line.starts_with("    ") || line.starts_with("\t") { return false }
-    if t.starts_with("#") || t.starts_with(">") || t.starts_with("|") { return false }
-    if starts_list(t.clone()) || t.contains("![") || has_html(t.clone()) || is_rule(t.clone()) { return false }
-    if t.starts_with("[") && t.contains("]:") { return false }
-    true
+    if line.starts_with("    ") || line.starts_with("\t") { return true }
+    if t.starts_with("#") || t.starts_with(">") || t.starts_with("|") { return true }
+    if starts_list(t) || t.contains("![") || has_html(t) || is_rule(t) { return true }
+    t.starts_with("[") && t.contains("]:")
 }
 
 priv fn about_sentence(clean: str) -> str {
@@ -176,13 +247,21 @@ priv fn about_sentence(clean: str) -> str {
 priv fn about_from_lines(lines: Vec<str>) -> str {
     let joined = ""
     for line in lines {
-        if !plain_line_ok(line.clone()) { return "" }
         if !joined.is_empty() { joined.push(" ") }
         joined.push(line.trim())
     }
     let clean = charon.core.one_line(strip_marks(strip_links(joined)), ABOUT_CUT)
     if clean.is_empty() { return "" }
     about_sentence(clean)
+}
+
+priv fn about_finish(lines: Vec<str>) -> str { if lines.len() == 0u64 { "" } else { about_from_lines(lines) } }
+
+priv fn setext_line(t: str, mark: u8) -> bool {
+    if t.len < 2u64 { return false }
+    let b: [u8] = t
+    for c in b { if c != mark { return false } }
+    true
 }
 
 priv fn readme_about(readme: str) -> str {
@@ -195,24 +274,30 @@ priv fn readme_about(readme: str) -> str {
             continue
         }
         if t.starts_with("```") || t.starts_with("~~~") {
-            para.clear()
+            let got = about_finish(std.mem.take(mut para))
+            if !got.is_empty() { return got }
             in_fence = true
             continue
         }
         if t.is_empty() {
-            if para.len() > 0u64 {
-                let got = about_from_lines(para.clone())
-                if !got.is_empty() { return got }
-                para.clear()
-            }
+            let got = about_finish(std.mem.take(mut para))
+            if !got.is_empty() { return got }
+            continue
+        }
+        if setext_line(t, 61u8) || setext_line(t, 45u8) {
+            if para.len() > 0u64 { para.truncate(para.len() - 1u64) }
+            let got = about_finish(std.mem.take(mut para))
+            if !got.is_empty() { return got }
+            continue
+        }
+        if block_line(line.clone()) {
+            let got = about_finish(std.mem.take(mut para))
+            if !got.is_empty() { return got }
             continue
         }
         para.push(line.clone())
     }
-    if para.len() > 0u64 {
-        let got = about_from_lines(para)
-        if !got.is_empty() { return got }
-    }
+    if para.len() > 0u64 { return about_finish(para) }
     ""
 }
 
@@ -261,7 +346,7 @@ priv fn facts_tests(repo: str, top: Vec<TopFile>, keep_going: () -> bool, deadli
         .Some(text) => if std.text.lower(text).contains("pytest") { return .Ok("pytest") },
         .None => {}
     }
-    if top_regular(top.clone(), "blood.toml") || top_regular(top.clone(), "package.blood") { return .Ok("blood test") }
+    if top_regular(top.clone(), "blood.toml") || top_regular(top.clone(), "package.blood") || top_regular(top.clone(), "workspace.blood") { return .Ok("blood test") }
     .Ok("")
 }
 
