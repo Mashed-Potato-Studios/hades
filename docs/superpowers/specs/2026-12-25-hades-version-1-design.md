@@ -66,6 +66,13 @@ why. It never runs them unprotected without the person knowing.
 - **The tests on that computer, after the Linux parts were merged:** all 176 of the engine and all 69 of the accounts' client pass,
   and 608 of the window's 611. The 3 others are about the Mac. The app starts with an empty data folder and needs less than 1% of
   one core when nothing happens. Keys were stored and read back with a real key service.
+- **Linux works from Spec to Merge,** 2026-12-26 on that computer: a real task on a ChatGPT plan, 17,213 tokens, in which the review
+  sent back a leftover and the second round was merged. Hades now brings its own icons and typefaces, so both screens look
+  alike. The desktop's own folder dialog, a typed folder without one, copy and paste, and the message without a password
+  store were tried by hand. All 639 tests that reach the window pass there and on the Mac.
+  - Left on Linux: previews, the Browser tool, and emoji. Blood draws only single-colour letters there, so an emoji is an empty
+    space. A single-colour emoji typeface beside the others would fill it.
+  - `sway` without a screen gives Hades a hidden desktop with a clipboard of its own. The automatic tests can use it.
 - (b) **Yes, with two additions.** `bubblewrap` kept a command away from the home folder, the system, the desktop's sockets
   and the network. The network choices need `pasta` from the package `passt`. It cannot forbid a new `.git` folder, and such a
   folder made Hades' own git start a program of the agent. So Hades stages files in a way that never looks inside one, on
