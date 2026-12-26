@@ -36,6 +36,11 @@ struct Desk {
     fresh: bool
     /// Whether Start fresh also takes the tasks away.
     fresh_tasks: bool
+    /// Counts attempts to start a due part, so a test sees waiting parts are not tried every look.
+    part_tries: u64
+    part_checked_ns: u64
+    part_waiting: bool
+    base_moved: bool
 }
 
 pub struct Wires {
@@ -148,7 +153,19 @@ priv fn Desk.tell_open(d: Desk, w: Wires) {
 /// Creates a task or a goal, opens it, and puts its planner on the floor.
 priv fn Desk.create(mut d: Desk, w: Wires, repo: str, title: str, branch: str, local_network: bool, is_goal: bool) needs { Desking } fails { sql.Error, std.sys.IoError, hades.engine.GitError, hades.core.RuleError } {
     let real = hades.engine.find_repo(repo)?
-    let base = hades.engine.commit_id(hades.engine.repo_place(real), "refs/heads/$branch")?
+    let place = hades.engine.repo_place(real)
+    if !hades.engine.git_asks(place, ["rev-parse", "--verify", "--quiet", "HEAD"])? {
+        let all = hades.engine.git_raw(place, ["rev-list", "--all", "--max-count=1"], true)?
+        if all.code != 0u8 || all.text.trim().is_empty() {
+            tell(w, .Problem("Nothing is committed in this project yet. Agents start from a commit."))
+            return
+        }
+    }
+    if !hades.engine.git_asks(place, ["show-ref", "--verify", "--quiet", "refs/heads/$branch"])? {
+        tell(w, .Problem("There is no branch $branch in this project."))
+        return
+    }
+    let base = hades.engine.commit_id(place, "refs/heads/$branch")?
     let id = "t${std.sys.Clock.wall().ns / 1_000_000}"
     let body: hades.core.Body = if is_goal {
         .GoalCreated { title: title.clone(), repo: real.clone(), base_branch: branch.clone(), base_commit: base, local_network }
@@ -527,10 +544,15 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
         .KeepService { .. } | .DropService { .. } | .AddModel { .. } | .RemoveModel { .. } | .UseModel { .. } => d.act_on_models(w, c)?
         // The window has these already, so no news goes back that could be older than what it shows.
         .KeepLayout { repo, layout } => d.remember(d.places.keep_layout(repo, layout))?
+        .KeepPage { repo, page_tools, page_tool } => d.remember(d.places.keep_page(repo, page_tools, page_tool))?
         .KeepBrowser { repo, url } => d.remember(d.places.keep_browser(repo, url))?
         .KeepRun { repo, run } => d.remember(d.places.keep_run(repo, run))?
         .ShowProject { repo } => {
-            let visited = d.places.visit(repo.clone(), "", "")
+            d.open = ""
+            d.shown = ""
+            d.tell_open(w)
+            tell_work(w, .Watch { task: "" })
+            let visited = d.places.visit(repo, "", "")
             let list: Vec<Workspace> = []
             for ws in visited.list.clone() {
                 list.push(if ws.repo == repo { Workspace { task: "", ..ws.clone() } } else { ws.clone() })
@@ -541,11 +563,15 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
         .HideProject { repo } => d.remember(d.places.hide(repo))?
         .SideTabs { on } => d.remember(Workspaces { side_tabs: on, ..d.places.clone() })?,
         .TerminalNotice { show } => d.remember(Workspaces { terminal_notice: show, ..d.places.clone() })?
-        .WatchWork { task } => tell_work(w, .Watch { task: task.clone() })
+        .WatchWork { task } => {
+            let watch = if task == d.open { task.clone() } else { "" }
+            tell_work(w, .Watch { task: watch })
+        }
         .CreateGoal { repo, title, branch, local_network } => d.create(w, repo, title, branch, local_network, true)?
         .SubmitParts { task, parts } => desk_submit_parts(d, task, parts)?
         .ApproveSpecs { specs } => desk_approve_specs(d, w, specs)?
         .RecordPull { task, person, body, why } => d.record_pull(w, task, person, body, why)?
+        .BaseMoved => d.base_moved = true
         .Fresh(cmd) => match cmd {
             .Begin { tasks } => d.begin_fresh(w, tasks)?,
             .Write => d.write_fresh_plan(w),
@@ -633,7 +659,15 @@ fn Desk.look(mut d: Desk, w: Wires) needs { Desking } fails { sql.Error, hades.e
             }
         }
     }
-    if changed && !d.fresh { start_due_parts(mut d, w)? }
+    if !d.fresh {
+        let now_ns = std.sys.Clock.now()
+        let retry = d.part_waiting && now_ns >= d.part_checked_ns + 10_000_000_000u64
+        if changed || d.base_moved || retry {
+            d.base_moved = false
+            d.part_checked_ns = now_ns
+            start_due_parts(mut d, w)?
+        }
+    }
     say_day(mut d, w)?
 }
 
@@ -714,7 +748,7 @@ priv fn Desk.pause_all(d: Desk) needs { sql.Db, std.sys.Clock } fails { sql.Erro
 }
 
 priv fn new_desk(dir: str, config: Config) -> Desk {
-    Desk { dir: dir.clone(), config: config.clone(), places: Workspaces {}, places_locked: false, tasks: [], open: "", shown: "", day_used: 0, day_by: [], day_asked: 0, day_any: false, told: [], fresh: false, fresh_tasks: false }
+    Desk { dir: dir.clone(), config: config.clone(), places: Workspaces {}, places_locked: false, tasks: [], open: "", shown: "", day_used: 0, day_by: [], day_asked: 0, day_any: false, told: [], fresh: false, fresh_tasks: false, part_tries: 0u64, part_checked_ns: 0u64, part_waiting: false, base_moved: false }
 }
 
 /// Runs until `Quit`, or until the log cannot be used.

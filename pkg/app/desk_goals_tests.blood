@@ -269,8 +269,8 @@ test "a stale spec is not approved, and only one sentence says how many changed 
         let pat = hades.core.person("dev")
         let planner = hades.core.agent("planner")
         for id in ["s1", "s2"] {
-            let _ = hades.engine.append("dev", id, pat.clone(), .TaskCreated { title: "Task $id", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false })?
-            let _ = hades.engine.append("dev", id, planner.clone(), .SpecSubmitted { goal: "g", criteria: ["a"], test_command: "true" })?
+            let _ = hades.engine.append("dev", id, pat, .TaskCreated { title: "Task $id", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false })?
+            let _ = hades.engine.append("dev", id, planner, .SpecSubmitted { goal: "g", criteria: ["a"], test_command: "true" })?
         }
         let dir = "${tmp.path()}/data"
         std.sys.Fs.make_dir_all(dir)?
@@ -342,11 +342,11 @@ test "a part that cannot start is told once, then tried again after a change or 
         let problems = dg_problems(w)
         assert problems.len() == 1u64 && problems[0].contains("could not start")
         let p_id = hades.core.part_id("g1", 0)
-        assert hades.engine.load(p_id.clone())?.is_empty()
+        assert hades.engine.load(p_id)?.is_empty()
         for _ in 0..3u64 {
             d.look(w)?
             assert dg_problems(w).is_empty()
-            assert hades.engine.load(p_id.clone())?.is_empty()
+            assert hades.engine.load(p_id)?.is_empty()
         }
         // Something else is recorded, so the desk tries again. The reason is the same, so it says nothing.
         let _ = hades.engine.append("dev", "noise", hades.core.person("dev"), .TaskCreated { title: "Noise", repo: repo.clone(), base_branch: "main", base_commit: base.clone(), local_network: false })?
@@ -426,5 +426,104 @@ test "a task opened while events come in shows each event once" {
             }
         }
         assert seen == [e.event_id.clone() for e in hades.engine.load("t1")?]
+    }
+}
+
+priv fn dg_seed_github_part(device: str, goal: str, at: u64, repo: str, branch: str, base: str, merged: str) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+    let id = hades.core.part_id(goal.clone(), at)
+    let pat = hades.core.person(device.clone())
+    let _ = hades.engine.append(device.clone(), id.clone(), pat, .PullTaskCreated {
+        title: "Part $at", repo: repo.clone(), base_branch: branch.clone(), base_commit: base.clone(),
+        local_network: false, number: 43u64 + at, url: "https://github.com/tidepool/hades-practice/pull/${43u64 + at}",
+        branch: "part-$at", items: []
+    })?
+    let t = hades.core.replay(hades.engine.load(id.clone())?)?
+    let _ = hades.engine.record(device, t, hades.core.engine(), .PullMerged { commit: merged.clone() })?
+    id
+}
+
+test "a part whose earlier part was merged at GitHub waits until the local base has that commit, also after Hades starts again" {
+    provide { DgRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-goal-wait")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        hades.engine.open_store()?
+        let root = tmp.path().clone()
+        let repo = dg_make_repo(root.clone())?
+        dg_sh(root.clone(), repo.clone(), "git branch develop main && git checkout -q -b incoming develop && echo part > part.txt && git add . && git commit -qm part && git checkout -q develop")?
+        let base = hades.engine.commit_id(hades.engine.repo_place(repo.clone()), "refs/heads/develop")?
+        let merged = hades.engine.commit_id(hades.engine.repo_place(repo.clone()), "refs/heads/incoming")?
+        let parts: Vec<hades.core.Part> = [dg_part("One"), hades.core.Part { title: "Two", brief: "", builder: "builder", after: [0] }]
+        let _ = dg_seed_goal("dev", "g1", repo.clone(), "develop", base.clone(), parts.clone())?
+        let _ = dg_seed_github_part("dev", "g1", 0u64, repo.clone(), "develop", base.clone(), merged.clone())?
+        let _ = dg_seed_goal("dev", "g2", repo.clone(), "develop", base.clone(), parts)?
+        let _ = dg_seed_github_part("dev", "g2", 0u64, repo.clone(), "develop", base.clone(), merged.clone())?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let w = new_wires()
+        defer drop_wires(move w)
+        let d = new_desk(dir.clone(), default_config("dev"))
+        d.look(w)?
+        let g1p1 = hades.core.part_id("g1", 1)
+        let g2p1 = hades.core.part_id("g2", 1)
+        assert hades.engine.load(g1p1.clone())?.is_empty()
+        assert hades.engine.load(g2p1.clone())?.is_empty()
+        assert dg_problems(w).is_empty()
+
+        // The local base gets the merge commit. Ten seconds later the same desk starts the part with no press.
+        dg_sh(root.clone(), repo.clone(), "git merge --ff-only incoming")?
+        d.part_checked_ns = 0u64
+        d.look(w)?
+        assert dg_task(g1p1.clone())?.part_of == "g1"
+        assert dg_task(g2p1.clone())?.part_of == "g2"
+
+        // A third goal was already waiting, then Hades is closed and opened again.
+        let base2 = hades.engine.commit_id(hades.engine.repo_place(repo.clone()), "refs/heads/develop")?
+        let _ = dg_seed_goal("dev", "g3", repo.clone(), "develop", base2.clone(), [dg_part("Three"), hades.core.Part { title: "Four", brief: "", builder: "builder", after: [0] }])?
+        let _ = dg_seed_github_part("dev", "g3", 0u64, repo.clone(), "develop", base2.clone(), merged.clone())?
+        let g3p1 = hades.core.part_id("g3", 1)
+        assert hades.engine.load(g3p1.clone())?.is_empty()
+        let reopened = new_desk(dir, default_config("dev"))
+        reopened.look(w)?
+        assert dg_task(g3p1)?.part_of == "g3"
+    }
+}
+
+test "a waiting part is tried once, not on every look, and again after ten seconds or when the hub moves the base" {
+    provide { DgRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-goal-tries")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        hades.engine.open_store()?
+        let root = tmp.path().clone()
+        let repo = dg_make_repo(root.clone())?
+        dg_sh(root.clone(), repo.clone(), "git branch develop main && git checkout -q -b incoming develop && echo part > part.txt && git add . && git commit -qm part && git checkout -q develop")?
+        let base = hades.engine.commit_id(hades.engine.repo_place(repo.clone()), "refs/heads/develop")?
+        let merged = hades.engine.commit_id(hades.engine.repo_place(repo.clone()), "refs/heads/incoming")?
+        let parts: Vec<hades.core.Part> = [dg_part("One"), hades.core.Part { title: "Two", brief: "", builder: "builder", after: [0] }]
+        let _ = dg_seed_goal("dev", "g1", repo.clone(), "develop", base.clone(), parts)?
+        let _ = dg_seed_github_part("dev", "g1", 0u64, repo.clone(), "develop", base.clone(), merged.clone())?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let w = new_wires()
+        defer drop_wires(move w)
+        let d = new_desk(dir, default_config("dev"))
+        d.look(w)?
+        let g1p1 = hades.core.part_id("g1", 1)
+        assert hades.engine.load(g1p1.clone())?.is_empty()
+        let tries1 = d.part_tries
+        assert tries1 == 1u64
+        for _ in 0..100u64 { d.look(w)? }
+        assert d.part_tries == tries1
+        assert hades.engine.load(g1p1.clone())?.is_empty()
+
+        d.part_checked_ns = 0u64
+        d.look(w)?
+        assert d.part_tries == tries1 + 1u64
+        assert hades.engine.load(g1p1.clone())?.is_empty()
+
+        dg_sh(root.clone(), repo.clone(), "git merge --ff-only incoming")?
+        d.try_act(w, .BaseMoved)?
+        d.look(w)?
+        assert dg_task(g1p1.clone())?.part_of == "g1"
+        assert d.part_tries == tries1 + 2u64
     }
 }

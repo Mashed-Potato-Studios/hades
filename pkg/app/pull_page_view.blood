@@ -5,7 +5,8 @@ priv const PULL_TITLE_PT: f32 = 24.0
 priv const PULL_BODY_PT: f32 = 13.0
 priv const PULL_META_PT: f32 = 12.0
 priv const PULL_TITLE_LINE: f32 = 32.0
-priv const PULL_BODY_LINE: f32 = 18.0
+/// Drawn lines are 15.33 points apart; a little more, so that a long text is never cut at its end.
+priv const PULL_BODY_LINE: f32 = 15.6
 priv const PULL_META_H: f32 = 18.0
 priv const PULL_PLACE_H: f32 = 22.0
 priv const PULL_FOLD_BODY_H: f32 = 24.0
@@ -213,8 +214,20 @@ priv fn row_height(page: hades.github.PullPage, row: PullRow, width: f32, metric
         .PassedSummary { .. } => row.pad_top + PULL_FOLD_BODY_H,
         .PassedCheck { .. } => row.pad_top + metrics.body,
         .Description => description_height(mut v, page, width, row.pad_top, metrics),
-        .SaidRoot { said } => comment_height(mut v, page.said[said], width, row.pad_top, metrics),
-        .SaidReply { said, reply } => comment_height(mut v, page.said[said].more[reply], width - PULL_REPLY_INDENT, row.pad_top, metrics),
+        .SaidRoot { said } => {
+            let root = page.said[said]
+            let is_thread = root.id.starts_with("thread:")
+            let last = !is_thread || root.more.len() == 0u64
+            let extra = pull_said_actions_h(root, root, is_thread, last, root.resolved)
+            comment_height(mut v, root, width, row.pad_top, metrics) + extra
+        }
+        .SaidReply { said, reply } => {
+            let root = page.said[said]
+            let item = root.more[reply]
+            let last = reply == root.more.len() - 1u64
+            let extra = pull_said_actions_h(root, item, true, last, root.resolved)
+            comment_height(mut v, item, width - PULL_REPLY_INDENT, row.pad_top, metrics) + extra
+        }
         .Resolved { .. } => row.pad_top + PULL_FOLD_BODY_H,
     }
 }
@@ -272,7 +285,25 @@ priv fn draw_comment(item: hades.github.Said, mut v: ui.View<Msg>) {
     if !text.is_empty() { v.text_box("text", text, .Fill, .Hug, body_ink(mut v)) }
 }
 
-priv fn draw_pull_row_body(s: State, page: hades.github.PullPage, row: PullRow, width: f32, mut v: ui.View<Msg>) {
+priv fn row_actions_h(page: hades.github.PullPage, row: PullRow) -> f32 {
+    match row.kind {
+        .SaidRoot { said } => {
+            let root = page.said[said]
+            let is_thread = root.id.starts_with("thread:")
+            let last = !is_thread || root.more.len() == 0u64
+            pull_said_actions_h(root, root, is_thread, last, root.resolved)
+        }
+        .SaidReply { said, reply } => {
+            let root = page.said[said]
+            let item = root.more[reply]
+            let last = reply == root.more.len() - 1u64
+            pull_said_actions_h(root, item, true, last, root.resolved)
+        }
+        _ => 0.0,
+    }
+}
+
+priv fn draw_pull_row_body(s: State, repo: str, page: hades.github.PullPage, row: PullRow, width: f32, show_actions: bool, mut v: ui.View<Msg>) {
     match row.kind {
         .Title => {
             let title = safe_pull_line(page.line.title, 300)
@@ -311,8 +342,20 @@ priv fn draw_pull_row_body(s: State, page: hades.github.PullPage, row: PullRow, 
             let body = description_body(page)
             if !body.is_empty() { v.text_box("text", body, .Fill, .Hug, body_ink(mut v)) }
         }
-        .SaidRoot { said } => draw_comment(page.said[said], mut v),
-        .SaidReply { said, reply } => draw_comment(page.said[said].more[reply], mut v),
+        .SaidRoot { said } => {
+            let root = page.said[said]
+            draw_comment(root, mut v)
+            let is_thread = root.id.starts_with("thread:")
+            let last = !is_thread || root.more.len() == 0u64
+            if show_actions { draw_said_actions(s, repo, page, root, root, is_thread, last, page.said[said].resolved, mut v) }
+        }
+        .SaidReply { said, reply } => {
+            let root = page.said[said]
+            let item = root.more[reply]
+            draw_comment(item, mut v)
+            let last = reply == root.more.len() - 1u64
+            if show_actions { draw_said_actions(s, repo, page, root, item, true, last, root.resolved, mut v) }
+        }
         .Resolved { said } => {
             let item = page.said[said]
             let who = safe_pull_line(item.who, 120)
@@ -328,14 +371,15 @@ priv fn folds_stamp(open: Vec<str>) -> u64 {
     h
 }
 
-priv fn draw_pull_row(s: State, page: hades.github.PullPage, row: PullRow, i: u64, width: f32, base_stamp: u64, mut v: ui.View<Msg>) {
+priv fn draw_pull_row(s: State, repo: str, page: hades.github.PullPage, row: PullRow, i: u64, width: f32, base_stamp: u64, show_actions: bool, mut v: ui.View<Msg>) {
     let clip = v.style(ui.Style { clip_children: true })
     let pad_left = if row.kind is .SaidReply { PULL_REPLY_INDENT } else { 0.0 }
     let pad = ui.Insets { left: pad_left, top: row.pad_top, right: 0.0, bottom: 0.0 }
     v.col_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: row.height }, gap: PULL_ROW_GAP, style: clip, pad }) { mut v =>
         let stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(i))
+        let stamp = ui.stamp_mix(stamp, ui.Stamp.stamp(if show_actions { 1u64 } else { 0u64 }))
         if v.begin_memo("row", stamp) is .Some(g) {
-            draw_pull_row_body(s, page, row, width, mut v)
+            draw_pull_row_body(s, repo, page, row, width, show_actions, mut v)
             v.end_memo(move g)
         }
     }
@@ -424,17 +468,27 @@ pub fn draw_pull_page(s: State, open: OpenPull, w: f32, h: f32, mut v: ui.View<M
             total += r.height
             offsets.push(total)
         }
-        let room = std.num.max(0.0, h - 8.0 - 16.0 - PULL_TOP_H - PULL_GAP - notes - (if !s.pulls.place_note.is_empty() || page.cut || files_missing { PULL_GAP } else { 0.0 }))
-        let (at, _y) = list_window(offsets, s.pulls.scroll, room, room)
+        let forms_h = pull_forms_height(s, page, width, mut v)
+        let room = std.num.max(0.0, h - 8.0 - 16.0 - PULL_TOP_H - PULL_GAP - notes - (if !s.pulls.place_note.is_empty() || page.cut || files_missing { PULL_GAP } else { 0.0 }) - forms_h - PULL_GAP)
+        let (at, y0) = list_window(offsets, s.pulls.scroll, room, room)
         let base_stamp = ui.stamp_mix(0x7411u64, ui.Stamp.stamp(s.hub.page_rev))
         let base_stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(open.number))
         let base_stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(width_key))
         let base_stamp = ui.stamp_mix(base_stamp, folds_stamp(s.pulls.open_folds.clone()))
+        let base_stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(std.text.show(s.pull_forms.pending.clone())))
+        let base_stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(std.text.show(s.pull_forms.notes.clone())))
+        let base_stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(pull_to(s, open.repo.clone())))
+        let repo = open.repo.clone()
         v.list("rows", ui.Box { w: .Fill, h: .Fill }, at, |mut v| {
             for i in at.first..at.end {
-                draw_pull_row(s, page, rows[i], i, width, base_stamp, mut v)
+                let bottom = offsets[i + 1u64] - y0
+                let actions_h = row_actions_h(page, rows[i])
+                let action_top = bottom - PULL_ACTION_H
+                let show_actions = actions_h > 0.0 && action_top >= -0.5 && action_top + PULL_ACTION_H <= room + 0.5
+                draw_pull_row(s, repo.clone(), page, rows[i], i, width, base_stamp, show_actions, mut v)
             }
         })
+        draw_pull_bottom(s, open, page, width, mut v)
         v.on_input { move e =>
             match e.kind {
                 .Wheel { dy, .. } => .Send(.ScrollPull { dy, view_h: e.rect.h }),

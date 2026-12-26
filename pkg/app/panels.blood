@@ -49,6 +49,10 @@ pub struct Panes {
     pub keep_repo: str = ""
     /// Whether the address in Browser is to be saved with it.
     pub keep_page: bool = false
+    /// Whether the layout changed and waits to be saved.
+    pub keep_layout: bool = false
+    /// Whether the project page's tool setting waits to be saved.
+    pub keep_tools: bool = false
     /// A task to open, asked for by news of another project.
     pub load: str = ""
     /// The project whose closing has to be confirmed.
@@ -72,17 +76,109 @@ pub fn State.layout(s: State) -> hades.panels.Layout {
     }
 }
 
+/// Whether the middle shows the project page's own tools.
+pub fn page_context(s: State) -> bool {
+    s.open.is_empty() && s.pulls.open is .None && !s.places.open.is_empty()
+}
+
+/// The commit whose change the project page shows.
+priv fn page_commit_id(s: State) -> str {
+    match s.project_entry() {
+        .Some(e) => e.open_commit.clone(),
+        .None => ""
+    }
+}
+
+/// Whether Change shows a commit from the project page.
+pub fn project_commit_shown(s: State) -> bool {
+    !page_commit_id(s).is_empty() && page_context(s) && s.task() is .None && s.pulls.open is .None
+}
+
+/// The tools that exist for the screen on show. Files, Terminal and maybe Browser and Change
+/// belong to the project itself; every tool belongs to a task or a goal.
+pub fn tools_here(s: State) -> Vec<hades.panels.Tool> {
+    if s.pulls.open is .Some(_) { return [.Change, .Files, .Terminal] }
+    if s.task() is .Some(_) { return hades.panels.tools() }
+    if s.places.open.is_empty() { return hades.panels.tools() }
+    if !page_context(s) { return [] }
+    let out: Vec<hades.panels.Tool> = []
+    if !page_commit_id(s).is_empty() { out.push(.Change) }
+    out.push(.Files)
+    out.push(.Terminal)
+    let runs = match s.places.now() {
+        .Some(w) => !w.run.is_empty(),
+        .None => false
+    }
+    if runs { out.push(.Browser) }
+    out
+}
+
+/// Whether the tabs can be moved. Only a task shows all of them, so only there a place means one.
+pub fn tools_movable(s: State) -> bool {
+    s.pulls.open is .None && !page_context(s)
+}
+
 /// The tool the dock shows on its own while the person has not picked one for this task.
 pub fn auto_tool(s: State) -> hades.panels.Tool {
-    let .Some(t) = s.task() else { return .Spec }
-    if t.station is .Spec | .Plan { return .Spec }
-    if s.work_files > 0u64 || !s.diff.trim().is_empty() { return .Change }
-    .Spec
+    let here = tools_here(s)
+    let want: hades.panels.Tool = match s.task() {
+        .Some(t) => if t.station is .Spec | .Plan { .Spec }
+            else if s.work_files > 0u64 || !s.diff.trim().is_empty() { .Change } else { .Spec },
+        .None => .Spec
+    }
+    if here.is_empty() || here.contains(want) { return want }
+    here[0]
+}
+
+/// Keeps only the tools that exist, in their kept order, and never a filled tool from a task.
+priv fn kept_tools_layout(l: hades.panels.Layout, here: Vec<hades.panels.Tool>, filled: bool) -> hades.panels.Layout {
+    let groups: Vec<hades.panels.Group> = []
+    for g in l.groups {
+        let tools: Vec<hades.panels.Tool> = []
+        for t in g.tools { if here.contains(t) { tools.push(t) } }
+        if tools.len() == 0u64 { continue }
+        let open = if tools.contains(g.open) { g.open } else { tools[0] }
+        groups.push(hades.panels.Group { tools, open, share: g.share })
+    }
+    let full: Option<hades.panels.Tool> = if filled {
+        match l.filled { .Some(t) => if here.contains(t) { .Some(t) } else { .None }, .None => .None }
+    } else { .None }
+    hades.panels.Layout { groups, filled: full, ..l.clone() }
+}
+
+/// The project page's own dock state, over the kept widths and order of the task's layout.
+priv fn page_layout(s: State) -> hades.panels.Layout {
+    let l = kept_tools_layout(s.layout(), tools_here(s), false)
+    let w = match s.places.now() { .Some(p) => p.clone(), .None => Workspace { repo: "" } }
+    let groups: Vec<hades.panels.Group> = []
+    for g in l.groups {
+        let open = if g.tools.contains(w.page_tool) { w.page_tool } else { g.open }
+        groups.push(hades.panels.Group { open, ..g.clone() })
+    }
+    hades.panels.Layout { dock_open: w.page_tools, groups, filled: .None, ..l }
+}
+
+/// Whether the top bar's tools button says Hide tools, because tools are on show now.
+pub fn tools_button_open(s: State) -> bool {
+    if page_context(s) {
+        return match s.places.now() { .Some(w) => w.page_tools, .None => false }
+    }
+    let l = s.visible_layout()
+    l.filled is .Some(_) || l.dock_open
 }
 
 /// Opens `tool` for the person. What the other half of the dock shows stays as it is.
 pub fn State.show_tool(mut s: State, tool: hades.panels.Tool) {
-    let l = hades.panels.open(s.visible_layout(), tool)
+    if !tools_here(s).contains(tool) { return }
+    if page_context(s) {
+        s.page_show_tool(tool)
+        s.tool_picked = true
+        s.screen = .Line
+        return
+    }
+    // A pull request shows some of the tools, so what is kept starts from all of them.
+    let from = if tools_movable(s) { s.visible_layout() } else { s.layout() }
+    let l = hades.panels.open(from, tool)
     s.tool_picked = true
     s.set_layout(l)
     s.screen = .Line
@@ -90,7 +186,9 @@ pub fn State.show_tool(mut s: State, tool: hades.panels.Tool) {
 
 /// The layout as the dock shows it: with the automatic tool while the person has not picked one.
 pub fn State.visible_layout(s: State) -> hades.panels.Layout {
-    let l = s.layout()
+    if page_context(s) { return page_layout(s) }
+    let here = tools_here(s)
+    let l = if s.pulls.open is .Some(_) { kept_tools_layout(s.layout(), here, true) } else { s.layout() }
     if s.tool_picked { return l }
     let t = auto_tool(s)
     let groups: Vec<hades.panels.Group> = []
@@ -102,6 +200,38 @@ pub fn State.visible_layout(s: State) -> hades.panels.Layout {
     hades.panels.Layout { groups, ..l }
 }
 
+/// Opens or closes the project page's tools without changing the task's kept layout.
+priv fn State.page_show_tool(mut s: State, tool: hades.panels.Tool) {
+    s.keep_page_setting(true, .Some(tool))
+}
+
+priv fn State.toggle_page_tools(mut s: State) {
+    let open = match s.places.now() { .Some(w) => w.page_tools, .None => false }
+    s.keep_page_setting(!open, .None)
+}
+
+/// Saves the project page's setting and leaves the task's layout as it was.
+priv fn State.keep_page_setting(mut s: State, page_tools: bool, page_tool: Option<hades.panels.Tool>) {
+    let repo = s.places.open.clone()
+    if repo.is_empty() { return }
+    let list: Vec<Workspace> = []
+    let changed = false
+    for w in s.places.list.clone() {
+        if w.repo == repo {
+            let tool = match page_tool { .Some(t) => t, .None => w.page_tool }
+            if w.page_tools != page_tools || w.page_tool != tool {
+                changed = true
+                list.push(Workspace { page_tools, page_tool: tool, ..w.clone() })
+            } else { list.push(w.clone()) }
+        } else { list.push(w.clone()) }
+    }
+    if !changed { return }
+    s.places = Workspaces { list, ..s.places.clone() }
+    s.window.keep_repo = repo
+    s.window.keep_tools = true
+    s.window.keep_in = KEEP_AFTER
+}
+
 pub fn State.set_layout(mut s: State, l: hades.panels.Layout) {
     if l == s.layout() { return }
     if s.places.now() is .None {
@@ -110,6 +240,7 @@ pub fn State.set_layout(mut s: State, l: hades.panels.Layout) {
     }
     s.places = s.places.keep_layout(s.places.open, l)
     s.window.keep_repo = s.places.open.clone()
+    s.window.keep_layout = true
     s.window.keep_in = KEEP_AFTER
 }
 
@@ -117,13 +248,19 @@ pub fn State.set_layout(mut s: State, l: hades.panels.Layout) {
 pub fn flush_layout(mut s: State) -> Vec<Command> {
     let repo = s.window.keep_repo.clone()
     let page = s.window.keep_page
+    let layout = s.window.keep_layout
+    let tools = s.window.keep_tools
     s.window.keep_repo = ""
     s.window.keep_page = false
+    s.window.keep_layout = false
+    s.window.keep_tools = false
     s.window.keep_in = 0
     for p in s.places.list {
         if p.repo == repo {
-            let out: Vec<Command> = [.KeepLayout { repo: repo.clone(), layout: p.layout.clone() }]
+            let out: Vec<Command> = []
+            if layout || page || !tools { out.push(.KeepLayout { repo: repo.clone(), layout: p.layout.clone() }) }
             if page { out.push(.KeepBrowser { repo: repo.clone(), url: p.browser.clone() }) }
+            if tools { out.push(.KeepPage { repo: repo.clone(), page_tools: p.page_tools, page_tool: p.page_tool }) }
             return out
         }
     }
@@ -162,11 +299,11 @@ pub fn State.take_places(mut s: State, places: Workspaces) {
     let prior = s.places.open.clone()
     let list: Vec<Workspace> = []
     for p in places.list {
-        let (layout, browser) = match (s.places.list.find { before => before.repo == p.repo }) {
-            .Some(before) => (before.layout.clone(), before.browser.clone())
-            .None => (p.layout.clone(), p.browser.clone())
+        let (layout, browser, page_tools, page_tool) = match (s.places.list.find { before => before.repo == p.repo }) {
+            .Some(before) => (before.layout.clone(), before.browser.clone(), before.page_tools, before.page_tool)
+            .None => (p.layout.clone(), p.browser.clone(), p.page_tools, p.page_tool)
         }
-        list.push(Workspace { layout, browser, ..p.clone() })
+        list.push(Workspace { layout, browser, page_tools, page_tool, ..p.clone() })
     }
     s.places = Workspaces { list, ..places.clone() }
     let .Some(now) = s.places.now() else { return }
@@ -195,11 +332,8 @@ priv fn State.show_project(mut s: State, repo: str) -> Vec<Command> {
     s.window.menu = .Closed
     if s.places.open == repo {
         if s.open.is_empty() && s.pulls.open is .None { return [] }
-        s.pulls.open = .None
-        s.open = ""
-        s.peek = .None
+        s.clear_task("")
         s.folder_field = false
-        s.window.load = ""
         s.project.page_scroll = 0.0
         s.project.page_view_h = 0.0
         s.remember_page(repo.clone())
@@ -241,25 +375,47 @@ priv fn State.close_project(mut s: State, repo: str) -> Vec<Command> {
     out
 }
 
+/// Changes a width on the project page. The widths belong to the window; whether the task's tools
+/// are open, and which one fills the window, stays as it was.
+priv fn State.page_widths(mut s: State, change: hades.panels.Layout -> hades.panels.Layout) {
+    let was = s.layout()
+    let l = change(hades.panels.Layout { dock_open: s.visible_layout().dock_open, filled: .None, ..was.clone() })
+    s.set_layout(hades.panels.Layout { dock_open: was.dock_open, filled: was.filled, ..l })
+}
+
 priv fn State.change_dock(mut s: State, m: PanelMsg) {
+    let page = page_context(s)
     s.window.drag = .None
     s.window.menu = .Closed
     match m {
         .OpenTool { tool } => s.show_tool(tool),
-        .ToggleDock => s.set_layout(hades.panels.toggle_dock(s.layout())),
-        .ToggleSide => s.set_layout(hades.panels.toggle_side(s.layout())),
-        .FillTool { tool } => {
-            let l = hades.panels.fill(s.visible_layout(), tool)
+        .ToggleDock => {
+            if page { s.toggle_page_tools() }
+            else { s.set_layout(hades.panels.toggle_dock(s.layout())) }
+        },
+        .ToggleSide => {
+            if page { s.page_widths { l => hades.panels.toggle_side(l) } }
+            else { s.set_layout(hades.panels.toggle_side(s.layout())) }
+        },
+        .FillTool { tool } => if !page && tools_here(s).contains(tool) {
+            let from = if tools_movable(s) { s.visible_layout() } else { s.layout() }
+            let l = hades.panels.fill(from, tool)
             s.tool_picked = true
             s.set_layout(l)
-        }
-        .PutTool { tool, group, at } => {
+        },
+        .PutTool { tool, group, at } => if tools_movable(s) {
             let l = hades.panels.put(s.visible_layout(), tool, group, at)
             s.tool_picked = true
             s.set_layout(l)
-        }
-        .ResizeSide { w, to } => s.set_layout(hades.panels.resize_side(s.layout(), w, to)),
-        .ResizeDock { w, to } => s.set_layout(hades.panels.resize_dock(s.layout(), w, to)),
+        },
+        .ResizeSide { w, to } => {
+            if page { s.page_widths { l => hades.panels.resize_side(l, w, to) } }
+            else { s.set_layout(hades.panels.resize_side(s.layout(), w, to)) }
+        },
+        .ResizeDock { w, to } => {
+            if page { s.page_widths { l => hades.panels.resize_dock(l, w, to) } }
+            else { s.set_layout(hades.panels.resize_dock(s.layout(), w, to)) }
+        },
         .ResizeGroups { h, to } => s.set_layout(hades.panels.resize_groups(s.layout(), h, to)),
         _ => {}
     }
@@ -280,11 +436,14 @@ pub fn State.panel(mut s: State, m: PanelMsg) -> Vec<Command> {
             s.window.first_tab = if at < 0 { 0 } else { at.to_u64() }
             []
         }
-        .OpenMenu { tool } => { s.window.menu = .Tool { tool }; [] }
+        .OpenMenu { tool } => {
+            if !page_context(s) && tools_here(s).contains(tool) { s.window.menu = .Tool { tool } }
+            []
+        }
         .CloseMenu => { s.window.menu = .Closed; [] }
         .DragTool { tool, x, y } => {
             s.window.menu = .Closed
-            s.window.drag = .Some(Dragged { tool, x, y })
+            if tools_movable(s) { s.window.drag = .Some(Dragged { tool, x, y }) }
             []
         }
         .DropNowhere => { s.window.drag = .None; [] }

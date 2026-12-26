@@ -215,3 +215,164 @@ test "OpenFile and OpenAddress open Files and Browser and hand over the value" {
     let _ = update(mut s, .Terminal(.Open { folder: "/tmp/work" }))
     assert s.files.path == "README.md" && s.browser.address == "https://example.com" && s.terminal.folder == "/tmp/work"
 }
+
+priv fn t5_page_state(open_commit: str, run: str) -> State {
+    let w = Workspace { repo: "/r", branch: "main", task: "", run: run.clone() }
+    State {
+        places: Workspaces { open: "/r", list: [w] },
+        project: ProjectState { entries: [ProjectEntry { repo: "/r", open_commit: open_commit.clone() }], open: "/r" },
+        ..a_state()
+    }
+}
+
+test "tools_here decides the project page, a pull request and a task" {
+    let page = t5_page_state("", "")
+    let only_files_terminal: Vec<hades.panels.Tool> = [.Files, .Terminal]
+    assert tools_here(page) == only_files_terminal
+    let running = t5_page_state("", "npm run dev")
+    let with_browser: Vec<hades.panels.Tool> = [.Files, .Terminal, .Browser]
+    assert tools_here(running) == with_browser
+    let commit = t5_page_state("c1", "npm run dev")
+    let with_change: Vec<hades.panels.Tool> = [.Change, .Files, .Terminal, .Browser]
+    assert tools_here(commit) == with_change
+    let task = State { tasks: [hades.core.Task { repo: "/r", ..a_task("t1") }], open: "t1", ..page.clone() }
+    assert tools_here(task) == hades.panels.tools()
+    let pull = State {
+        tasks: [hades.core.Task { repo: "/r", ..a_task("t1") }], open: "t1",
+        pulls: PullState { open: .Some(OpenPull { repo: "/r", number: 4u64 }) }, ..page.clone()
+    }
+    let pull_tools: Vec<hades.panels.Tool> = [.Change, .Files, .Terminal]
+    assert tools_here(pull) == pull_tools
+}
+
+test "the project page's tools are closed until opened and never change the task's layout" {
+    let l = hades.panels.fill(hades.panels.put(hades.panels.standard(), .Terminal, 1, 0), .Change)
+    let s = State {
+        places: Workspaces { open: "/r", list: [Workspace { repo: "/r", branch: "main", layout: l.clone() }] },
+        project: ProjectState { entries: [ProjectEntry { repo: "/r" }], open: "/r" },
+        ..a_state()
+    }
+    let before = s.layout()
+    assert !s.visible_layout().dock_open && !s.visible_layout().shows(.Files)
+    assert s.visible_layout().filled is .None
+    let _ = update(mut s, .Panel(.OpenTool { tool: .Files }))
+    assert s.places.list[0].page_tools && s.places.list[0].page_tool == .Files
+    assert s.layout() == before && s.visible_layout().shows(.Files) && !s.visible_layout().shows(.Change)
+    assert s.visible_layout().filled is .None
+    for m in [
+        PanelMsg.FillTool { tool: .Files }, PanelMsg.PutTool { tool: .Files, group: 1, at: 0 },
+        PanelMsg.OpenTool { tool: .Spec }, PanelMsg.OpenTool { tool: .Change },
+    ] {
+        let _ = update(mut s, .Panel(m.clone()))
+        assert s.layout() == before
+    }
+    assert s.places.list[0].page_tool == .Files && !s.visible_layout().shows(.Spec)
+    let _ = update(mut s, .Panel(.ToggleDock))
+    assert !s.places.list[0].page_tools && !s.visible_layout().dock_open
+    let _ = update(mut s, .Panel(.ToggleDock))
+    assert s.places.list[0].page_tools && s.visible_layout().shows(.Files)
+}
+
+test "on the project page the task list folds and the borders move, and the task keeps its tools" {
+    let l = hades.panels.fill(hades.panels.put(hades.panels.standard(), .Terminal, 1, 0), .Change)
+    let s = State {
+        places: Workspaces { open: "/r", list: [Workspace { repo: "/r", branch: "main", layout: l.clone(), page_tools: true }] },
+        project: ProjectState { entries: [ProjectEntry { repo: "/r" }], open: "/r" },
+        ..a_state()
+    }
+    let _ = update(mut s, .Panel(.ToggleSide))
+    assert s.visible_layout().side_folded
+    let _ = update(mut s, .Panel(.ToggleSide))
+    assert !s.visible_layout().side_folded
+    let side = s.visible_layout().side
+    let _ = update(mut s, .Panel(.ResizeSide { w: 1400.0, to: side + 20.0 }))
+    assert s.visible_layout().side > side
+    let dock = s.visible_layout().dock
+    let _ = update(mut s, .Panel(.ResizeDock { w: 1400.0, to: 700.0 }))
+    assert s.visible_layout().dock != dock
+    let now = s.layout()
+    assert now.groups == l.groups && now.filled == l.filled && now.dock_open == l.dock_open
+    let _ = update(mut s, .Panel(.OpenMenu { tool: .Files }))
+    assert s.window.menu is .Closed
+}
+
+test "picking and filling a tool beside a pull request leaves the task's tools in their order" {
+    let l = hades.panels.put(hades.panels.standard(), .Spec, 0, 4)
+    let s = State {
+        tasks: [hades.core.Task { repo: "/r", ..a_task("t1") }], open: "t1",
+        places: Workspaces { open: "/r", list: [Workspace { repo: "/r", branch: "main", layout: l.clone() }] },
+        pulls: PullState { open: .Some(OpenPull { repo: "/r", number: 4u64 }) }, ..a_state()
+    }
+    let order = l.groups[0].tools.clone()
+    let _ = update(mut s, .Panel(.OpenTool { tool: .Files }))
+    assert s.visible_layout().shows(.Files) && s.layout().groups[0].tools == order
+    let _ = update(mut s, .Panel(.FillTool { tool: .Change }))
+    assert s.visible_layout().filled == .Some(.Change) && s.layout().groups[0].tools == order
+    let _ = update(mut s, .Panel(.FillTool { tool: .Change }))
+    let _ = update(mut s, .Panel(.PutTool { tool: .Files, group: 0, at: 0 }))
+    assert s.visible_layout().filled is .None && s.layout().groups[0].tools == order
+}
+
+test "auto_tool never picks a tool that is not there" {
+    let page = t5_page_state("", "")
+    let picked = auto_tool(page.clone())
+    assert tools_here(page.clone()).contains(picked)
+    let t = hades.core.Task { station: .Spec, status: .Running, repo: "/r", ..a_task("t1") }
+    let pull = State {
+        tasks: [t], open: "t1",
+        pulls: PullState { open: .Some(OpenPull { repo: "/r", number: 4u64 }) },
+        ..page
+    }
+    let got = auto_tool(pull.clone())
+    assert got == .Change && tools_here(pull).contains(got)
+}
+
+test "a press on a commit opens the page's tools with Change even when closed" {
+    let s = t5_page_state("", "")
+    let _ = update(mut s, .Project(.OpenCommit { id: "c1" }))
+    assert s.places.list[0].page_tools && s.places.list[0].page_tool == .Change
+    assert s.visible_layout().shows(.Change)
+    match s.project_entry() {
+        .Some(e) => assert e.open_commit == "c1",
+        .None => assert false,
+    }
+}
+
+test "the page's setting is kept apart from the task's and survives a restart, and a filled task tool is not filled on the page" {
+    let l = hades.panels.fill(hades.panels.open(hades.panels.standard(), .Change), .Change)
+    let t = hades.core.Task { repo: "/r", station: .Build, status: .Running, ..a_task("t1") }
+    let s = State {
+        tasks: [t], open: "t1",
+        places: Workspaces { open: "/r", list: [Workspace { repo: "/r", branch: "main", task: "t1", layout: l.clone() }] },
+        ..a_state()
+    }
+    let before = s.layout()
+    let _ = update(mut s, .Panel(.ShowProject { repo: "/r" }))
+    assert s.layout() == before && s.visible_layout().filled is .None && !s.visible_layout().shows(.Change)
+    let _ = update(mut s, .Panel(.OpenTool { tool: .Terminal }))
+    assert s.places.list[0].page_tools && s.places.list[0].page_tool == .Terminal
+    assert s.layout() == before
+    let cmds = after_ticks(mut s, 5)
+    let saved = false
+    for c in cmds {
+        if c is .KeepPage { repo, page_tools, page_tool } {
+            assert repo == "/r" && page_tools && page_tool == .Terminal
+            saved = true
+        }
+    }
+    assert saved
+    let _ = update(mut s, .OpenTask { id: "t1" })
+    assert s.visible_layout().filled == .Some(.Change) && s.layout() == before
+    let _ = update(mut s, .Panel(.ShowProject { repo: "/r" }))
+    assert s.places.list[0].page_tools && s.places.list[0].page_tool == .Terminal
+    assert s.visible_layout().shows(.Terminal) && s.layout() == before
+}
+
+test "Browser on the project page shows its page, and a panel of the bottom line hides it" {
+    let s = t5_page_state("", "npm run dev")
+    let _ = update(mut s, .Panel(.OpenTool { tool: .Browser }))
+    s.browser.project = browser_project(s)
+    assert s.visible_layout().shows(.Browser) && s.browser_shown()
+    let _ = update(mut s, .Project(.ShowPanel(.Tokens)))
+    assert !s.browser_shown()
+}
