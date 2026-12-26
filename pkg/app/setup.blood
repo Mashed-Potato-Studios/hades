@@ -21,7 +21,6 @@ pub fn can_sign_in(s: State) -> bool {
 pub fn next_step(s: State) -> Option<Step> {
     let .Some(c) = s.saved else { return .None }
     if !c.skip_sign_in && s.auth.user() is .None && can_sign_in(s) { return .Some(.SignIn) }
-    if c.name.is_empty() { return .Some(.You) }
     if !c.skip_model && !has_model(c, s.keys) { return .Some(.Model) }
     if !c.skip_project && s.places.list.is_empty() { return .Some(.Project) }
     .None
@@ -35,11 +34,20 @@ priv fn State.reopen(mut s: State) -> Vec<Command> {
     [.Open { task: place.task.clone() }]
 }
 
-/// Offers the account's name to a person who has not typed one.
-pub fn State.offer_name(mut s: State) {
-    let .Some(user) = s.auth.user() else { return }
-    let .Some(c) = s.saved else { return }
-    if c.name.is_empty() && s.settings.config.name.is_empty() { s.settings.config.name = charon.core.one_line(user.name, NAME_MAX) }
+/// Saves the account's name, once, when no name is saved yet. A name that is refused or empty is left out.
+pub fn State.offer_name(mut s: State) -> Vec<Command> {
+    let .Some(user) = s.auth.user() else { s.account_named = .None; return [] }
+    let .Some(c) = s.saved else { return [] }
+    if !c.name.is_empty() { s.account_named = .None; return [] }
+    if s.account_named is .Some(id) {
+        if id == user.id { return [] }
+    }
+    s.account_named = .Some(user.id.clone())
+    let name = charon.core.one_line(user.name, NAME_MAX)
+    let ok = try { check_name(name)?; true } catch { BadConfig.Field(_) => false }
+    if !ok { return [] }
+    if s.settings.config.name.is_empty() { s.settings.config.name = name.clone() }
+    [.SetYou { name, color: c.color }]
 }
 
 /// Says in a notice what the sign-in screen or the open menu would have said.
@@ -57,7 +65,6 @@ pub fn State.take_auth(mut s: State, w: charon.client.Wires) -> bool {
     let before = s.auth.shown.trouble.clone()
     if !s.auth.take_news(w) { return false }
     s.window.stirred = true
-    s.offer_name()
     if s.auth.shown.trouble != before { s.say_trouble() }
     true
 }
@@ -83,13 +90,6 @@ pub fn State.go_on(mut s: State) -> Vec<Command> {
     if can_start { [] } else { s.reopen() }
 }
 
-priv fn State.save_you(mut s: State) -> Vec<Command> {
-    let name = s.settings.config.name.trim().clone()
-    let why = try { check_name(name)?; "" } catch { BadConfig.Field(why) => why.clone() }
-    s.problem = why.clone()
-    if why.is_empty() { [.SetYou { name, color: s.settings.config.color }] } else { [] }
-}
-
 /// Goes back to a step that was left for later. Only this window forgets that it was.
 priv fn State.show_step(mut s: State, step: Step) {
     if s.saved is .Some(c) {
@@ -97,7 +97,6 @@ priv fn State.show_step(mut s: State, step: Step) {
             .SignIn => Config { skip_sign_in: false, ..c.clone() }
             .Model => Config { skip_model: false, ..c.clone() }
             .Project => Config { skip_project: false, ..c.clone() }
-            .You => c.clone()
         })
     }
     s.problem = ""
@@ -111,8 +110,7 @@ priv fn State.show_step(mut s: State, step: Step) {
 /// Applies one message from a setup step.
 pub fn State.setup(mut s: State, msg: Msg) -> Vec<Command> {
     match msg {
-        .SaveYou => return s.save_you()
-        .SkipStep => if !s.checking && setup_step(s) is .Some(step) && step != .You {
+        .SkipStep => if !s.checking && setup_step(s) is .Some(step) {
             s.problem = ""
             s.folder_field = false
             let out = s.leave_connect()
