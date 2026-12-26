@@ -1,0 +1,44 @@
+# Safety
+
+Hades lets AI agents run commands on your computer. This page says what holds them back, and what does not.
+
+**Nobody outside our team has checked this protection yet.** Until that is done, Hades is only for people we invite. Do not use it for a project whose loss or leak you could not live with.
+
+## What an agent cannot do
+
+- **Merge.** Only a person can. An agent cannot approve its own work either, and the tests are run by Hades, not by an agent.
+- **Change files outside its folder.** Each task has its own copy of the project and a private folder for temporary files. An agent that only plans or reviews cannot change the copy.
+- **Read your files elsewhere.** Your home folder, your documents and your SSH keys stay closed.
+- **Use the internet by itself.** It asks. You see the exact command and allow it once, or refuse.
+- **Get your keys from Hades.** Keys stay in your computer's key storage. They are not passed to an agent's commands, and Hades removes them from its logs.
+- **Use Git.** Hades makes the commits, and it does not run Git hooks.
+
+Your system enforces the rules about files and network, not the agent's good will. On a Mac it is Apple's sandbox, on Linux it is bubblewrap. If that cannot start, the command does not run.
+
+## What it still can do
+
+- **Read all of the project's copy.** That is everything in Git, so also a password that somebody once committed.
+- **Read programs and system files.** That includes `/usr` and `/etc`, on a Mac also Homebrew and Xcode, and on Linux also `/opt`. Folders that you name as toolchains in Settings can be read as well.
+- **Learn whether a file exists.** On a Mac a command that knows a path can see its size and date, but not what is in it. On Linux it cannot see the file at all.
+- **Use your computer's time and disk.** A command ends after a time limit. There is no limit on memory or disk space.
+- **Write bad code.** Read it before you merge.
+
+## When you open a door
+
+**Allow once** gives one command the whole internet and your home network, and on a Mac also other programs on this computer. It could send the project's copy anywhere. Allow only what you understand.
+
+**Commands may use servers on this computer** is a switch for a new task, and off at first. With it on, tests reach every server on this computer, databases included.
+
+**Run this app** starts the project's own program in the same closed folder, but it can reach other programs on this computer. On a Mac it also learns the names of files that change anywhere on it. If packages must be installed first, that step has the internet.
+
+**The terminal is yours.** It is an ordinary terminal with all your rights. No agent types in it.
+
+## After the merge
+
+The closed folder protects you while the agents work. Once you merge and start the program yourself, the code runs with your rights, like any other code. This is the moment that matters most, so read the changes. Hades warns you when an agent changed the tests.
+
+Text can also mislead an agent. A file in your project or a page it looks at may hold instructions meant for it. The rules above hold even then, but the code it hands you may be worse.
+
+## Tell us about a hole
+
+Please write to the address on this site before you tell others, and say how to repeat it. We answer, we fix it, and we name you in the news if you want that.

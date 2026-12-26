@@ -1,0 +1,87 @@
+# Help
+
+## Install on a Mac
+
+You need a Mac with an Apple chip and macOS 15 or newer.
+
+1. Open your invite and download Hades for Mac.
+2. Open the file and drag Hades into Applications.
+3. Open Hades. macOS asks once whether you want to open an app from the internet.
+
+Git comes with Apple's command line tools. If your Mac has none, macOS offers to install them the first time Hades needs Git.
+
+## Install on Linux
+
+You need a 64-bit computer, x64 or ARM, and a desktop with Wayland or X11.
+
+1. Open your invite and download Hades for your kind of computer.
+2. Unpack the file and run `./install.sh` in its folder. It needs no administrator.
+3. If something is missing, it names the programs and the line that installs them. They are `git`, `bubblewrap`, `passt` and `libsecret`.
+4. Open Hades from your menu, or type `hades`.
+
+Without `bubblewrap` agents cannot run commands. There is no way around that, because it is what keeps them inside their folder.
+
+## The first start
+
+1. **Say who you are.** A name and a colour are enough. An account is optional.
+2. **Connect a model.** Agents need one to work. See below.
+3. **Open a project.** Choose a folder that uses Git. Agents work in a copy of their own, so your files stay as they are until you merge.
+4. **Create a task.** Say what should be done, as you would to a colleague. Check the test command, because Hades uses it to test the work.
+
+Hades does not run Git hooks. If your project relies on checks in hooks, put them in the test command too.
+
+## Which models work
+
+| Service | Who you pay | How to connect |
+| --- | --- | --- |
+| OpenRouter | OpenRouter, for what you use | In the browser, or with a key |
+| ChatGPT plan | Nothing extra. The work counts toward your plan's limits | Sign in in the browser |
+| OpenCode | Your Go plan or your balance | With your OpenCode key |
+| Claude | Anthropic, for what you use | With an API key |
+| Your own server | That depends on the server | With its address |
+
+A Claude Pro or Max plan does not work here, because Anthropic does not allow it in other apps.
+
+Agents use far more text than a chat does. Start with a small task and look at the cost at your service. In Settings you can limit the tokens for one task and for a whole day. When the day's limit is reached, nothing new starts, but work that has begun is finished.
+
+## What you decide
+
+- **Spec.** An agent writes down what finished means. You approve it, change it or send it back.
+- **Network.** When an agent needs the internet for a command, you see the exact command and allow it once, or refuse.
+- **Merge.** You see every changed line and the test result. Nothing reaches your branch before you press Merge.
+
+You can also send a message while an agent works, or press **Take over** and do a step yourself.
+
+## When something fails
+
+**"No model is connected."** Open Settings, connect a service and choose at least one model for your agents.
+
+**"The model provider refused."** The rest of the line is the service's own answer. Most often the key has ended or the credit is used up.
+
+**"The tests could not run."** Try the test command in the terminal inside Hades. An agent's folder is a fresh copy, so files that Git ignores are not in it, and neither are installed packages.
+
+**"The tests reached the time limit."** Raise the minutes per command in Settings, or make the test command run fewer tests.
+
+**"Agents cannot run commands, because bubblewrap is not installed."** Install it with your system's package manager and try again. Hades does not need a restart.
+
+**"This computer's key storage could not be read."** Unlock it. On a Mac that is the login keychain. On Linux it is the keyring of your desktop.
+
+**"Hades cannot start."** The window names the file that cannot be read. Hades never throws your data away to get going again.
+
+## Where Hades keeps its data
+
+| System | Folder |
+| --- | --- |
+| Mac | `~/Library/Application Support/Hades` |
+| Linux | `~/.local/share/hades` |
+
+It holds the settings, the log of every task and the agents' copies of your projects. Your keys are not in it. They are in your computer's own key storage, under the name `hades`.
+
+## Remove Hades
+
+1. In Settings, disconnect every service. That removes its key from this computer.
+2. Close Hades.
+3. On a Mac, move Hades from Applications to the Trash. On Linux, run `./install.sh remove`.
+4. Delete the folder named above if you want your settings and logs gone too. Work that you have not merged is in there, so look first.
+
+Branches that begin with `hades/` stay in your projects. Delete them with Git if you do not need them.
