@@ -1,0 +1,399 @@
+/// GitHub's answers as plain values, with every text from outside cut and cleaned.
+namespace hades.github
+
+@derive(Eq, Show)
+pub struct Project { pub id: str, pub name: str, pub private: bool, pub main: str, pub may_write: bool, pub merge: bool, pub squash: bool, pub squash_first: bool }
+
+@derive(Copy, Eq, Show)
+pub enum Checks { None, Waiting, Passed, Failed }
+
+@derive(Eq, Show)
+pub struct PullLine {
+    pub number: u64, pub title: str, pub author: str, pub url: str, pub draft: bool, pub head: str,
+    pub branch: str, pub base: str, pub outside: bool, pub checks: Checks, pub changes_asked: bool,
+    pub approved: bool, pub comments: u64, pub updated: str
+}
+
+@derive(Eq, Show)
+pub struct Check { pub id: str, pub job: u64, pub name: str, pub state: Checks, pub required: bool, pub words: str, pub url: str }
+
+/// One thing said. `id` is "comment:…", "review:…" or "thread:…". `member` is an owner, member or collaborator.
+@derive(Eq, Show)
+pub struct Said {
+    pub id: str, pub who: str, pub at: str, pub text: str, pub member: bool, pub mine: bool, pub program: bool,
+    pub path: str, pub line: u64, pub resolved: bool, pub outdated: bool, pub may_reply: bool,
+    pub may_resolve: bool, pub asks: bool, pub more: Vec<Said>
+}
+
+@derive(Eq, Show)
+pub enum PullEnd { Open, Merged { commit: str }, Closed }
+
+@derive(Eq, Show)
+pub struct PullPage {
+    pub id: str, pub line: PullLine, pub body: str, pub mine: bool, pub may_write: bool, pub base_commit: str,
+    pub state: str, pub queue: bool, pub end: PullEnd, pub checks: Vec<Check>, pub said: Vec<Said>, pub cut: bool,
+    /// Whether the project allows a merge commit or a squash merge. Read from the project's settings.
+    pub merge: bool = true, pub squash: bool = true
+}
+
+/// A pull request just opened or found by its branch.
+@derive(Eq, Show)
+pub struct Opened { pub number: u64, pub url: str, pub commit: str }
+
+pub const TITLE_CUT: u64 = 300
+pub const COMMENT_CUT: u64 = 20_000
+pub const LOG_CUT: u64 = 60_000
+
+priv fn jval(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn jstr(v: std.json.Value, key: str) -> str { match jval(v, key) { .Str { value } => value.clone(), _ => "" } }
+priv fn jbool(v: std.json.Value, key: str) -> bool { match jval(v, key) { .Bool { value } => value, _ => false } }
+priv fn jnum(v: std.json.Value, key: str) -> u64 {
+    match jval(v, key) {
+        .Number { value } => std.text.parse_u64(value.text) ?? 0
+        .Str { value } => std.text.parse_u64(value) ?? 0
+        _ => 0
+    }
+}
+
+priv fn first_item(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => if items.len() > 0u64 { items.get(0).clone() } else { .Null }
+        _ => .Null
+    }
+}
+
+priv fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v { .List { items } => for i in 0..items.len() { out.push(items.get(i).clone()) }, _ => {} }
+    out
+}
+
+/// One line, cut to `longest` bytes without splitting a character.
+priv fn cut_line(text: str, longest: u64) -> str { charon.core.one_line(text, longest) }
+
+/// Several lines, each cleaned and joined again, cut to `longest` bytes.
+priv fn cut_lines(text: str, longest: u64) -> str {
+    if text.is_empty() || longest == 0u64 { return "" }
+    let out = ""
+    let first = true
+    for raw in text.split("\n") {
+        let sep = if first { "" } else { "\n" }
+        if out.len + sep.len > longest { break }
+        let room = longest - out.len - sep.len
+        let piece = charon.core.one_line(raw, room)
+        if !first { out.push("\n") }
+        out.push(piece)
+        first = false
+    }
+    out
+}
+
+priv fn url_text(text: str) -> str { cut_line(text, 2_000) }
+priv fn login_text(text: str) -> str { let out = cut_line(text, 80); if out.is_empty() { "ghost" } else { out } }
+
+/// Seconds since the Unix epoch for an RFC 3339 time, or none when it cannot be read.
+priv fn time_s(text: str) -> Option<u64> {
+    let ts = try { std.time.parse_rfc3339(text)? } catch { std.Malformed { .. } => return .None }
+    if ts.ns < 0i64 { return .None }
+    .Some((ts.ns / 1_000_000_000i64).to_u64())
+}
+
+priv fn rollup_checks(state: str) -> Checks {
+    match state {
+        "SUCCESS" => .Passed,
+        "PENDING" | "EXPECTED" => .Waiting,
+        "FAILURE" | "ERROR" => .Failed,
+        _ => .None
+    }
+}
+
+priv fn status_checks(state: str) -> Checks {
+    match state {
+        "SUCCESS" => .Passed,
+        "PENDING" | "EXPECTED" => .Waiting,
+        "FAILURE" | "ERROR" => .Failed,
+        _ => .None
+    }
+}
+
+priv fn run_checks(status: str, conclusion: str) -> Checks {
+    if !status.is_empty() && status != "COMPLETED" { return .Waiting }
+    match conclusion {
+        "SUCCESS" | "NEUTRAL" | "SKIPPED" => .Passed,
+        "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED" | "CANCELLED" | "STALE" => .Failed,
+        "" => if status == "COMPLETED" { .None } else { .Waiting },
+        _ => .Failed
+    }
+}
+
+priv fn state_of_checks(checks: Vec<Check>) -> Checks {
+    let failed = false
+    let waiting = false
+    let counted = 0u64
+    for c in checks {
+        match c.state {
+            .Failed => { failed = true; counted += 1u64 }
+            .Waiting => { waiting = true; counted += 1u64 }
+            .Passed => counted += 1u64
+            .None => {}
+        }
+    }
+    if failed { .Failed } else if waiting { .Waiting } else if counted > 0u64 { .Passed } else { .None }
+}
+
+priv fn read_project(v: std.json.Value, owner: str, name: str) -> Project {
+    let full = cut_line(jstr(v, "nameWithOwner"), 300)
+    if full.is_empty() && !owner.is_empty() && !name.is_empty() { full = "$owner/$name" }
+    let perm = jstr(v, "viewerPermission")
+    let may_write = perm == "ADMIN" || perm == "MAINTAIN" || perm == "WRITE"
+    let branch = jval(v, "defaultBranchRef")
+    Project {
+        id: cut_line(jstr(v, "id"), 300), name: full, private: jbool(v, "isPrivate"),
+        main: cut_line(jstr(branch, "name"), 300), may_write,
+        merge: jbool(v, "mergeCommitAllowed"), squash: jbool(v, "squashMergeAllowed"),
+        squash_first: jstr(v, "viewerDefaultMergeMethod") == "SQUASH"
+    }
+}
+
+priv fn rollup_of(v: std.json.Value) -> std.json.Value {
+    let commits = jval(v, "commits")
+    let node = first_item(jval(commits, "nodes"))
+    let commit = jval(node, "commit")
+    jval(commit, "statusCheckRollup")
+}
+
+priv fn read_line(v: std.json.Value) -> PullLine {
+    let author = jval(v, "author")
+    let rollup = rollup_of(v)
+    let checks: Checks = if rollup is .Object { rollup_checks(jstr(rollup, "state")) } else { Checks.None }
+    PullLine {
+        number: jnum(v, "number"), title: cut_line(jstr(v, "title"), TITLE_CUT),
+        author: login_text(jstr(author, "login")), url: url_text(jstr(v, "url")), draft: jbool(v, "isDraft"),
+        head: cut_line(jstr(v, "headRefOid"), 80), branch: cut_line(jstr(v, "headRefName"), 300),
+        base: cut_line(jstr(v, "baseRefName"), 300), outside: jbool(v, "isCrossRepository"), checks,
+        changes_asked: jstr(v, "reviewDecision") == "CHANGES_REQUESTED",
+        approved: jstr(v, "reviewDecision") == "APPROVED", comments: jnum(v, "totalCommentsCount"),
+        updated: cut_line(jstr(v, "updatedAt"), 40)
+    }
+}
+
+priv fn read_check(v: std.json.Value) -> Option<Check> {
+    let kind = jstr(v, "__typename")
+    if kind == "CheckRun" {
+        let status = jstr(v, "status")
+        let conclusion = jstr(v, "conclusion")
+        let words = if conclusion.is_empty() { status.clone() } else { conclusion.clone() }
+        .Some(Check {
+            id: cut_line(jstr(v, "id"), 200), job: jnum(v, "databaseId"), name: cut_line(jstr(v, "name"), TITLE_CUT),
+            state: run_checks(status, conclusion), required: jbool(v, "isRequired"),
+            words: cut_line(words, TITLE_CUT), url: url_text(jstr(v, "detailsUrl"))
+        })
+    } else if kind == "StatusContext" {
+        .Some(Check {
+            id: cut_line(jstr(v, "id"), 200), job: 0u64, name: cut_line(jstr(v, "context"), TITLE_CUT),
+            state: status_checks(jstr(v, "state")), required: jbool(v, "isRequired"),
+            words: cut_line(jstr(v, "description"), TITLE_CUT), url: url_text(jstr(v, "targetUrl"))
+        })
+    } else { .None }
+}
+
+priv fn is_member(v: std.json.Value) -> bool {
+    let a = jstr(v, "authorAssociation")
+    a == "OWNER" || a == "MEMBER" || a == "COLLABORATOR"
+}
+
+priv fn is_program(author: std.json.Value) -> bool {
+    let login = std.text.lower(jstr(author, "login"))
+    jstr(author, "__typename") == "Bot" || login.ends_with("[bot]")
+}
+
+priv fn said_field(v: std.json.Value, id: str, path: str, line_no: u64, resolved: bool, outdated: bool, may_reply: bool, may_resolve: bool, asks: bool) -> Said {
+    let author = jval(v, "author")
+    Said {
+        id: id.clone(), who: login_text(jstr(author, "login")), at: cut_line(jstr(v, "createdAt"), 40),
+        text: cut_lines(jstr(v, "body"), COMMENT_CUT), member: is_member(v), mine: jbool(v, "viewerDidAuthor"),
+        program: is_program(author), path: path.clone(), line: line_no, resolved, outdated, may_reply, may_resolve, asks, more: []
+    }
+}
+
+priv fn read_said_list(p: std.json.Value) -> Vec<Said> {
+    let out: Vec<Said> = []
+    let comments = items_of(jval(jval(p, "comments"), "nodes"))
+    for node in comments {
+        if node is .Object { out.push(said_field(node, "comment:${cut_line(jstr(node, "id"), 200)}", "", 0u64, false, false, true, false, false)) }
+    }
+    let reviews = items_of(jval(jval(p, "reviews"), "nodes"))
+    for node in reviews {
+        if !(node is .Object) { continue }
+        let asks = jstr(node, "state") == "CHANGES_REQUESTED"
+        out.push(said_field(node, "review:${cut_line(jstr(node, "id"), 200)}", "", 0u64, false, false, true, false, asks))
+    }
+    let threads = items_of(jval(jval(p, "reviewThreads"), "nodes"))
+    for node in threads {
+        if !(node is .Object) { continue }
+        let comments_in = jval(node, "comments")
+        let nodes = items_of(jval(comments_in, "nodes"))
+        if nodes.len() == 0u64 { continue }
+        let root = nodes[0].clone()
+        let path = cut_line(jstr(node, "path"), 1_000)
+        let ln = jnum(node, "line")
+        let root_said = said_field(root, "thread:${cut_line(jstr(node, "id"), 200)}", path, ln, jbool(node, "isResolved"), jbool(node, "isOutdated"), jbool(node, "viewerCanReply"), jbool(node, "viewerCanResolve"), false)
+        let more: Vec<Said> = []
+        for i in 1u64..nodes.len() {
+            let reply = nodes[i].clone()
+            if reply is .Object {
+                more.push(said_field(reply, "comment:${cut_line(jstr(reply, "id"), 200)}", path, ln, false, false, false, false, false))
+            }
+        }
+        root_said.more = more
+        out.push(root_said)
+    }
+    out.sort_by(|a: Said, b: Said| -> std.Ordering { a.at.cmp(b.at) })
+    out
+}
+
+priv fn read_page(p: std.json.Value, number: u64) -> PullPage {
+    let author = jval(p, "author")
+    let num = jnum(p, "number")
+    let line = PullLine {
+        number: if num == 0u64 { number } else { num }, title: cut_line(jstr(p, "title"), TITLE_CUT),
+        author: login_text(jstr(author, "login")), url: url_text(jstr(p, "url")), draft: jbool(p, "isDraft"),
+        head: cut_line(jstr(p, "headRefOid"), 80), branch: cut_line(jstr(p, "headRefName"), 300),
+        base: cut_line(jstr(p, "baseRefName"), 300), outside: jbool(p, "isCrossRepository"), checks: .None,
+        changes_asked: jstr(p, "reviewDecision") == "CHANGES_REQUESTED",
+        approved: jstr(p, "reviewDecision") == "APPROVED", comments: 0u64,
+        updated: cut_line(jstr(p, "updatedAt"), 40)
+    }
+    let commit = jval(first_item(jval(jval(p, "commits"), "nodes")), "commit")
+    let rollup = jval(commit, "statusCheckRollup")
+    let checks: Vec<Check> = []
+    let cut = false
+    if rollup is .Object {
+        let contexts = jval(rollup, "contexts")
+        let nodes = items_of(jval(contexts, "nodes"))
+        for n in nodes { if read_check(n) is .Some(c) { checks.push(c) } }
+        let total = jnum(contexts, "totalCount")
+        if total > 100u64 || total > nodes.len() || nodes.len() > 100u64 { cut = true }
+        line.checks = if checks.len() > 0u64 { state_of_checks(checks) } else { rollup_checks(jstr(rollup, "state")) }
+    }
+    let comments_nodes = items_of(jval(jval(p, "comments"), "nodes"))
+    let reviews_nodes = items_of(jval(jval(p, "reviews"), "nodes"))
+    let threads_nodes = items_of(jval(jval(p, "reviewThreads"), "nodes"))
+    if comments_nodes.len() >= 50u64 || reviews_nodes.len() >= 50u64 || threads_nodes.len() >= 50u64 { cut = true }
+    let said = read_said_list(p)
+    line.comments = said.len()
+    let raw_state = jstr(p, "state")
+    let end = if raw_state == "MERGED" {
+        PullEnd.Merged { commit: cut_line(jstr(jval(p, "mergeCommit"), "oid"), 80) }
+    } else if raw_state == "CLOSED" { PullEnd.Closed } else { PullEnd.Open }
+    PullPage {
+        id: cut_line(jstr(p, "id"), 300), line, body: cut_lines(jstr(p, "body"), COMMENT_CUT),
+        mine: jbool(p, "viewerDidAuthor"), may_write: jbool(p, "viewerCanUpdate"),
+        base_commit: cut_line(jstr(p, "baseRefOid"), 80), state: cut_line(jstr(p, "mergeStateStatus"), 80),
+        queue: jbool(p, "isMergeQueueEnabled"), end, checks, said, cut
+    }
+}
+
+priv fn read_list_answer(root: std.json.Value, owner: str, name: str) -> Option<(Project, Vec<PullLine>)> {
+    let repo = jval(jval(root, "data"), "repository")
+    if !(repo is .Object) { return .None }
+    let lines: Vec<PullLine> = []
+    for node in items_of(jval(jval(repo, "pullRequests"), "nodes")) {
+        if node is .Object { lines.push(read_line(node)) }
+    }
+    .Some((read_project(repo, owner, name), lines))
+}
+
+priv fn read_one_answer(root: std.json.Value, number: u64) -> Option<PullPage> {
+    let p = jval(jval(jval(root, "data"), "repository"), "pullRequest")
+    if !(p is .Object) { return .None }
+    .Some(read_page(p, number))
+}
+
+priv fn read_opened_answer(root: std.json.Value) -> Option<Opened> {
+    let nodes = jval(jval(jval(jval(root, "data"), "repository"), "pullRequests"), "nodes")
+    let node = first_item(nodes)
+    if !(node is .Object) { return .None }
+    .Some(Opened { number: jnum(node, "number"), url: url_text(jstr(node, "url")), commit: cut_line(jstr(node, "headRefOid"), 80) })
+}
+priv fn strip_ansi(text: str) -> str {
+    let bytes: [u8] = text
+    let out = ""
+    let start = 0u64
+    let i = 0u64
+    while i < bytes.len {
+        if bytes[i] == 27u8 {
+            out.push(std.text.from_utf8_lossy(bytes[start..i]))
+            if i + 1u64 < bytes.len && bytes[i + 1u64] == 91u8 {
+                let j = i + 2u64
+                while j < bytes.len && !(bytes[j] >= 64u8 && bytes[j] <= 126u8) { j += 1u64 }
+                i = if j < bytes.len { j + 1u64 } else { bytes.len }
+            } else if i + 1u64 < bytes.len && bytes[i + 1u64] == 93u8 {
+                let j = i + 2u64
+                while j < bytes.len && bytes[j] != 7u8 && !(bytes[j] == 27u8 && j + 1u64 < bytes.len && bytes[j + 1u64] == 92u8) { j += 1u64 }
+                i = if j >= bytes.len { bytes.len } else if bytes[j] == 7u8 { j + 1u64 } else if j + 1u64 < bytes.len { j + 2u64 } else { bytes.len }
+            } else { i = if i + 2u64 <= bytes.len { i + 2u64 } else { bytes.len } }
+            start = i
+        } else { i += 1u64 }
+    }
+    if start < bytes.len { out.push(std.text.from_utf8_lossy(bytes[start..bytes.len])) }
+    out
+}
+
+priv fn is_digit_at(b: [u8], at: u64) -> bool { at < b.len && b[at] >= '0' && b[at] <= '9' }
+
+priv fn line_without_time(line: str) -> str {
+    let b: [u8] = line
+    if b.len < 20u64 { return line.clone() }
+    let end = 19u64
+    if b[19] != 'Z' {
+        if b[19] != '.' { return line.clone() }
+        end = 20u64
+        while end < b.len && is_digit_at(b, end) { end += 1u64 }
+        if end >= b.len || b[end] != 'Z' { return line.clone() }
+    }
+    let dashes = b[4] == '-' && b[7] == '-' && b[10] == 'T' && b[13] == ':' && b[16] == ':'
+    let digits = is_digit_at(b, 0) && is_digit_at(b, 1) && is_digit_at(b, 2) && is_digit_at(b, 3)
+        && is_digit_at(b, 5) && is_digit_at(b, 6) && is_digit_at(b, 8) && is_digit_at(b, 9)
+        && is_digit_at(b, 11) && is_digit_at(b, 12) && is_digit_at(b, 14) && is_digit_at(b, 15)
+        && is_digit_at(b, 17) && is_digit_at(b, 18)
+    if !(dashes && digits) { return line.clone() }
+    let next = end + 1u64
+    if next < b.len && b[next] == ' ' { next += 1u64 }
+    if next >= b.len { return "" }
+    line[next..line.len].clone()
+}
+
+priv fn clean_all_lines(text: str) -> str {
+    let out = ""
+    let first = true
+    for raw in text.split("\n") {
+        let piece = if raw.is_empty() { "" } else { charon.core.one_line(raw, raw.len) }
+        if !first { out.push("\n") }
+        out.push(piece)
+        first = false
+    }
+    out
+}
+
+priv fn tail_bytes(text: str, max: u64) -> str {
+    let b: [u8] = text
+    if b.len <= max { return text.clone() }
+    let start = b.len - max
+    while start < b.len && (b[start] & 0xc0u8) == 0x80u8 { start += 1u64 }
+    text[start..b.len].clone()
+}
+
+priv fn clean_log(text: str) -> str {
+    let plain = strip_ansi(text)
+    let joined = ""
+    let first = true
+    for raw in plain.split("\n") {
+        if !first { joined.push("\n") }
+        joined.push(line_without_time(raw))
+        first = false
+    }
+    let tail = tail_bytes(joined, LOG_CUT)
+    clean_all_lines(tail)
+}
+

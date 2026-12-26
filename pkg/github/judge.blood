@@ -1,0 +1,134 @@
+/// The rules of the switch and of the merge button, from the page alone.
+namespace hades.github
+
+priv const QUIET_S: u64 = 120u64
+
+/// Empty when the merge button may be pressed, or why not.
+pub fn merge_hold(p: PullPage) -> str {
+    if p.end is .Merged { return "This pull request is already merged." }
+    if p.end is .Closed { return "This pull request is closed." }
+    if !p.merge && !p.squash { return "This project does not allow a merge commit or a squash merge." }
+    if p.queue { return "This project merges pull requests through a queue. Merge it on GitHub." }
+    if p.line.draft || p.state == "DRAFT" { return "This pull request is a draft. Mark it ready for review first." }
+    match p.state {
+        "CLEAN" | "HAS_HOOKS" | "UNSTABLE" => ""
+        "BEHIND" => "The branch is behind the base branch. Bring it up to date first."
+        "BLOCKED" => "GitHub says this pull request cannot be merged yet. A required check or approval is missing."
+        "DIRTY" => "This branch has conflicts with the base branch. Bring it up to date first."
+        "UNKNOWN" => "GitHub is still working out whether this pull request can be merged."
+        "" => "GitHub has not said whether this pull request can be merged."
+        _ => "GitHub does not say this pull request can be merged yet."
+    }
+}
+
+/// Whether the conversation represented by `s` has been quiet for two minutes. A time that cannot
+/// be read counts as now, so the switch waits instead of starting too early.
+priv fn quiet_said(s: Said, now_s: u64) -> bool {
+    let at = match time_s(s.at) { .Some(seconds) => seconds, .None => return false }
+    let age = if now_s >= at { now_s - at } else { 0u64 }
+    if age < QUIET_S { return false }
+    for reply in s.more {
+        if !quiet_said(reply, now_s) { return false }
+    }
+    true
+}
+
+priv fn quiet_conversation(said: Vec<Said>, now_s: u64) -> bool {
+    for s in said {
+        if !quiet_said(s, now_s) { return false }
+    }
+    true
+}
+
+priv fn work_conclusion(words: str) -> bool {
+    let low = std.text.lower(words)
+    !(low == "action_required" || low == "cancelled" || low == "stale" || low == "skipped" || low == "neutral" || low == "success")
+}
+
+priv fn check_item_id(c: Check) -> str {
+    if c.job > 0u64 { "check:${c.job}" } else { "check:${c.id}" }
+}
+
+priv fn check_said(c: Check) -> Said {
+    Said {
+        id: check_item_id(c), who: c.name.clone(), at: "", text: c.words.clone(), member: true, mine: false,
+        program: false, path: "", line: 0u64, resolved: false, outdated: false, may_reply: false,
+        may_resolve: false, asks: false, more: []
+    }
+}
+
+/// Own replies and replies of members are kept in a thread; strangers and programs are not.
+priv fn kept_reply(r: Said) -> bool {
+    !r.program && (r.member || r.mine)
+}
+
+priv fn kept_more(replies: Vec<Said>) -> Vec<Said> {
+    let out: Vec<Said> = []
+    for r in replies {
+        if !kept_reply(r) { continue }
+        out.push(Said { more: kept_more(r.more), ..r.clone() })
+    }
+    out
+}
+
+/// A handled thread is not looked at again except for member replies after our own last reply.
+priv fn thread_replies_after_own(s: Said) -> Vec<Said> {
+    let out: Vec<Said> = []
+    if s.resolved { return out }
+    let last_own: Option<u64> = .None
+    let i = 0u64
+    for r in s.more {
+        if r.mine { last_own = .Some(i) }
+        i += 1u64
+    }
+    let .Some(at) = last_own else { return out }
+    let index = 0u64
+    for r in s.more {
+        if index > at && r.member && !r.mine && !r.program && !r.text.trim().is_empty() {
+            out.push(Said { path: s.path.clone(), line: s.line, more: [], ..r.clone() })
+        }
+        index += 1u64
+    }
+    out
+}
+
+/// What the switch would send now. Empty while checks run or the conversation is younger than two minutes.
+pub fn fresh_work(p: PullPage, handled: Vec<str>, now_s: u64) -> Vec<Said> {
+    if p.line.checks is .Waiting { return [] }
+    for c in p.checks { if c.state is .Waiting { return [] } }
+    if !quiet_conversation(p.said, now_s) { return [] }
+    let out: Vec<Said> = []
+    for c in p.checks {
+        if !(c.state is .Failed) { continue }
+        if !work_conclusion(c.words) { continue }
+        let id = check_item_id(c)
+        if handled.contains(id) { continue }
+        out.push(check_said(c))
+    }
+    for s in p.said {
+        if s.id.starts_with("thread:") && handled.contains(s.id) {
+            for r in thread_replies_after_own(s) {
+                if !handled.contains(r.id.clone()) { out.push(r.clone()) }
+            }
+            continue
+        }
+        if !s.member || s.mine || s.program { continue }
+        if handled.contains(s.id) { continue }
+        if s.asks { out.push(Said { more: kept_more(s.more), ..s.clone() }); continue }
+        if s.text.trim().is_empty() { continue }
+        if s.id.starts_with("thread:") && s.resolved { continue }
+        out.push(Said { more: kept_more(s.more), ..s.clone() })
+    }
+    out
+}
+
+/// Where an answer to `id` goes: the thread that holds a reply, or `id` itself.
+pub fn answer_place(p: PullPage, id: str) -> str {
+    for s in p.said {
+        if !s.id.starts_with("thread:") { continue }
+        for r in s.more {
+            if r.id == id { return s.id.clone() }
+        }
+    }
+    id.clone()
+}

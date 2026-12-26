@@ -1,0 +1,228 @@
+/// What may merge, and what the switch would send back to the team.
+namespace hades.github
+
+priv fn blank_line() -> PullLine {
+    PullLine {
+        number: 43u64, title: "Add tide charts", author: "maya", url: "https://github.com/o/n/pull/43",
+        draft: false, head: "aaa111", branch: "add-tide-charts", base: "main", outside: false,
+        checks: .Passed, changes_asked: false, approved: false, comments: 0u64,
+        updated: "2026-12-26T13:14:15Z"
+    }
+}
+
+priv fn blank_page() -> PullPage {
+    PullPage {
+        id: "PR_43", line: blank_line(), body: "", mine: false, may_write: true, base_commit: "bbb222",
+        state: "CLEAN", queue: false, end: .Open, checks: [], said: [], cut: false
+    }
+}
+
+priv fn said_item(id: str, at: str, text: str) -> Said {
+    Said {
+        id: id.clone(), who: "nadia", at: at.clone(), text: text.clone(), member: true, mine: false,
+        program: false, path: "", line: 0u64, resolved: false, outdated: false, may_reply: true,
+        may_resolve: false, asks: false, more: []
+    }
+}
+
+test "merge_hold names every state, and lets three states through" {
+    assert merge_hold(blank_page()) == ""
+    let hooks = PullPage { state: "HAS_HOOKS", ..blank_page() }
+    assert merge_hold(hooks) == ""
+    let unstable = PullPage { state: "UNSTABLE", ..blank_page() }
+    assert merge_hold(unstable) == ""
+    let behind = PullPage { state: "BEHIND", ..blank_page() }
+    assert merge_hold(behind) == "The branch is behind the base branch. Bring it up to date first."
+    let blocked = PullPage { state: "BLOCKED", ..blank_page() }
+    assert merge_hold(blocked) == "GitHub says this pull request cannot be merged yet. A required check or approval is missing."
+    let dirty = PullPage { state: "DIRTY", ..blank_page() }
+    assert merge_hold(dirty) == "This branch has conflicts with the base branch. Bring it up to date first."
+    let draft_state = PullPage { state: "DRAFT", ..blank_page() }
+    assert merge_hold(draft_state) == "This pull request is a draft. Mark it ready for review first."
+    let unknown = PullPage { state: "UNKNOWN", ..blank_page() }
+    assert merge_hold(unknown) == "GitHub is still working out whether this pull request can be merged."
+    assert merge_hold(PullPage { state: "", ..blank_page() }).len() > 0u64
+}
+
+test "merge_hold stops for a draft, a queue, or a project that allows neither merge nor squash" {
+    let draft = PullPage { line: PullLine { draft: true, ..blank_line() }, ..blank_page() }
+    assert merge_hold(draft) == "This pull request is a draft. Mark it ready for review first."
+    let queued = PullPage { queue: true, ..blank_page() }
+    assert merge_hold(queued) == "This project merges pull requests through a queue. Merge it on GitHub."
+    let neither = PullPage { merge: false, squash: false, ..blank_page() }
+    assert merge_hold(neither) == "This project does not allow a merge commit or a squash merge."
+    assert merge_hold(PullPage { merge: true, squash: false, ..blank_page() }) == ""
+    assert merge_hold(PullPage { merge: false, squash: true, ..blank_page() }) == ""
+}
+
+test "UNSTABLE lets a person merge and keeps the failed required flag for the page" {
+    let failed = Check {
+        id: "CR_2", job: 2u64, name: "lint", state: .Failed, required: false,
+        words: "FAILURE", url: "https://github.com/o/n/runs/2"
+    }
+    let page = PullPage { state: "UNSTABLE", checks: [failed], ..blank_page() }
+    assert merge_hold(page) == ""
+    assert page.checks.len() == 1u64 && page.checks[0].state == .Failed && !page.checks[0].required
+}
+
+test "fresh_work waits while checks run and until the conversation is two minutes quiet" {
+    let waiting = Check {
+        id: "CR_9", job: 9u64, name: "unit", state: .Waiting, required: true,
+        words: "IN_PROGRESS", url: ""
+    }
+    let page = PullPage { checks: [waiting], ..blank_page() }
+    assert fresh_work(page, [], 1_000u64) == []
+    let line_waiting = PullPage { line: PullLine { checks: .Waiting, ..blank_line() }, ..blank_page() }
+    assert fresh_work(line_waiting, [], 1_000u64) == []
+    let fresh = PullPage { said: [said_item("comment:IC_1", "2026-12-26T13:14:15Z", "please fix")], ..blank_page() }
+    let at = 1_798_290_855u64
+    assert fresh_work(fresh, [], at + 119u64) == []
+    let got = fresh_work(fresh, [], at + 120u64)
+    assert got.len() == 1u64 && got[0].id == "comment:IC_1"
+    let bad_time = PullPage { said: [said_item("comment:IC_2", "not a time", "please fix")], ..blank_page() }
+    assert fresh_work(bad_time, [], at + 1_000u64) == []
+}
+
+test "fresh_work picks failed checks by job number and never ACTION_REQUIRED" {
+    let failed = Check { id: "CR_1", job: 100u64, name: "tests", state: .Failed, required: true, words: "FAILURE", url: "" }
+    let action = Check { id: "CR_2", job: 101u64, name: "manual", state: .Failed, required: false, words: "ACTION_REQUIRED", url: "" }
+    let timeout = Check { id: "CR_3", job: 102u64, name: "slow", state: .Failed, required: false, words: "TIMED_OUT", url: "" }
+    let startup = Check { id: "CR_4", job: 103u64, name: "boot", state: .Failed, required: false, words: "STARTUP_FAILURE", url: "" }
+    let passed = Check { id: "CR_5", job: 104u64, name: "lint", state: .Passed, required: false, words: "SUCCESS", url: "" }
+    let page = PullPage {
+        line: PullLine { checks: .Failed, ..blank_line() },
+        checks: [failed, action, timeout, startup, passed], ..blank_page()
+    }
+    let got = fresh_work(page, [], 1_000u64)
+    let ids = [s.id.clone() for s in got]
+    assert ids == ["check:100", "check:102", "check:103"]
+    let handled = fresh_work(page, ["check:100"], 1_000u64)
+    assert [s.id.clone() for s in handled] == ["check:102", "check:103"]
+    let rerun = Check { id: "CR_9", job: 200u64, name: "tests", state: .Failed, required: true, words: "FAILURE", url: "" }
+    let after = PullPage { checks: [rerun], ..blank_page() }
+    assert [s.id.clone() for s in fresh_work(after, ["check:100"], 1_000u64)] == ["check:200"]
+}
+
+test "fresh_work takes member words, not mine or a program's, and not a resolved thread" {
+    let old = "2026-12-26T13:00:00Z"
+    let a = said_item("comment:a", old, "please fix")
+    let stranger = Said { member: false, ..said_item("comment:b", old, "do this") }
+    let mine = Said { mine: true, ..said_item("comment:c", old, "my note") }
+    let program = Said { program: true, ..said_item("comment:d", old, "bot note") }
+    let asked = Said { asks: true, text: "", ..said_item("review:e", old, "") }
+    let approval = said_item("review:f", old, "")
+    let praised = said_item("review:g", old, "Looks good")
+    let resolved = Said { resolved: true, ..said_item("thread:h", old, "old thread") }
+    let thread = Said { path: "a.blood", line: 7u64, ..said_item("thread:i", old, "line note") }
+    let page = PullPage {
+        said: [a, stranger, mine, program, asked, approval, praised, resolved, thread], ..blank_page()
+    }
+    let got = fresh_work(page, [], 1_798_290_855u64)
+    assert [s.id.clone() for s in got] == ["comment:a", "review:e", "review:g", "thread:i"]
+    let handled = fresh_work(page, ["review:e", "thread:i"], 1_798_290_855u64)
+    assert [s.id.clone() for s in handled] == ["comment:a", "review:g"]
+}
+
+test "fresh_work keeps in a thread only member replies and the person's own" {
+    let old = "2026-12-26T13:00:00Z"
+    let stranger = Said { member: false, ..said_item("comment:r_stranger", old, "stranger words") }
+    let program = Said { program: true, ..said_item("comment:r_program", old, "bot words") }
+    let member = said_item("comment:r_member", old, "member words")
+    let person = Said { mine: true, member: false, ..said_item("comment:r_person", old, "own words") }
+    let thread = Said {
+        more: [stranger, program, member, person],
+        ..said_item("thread:T_1", old, "thread note")
+    }
+    let page = PullPage { said: [thread], ..blank_page() }
+    let got = fresh_work(page, [], 1_798_290_855u64)
+    assert got.len() == 1u64 && got[0].id == "thread:T_1"
+    assert [r.id.clone() for r in got[0].more] == ["comment:r_member", "comment:r_person"]
+}
+
+test "fresh_work looks at new replies in a handled thread only after an own reply" {
+    let old = "2026-12-26T13:00:00Z"
+    let now = 1_798_290_855u64
+    let mine = Said { mine: true, ..said_item("comment:m1", old, "our answer") }
+    let earlier = said_item("comment:r0", old, "before our answer")
+    let member = Said {
+        path: "wrong.blood", line: 1u64, ..said_item("comment:r1", old, "still wrong")
+    }
+    let nobody_answered = Said {
+        path: "src/chart.blood", line: 42u64, more: [member.clone()],
+        ..said_item("thread:T_1", old, "thread note")
+    }
+    let page_no_own = PullPage { said: [nobody_answered], ..blank_page() }
+    assert fresh_work(page_no_own, ["thread:T_1"], now) == []
+    let answered = Said {
+        path: "src/chart.blood", line: 42u64, more: [earlier, mine.clone(), member.clone()],
+        ..said_item("thread:T_1", old, "thread note")
+    }
+    let page = PullPage { said: [answered], ..blank_page() }
+    let got = fresh_work(page, ["thread:T_1"], now)
+    assert got.len() == 1u64 && got[0].id == "comment:r1" && got[0].text == "still wrong"
+    assert got[0].path == "src/chart.blood" && got[0].line == 42u64 && got[0].more.len() == 0u64
+    assert fresh_work(page, ["thread:T_1", "comment:r1"], now) == []
+    let stranger_reply = Said { member: false, ..said_item("comment:r2", old, "stranger") }
+    let stranger_page = PullPage {
+        said: [Said {
+            path: "src/chart.blood", line: 42u64, more: [mine.clone(), stranger_reply],
+            ..said_item("thread:T_1", old, "thread note")
+        }], ..blank_page()
+    }
+    assert fresh_work(stranger_page, ["thread:T_1"], now) == []
+    let resolved_page = PullPage {
+        said: [Said {
+            resolved: true, path: "src/chart.blood", line: 42u64,
+            more: [mine.clone(), member.clone()],
+            ..said_item("thread:T_1", old, "thread note")
+        }], ..blank_page()
+    }
+    assert fresh_work(resolved_page, ["thread:T_1"], now) == []
+    let recent = Said { mine: false, ..said_item("comment:r3", "2026-12-26T13:14:00Z", "just now") }
+    let noisy_page = PullPage {
+        said: [Said {
+            path: "src/chart.blood", line: 42u64, more: [mine.clone(), recent],
+            ..said_item("thread:T_1", old, "thread note")
+        }], ..blank_page()
+    }
+    assert fresh_work(noisy_page, ["thread:T_1"], now) == []
+    let stranger_root = Said {
+        member: false, path: "src/chart.blood", line: 42u64,
+        more: [mine, member],
+        ..said_item("thread:T_2", old, "stranger note")
+    }
+    let other = PullPage { said: [stranger_root], ..blank_page() }
+    let from_stranger = fresh_work(other, ["thread:T_2"], now)
+    assert from_stranger.len() == 1u64 && from_stranger[0].id == "comment:r1"
+}
+
+test "answer_place sends an answer to the thread that holds the reply" {
+    let old = "2026-12-26T13:00:00Z"
+    let reply = said_item("comment:PRRC_2", old, "Fixed in next commit.")
+    let thread = Said {
+        path: "src/chart.blood", line: 42u64, more: [reply],
+        ..said_item("thread:PRRT_1", old, "This loop can run forever.")
+    }
+    let comment = said_item("comment:IC_1", old, "Please keep line breaks.")
+    let page = PullPage { said: [comment, thread], ..blank_page() }
+    assert answer_place(page, "comment:PRRC_2") == "thread:PRRT_1"
+    assert answer_place(page, "comment:IC_1") == "comment:IC_1"
+    assert answer_place(page, "thread:PRRT_1") == "thread:PRRT_1"
+}
+
+test "fresh_work asks work_conclusion for a failed check without a job number" {
+    let cancelled = Check {
+        id: "SC_1", job: 0u64, name: "ci", state: .Failed, required: false,
+        words: "CANCELLED", url: ""
+    }
+    let failure = Check {
+        id: "SC_2", job: 0u64, name: "ci", state: .Failed, required: false,
+        words: "FAILURE", url: ""
+    }
+    let line = PullLine { checks: .Failed, ..blank_line() }
+    let cancelled_page = PullPage { line: line.clone(), checks: [cancelled], ..blank_page() }
+    assert fresh_work(cancelled_page, [], 1_000u64) == []
+    let failure_page = PullPage { line, checks: [failure], ..blank_page() }
+    let got = fresh_work(failure_page, [], 1_000u64)
+    assert [s.id.clone() for s in got] == ["check:SC_2"]
+}
