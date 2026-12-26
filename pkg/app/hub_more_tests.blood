@@ -1,7 +1,7 @@
 /// More hub thread tests: NotFound, ConnectAgain, WaitUntil, MayNotUse, closing and the desk.
 namespace hades.app
 
-test "a pull request not found twice sends PullClosed and a sentence" {
+test "a pull request not found twice sends PullClosed with the notice for the desk, and no notice from the hub" {
     provide { HubRig, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("hades-hub")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -24,13 +24,14 @@ test "a pull request not found twice sends PullClosed and a sentence" {
             let _ = w.hub.try_send(.Refresh)
             let cmd = hub_wait_command(w, 5_000_000_000)
             match cmd {
-                .Some(.RecordPull { task, person, body }) => {
+                .Some(.RecordPull { task, person, body, why }) => {
                     assert task == "t1" && !person && body is .PullClosed
+                    assert why == "Pull request #43 could not be found any more. The task came back to you."
                 }
                 _ => assert false
             }
             let news = hub_take_news(w, 500_000_000)
-            assert news.any { n => n is .Notice { text } && text.contains("could not be found") }
+            assert !news.any { n => n is .Notice { .. } }
             close_hub(w)
             assert hub.join_ok()
         }
@@ -154,7 +155,7 @@ test "the hub opens the browser only on Wish.OpenAgain and Cancel ends the wait 
                 _ => assert false,
             }
             assert opened.try_recv() is .Err(.Empty)
-            let _ = w.wishes.try_send(.OpenAgain)
+            w.send(.Hub(.OpenAgain))
             let url = opened.recv_timeout(2_000_000_000)
             match url { .Ok(u) => assert u == "https://github.com/login/device", .Err(_) => assert false }
             let started = std.sys.Clock.now()
@@ -198,7 +199,7 @@ test "closing Hades while the hub waits for a code takes no longer than today" {
     }
 }
 
-test "the desk drops an event from the hub that does not fit without a line in the log" {
+test "the desk drops an event from the hub that does not fit without a line in the log or a notice" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test, ui.desktop.CredentialHost.Memory, sql.sqlite.Memory, charon.crypto.System } {
         hades.engine.open_store()?
         let w = new_wires()
@@ -207,18 +208,27 @@ test "the desk drops an event from the hub that does not fit without a line in t
         let me = hades.core.person("dev")
         let _ = hades.engine.append("dev", "t1", me.clone(), .TaskCreated { title: "T", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false })?
         let before = hades.engine.load("t1")?.len()
-        d.try_act(w, .RecordPull { task: "t1", person: false, body: .PullClosed })?
+        d.try_act(w, .RecordPull { task: "t1", person: false, body: .PullClosed, why: "Pull request #43 was closed at GitHub." })?
         assert hades.engine.load("t1")?.len() == before
         let problem = false
-        while w.news.try_recv() is .Ok(n) { if n is .Problem { problem = true } }
-        assert !problem
+        let notice = false
+        while w.news.try_recv() is .Ok(n) {
+            if n is .Problem { problem = true }
+            if n is .Notice { notice = true }
+        }
+        assert !problem && !notice
         let _ = hades.engine.append("dev", "t2", me, .PullTaskCreated {
             title: "Fix #43", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false,
             number: 43, url: "https://github.com/o/n/pull/43", branch: "b", items: []
         })?
-        d.try_act(w, .RecordPull { task: "t2", person: false, body: .PullClosed })?
+        d.try_act(w, .RecordPull { task: "t2", person: false, body: .PullClosed, why: "Pull request #43 was closed at GitHub." })?
         let after = hades.engine.load("t2")?
         assert after.len() == 2 && after[1].body is .PullClosed
+        let heard = false
+        while w.news.try_recv() is .Ok(n) {
+            if n is .Notice { text } && text == "Pull request #43 was closed at GitHub." { heard = true }
+        }
+        assert heard
     }
 }
 

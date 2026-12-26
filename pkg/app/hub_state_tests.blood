@@ -19,14 +19,23 @@ priv fn hs_page(number: u64, updated: str, checks: Vec<hades.github.Check>, end:
     }
 }
 
-test "the next look is 60 seconds in front, 300 behind, at once after an ask, and never before WaitUntil" {
-    assert next_look_s(1000, true, 0, false) == 1060
-    assert next_look_s(1000, false, 0, false) == 1300
-    assert next_look_s(1000, false, 0, true) == 1000
-    assert next_look_s(1000, true, 0, true) == 1000
-    assert next_look_s(1000, true, 1200, false) == 1200
-    assert next_look_s(1000, true, 1200, true) == 1200
-    assert next_look_s(1000, true, 900, false) == 1060
+test "the next look is 60 or 300 after the last look, at once for a new focus or ask, and never before WaitUntil" {
+    assert next_look_s(1000, 1000, true, 0, false) == 1060
+    assert next_look_s(1000, 1000, false, 0, false) == 1300
+    assert next_look_s(1000, 1000, false, 0, true) == 1000
+    assert next_look_s(1000, 1000, true, 0, true) == 1000
+    assert next_look_s(1000, 900, true, 0, false) == 1000
+    assert next_look_s(1000, 980, true, 0, false) == 1040
+    assert next_look_s(1000, 900, false, 0, false) == 1200
+    assert next_look_s(1000, 700, true, 0, false) == 1000
+    assert next_look_s(1000, 1000, true, 1200, false) == 1200
+    assert next_look_s(1000, 1000, true, 1200, true) == 1200
+    assert next_look_s(1000, 1000, true, 900, true) == 1000
+    let old = Look { repo: "/r", number: 43, front: true }
+    assert !asks_look_at_once(old, .Look { repo: "/r", number: 43, front: false })
+    assert asks_look_at_once(old, .Look { repo: "/other", number: 43, front: true })
+    assert asks_look_at_once(old, .Look { repo: "/r", number: 44, front: true })
+    assert asks_look_at_once(old, .Refresh)
 }
 
 test "the look asks for the project on show and every unfinished task's pull request, one list before its ones" {
@@ -47,16 +56,20 @@ test "the look asks for the project on show and every unfinished task's pull req
     assert page_only == [.List { repo: "/r1" }, .One { repo: "/r1", number: 9 }]
 }
 
-test "a page is left out when its updatedAt and checks did not change" {
+test "a page is left out only when the whole page did not change" {
     let a = hs_page(43, "2026-12-26T13:00:00Z", [], .Open)
     let same = hs_page(43, "2026-12-26T13:00:00Z", [], .Open)
     let newer = hs_page(43, "2026-12-26T13:01:00Z", [], .Open)
     let check = hades.github.Check { id: "C1", job: 1, name: "test", state: .Failed, required: true, words: "FAILURE", url: "" }
     let checked = hs_page(43, "2026-12-26T13:00:00Z", [check], .Open)
+    let merged_state = hades.github.PullPage { state: "DIRTY", ..a.clone() }
+    let body = hades.github.PullPage { body: "new body", ..a.clone() }
     assert page_changed(.None, a.clone())
     assert !page_changed(.Some(a.clone()), same)
     assert page_changed(.Some(a.clone()), newer)
     assert page_changed(.Some(a.clone()), checked)
+    assert page_changed(.Some(a.clone()), merged_state)
+    assert page_changed(.Some(a.clone()), body)
 }
 
 test "a merged or closed page becomes the desk's event, and an open one does not" {
@@ -136,13 +149,54 @@ test "the window's GitHub buttons send the hub's asks" {
     assert update(mut s, .Hub(.ConnectGitHub)) == [.Hub(.Connect)]
     assert s.hub.connecting && s.hub.why == ""
     assert update(mut s, .Hub(.CancelGitHub)) == [.Hub(.CancelConnect)] && !s.hub.connecting
-    assert update(mut s, .Hub(.CopyCodeAndOpen)) == [.Wish(.OpenAgain)]
+    assert update(mut s, .Hub(.CopyCodeAndOpen)) == [.Hub(.OpenAgain)]
     assert update(mut s, .Hub(.DisconnectGitHub)) == [.Hub(.Disconnect)]
     assert update(mut s, .Hub(.ChooseProjects)).is_empty()
     assert update(mut s, .Hub(.RefreshPulls)) == [.Hub(.Refresh)]
     let empty = a_state()
     assert hub_msg_with("", mut empty, .ConnectGitHub).is_empty()
     assert empty.problem == "This version of Hades cannot connect to GitHub yet."
+}
+
+test "the window hears a new page time, and Disconnect clears the list, page, diff and project" {
+    let s = a_state()
+    let project = hades.github.Project { id: "R", name: "o/n", private: true, main: "main", may_write: true, merge: true, squash: true, squash_first: false }
+    let line = hs_page(43, "u", [], .Open).line
+    take_news(mut s, .Hub(.List { repo: "/r", project: .Some(project), lines: [line], seen_s: 1500, trouble: .None }))
+    take_news(mut s, .Hub(.Page { repo: "/r", pull: hs_page(43, "u", [], .Open), diff: "+a", seen_s: 1600 }))
+    take_news(mut s, .Hub(.PageSeen { repo: "/r", number: 43, seen_s: 1750 }))
+    assert s.hub.page_seen_s == 1750
+    take_news(mut s, .Hub(.PageSeen { repo: "/other", number: 43, seen_s: 1800 }))
+    assert s.hub.page_seen_s == 1750
+    take_news(mut s, .Hub(.NotConnected { why: "" }))
+    assert s.hub.login.is_empty() && s.hub.repo.is_empty() && s.hub.project is .None && s.hub.lines.is_empty()
+    assert s.hub.seen_s == 0 && s.hub.page_repo.is_empty() && s.hub.page is .None && s.hub.diff.is_empty() && s.hub.page_seen_s == 0
+}
+
+test "take_outside sets the clock in one place and says when the countdown words changed" {
+    provide { std.sys.Clock.Test, ui.desktop.CredentialHost.Memory } {
+        let w = new_wires()
+        defer drop_wires(move w)
+        let account = charon.client.new_wires()
+        defer charon.client.drop_wires(move account)
+        let s = a_state()
+        let ns = std.sys.Clock.wall().ns
+        let start = if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
+        s.hub = Hub { connecting: true, code: "ABCD-1234", code_until_s: start + 120u64, now_s: start }
+        assert !hades.app.main.take_outside(mut s, w, account)
+        assert s.hub.now_s == start
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        assert hades.app.main.take_outside(mut s, w, account)
+        assert s.hub.now_s == start + 61u64
+        assert !hades.app.main.take_outside(mut s, w, account)
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        assert hades.app.main.take_outside(mut s, w, account)
+        assert s.hub.now_s == start + 122u64
+        s.hub.code = ""
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert !hades.app.main.take_outside(mut s, w, account)
+        assert s.hub.now_s == start + 123u64
+    }
 }
 
 test "the log words for GitHub do not say Hades did it" {

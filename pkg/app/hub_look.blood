@@ -1,0 +1,344 @@
+/// The hub's looks at GitHub: the projects it asks, what it remembers, and what it tells the window.
+namespace hades.app
+
+priv fn now_s() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
+}
+
+priv fn git_line(repo: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    try { hades.engine.git_read(hades.engine.repo_place(repo), args)?.trim().clone() } catch {
+        hades.engine.GitError.Failed { .. } => "",
+        std.sys.IoError { .. } => "",
+    }
+}
+
+/// The GitHub name and clean address of a project, from origin or its only GitHub remote.
+priv fn repo_git(repo: str) -> Option<RepoGit> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let origin = git_line(repo, ["remote", "get-url", "origin"])
+    if !origin.is_empty() {
+        match hades.core.github_name(origin) {
+            .Some(name) => return .Some(RepoGit { url: "https://github.com/$name.git", name }),
+            .None => return .None,
+        }
+    }
+    let remotes = git_line(repo, ["remote"])
+    let found: Vec<str> = []
+    for line in remotes.lines() {
+        let remote = line.trim()
+        if remote.is_empty() { continue }
+        let url = git_line(repo, ["remote", "get-url", remote.clone()])
+        match hades.core.github_name(url) {
+            .Some(full) => if !found.contains(full.clone()) { found.push(full) },
+            .None => {}
+        }
+    }
+    if found.len() == 1u64 {
+        let name = found[0].clone()
+        return .Some(RepoGit { url: "https://github.com/$name.git", name })
+    }
+    .None
+}
+
+/// What the project's address was in this look, asking Git only the first time for it.
+priv fn repo_git_in(mut names: Vec<(str, Option<RepoGit>)>, repo: str) -> Option<RepoGit> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    for pair in names {
+        if pair.0 == repo { return pair.1.clone() }
+    }
+    let found = repo_git(repo)
+    names.push((repo.clone(), found.clone()))
+    found
+}
+
+priv fn replay_task(id: str) -> Option<hades.core.Task> needs { sql.Db } fails { sql.Error, hades.engine.StoreError } {
+    let events = hades.engine.load(id)?
+    try { .Some(hades.core.replay(events)?) } catch {
+        hades.core.RuleError.NotCreated | hades.core.RuleError.AlreadyCreated | hades.core.RuleError.Finished
+        | hades.core.RuleError.TaskPaused | hades.core.RuleError.WrongStation | hades.core.RuleError.WrongActor
+        | hades.core.RuleError.SelfApproval | hades.core.RuleError.StaleCommit | hades.core.RuleError.NoCriteria
+        | hades.core.RuleError.UncoveredCriterion | hades.core.RuleError.EmptyValue | hades.core.RuleError.NotApproved
+        | hades.core.RuleError.UnknownVersion | hades.core.RuleError.NotReady => .None
+    }
+}
+
+priv fn read_tasks() -> Vec<hades.core.Task> needs { sql.Db } fails { sql.Error, hades.engine.StoreError } {
+    let out: Vec<hades.core.Task> = []
+    for id in hades.engine.task_ids()? {
+        if replay_task(id)? is .Some(t) { out.push(t) }
+    }
+    out
+}
+
+priv fn send_hub_list(w: Wires, mut h: HubRun, repo: str, project: Option<hades.github.Project>, lines: Vec<hades.github.PullLine>, seen_s: u64, trouble: HubTrouble) {
+    h.last_list = .Some(LastList { repo: repo.clone(), project: project.clone(), lines: lines.clone(), seen_s })
+    let _ = w.news.try_send(.Hub(.List { repo: repo.clone(), project: project.clone(), lines: lines.clone(), seen_s, trouble: trouble.clone() }))
+}
+
+priv fn send_list_trouble(w: Wires, mut h: HubRun, repo: str, trouble: HubTrouble, seen_s: u64) {
+    match h.last_list.clone() {
+        .Some(last) => if last.repo == repo {
+            let _ = w.news.try_send(.Hub(.List { repo: last.repo, project: last.project, lines: last.lines, seen_s: last.seen_s, trouble: trouble.clone() }))
+        } else {
+            let _ = w.news.try_send(.Hub(.List { repo: repo.clone(), project: .None, lines: [], seen_s, trouble: trouble.clone() }))
+        }
+        .None => { let _ = w.news.try_send(.Hub(.List { repo: repo.clone(), project: .None, lines: [], seen_s, trouble: trouble.clone() })) }
+    }
+}
+
+priv fn send_page(w: Wires, mut h: HubRun, repo: str, page: hades.github.PullPage, diff: str, seen_s: u64) {
+    h.last_page = .Some(page.clone())
+    h.last_page_repo = repo.clone()
+    h.last_page_number = page.line.number
+    h.last_page_seen_s = seen_s
+    h.last_diff = diff.clone()
+    let _ = w.news.try_send(.Hub(.Page { repo: repo.clone(), pull: page.clone(), diff: diff.clone(), seen_s }))
+}
+
+priv fn send_page_seen(w: Wires, mut h: HubRun, repo: str, number: u64, seen_s: u64) {
+    h.last_page_seen_s = seen_s
+    let _ = w.news.try_send(.Hub(.PageSeen { repo: repo.clone(), number, seen_s }))
+}
+
+priv fn send_no_connection(w: Wires, mut h: HubRun, now: u64) {
+    send_list_trouble(w, mut h, h.look.repo.clone(), .NoConnection, 0u64)
+    if h.last_page_repo == h.look.repo && h.last_page_number == h.look.number {
+        if h.last_page is .Some(page) {
+            let p = page.clone()
+            let d = h.last_diff.clone()
+            let seen = h.last_page_seen_s
+            let _ = w.news.try_send(.Hub(.Page { repo: h.last_page_repo.clone(), pull: p, diff: d, seen_s: seen }))
+        }
+    }
+}
+
+/// Sends a sentence about something that went wrong, once while looks keep failing the same way.
+priv fn send_problem(w: Wires, mut h: HubRun, text: str) {
+    if text.is_empty() || h.last_problem == text { return }
+    h.last_problem = text.clone()
+    let _ = w.news.try_send(.Problem(text.clone()))
+}
+
+priv fn handle_token_trouble(w: Wires, mut h: HubRun, e: hades.connect.Trouble, now: u64) {
+    h.look_trouble = true
+    match e {
+        .SignInAgain => {
+            h.login = ""
+            h.stopped = true
+            send_list_trouble(w, mut h, h.look.repo.clone(), .ConnectAgain, now)
+            let _ = w.news.try_send(.Hub(.NotConnected { why: "GitHub ended the connection. Connect again." }))
+        }
+        .NoAnswer => { send_no_connection(w, mut h, now) }
+        _ => {
+            send_problem(w, mut h, github_trouble_sentence(e))
+            send_no_connection(w, mut h, now)
+        }
+    }
+}
+
+/// Handles a GitHub error for a list or a page. Returns whether the look stops here.
+priv fn handle_look_error(
+    w: Wires, mut h: HubRun, repo: str, number: u64, task: Option<hades.core.Task>,
+    name: str, e: hades.github.GitHubError, now: u64, on_show: bool
+) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    h.look_trouble = true
+    if e is .NotFound && number > 0u64 {
+        if task is .Some(t) {
+            let count = bump_not_found(mut h, t.id)
+            if not_found_twice(count) {
+                let why = "Pull request #$number could not be found any more. The task came back to you."
+                let _ = w.commands.try_send(.RecordPull { task: t.id.clone(), person: false, body: .PullClosed, why })
+                hades.engine.forget_pull(repo, number)
+                reset_not_found(mut h, t.id)
+            }
+        }
+        return false
+    }
+    let why = match e.clone() {
+        .Refused { why } => why.clone(),
+        _ => "",
+    }
+    if !why.is_empty() { send_problem(w, mut h, why) }
+    match trouble_of(e, name) {
+        .WaitUntil { at_s } => {
+            h.wait_until = at_s
+            if on_show { send_list_trouble(w, mut h, repo, .WaitUntil { at_s }, now) }
+            true
+        }
+        .ConnectAgain => {
+            h.login = ""
+            h.stopped = true
+            if on_show { send_list_trouble(w, mut h, repo, .ConnectAgain, now) }
+            let _ = w.news.try_send(.Hub(.NotConnected { why: "GitHub ended the connection. Connect again." }))
+            true
+        }
+        .MayNotUse { name: denied } => {
+            if on_show { send_list_trouble(w, mut h, repo, .MayNotUse { name: denied }, now) }
+            false
+        }
+        .NoConnection => {
+            if on_show { send_list_trouble(w, mut h, repo, .NoConnection, 0u64) }
+            true
+        }
+        .NotOnGitHub | .None => false,
+    }
+}
+
+priv fn fetch_page_diff(repo: str, number: u64, page: hades.github.PullPage, r: hades.engine.Remote, w: Wires) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let base = if page.line.base.is_empty() { "main" } else { page.line.base.clone() }
+    match try hades.engine.fetch_pull(repo.clone(), r, number, base, { => !w.hub.is_closed() }) {
+        .Ok(_) => {
+            let diff: std.Result<str, ()> = try {
+                .Ok(hades.engine.pull_diff(repo, number)?)
+            } catch {
+                std.sys.IoError { .. } => .Err(()),
+                hades.engine.GitError.Failed { .. } => .Err(()),
+            }
+            match diff {
+                .Ok(text) => .Some(text),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn page_on_show(dir: str, w: Wires, mut h: HubRun, repo: str, number: u64, page: hades.github.PullPage, url: str, token: str, remote: HubRemote, now: u64) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let r = remote_of(dir, url, token, remote)
+    let old: Option<hades.github.PullPage> = if h.last_page_repo == repo && h.last_page_number == number { h.last_page.clone() } else { Option<hades.github.PullPage>.None }
+    let changed = page_changed(old, page)
+    let known = match h.diff_of {
+        .Some((head, base)) => head == page.line.head && base == page.base_commit,
+        .None => false,
+    }
+    if !changed && known {
+        send_page_seen(w, mut h, repo, number, now)
+        return
+    }
+    let fresh: Option<str> = if known { .None } else { fetch_page_diff(repo, number, page, r, w) }
+    let got_fresh = fresh is .Some(_)
+    let diff = match fresh {
+        .Some(d) => {
+            h.diff_of = .Some((page.line.head.clone(), page.base_commit.clone()))
+            d
+        }
+        .None => h.last_diff.clone(),
+    }
+    if !changed && !got_fresh {
+        send_page_seen(w, mut h, repo, number, now)
+        return
+    }
+    send_page(w, mut h, repo, page, diff, now)
+}
+
+priv fn desk_for_page(w: Wires, mut h: HubRun, repo: str, number: u64, page: hades.github.PullPage, task: Option<hades.core.Task>, url: str, token: str, remote: HubRemote, dir: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(t) = task else { return }
+    reset_not_found(mut h, t.id)
+    let r = remote_of(dir, url, token, remote)
+    let base_commit = match page.end {
+        .Merged { commit } => {
+            let base = if page.line.base.is_empty() { t.base_branch.clone() } else { page.line.base.clone() }
+            match try hades.engine.fetch_base(repo.clone(), r.clone(), base, { => !w.hub.is_closed() }) {
+                .Ok(c) => c,
+                .Err(_) => commit.clone(),
+            }
+        }
+        _ => "",
+    }
+    if desk_event(t, page, base_commit) is .Some(ev) {
+        let why = match ev.body { .PullClosed => "Pull request #$number was closed at GitHub.", _ => "" }
+        let _ = w.commands.try_send(.RecordPull { task: ev.task.clone(), person: ev.person, body: ev.body.clone(), why })
+    }
+}
+
+priv fn handle_page(dir: str, w: Wires, mut h: HubRun, repo: str, number: u64, page: hades.github.PullPage, task: Option<hades.core.Task>, url: str, token: str, remote: HubRemote, now: u64) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if repo == h.look.repo && number == h.look.number { page_on_show(dir, w, mut h, repo, number, page, url, token, remote, now) }
+    desk_for_page(w, mut h, repo, number, page, task, url, token, remote, dir)
+    match page.end {
+        .Merged { .. } | .Closed => hades.engine.forget_pull(repo, number),
+        .Open => {}
+    }
+    false
+}
+
+priv fn look_list(
+    w: Wires, mut h: HubRun, g: hades.github.GitHub, repo: str, now: u64,
+    mut names: Vec<(str, Option<RepoGit>)>, mut projects: Vec<(str, hades.github.Project)>, mut failed: Vec<str>
+) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env, http.Call } {
+    if failed.contains(repo) { return false }
+    let .Some(rg) = repo_git_in(mut names, repo) else {
+        failed.push(repo.clone())
+        if repo == h.look.repo { send_list_trouble(w, mut h, repo, .NotOnGitHub, now) }
+        return false
+    }
+    let (owner, name) = owner_name(rg.name)
+    match try hades.github.GitHub.list(g, owner, name) {
+        .Ok((project, lines)) => {
+            projects.push((repo.clone(), project.clone()))
+            if repo == h.look.repo { send_hub_list(w, mut h, repo, .Some(project), lines, now, .None) }
+            false
+        }
+        .Err(e) => {
+            failed.push(repo.clone())
+            handle_look_error(w, mut h, repo, 0u64, .None, rg.name, e, now, repo == h.look.repo)
+        }
+    }
+}
+
+priv fn look_one(
+    dir: str, w: Wires, mut h: HubRun, g: hades.github.GitHub, repo: str, number: u64,
+    tasks: Vec<hades.core.Task>, projects: Vec<(str, hades.github.Project)>, token: str, remote: HubRemote, now: u64,
+    mut names: Vec<(str, Option<RepoGit>)>
+) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call } {
+    let .Some(rg) = repo_git_in(mut names, repo) else { return false }
+    let .Some(project) = find_project(projects, repo) else { return false }
+    let (owner, name) = owner_name(rg.name)
+    let task = find_task(tasks, repo, number)
+    match try hades.github.GitHub.page(g, owner, name, number) {
+        .Ok(page) => {
+            let page = hades.github.PullPage { merge: project.merge, squash: project.squash, ..page }
+            handle_page(dir, w, mut h, repo, number, page, task, rg.url, token, remote, now)
+        }
+        .Err(e) => handle_look_error(w, mut h, repo, number, task, rg.name, e, now, repo == h.look.repo),
+    }
+}
+
+/// Asks GitHub about the project on show and every unfinished task's pull request.
+priv fn hub_look(dir: str, places: hades.connect.Places, w: Wires, mut h: HubRun, remote: HubRemote) needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call, ui.desktop.CredentialHost, charon.crypto.System } fails { sql.Error, hades.engine.StoreError } {
+    if h.stopped { return }
+    if h.login.is_empty() { return }
+    let now = now_s()
+    if now < h.wait_until { return }
+    h.look_trouble = false
+    let token = match try hades.connect.github_token(places) {
+        .Ok(t) => t,
+        .Err(e) => { handle_token_trouble(w, mut h, e, now); return }
+    }
+    let g = hades.github.GitHub { api: places.github_api.clone(), token: token.clone() }
+    let tasks = read_tasks()?
+    let asks = look_asks(tasks, h.look)
+    let projects: Vec<(str, hades.github.Project)> = []
+    let failed: Vec<str> = []
+    let names: Vec<(str, Option<RepoGit>)> = []
+    for ask in asks {
+        match ask {
+            .List { repo } => if look_list(w, mut h, g, repo, now, mut names, mut projects, mut failed) { break }
+            .One { repo, number } => {
+                if failed.contains(repo) { continue }
+                if look_one(dir, w, mut h, g, repo, number, tasks, projects, token, remote, now, mut names) { break }
+            }
+        }
+    }
+    if !h.look_trouble { h.last_problem = "" }
+}
+
+priv fn forget_run(mut h: HubRun) {
+    h.last_list = .None
+    h.last_page = .None
+    h.last_page_repo = ""
+    h.last_page_number = 0u64
+    h.last_page_seen_s = 0u64
+    h.last_diff = ""
+    h.diff_of = .None
+    h.not_found = []
+    h.last_problem = ""
+}

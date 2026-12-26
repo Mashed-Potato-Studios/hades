@@ -45,6 +45,8 @@ pub struct Wires {
     pub wishes: std.sync.Channel<hades.connect.Wish>
     /// To the GitHub hub.
     pub hub: std.sync.Channel<HubAsk>
+    /// Wishes of the GitHub hub, apart from the services thread's.
+    pub hub_wishes: std.sync.Channel<hades.connect.Wish>
     /// To the diff thread.
     pub work: std.sync.Channel<WorkJob>
     /// To the preview thread.
@@ -67,7 +69,9 @@ pub fn Wires.send(w: Wires, c: Command) {
         .Wish(x) => { let _ = w.wishes.try_send(x) }
         .Hub(a) => {
             if a is .CancelConnect {
-                let _ = w.wishes.try_send(.Cancel)
+                let _ = w.hub_wishes.try_send(.Cancel)
+            } else if a is .OpenAgain {
+                let _ = w.hub_wishes.try_send(.OpenAgain)
             } else {
                 let _ = w.hub.try_send(a.clone())
             }
@@ -79,11 +83,11 @@ pub fn Wires.send(w: Wires, c: Command) {
 }
 
 pub fn new_wires() -> Wires {
-    Wires { commands: std.sync.Channel.unbounded<Command>(), jobs: std.sync.Channel.unbounded<bool>(), chores: std.sync.Channel.unbounded<Job>(), news: std.sync.Channel.unbounded<News>(), asks: std.sync.Channel.unbounded<Ask>(), wishes: std.sync.Channel.unbounded<hades.connect.Wish>(), hub: std.sync.Channel.unbounded<HubAsk>(), work: std.sync.Channel.unbounded<WorkJob>(), preview: std.sync.Channel.unbounded<PreviewJob>(), starts: std.sync.Channel.unbounded<StartJob>(), start_stop: std.sync.Channel.unbounded<bool>(), pass: new_pass_lock(), shift: new_shift_lock(), done: new_line_done(hades.core.MAX_AT_ONCE + 1u64) }
+    Wires { commands: std.sync.Channel.unbounded<Command>(), jobs: std.sync.Channel.unbounded<bool>(), chores: std.sync.Channel.unbounded<Job>(), news: std.sync.Channel.unbounded<News>(), asks: std.sync.Channel.unbounded<Ask>(), wishes: std.sync.Channel.unbounded<hades.connect.Wish>(), hub: std.sync.Channel.unbounded<HubAsk>(), hub_wishes: std.sync.Channel.unbounded<hades.connect.Wish>(), work: std.sync.Channel.unbounded<WorkJob>(), preview: std.sync.Channel.unbounded<PreviewJob>(), starts: std.sync.Channel.unbounded<StartJob>(), start_stop: std.sync.Channel.unbounded<bool>(), pass: new_pass_lock(), shift: new_shift_lock(), done: new_line_done(hades.core.MAX_AT_ONCE + 1u64) }
 }
 
 pub fn drop_wires(move w: Wires) {
-    let Wires { commands, jobs, chores, news, asks, wishes, hub, work, preview, starts, start_stop, pass, shift, done } = move w
+    let Wires { commands, jobs, chores, news, asks, wishes, hub, hub_wishes, work, preview, starts, start_stop, pass, shift, done } = move w
     drop_pass_lock(move pass)
     drop_shift_lock(move shift)
     drop_line_done(move done)
@@ -94,6 +98,7 @@ pub fn drop_wires(move w: Wires) {
     std.sync.Channel.release(move asks)
     std.sync.Channel.release(move wishes)
     std.sync.Channel.release(move hub)
+    std.sync.Channel.release(move hub_wishes)
     std.sync.Channel.release(move work)
     std.sync.Channel.release(move preview)
     std.sync.Channel.release(move starts)
@@ -471,14 +476,14 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
         .CreateGoal { repo, title, branch, local_network } => d.create(w, repo, title, branch, local_network, true)?
         .SubmitParts { task, parts } => desk_submit_parts(d, task, parts)?
         .ApproveSpecs { specs } => desk_approve_specs(d, w, specs)?
-        .RecordPull { task, person, body } => d.record_pull(w, task, person, body)?
+        .RecordPull { task, person, body, why } => d.record_pull(w, task, person, body, why)?
         // `Wires.send` takes these to the services thread, the hub and the starts thread.
         .Ask(_) | .Wish(_) | .Hub(_) | .Start(_) | .StopStart | .Quit => {}
     }
 }
 
 /// Records an event from the hub only if it still fits the task. One that does not is dropped quietly.
-priv fn Desk.record_pull(mut d: Desk, w: Wires, task: str, person: bool, body: hades.core.Body) needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.engine.StoreError } {
+priv fn Desk.record_pull(mut d: Desk, w: Wires, task: str, person: bool, body: hades.core.Body, why: str) needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.engine.StoreError } {
     let t = match d.snapshot(task) {
         .Some(found) => found,
         .None => match replay_task(task)? {
@@ -498,7 +503,10 @@ priv fn Desk.record_pull(mut d: Desk, w: Wires, task: str, person: bool, body: h
         _ => ?,
     }
     match made {
-        .Ok(next) => go_on(w, next),
+        .Ok(next) => {
+            if !why.is_empty() { tell(w, .Notice { text: why.clone() }) }
+            go_on(w, next)
+        }
         .Err(_) => {}
     }
 }

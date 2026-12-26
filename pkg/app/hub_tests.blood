@@ -20,13 +20,18 @@ priv fn hub_list_json(merge: bool, squash: bool) -> str {
 }
 
 priv fn hub_page_json(number: u64, state: str, updated: str, merge_commit: str) -> str {
+    hub_page_json_at(number, state, updated, merge_commit, "h1", "base1")
+}
+
+priv fn hub_page_json_at(number: u64, state: str, updated: str, merge_commit: str, head: str, base: str) -> str {
     let merge = if merge_commit.is_empty() { "null" } else { "{\"oid\":\"$merge_commit\"}" }
-    "{\"data\":{\"repository\":{\"pullRequest\":{\"id\":\"PR_$number\",\"number\":$number,\"title\":\"Add tide charts\",\"url\":\"https://github.com/tidepool/hades-practice/pull/$number\",\"body\":\"\",\"state\":\"$state\",\"isDraft\":false,\"updatedAt\":\"$updated\",\"headRefOid\":\"h1\",\"headRefName\":\"add-tide-charts\",\"baseRefName\":\"main\",\"baseRefOid\":\"base1\",\"isCrossRepository\":false,\"viewerDidAuthor\":false,\"viewerCanUpdate\":true,\"mergeStateStatus\":\"CLEAN\",\"isMergeQueueEnabled\":false,\"reviewDecision\":\"\",\"mergeCommit\":$merge,\"author\":{\"login\":\"maya\"},\"comments\":{\"nodes\":[]},\"reviews\":{\"nodes\":[]},\"reviewThreads\":{\"nodes\":[]},\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"SUCCESS\",\"contexts\":{\"totalCount\":0,\"nodes\":[]}}}}]}}}}}"
+    "{\"data\":{\"repository\":{\"pullRequest\":{\"id\":\"PR_$number\",\"number\":$number,\"title\":\"Add tide charts\",\"url\":\"https://github.com/tidepool/hades-practice/pull/$number\",\"body\":\"\",\"state\":\"$state\",\"isDraft\":false,\"updatedAt\":\"$updated\",\"headRefOid\":\"$head\",\"headRefName\":\"add-tide-charts\",\"baseRefName\":\"main\",\"baseRefOid\":\"$base\",\"isCrossRepository\":false,\"viewerDidAuthor\":false,\"viewerCanUpdate\":true,\"mergeStateStatus\":\"CLEAN\",\"isMergeQueueEnabled\":false,\"reviewDecision\":\"\",\"mergeCommit\":$merge,\"author\":{\"login\":\"maya\"},\"comments\":{\"nodes\":[]},\"reviews\":{\"nodes\":[]},\"reviewThreads\":{\"nodes\":[]},\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"SUCCESS\",\"contexts\":{\"totalCount\":0,\"nodes\":[]}}}}]}}}}}"
 }
 
 /// A pretend GitHub. `mode` says what is wrong with it today.
 priv layer HubGitHub(mode: str, log: std.sync.Channel<str>): http.App needs { std.sys.Clock } {
     let ones: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    let lists: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.text.from_utf8_lossy(req.path())
@@ -34,12 +39,16 @@ priv layer HubGitHub(mode: str, log: std.sync.Channel<str>): http.App needs { st
         let bearer = req.header("authorization") ?? ""
         let _ = log.try_send("$path $bearer $body")
         if path == "/login/device/code" {
-            if mode == "signin" {
+            if mode == "signin" || mode == "signin-ok" {
                 return hub_json(200, "{\"device_code\":\"device-1\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"https://github.com/login/device\",\"expires_in\":900,\"interval\":5}")
             }
             return hub_json(500, "{}")
         }
         if path == "/login/oauth/access_token" {
+            if mode == "renew-down" { return http.Response.text(503, "{}").with_content_type("application/json") }
+            if mode == "signin-ok" {
+                return hub_json(200, "{\"access_token\":\"$HUB_TOKEN\",\"refresh_token\":\"$HUB_REFRESH\",\"token_type\":\"bearer\",\"expires_in\":28800}")
+            }
             return hub_json(200, "{\"error\":\"authorization_pending\"}")
         }
         if path == "/user" {
@@ -58,6 +67,11 @@ priv layer HubGitHub(mode: str, log: std.sync.Channel<str>): http.App needs { st
             let root = std.json.Value.parse(body) ?? .Null
             let query = match root.get("query") ?? .Null { .Str { value } => value.clone(), _ => "" }
             if query == hades.github.LIST_QUERY {
+                if mode == "refuse-script" {
+                    let k = std.sync.Mutex.with(lists, |mut c: u64| -> u64 { let old = c; c += 1; old }) + 1u64
+                    if k <= 2u64 || k == 4u64 { return hub_json(200, "{\"errors\":[{\"type\":\"X\",\"message\":\"Nope\"}]}") }
+                    if k == 5u64 { return hub_json(200, "{\"errors\":[{\"type\":\"X\",\"message\":\"Other\"}]}") }
+                }
                 return hub_json(200, hub_list_json(false, true))
             }
             if query == hades.github.ONE_QUERY {
@@ -68,6 +82,9 @@ priv layer HubGitHub(mode: str, log: std.sync.Channel<str>): http.App needs { st
                 if mode == "closed" { return hub_json(200, hub_page_json(43, "CLOSED", "2026-12-26T13:10:00Z", "")) }
                 let n = std.sync.Mutex.with(ones, |mut c: u64| -> u64 { let old = c; c += 1; c; old })
                 let updated = if mode == "same" || n == 0u64 { "2026-12-26T13:00:00Z" } else { "2026-12-26T13:05:00Z" }
+                if mode == "head-change" && n > 0u64 {
+                    return hub_json(200, hub_page_json_at(43, "OPEN", updated, "", "h2", "base2"))
+                }
                 return hub_json(200, hub_page_json(43, "OPEN", updated, ""))
             }
         }
@@ -172,7 +189,7 @@ priv fn hub_commands(w: Wires) -> Vec<Command> {
     out
 }
 
-test "without a connection the hub sends the last state with NoConnection and asks GitHub nothing" {
+test "without a connection the hub sends nothing and asks GitHub or the keys nothing" {
     provide { HubRig, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("hades-hub")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -188,13 +205,8 @@ test "without a connection the hub sends the last state with NoConnection and as
         scope {
             let hub = fork { hub_part(dir.clone(), places.clone(), w, HubRemote {}, "ok", log, opened) ?? false }
             let _ = w.hub.try_send(.Look { repo: repo.clone(), number: 0, front: true })
-            let got = hub_wait_news(w, 5_000_000_000)
-            match got {
-                .Some(.Hub(.List { repo: r, project, lines, seen_s, trouble })) => {
-                    assert r == repo && project is .None && lines.is_empty() && seen_s == 0 && trouble is .NoConnection
-                }
-                _ => assert false
-            }
+            let got = hub_take_news(w, 500_000_000)
+            assert got.is_empty()
             assert hub_log(log).is_empty()
             close_hub(w)
             assert hub.join_ok()
@@ -274,11 +286,18 @@ test "a page whose updatedAt and checks did not change is left out, and a change
             let hub = fork { hub_part(dir.clone(), places.clone(), w, hr.clone(), "same", log, opened) ?? false }
             let _ = w.hub.try_send(.Look { repo: repo.clone(), number: 43, front: true })
             let first = hub_take_news(w, 2_000_000_000)
-            assert first.any { n => n is .Hub(.Page { .. }) }
+            let first_seen = match (first.find { n => n is .Hub(.Page { .. }) }) {
+                .Some(.Hub(.Page { seen_s, .. })) => seen_s,
+                _ => 0u64,
+            }
+            assert first_seen > 0u64
+            std.sys.Clock.sleep(std.time.seconds(1))
             let _ = w.hub.try_send(.Refresh)
             let second = hub_take_news(w, 2_000_000_000)
             assert second.any { n => n is .Hub(.List { .. }) }
             assert !second.any { n => n is .Hub(.Page { .. }) }
+            let heard = second.any { n => n is .Hub(.PageSeen { repo: r, number, seen_s }) && r == repo && number == 43u64 && seen_s > first_seen }
+            assert heard
             close_hub(w)
             assert hub.join_ok()
         }
@@ -340,8 +359,8 @@ test "a merged pull request fetches the base, sends PullMerged and removes the p
             let _ = w.hub.try_send(.Look { repo: repo.clone(), number: 43, front: true })
             let cmd = hub_wait_command(w, 5_000_000_000)
             match cmd {
-                .Some(.RecordPull { task, person, body }) => {
-                    assert task == "t1" && !person
+                .Some(.RecordPull { task, person, body, why }) => {
+                    assert task == "t1" && !person && why == ""
                     match body { .PullMerged { commit } => assert commit == main_commit, _ => assert false }
                 }
                 _ => assert false
@@ -362,7 +381,7 @@ test "a merged pull request fetches the base, sends PullMerged and removes the p
     }
 }
 
-test "a closed pull request sends PullClosed and a sentence" {
+test "a closed pull request sends PullClosed with the notice for the desk, and no notice from the hub" {
     provide { HubRig, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("hades-hub")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -381,13 +400,14 @@ test "a closed pull request sends PullClosed and a sentence" {
             let _ = w.hub.try_send(.Look { repo: repo.clone(), number: 0, front: true })
             let cmd = hub_wait_command(w, 5_000_000_000)
             match cmd {
-                .Some(.RecordPull { task, person, body }) => {
+                .Some(.RecordPull { task, person, body, why }) => {
                     assert task == "t1" && !person && body is .PullClosed
+                    assert why == "Pull request #43 was closed at GitHub."
                 }
                 _ => assert false
             }
             let news = hub_take_news(w, 500_000_000)
-            assert news.any { n => n is .Notice { text } && text.contains("closed at GitHub") }
+            assert !news.any { n => n is .Notice { .. } }
             close_hub(w)
             assert hub.join_ok()
         }
