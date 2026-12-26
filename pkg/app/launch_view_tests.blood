@@ -70,22 +70,25 @@ priv fn lv_enter(s: State, id: ui.Id) -> Vec<Msg> {
 }
 priv fn lv_project_state(problem: str) -> State {
     let c = Config { skip_model: true, ..lv_named() }
-    State { keys: ["p"], saved: .Some(c.clone()), problem: problem.clone(), ..in_setup(c) }
+    State { keys: ["p"], saved: .Some(c.clone()), problem: problem.clone(), folder_field: problem == NO_FOLDER_PICKER, ..in_setup(c) }
 }
 
 test "the project step offers a folder field only when no picker opens" {
     let s = lv_project_state("")
     assert says(s, at(["setup", "A project", "typed", "repo", "box", "input"])) == ""
     assert press(s, at(["setup", "A project", "typed", "open_row", "open"])) == []
-    let none = State { problem: NO_PICKER, ..s.clone() }
+    let none = State { problem: NO_FOLDER_PICKER, folder_field: true, ..s.clone() }
     assert says(none, at(["setup", "A project", "problem", "text"])).contains("Type the folder's path")
     assert says(none, at(["setup", "A project", "typed", "repo", "box", "input"])).contains("Project folder")
     assert says(none, at(["setup", "A project", "typed", "open_row", "open"])).contains("Open this folder")
     assert press(none, at(["setup", "A project", "typed", "open_row", "open"])) == [Msg.OpenProject]
+    // The words alone do not show the field: only the no-dialog message does.
+    let words_only = State { problem: NO_FOLDER_PICKER, ..s.clone() }
+    assert says(words_only, at(["setup", "A project", "typed", "repo", "box", "input"])) == ""
 }
 
 test "a typed project folder opens on the button and with Enter in the field" {
-    let base = State { new_task: TaskDraft { repo: " /picked/folder " }, ..lv_project_state(NO_PICKER) }
+    let base = State { new_task: TaskDraft { repo: " /picked/folder " }, ..lv_project_state(NO_FOLDER_PICKER) }
     let field = at(["setup", "A project", "typed", "repo", "box", "input"])
     assert type_in(base, field, "/x") == [Msg.DraftRepo { text: " /picked/folder /x" }]
     assert lv_enter(base, field) == [Msg.OpenProject]
@@ -93,7 +96,7 @@ test "a typed project folder opens on the button and with Enter in the field" {
     let opened = base.clone()
     assert update(mut opened, .OpenProject) == [.OpenProject { path: "/picked/folder" }]
     assert opened.problem == ""
-    let empty = State { new_task: TaskDraft {}, ..lv_project_state(NO_PICKER) }
+    let empty = State { new_task: TaskDraft {}, ..lv_project_state(NO_FOLDER_PICKER) }
     assert update(mut empty, .OpenProject).len() == 0
     assert empty.problem == "Choose a project folder first."
 }
@@ -103,11 +106,39 @@ test "the empty main page offers the folder field only when no picker opens" {
     let base = State { keys: ["p"], saved: .Some(with_one(lv_named(), p, "m")), ..a_state() }
     assert says(base, at(["main", "welcome", "heading"])).contains("Open a project")
     assert says(base, at(["main", "welcome", "typed", "repo", "box", "input"])) == ""
-    let s = State { problem: NO_PICKER, ..base.clone() }
+    let s = State { problem: NO_FOLDER_PICKER, folder_field: true, ..base.clone() }
     assert says(s, at(["main", "welcome", "typed", "repo", "box", "input"])).contains("Project folder")
     assert says(s, at(["main", "welcome", "typed", "open_row", "open"])).contains("Open this folder")
     assert press(s, at(["main", "welcome", "typed", "open_row", "open"])) == [Msg.OpenProject]
     assert lv_enter(s, at(["main", "welcome", "typed", "repo", "box", "input"])) == [Msg.OpenProject]
+}
+
+test "leaving the page forgets the folder field" {
+    let s = lv_project_state(NO_FOLDER_PICKER)
+    let settings = s.clone()
+    let _ = update(mut settings, .ShowSettings)
+    assert !settings.folder_field
+    let skipped = s.clone()
+    assert update(mut skipped, .SkipStep) == [.SkipStep { step: .Project }]
+    assert !skipped.folder_field
+    let model = s.clone()
+    let _ = update(mut model, .ShowStep { step: .Model })
+    assert !model.folder_field
+}
+
+test "a wrong typed folder keeps the field and what was typed until a project opens" {
+    let s = lv_project_state("")
+    let typed = State { new_task: TaskDraft { repo: "/not/a/repo" }, problem: NO_FOLDER_PICKER, folder_field: true, ..s.clone() }
+    let input = at(["setup", "A project", "typed", "repo", "box", "input"])
+    assert update(mut typed, .OpenProject) == [.OpenProject { path: "/not/a/repo" }]
+    assert typed.folder_field && typed.problem == ""
+    take_news(mut typed, .Problem { text: "/not/a/repo is not a Git project. Choose a folder that has its own .git folder." })
+    assert typed.folder_field && typed.problem.contains("is not a Git project")
+    assert says(typed, at(["setup", "A project", "problem", "text"])).contains("is not a Git project")
+    assert says(typed, input).contains("/not/a/repo")
+    take_news(mut typed, .Places { places: (Workspaces {}).visit("/not/a/repo", "main", "") })
+    assert !typed.folder_field
+    assert says(typed, input) == ""
 }
 
 test "a typed project folder opens, and one without Git says why" {
@@ -124,14 +155,15 @@ test "a typed project folder opens, and one without Git says why" {
         let w = new_wires()
         scope {
             let desk = fork { desk_part(dir, w) ?? false }
-            let bad = State { new_task: TaskDraft { repo: plain.clone() }, ..lv_project_state(NO_PICKER) }
+            let bad = State { new_task: TaskDraft { repo: plain.clone() }, ..lv_project_state(NO_FOLDER_PICKER) }
             for c in update(mut bad, .OpenProject) { w.send(c) }
             let end = std.sys.Clock.now() + 8_000_000_000
             while bad.problem.is_empty() && std.sys.Clock.now() < end {
                 if w.news.recv_timeout(50_000_000) is .Ok(n) { take_news(mut bad, n) }
             }
             assert bad.problem.contains("is not a Git project") && bad.problem.contains(plain)
-            let good = State { new_task: TaskDraft { repo: repo.clone() }, ..lv_project_state(NO_PICKER) }
+            assert bad.folder_field && bad.new_task.repo == plain
+            let good = State { new_task: TaskDraft { repo: repo.clone() }, ..lv_project_state(NO_FOLDER_PICKER) }
             for c in update(mut good, .OpenProject) { w.send(c) }
             let end2 = std.sys.Clock.now() + 8_000_000_000
             while good.places.list.is_empty() && good.problem.is_empty() && std.sys.Clock.now() < end2 {
