@@ -1,0 +1,390 @@
+/// Rules for a task with a pull request at GitHub.
+namespace hades.core
+priv const PT_URL: str = "https://github.com/me/r/pull/43"
+priv const PT_SHOT: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.jpg"
+priv const PT_OLD: str = r#"[
+{"event_id":"d:1","task_id":"t1","actor":{"kind":"Person","id":"me"},"at_ms":1000,"version":1,"body":{"TaskCreated":{"title":"Add flag","repo":"/r","base_branch":"main","base_commit":"b0","local_network":false}}},
+{"event_id":"d:2","task_id":"t1","actor":{"kind":"Agent","id":"planner"},"at_ms":2000,"version":1,"body":{"SpecSubmitted":{"goal":"A flag","criteria":["parses","documented"],"test_command":"make test"}}},
+{"event_id":"d:3","task_id":"t1","actor":{"kind":"Person","id":"me"},"at_ms":3000,"version":1,"body":{"Approved":{"station":"Spec","commit":""}}},
+{"event_id":"d:4","task_id":"t1","actor":{"kind":"Agent","id":"planner"},"at_ms":4000,"version":1,"body":{"PlanSubmitted":{"steps":[{"text":"do it","files":["a.c"],"meets":[0,1]}]}}},
+{"event_id":"d:5","task_id":"t1","actor":{"kind":"Agent","id":"builder"},"at_ms":5000,"version":1,"body":{"Committed":{"commit":"c1"}}},
+{"event_id":"d:6","task_id":"t1","actor":{"kind":"Engine","id":"engine"},"at_ms":6000,"version":1,"body":{"TestFinished":{"commit":"c1","exit_code":0,"output":"ok"}}},
+{"event_id":"d:7","task_id":"t1","actor":{"kind":"Person","id":"me"},"at_ms":7000,"version":1,"body":{"MessageSent":{"text":"keep it simple"}}},
+{"event_id":"d:8","task_id":"t1","actor":{"kind":"Agent","id":"reviewer"},"at_ms":8000,"version":1,"body":{"Approved":{"station":"Review","commit":"c1"}}},
+{"event_id":"d:9","task_id":"t1","actor":{"kind":"Person","id":"me"},"at_ms":9000,"version":1,"body":{"Approved":{"station":"Merge","commit":"c1"}}},
+{"event_id":"d:10","task_id":"t1","actor":{"kind":"Engine","id":"engine"},"at_ms":10000,"version":1,"body":{"Merged":{"commit":"c1"}}}
+]"#
+priv fn pt_item(id: str, text: str) -> SentItem {
+    SentItem { id: id.clone(), who: "pat", place: "a.blood:1", text: text.clone() }
+}
+priv fn pt_many(n: u64) -> Vec<SentItem> {
+    let out: Vec<SentItem> = []
+    for i in 0..n { out.push(pt_item("comment:$i", "x")) }
+    out
+}
+priv fn pt_pull(sent: str) -> Pull {
+    Pull {
+        number: 43, url: PT_URL.clone(), branch: "add-flag", sent: sent.clone(), handled: [], asked: [], answers: [], watched: false, tries: 0, merged: ""
+    }
+}
+priv fn pt_ready(c: str) -> Vec<Event> {
+    let es = to_review(c)
+    es.push(ev(agent("reviewer"), .Approved { station: .Review, commit: c.clone() }))
+    es
+}
+priv fn pt_github(c: str) -> Vec<Event> {
+    let es = pt_ready(c)
+    es.push(ev(me(), .PullOpened { number: 43, url: PT_URL.clone(), branch: "add-flag", commit: c.clone() }))
+    es
+}
+priv fn pt_try(t: Task, by: Actor, body: Body) -> Option<RuleError> {
+    try {
+        let _ = apply(.Some(t.clone()), ev(by, body))?
+        .None
+    } catch { e => .Some(e) }
+}
+test "a person opens a pull request from a ready merge" {
+    let ready = pt_ready("c1")
+    let body: Body = .PullOpened { number: 43, url: PT_URL.clone(), branch: "add-flag", commit: "c1" }
+    assert broken(ready, ev(agent("reviewer"), body)) == .Some(.WrongActor)
+    assert broken(to_review("c1"), ev(me(), body)) == .Some(.WrongStation)
+    let merged = pt_try(replay(ready)?, engine(), .Merged { commit: "c1" })
+    assert merged == .Some(.NotApproved)
+    let local = pt_ready("c1")
+    local.push(ev(me(), .Approved { station: .Merge, commit: "c1" }))
+    assert broken(local, ev(me(), body)) == .Some(.NotReady)
+    for bad in [
+        Body.PullOpened { number: 0, url: PT_URL.clone(), branch: "b", commit: "c1" },
+        Body.PullOpened { number: 43, url: "", branch: "b", commit: "c1" },
+        Body.PullOpened { number: 43, url: PT_URL.clone(), branch: "", commit: "c1" },
+        Body.PullOpened { number: 43, url: PT_URL.clone(), branch: "b", commit: "" },
+    ] { assert broken(ready, ev(me(), bad)) == .Some(.EmptyValue) }
+    assert broken(ready, ev(me(), .PullOpened { number: 43, url: PT_URL.clone(), branch: "b", commit: "c0" })) == .Some(.StaleCommit)
+    let t = replay(pt_github("c1"))?
+    assert t.status == .OnGitHub && t.station == .Merge && t.merge_commit == ""
+    assert t.pull == .Some(pt_pull("c1"))
+    // A pull request already there refuses a second open.
+    let es = pt_github("c1")
+    es.push(ev(me(), .SentBack { text: "fix", items: [] }))
+    es.push(ev(agent("builder"), .Committed("c2")))
+    es.push(ev(engine(), .TestFinished { commit: "c2", exit_code: 0, output: "" }))
+    es.push(ev(agent("reviewer"), .Approved { station: .Review, commit: "c2" }))
+    assert broken(es, ev(me(), .PullOpened { number: 43, url: PT_URL.clone(), branch: "b", commit: "c2" })) == .Some(.NotReady)
+}
+test "a person updates a pull request with the new commit" {
+    let es = pt_github("c1")
+    let item = pt_item("comment:1", "fix it")
+    es.push(ev(me(), .SentBack { text: "", items: [item.clone()] }))
+    es.push(ev(agent("builder"), .Committed("c2")))
+    es.push(ev(agent("builder"), .AnswersDrafted { answers: [Answer { item: "comment:1", text: "done" }] }))
+    es.push(ev(engine(), .TestFinished { commit: "c2", exit_code: 0, output: "" }))
+    es.push(ev(agent("reviewer"), .Approved { station: .Review, commit: "c2" }))
+    let ready = replay(es)?
+    assert ready.station == .Merge && ready.status == .WaitingForPerson && ready.head == "c2" && ready.reviewed_commit == "c2"
+    assert broken(es, ev(agent("builder"), .PullUpdated { commit: "c2" })) == .Some(.WrongActor)
+    assert broken(to_review("c1"), ev(me(), .PullUpdated { commit: "c1" })) == .Some(.WrongStation)
+    assert broken(pt_ready("c1"), ev(me(), .PullUpdated { commit: "c1" })) == .Some(.NotReady)
+    assert broken(es, ev(me(), .PullUpdated { commit: "c1" })) == .Some(.StaleCommit)
+    assert broken(es, ev(me(), .PullUpdated { commit: "c2" })) == .None
+    es.push(ev(me(), .PullUpdated { commit: "c2" }))
+    let t = replay(es)?
+    assert t.status == .OnGitHub && t.pull == .Some(Pull { sent: "c2", handled: ["comment:1"], ..pt_pull("") })
+    assert t.pull is .Some(p) && p.asked.is_empty() && p.answers.is_empty() && p.handled == ["comment:1"]
+}
+test "a person sends work back to the team from a pull request" {
+    let on = pt_github("c1")
+    let base = replay(on)?
+    assert broken(on, ev(agent("builder"), .SentBack { text: "fix", items: [] })) == .Some(.WrongActor)
+    assert broken(pt_ready("c1"), ev(me(), .SentBack { text: "fix", items: [] })) == .Some(.NotReady)
+    let text_only = on.clone()
+    text_only.push(ev(me(), .MessageSent("before")))
+    text_only.push(ev(me(), .SentBack { text: "please fix", items: [] }))
+    let t = replay(text_only)?
+    assert t.station == .Build && t.status == .Queued && t.rounds == 0 && t.reviewed_commit == "" && t.merge_commit == ""
+    assert t.notes == ["before", "please fix"] && t.pull is .Some(p) && p.tries == 0 && p.asked.is_empty() && p.handled.is_empty()
+    let item = pt_item("comment:1", "fix it")
+    let items_only = on.clone()
+    items_only.push(ev(me(), .SentBack { text: "  ", items: [item.clone()] }))
+    let u = replay(items_only)?
+    assert u.station == .Build && u.status == .Queued && u.notes.is_empty()
+    assert u.pull == .Some(Pull { asked: [item.clone()], handled: ["comment:1"], ..pt_pull("c1") })
+    assert broken(items_only, ev(me(), .SentBack { text: "again", items: [] })) == .Some(.WrongStation)
+    let neither = on.clone()
+    neither.push(ev(me(), .SentBack { text: "", items: [] }))
+    let v = replay(neither)?
+    assert v.station == .Merge && v.status == .WaitingForPerson && v.pull == base.pull
+    let p = base.pull ?? pt_pull("c1")
+    let dirty = Task { rounds: 2, pull: .Some(Pull { tries: 2, ..p.clone() }), ..base.clone() }
+    let next = apply(.Some(dirty), ev(me(), .SentBack { text: "go", items: [] }))?
+    assert next.rounds == 0 && next.pull is .Some(r) && r.tries == 0
+}
+test "limits hold for a SentBack from any computer" {
+    let on = pt_github("c1")
+    let base = replay(on)?
+    let fifty = pt_many(50)
+    assert broken(on, ev(me(), .SentBack { text: "", items: fifty.clone() })) == .None
+    assert broken(on, ev(me(), .SentBack { text: "", items: pt_many(51) })) == .Some(.NotReady)
+    let max = std.text.repeat("x", 60_000u64)
+    let over = std.text.repeat("x", 60_001u64)
+    assert broken(on, ev(me(), .SentBack { text: max.clone(), items: [] })) == .None
+    assert broken(on, ev(me(), .SentBack { text: over.clone(), items: [] })) == .Some(.NotReady)
+    assert broken(on, ev(me(), .SentBack { text: "", items: [pt_item("comment:1", max)] })) == .None
+    assert broken(on, ev(me(), .SentBack { text: "", items: [pt_item("comment:1", over)] })) == .Some(.NotReady)
+    assert broken(on, ev(me(), .SentBack { text: "", items: [pt_item("", "x")] })) == .Some(.EmptyValue)
+    assert broken(on, ev(me(), .SentBack { text: "", items: [pt_item("other:1", "x")] })) == .Some(.EmptyValue)
+    assert broken(on, ev(me(), .SentBack { text: "", items: [pt_item("comment:1", "a"), pt_item("comment:1", "b")] })) == .Some(.NotReady)
+    let watched = pt_github("c1")
+    watched.push(ev(me(), .PullWatched { on: true }))
+    assert broken(watched, ev(engine(), .SentBack { text: "", items: [pt_item("", "x")] })) == .Some(.EmptyValue)
+    assert broken(watched, ev(engine(), .SentBack { text: "", items: pt_many(51) })) == .Some(.NotReady)
+    assert pt_try(base, me(), .SentBack { text: over, items: [] }) == .Some(.NotReady)
+}
+test "the engine sends a pull request's checks and comments back to work" {
+    let es = pt_github("c1")
+    es.push(ev(me(), .PullWatched { on: true }))
+    let base = replay(es)?
+    assert broken(es, ev(agent("builder"), .SentBack { text: "", items: [pt_item("comment:1", "x")] })) == .Some(.WrongActor)
+    assert broken(es, ev(engine(), .SentBack { text: "", items: [] })) == .Some(.EmptyValue)
+    assert broken(pt_github("c1"), ev(engine(), .SentBack { text: "", items: [pt_item("comment:1", "x")] })) == .Some(.NotReady)
+    let item = pt_item("comment:1", "x")
+    let handled = Task { pull: .Some(Pull { handled: ["comment:1"], ..pt_pull("c1") }), ..base.clone() }
+    assert pt_try(handled, engine(), .SentBack { text: "", items: [item.clone()] }) == .Some(.NotReady)
+    let full = Task { pull: .Some(Pull { watched: true, tries: MAX_TRIES, ..pt_pull("c1") }), ..base.clone() }
+    assert pt_try(full, engine(), .SentBack { text: "", items: [item.clone()] }) == .Some(.NotReady)
+    let two = Task { pull: .Some(Pull { watched: true, tries: 2, ..pt_pull("c1") }), ..base.clone() }
+    assert pt_try(two, engine(), .SentBack { text: "", items: [item.clone()] }) == .None
+    es.push(ev(engine(), .SentBack { text: "", items: [item.clone()] }))
+    let t = replay(es)?
+    assert t.station == .Build && t.status == .Queued && t.rounds == 0 && t.reviewed_commit == ""
+    assert t.pull == .Some(Pull { watched: true, tries: 1, asked: [item.clone()], handled: ["comment:1"], ..pt_pull("c1") })
+    assert broken(es, ev(engine(), .SentBack { text: "", items: [pt_item("comment:2", "y")] })) == .Some(.WrongStation)
+}
+test "agents draft answers only to asked comments and threads" {
+    let ask: Vec<SentItem> = [pt_item("comment:1", "fix"), pt_item("thread:2", "more"), pt_item("check:3", "log"), pt_item("review:4", "note")]
+    let es2 = pt_github("c1")
+    es2.push(ev(me(), .PullWatched { on: true }))
+    es2.push(ev(engine(), .SentBack { text: "", items: ask.clone() }))
+    let at_build = replay(es2)?
+    let es = es2.clone()
+    es.push(ev(agent("builder"), .Committed("c2")))
+    let at_test = replay(es)?
+    let valid: Vec<Answer> = [Answer { item: "comment:1", text: "Fixed" }, Answer { item: "thread:2", text: "Done" }]
+    assert broken(es, ev(me(), .AnswersDrafted { answers: valid.clone() })) == .Some(.WrongActor)
+    assert broken(es, ev(agent("reviewer"), .AnswersDrafted { answers: valid.clone() })) == .Some(.WrongActor)
+    assert pt_try(at_build, agent("builder"), .AnswersDrafted { answers: valid.clone() }) == .Some(.WrongStation)
+    assert pt_try(Task { station: .Review, ..at_test.clone() }, agent("builder"), .AnswersDrafted { answers: valid.clone() }) == .None
+    assert pt_try(Task { station: .Merge, ..at_test.clone() }, agent("builder"), .AnswersDrafted { answers: valid.clone() }) == .None
+    assert broken(to_review("c1"), ev(agent("builder"), .AnswersDrafted { answers: valid.clone() })) == .Some(.NotReady)
+    let bad_cases: Vec<Vec<Answer>> = [
+        [Answer { item: "comment:9", text: "x" }],
+        [Answer { item: "check:3", text: "x" }],
+        [Answer { item: "review:4", text: "x" }],
+        [Answer { item: "comment:1", text: max_answer_over() }],
+    ]
+    for bad in bad_cases { assert pt_try(at_test, agent("builder"), .AnswersDrafted { answers: bad.clone() }) == .Some(.NotReady) }
+    let es3 = es.clone()
+    es3.push(ev(agent("builder"), .AnswersDrafted { answers: valid.clone() }))
+    assert replay(es3)?.pull is .Some(p) && p.answers == valid
+    let more: Vec<Answer> = [Answer { item: "comment:1", text: std.text.repeat("x", 4_000u64) }]
+    es3.push(ev(agent("builder"), .AnswersDrafted { answers: more.clone() }))
+    assert replay(es3)?.pull is .Some(q) && q.answers == more
+}
+priv fn max_answer_over() -> str { std.text.repeat("x", 4_001u64) }
+test "a person switches watching on and off" {
+    let base = replay(pt_github("c1"))?
+    assert pt_try(base, agent("builder"), .PullWatched { on: true }) == .Some(.WrongActor)
+    assert pt_try(replay(pt_ready("c1"))?, me(), .PullWatched { on: true }) == .Some(.NotReady)
+    let off = Task { pull: .Some(Pull { tries: 2, ..pt_pull("c1") }), ..base.clone() }
+    let on = apply(.Some(off), ev(me(), .PullWatched { on: true }))?
+    assert on.pull == .Some(Pull { watched: true, tries: 0, ..pt_pull("c1") })
+    let was_on = Task { pull: .Some(Pull { watched: true, tries: 2, ..pt_pull("c1") }), ..base.clone() }
+    let stopped = apply(.Some(was_on), ev(me(), .PullWatched { on: false }))?
+    assert stopped.pull == .Some(Pull { watched: false, tries: 2, ..pt_pull("c1") })
+}
+test "only the engine records a merge or a close from GitHub" {
+    let base = replay(pt_github("c1"))?
+    let merged: Body = .PullMerged { commit: "m1" }
+    assert pt_try(base, me(), merged) == .Some(.WrongActor)
+    assert pt_try(base, agent("builder"), merged) == .Some(.WrongActor)
+    assert pt_try(replay(pt_ready("c1"))?, engine(), merged) == .Some(.NotReady)
+    assert pt_try(base, engine(), .PullMerged { commit: "" }) == .Some(.EmptyValue)
+    for status in [Status.Queued, .Running, .WaitingForPerson, .Paused, .Cancelled] {
+        let mixed = Task { status, ..base.clone() }
+        let t = apply(.Some(mixed), ev(engine(), merged))?
+        assert t.status == .Merged && t.pull is .Some(p) && p.merged == "m1"
+    }
+    let early = Task { station: .Spec, status: .Queued, ..base.clone() }
+    assert apply(.Some(early), ev(engine(), merged))?.status == .Merged
+    assert pt_try(Task { status: .Merged, ..base.clone() }, engine(), merged) == .Some(.Finished)
+    let closed: Body = .PullClosed
+    assert pt_try(base, me(), closed) == .Some(.WrongActor)
+    assert pt_try(replay(pt_ready("c1"))?, engine(), closed) == .Some(.NotReady)
+    let t = apply(.Some(base.clone()), ev(engine(), closed))?
+    assert t.status == .WaitingForPerson && t.station == .Merge && t.pull is .None
+    let next = apply(.Some(t), ev(me(), .Approved { station: .Merge, commit: "c1" }))?
+    assert next.merge_commit == "c1" && next.status == .Queued
+    let work = Task { station: .Build, status: .Queued, ..base.clone() }
+    let stays = apply(.Some(work), ev(engine(), closed))?
+    assert stays.station == .Build && stays.status == .Queued && stays.pull is .None
+    assert pt_try(Task { station: .Build, status: .Running, ..base.clone() }, engine(), closed) == .None
+}
+test "a task starts from somebody else's pull request" {
+    let body: Body = .PullTaskCreated {
+        title: "Fix #43: Add flag", repo: "/r", base_branch: "main", base_commit: "b0"
+        local_network: false, number: 43, url: PT_URL.clone(), branch: "fix-43", items: [pt_item("comment:1", "please")]
+    }
+    let t = replay([ev(me(), body)])?
+    assert t.title == "Fix #43: Add flag" && t.repo == "/r" && t.base_branch == "main" && t.base_commit == "b0" && !t.local_network
+    assert t.station == .Spec && t.status == .Queued && !t.is_goal && !t.is_sent()
+    assert t.pull == .Some(Pull {
+        number: 43, url: PT_URL.clone(), branch: "fix-43", sent: ""
+        handled: ["comment:1"], asked: [pt_item("comment:1", "please")], answers: [], watched: false, tries: 0, merged: ""
+    })
+    assert broken([], ev(agent("builder"), body)) == .Some(.WrongActor)
+    assert broken([], ev(me(), .PullTaskCreated {
+        title: " ", repo: "/r", base_branch: "main", base_commit: "b0"
+        local_network: false, number: 43, url: PT_URL.clone(), branch: "b", items: []
+    })) == .Some(.EmptyValue)
+    assert broken([], ev(me(), .PullTaskCreated {
+        title: "T", repo: "/r", base_branch: "main", base_commit: "b0"
+        local_network: false, number: 0, url: PT_URL.clone(), branch: "b", items: []
+    })) == .Some(.EmptyValue)
+    let es: Vec<Event> = [ev(me(), body)]
+    es.push(spec_done())
+    es.push(ev(me(), .Approved { station: .Spec, commit: "" }))
+    es.push(plan_done([0, 1]))
+    es.push(ev(agent("builder"), .Committed("c1")))
+    es.push(ev(engine(), .TestFinished { commit: "c1", exit_code: 0, output: "" }))
+    es.push(ev(agent("reviewer"), .Approved { station: .Review, commit: "c1" }))
+    let waiting = replay(es)?
+    assert waiting.station == .Merge && waiting.status == .WaitingForPerson && !waiting.is_sent()
+    es.push(ev(me(), .PullUpdated { commit: "c1" }))
+    let sent = replay(es)?
+    assert sent.status == .OnGitHub && sent.is_sent()
+    assert sent.pull == .Some(Pull {
+        number: 43, url: PT_URL.clone(), branch: "fix-43", sent: "c1"
+        handled: ["comment:1"], asked: [], answers: [], watched: false, tries: 0, merged: ""
+    })
+}
+test "merge approval, resume and reopen know about the pull request" {
+    let on_log = pt_github("c1")
+    let on = replay(on_log)?
+    assert pt_try(on, me(), .Approved { station: .Merge, commit: "c1" }) == .Some(.NotReady)
+    assert broken(on_log, ev(agent("builder"), .Cancelled { reason: "no" })) == .Some(.WrongActor)
+    let paused = on_log.clone()
+    paused.push(ev(engine(), .Paused { reason: "later" }))
+    paused.push(ev(me(), .Resumed { note: "go" }))
+    assert replay(paused)?.status == .OnGitHub
+    let cancelled = on_log.clone()
+    cancelled.push(ev(me(), .Cancelled { reason: "stop" }))
+    assert broken(cancelled, ev(agent("builder"), .Reopened { note: "go" })) == .Some(.WrongActor)
+    cancelled.push(ev(me(), .Reopened { note: "go on" }))
+    let back = replay(cancelled)?
+    assert back.status == .OnGitHub && back.station == .Merge && back.pull is .Some(_) && back.notes == ["go on"]
+    // Work done but not sent yet resumes to the person, not to GitHub.
+    let es = on_log.clone()
+    es.push(ev(me(), .SentBack { text: "fix", items: [] }))
+    es.push(ev(agent("builder"), .Committed("c2")))
+    es.push(ev(engine(), .TestFinished { commit: "c2", exit_code: 0, output: "" }))
+    es.push(ev(agent("reviewer"), .Approved { station: .Review, commit: "c2" }))
+    es.push(ev(engine(), .Paused { reason: "later" }))
+    es.push(ev(me(), .Resumed { note: "go" }))
+    let waiting = replay(es)?
+    assert waiting.status == .WaitingForPerson && waiting.station == .Merge && !waiting.is_sent()
+    let at_build = on.clone()
+    let moved = apply(.Some(Task { station: .Build, status: .Paused, ..at_build.clone() }), ev(me(), .Resumed { note: "" }))?
+    assert moved.station == .Build && moved.status == .Queued
+}
+test "a task on GitHub is not finished, needs nobody, and does no work, and a goal has no pull request" {
+    let on = replay(pt_github("c1"))?
+    assert !on.is_finished() && !waits_for_answer(on) && claim_of(on) is .None && on.is_sent()
+    assert !Task { head: "c2", ..on.clone() }.is_sent()
+    let goal = replay([ev(me(), .GoalCreated { title: "Big", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false })])?
+    assert goal.is_goal && goal.pull is .None
+    assert pt_try(goal, me(), .PullOpened { number: 1, url: PT_URL.clone(), branch: "b", commit: "c1" }) == .Some(.WrongStation)
+    assert pt_try(goal, me(), .PullUpdated { commit: "c1" }) == .Some(.WrongStation)
+    assert pt_try(goal, me(), .PullWatched { on: true }) == .Some(.NotReady)
+    assert pt_try(goal, engine(), .PullClosed) == .Some(.NotReady)
+    let parts: Vec<Part> = [
+        Part { title: "One", brief: "", builder: "", after: [] },
+        Part { title: "Two", brief: "", builder: "", after: [0] },
+    ]
+    let with_parts = Task { id: "g1", is_goal: true, status: .Merged, parts, ..goal.clone() }
+    let stands = part_stands(with_parts.clone(), [part_task(0, .OnGitHub)])
+    assert stands == [PartStand.Started { task: "g1-1" }, PartStand.Waits { on: [0] }]
+    assert due_parts(with_parts, [part_task(0, .OnGitHub)]).is_empty()
+}
+test "existing events on a task on GitHub say what may happen" {
+    let base = Task { visual: [VisualPage { criterion: 0, path: "/app" }], ..replay(pt_github("c1"))? }
+    let cases: Vec<(Actor, Body, Option<RuleError>)> = [
+        (me(), .TaskCreated { title: "T", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false }, .Some(.AlreadyCreated)), (me(), .FollowUpCreated { title: "T", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false, parent: "t1" }, .Some(.AlreadyCreated)),
+        (me(), .GoalCreated { title: "G", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false }, .Some(.AlreadyCreated)), (engine(), .PartCreated { title: "P", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false, goal: "g", brief: "", builder: "" }, .Some(.AlreadyCreated)),
+        (me(), .OwnerChanged { station: .Build, owner: person("pat") }, .None), (agent("planner"), .OwnerChanged { station: .Build, owner: agent("back_end") }, .Some(.WrongActor)),
+        (engine(), .StationStarted { station: .Merge }, .Some(.NotReady)), (agent("planner"), .SpecSubmitted { goal: "g", criteria: ["c"], test_command: "t" }, .Some(.WrongStation)),
+        (agent("planner"), .PlanSubmitted { steps: [] }, .Some(.WrongStation)), (agent("builder"), .Committed("c2"), .Some(.WrongStation)),
+        (engine(), .Committed("c2"), .Some(.WrongStation)), (engine(), .TestFinished { commit: "c1", exit_code: 0, output: "" }, .Some(.WrongStation)),
+        (me(), .Approved { station: .Merge, commit: "c1" }, .Some(.NotReady)), (agent("reviewer"), .Approved { station: .Review, commit: "c1" }, .Some(.WrongStation)),
+        (me(), .Rejected { station: .Merge, reason: "no" }, .None), (engine(), .Merged { commit: "c1" }, .Some(.NotApproved)),
+        (engine(), .Paused { reason: "later" }, .None), (me(), .Resumed { note: "go" }, .None),
+        (me(), .Cancelled { reason: "no" }, .None), (agent("builder"), .NetworkRequested { command: "npm ci" }, .Some(.NotReady)),
+        (me(), .NetworkApproved { command: "npm ci" }, .Some(.NotApproved)), (me(), .NetworkRefused { command: "npm ci", reason: "no" }, .Some(.NotApproved)),
+        (engine(), .NetworkUsed { command: "npm ci" }, .Some(.NotApproved)), (me(), .LocalNetworkChanged(true), .None),
+        (me(), .MessageSent { text: "hi" }, .None), (agent("builder"), .MessageSent { text: "hi" }, .Some(.WrongActor)),
+        (agent("builder"), .ToolCalled { call_id: "1", name: "search", input: "{}" }, .Some(.WrongActor)), (agent("builder"), .ToolFinished { call_id: "1", output: "x", failed: false }, .Some(.WrongActor)),
+        (agent("builder"), .TokensUsed { input: 1, output: 1 }, .Some(.WrongActor)), (me(), .Reopened { note: "go" }, .Some(.WrongStation)),
+        (me(), .VisualSet { pages: [] }, .Some(.WrongStation)), (engine(), .PictureTaken { path: "/app", commit: "b0", file: PT_SHOT.clone(), before: true }, .Some(.WrongStation)),
+        (engine(), .DesignerNamed { designer: agent("designer") }, .Some(.WrongStation)), (me(), .PartsSubmitted { parts: [] }, .Some(.WrongStation)),
+    ]
+    for (who, body, want) in cases { assert pt_try(base, who, body) == want }
+}
+test "existing events work on a task with a pull request at work" {
+    let es = pt_github("c1")
+    es.push(ev(me(), .SentBack { text: "fix", items: [pt_item("comment:1", "x")] }))
+    es.push(ev(agent("builder"), .StationStarted { station: .Build }))
+    let base = Task { visual: [VisualPage { criterion: 0, path: "/app" }], ..replay(es)? }
+    assert base.station == .Build && base.status == .Running && base.pull is .Some(_)
+    let cases: Vec<(Actor, Body, Option<RuleError>)> = [
+        (me(), .TaskCreated { title: "T", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false }, .Some(.AlreadyCreated)), (me(), .FollowUpCreated { title: "T", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false, parent: "t1" }, .Some(.AlreadyCreated)),
+        (me(), .GoalCreated { title: "G", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false }, .Some(.AlreadyCreated)), (engine(), .PartCreated { title: "P", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false, goal: "g", brief: "", builder: "" }, .Some(.AlreadyCreated)),
+        (me(), .OwnerChanged { station: .Build, owner: person("pat") }, .None),
+        (agent("planner"), .OwnerChanged { station: .Build, owner: agent("back_end") }, .Some(.WrongActor)), (agent("builder"), .StationStarted { station: .Build }, .Some(.NotReady)),
+        (agent("planner"), .SpecSubmitted { goal: "g", criteria: ["c"], test_command: "t" }, .Some(.WrongStation)), (agent("planner"), .PlanSubmitted { steps: [] }, .Some(.WrongStation)),
+        (agent("builder"), .Committed("c2"), .None), (engine(), .Committed("c2"), .Some(.WrongActor)),
+        (engine(), .TestFinished { commit: "c1", exit_code: 0, output: "" }, .Some(.WrongStation)), (me(), .Approved { station: .Merge, commit: "c1" }, .Some(.WrongStation)),
+        (agent("reviewer"), .Approved { station: .Review, commit: "c1" }, .Some(.WrongStation)), (me(), .Rejected { station: .Merge, reason: "no" }, .Some(.WrongStation)),
+        (engine(), .Merged { commit: "c1" }, .Some(.WrongStation)), (engine(), .Paused { reason: "later" }, .None),
+        (me(), .Resumed { note: "go" }, .None), (me(), .Cancelled { reason: "no" }, .None),
+        (agent("builder"), .NetworkRequested { command: "npm ci" }, .None), (me(), .NetworkApproved { command: "npm ci" }, .Some(.NotApproved)),
+        (me(), .NetworkRefused { command: "npm ci", reason: "no" }, .Some(.NotApproved)), (engine(), .NetworkUsed { command: "npm ci" }, .Some(.NotApproved)),
+        (me(), .LocalNetworkChanged(true), .None), (me(), .MessageSent { text: "hi" }, .None),
+        (agent("builder"), .MessageSent { text: "hi" }, .None), (agent("builder"), .ToolCalled { call_id: "1", name: "search", input: "{}" }, .None),
+        (agent("builder"), .ToolFinished { call_id: "1", output: "x", failed: false }, .None), (agent("builder"), .TokensUsed { input: 1, output: 1 }, .None),
+        (me(), .Reopened { note: "go" }, .Some(.WrongStation)), (me(), .VisualSet { pages: [] }, .Some(.WrongStation)),
+        (engine(), .PictureTaken { path: "/app", commit: "b0", file: PT_SHOT.clone(), before: true }, .Some(.WrongStation)),
+        (engine(), .DesignerNamed { designer: agent("designer") }, .Some(.WrongStation)), (me(), .PartsSubmitted { parts: [] }, .Some(.WrongStation)),
+    ]
+    for (who, body, want) in cases { assert pt_try(base, who, body) == want }
+    // The engine may still merge the base branch into a pull request task at Merge.
+    let waiting = pt_github("c1")
+    waiting.push(ev(me(), .SentBack { text: "fix", items: [] }))
+    waiting.push(ev(agent("builder"), .Committed("c2")))
+    waiting.push(ev(engine(), .TestFinished { commit: "c2", exit_code: 0, output: "" }))
+    waiting.push(ev(agent("reviewer"), .Approved { station: .Review, commit: "c2" }))
+    let next = apply(.Some(replay(waiting)?), ev(engine(), .Committed("c3")))?
+    assert next.station == .Test && next.status == .Queued && next.head == "c3"
+}
+test "an old log reads field for field as before" {
+    let log = std.json.decode<Vec<Event>>(PT_OLD)?
+    let t = replay(log)?
+    assert t.id == "t1" && t.title == "Add flag" && t.repo == "/r" && t.base_branch == "main" && t.base_commit == "b0"
+    assert !t.local_network && t.station == .Merge && t.status == .Merged && t.owners.is_empty()
+    assert t.goal == "A flag" && t.criteria == ["parses", "documented"] && t.test_command == "make test"
+    assert t.visual.is_empty() && t.pictures.is_empty()
+    assert t.steps == [PlanStep { text: "do it", files: ["a.c"], meets: [0, 1] }]
+    assert t.head == "c1" && t.authors == [agent("builder")] && t.rounds == 0
+    assert t.reviewed_commit == "c1" && t.merge_commit == "c1" && t.last_reason == ""
+    assert t.network_asked == "" && t.network_allowed == "" && t.notes == ["keep it simple"]
+    assert t.tokens == 0 && t.spent == 0 && t.parent == "" && t.designer == ""
+    assert !t.is_goal && t.parts.is_empty() && t.part_of == "" && t.brief == ""
+    assert t.events == 10 && t.pull is .None
+}
