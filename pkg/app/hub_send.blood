@@ -1,0 +1,409 @@
+/// The hub's writes: opening a pull request, putting a project on GitHub, and the lists beside the forms.
+namespace hades.app
+
+priv fn hub_did(w: Wires, what: str, why: str) {
+    let _ = w.news.try_send(.Hub(.Did { what: what.clone(), why: why.clone() }))
+}
+
+priv fn github_words(e: hades.github.GitHubError) -> str {
+    match e {
+        .NoAnswer => "GitHub did not answer. Check your connection and try again.",
+        .Unclear => "GitHub did not answer clearly. Try again.",
+        .WaitUntil { at_s } => {
+            let ns = (at_s * 1_000_000_000u64).to_i64()
+            let dt = std.time.utc(std.time.Timestamp { ns })
+            "GitHub asks to wait until ${std.time.format_civil(dt, "%H:%M")} UTC."
+        }
+        .ConnectAgain => "GitHub ended the connection. Connect again.",
+        .NotFound => "GitHub could not find that.",
+        .MayNotUse => "Hades may not use that project.",
+        .Refused { why } => why.clone(),
+    }
+}
+
+priv fn fail_github(w: Wires, mut h: HubRun, what: str, e: hades.github.GitHubError) {
+    let why = github_words(e.clone())
+    match e {
+        .WaitUntil { at_s } => h.wait_until = at_s,
+        .ConnectAgain => {
+            h.login = ""
+            h.stopped = true
+            let _ = w.news.try_send(.Hub(.NotConnected { why: why.clone() }))
+        }
+        _ => {}
+    }
+    hub_did(w, what, why)
+}
+
+priv fn ask_token(
+    places: hades.connect.Places, w: Wires, mut h: HubRun, what: str
+) -> Option<str> needs { http.Call, ui.desktop.CredentialHost, std.sys.Clock, charon.crypto.System } {
+    match try hades.connect.github_token(places) {
+        .Ok(t) => .Some(t),
+        .Err(e) => {
+            let why = hades.app.github_trouble_sentence(e)
+            if e is .SignInAgain {
+                h.login = ""
+                h.stopped = true
+                let _ = w.news.try_send(.Hub(.NotConnected { why: why.clone() }))
+            }
+            hub_did(w, what, why)
+            .None
+        }
+    }
+}
+
+priv fn current_task(id: str) -> Option<hades.core.Task> needs { sql.Db } {
+    let got: Option<hades.core.Task> = try { replay_task(id)? } catch {
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation
+        | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction
+        | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => .None,
+        hades.engine.StoreError.Unreadable { .. } => .None,
+    }
+    got
+}
+
+priv fn git_form_words(why: str) -> str {
+    if why == GIT_UNREAD { GIT_UNREAD_HUB.clone() } else { why }
+}
+
+/// The source project's GitHub name and address, from origin or its one GitHub remote.
+priv fn send_open(
+    dir: str, places: hades.connect.Places, w: Wires, mut h: HubRun, remote: HubRemote,
+    task: str, commit: str, title: str, body: str, branch: str, draft: bool, ticked: bool,
+    to: str, private: bool
+) needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call, ui.desktop.CredentialHost, charon.crypto.System } {
+    let .Some(t) = current_task(task.clone()) else {
+        hub_did(w, "open", "This task is not here any more.")
+        return
+    }
+    if t.head != commit || t.reviewed_commit != commit || !(t.station is .Merge) || !(t.status is .WaitingForPerson) {
+        match t.pull {
+            .Some(p) => if t.status is .OnGitHub && t.head == commit && p.branch == branch {
+                hub_did(w, "open", "")
+                return
+            },
+            .None => {}
+        }
+        hub_did(w, "open", "The task has moved on. Look at it again before you send it.")
+        return
+    }
+    let auto = match send_automation(t.repo.clone(), t.base_commit.clone(), commit.clone()) {
+        .Ok(files) => files,
+        .Err(_) => { hub_did(w, "open", GIT_UNREAD_HUB.clone()); return }
+    }
+    if auto.len() > 0u64 && !ticked {
+        hub_did(w, "open", "These files run on GitHub and may use this project's passwords. Read them before you send.")
+        return
+    }
+    let .Some(rg) = repo_git(t.repo.clone()) else {
+        hub_did(w, "open", "This project is not on GitHub.")
+        return
+    }
+    let (owner, name) = owner_name(rg.name.clone())
+    if std.text.lower(rg.name.clone()) != std.text.lower(to.clone()) {
+        hub_did(w, "open", ADDRESS_CHANGED.clone())
+        return
+    }
+    let .Some(token) = ask_token(places.clone(), w, mut h, "open") else { return }
+    let g = hades.github.GitHub { api: places.github_api.clone(), token: token.clone() }
+    let project = match try hades.github.GitHub.list(g.clone(), owner.clone(), name.clone()) {
+        .Ok((p, _)) => p,
+        .Err(e) => {
+            fail_github(w, mut h, "open", e)
+            return
+        }
+    }
+    if project.private != private {
+        hub_did(w, "open", ADDRESS_CHANGED.clone())
+        return
+    }
+    if !project.may_write {
+        hub_did(w, "open", "Hades may not write to ${rg.name}.")
+        return
+    }
+    let r = remote_of(dir, rg.url.clone(), token.clone(), remote.clone())
+    match try hades.engine.fetch_base(t.repo.clone(), r.clone(), t.base_branch.clone(), { => !w.hub.is_closed() }) {
+        .Ok(_) => {}
+        .Err(e) => {
+            match e { hades.engine.RemoteError.Failed { why } => hub_did(w, "open", why) }
+            return
+        }
+    }
+    match hades.engine.push_new(t.repo.clone(), r, t.clone(), branch.clone(), commit.clone(), { => !w.hub.is_closed() }) {
+        .Done => {}
+        .Taken => { hub_did(w, "open", "That branch name is taken. Choose another title."); return }
+        .Behind => { hub_did(w, "open", "That branch has work of its own. Bring it up to date first."); return }
+        .Refused { why } => { hub_did(w, "open", why); return }
+        .NoAnswer => { hub_did(w, "open", "GitHub did not answer. Check your connection and try again."); return }
+    }
+    let found = match try hades.github.GitHub.find(g.clone(), owner.clone(), name.clone(), branch.clone()) {
+        .Ok(o) => o,
+        .Err(e) => {
+            fail_github(w, mut h, "open", e)
+            return
+        }
+    }
+    let opened = match found {
+        .Some(o) => o,
+        .None => {
+            let attempt = try hades.github.GitHub.open(
+                g.clone(), project.id.clone(), t.base_branch.clone(), branch.clone(),
+                title.clone(), body.clone(), draft
+            )
+            match attempt {
+                .Ok(o) => o,
+                .Err(e) => {
+                    if e is .Unclear {
+                        match try hades.github.GitHub.find(g.clone(), owner.clone(), name.clone(), branch.clone()) {
+                            .Ok(.Some(o)) => o,
+                            _ => {
+                                fail_github(w, mut h, "open", e)
+                                return
+                            }
+                        }
+                    } else {
+                        fail_github(w, mut h, "open", e)
+                        return
+                    }
+                }
+            }
+        }
+    }
+    let _ = w.commands.try_send(.RecordPull {
+        task: t.id.clone(), person: true, why: "",
+        body: .PullOpened { number: opened.number, url: opened.url.clone(), branch: branch.clone(), commit: commit.clone() }
+    })
+}
+
+priv fn ensure_origin(repo: str, owner: str, name: str) -> std.Result<(), str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let place = hades.engine.repo_place(repo.clone())
+    let got: std.Result<hades.engine.GitOut, str> = try {
+        .Ok(hades.engine.git_raw(place.clone(), ["remote", "get-url", "origin"], true)?)
+    } catch {
+        hades.engine.GitError.Failed { .. } => .Err("The project's origin could not be checked."),
+        std.sys.IoError { .. } => .Err("The project's origin could not be checked."),
+    }
+    match got {
+        .Err(why) => return .Err(why),
+        .Ok(out) => if out.code == 0u8 && !out.text.trim().is_empty() { return .Ok(()) },
+    }
+    let url = "https://github.com/$owner/$name.git"
+    let added: std.Result<hades.engine.GitOut, str> = try {
+        .Ok(hades.engine.git_raw(place, ["remote", "add", "origin", url], true)?)
+    } catch {
+        hades.engine.GitError.Failed { .. } => .Err("The project's origin could not be added."),
+        std.sys.IoError { .. } => .Err("The project's origin could not be added."),
+    }
+    match added {
+        .Err(why) => .Err(why),
+        .Ok(out) => if out.code == 0u8 {
+            .Ok(())
+        } else {
+            let line = charon.core.one_line(out.text.trim(), 300u64)
+            if line.is_empty() { .Err("The project's origin could not be added.") } else { .Err(line) }
+        },
+    }
+}
+
+priv enum MakeEnd {
+    Made { project: hades.github.Project }
+    Taken
+    BadName
+    Failed { e: hades.github.GitHubError }
+}
+
+priv fn put_on_make(
+    g: hades.github.GitHub, owner: str, name: str, private: bool
+) -> MakeEnd needs { http.Call, std.sys.Clock } {
+    let seen: std.Result<(hades.github.Project, Vec<hades.github.PullLine>), hades.github.GitHubError> = try {
+        .Ok(hades.github.GitHub.list(g.clone(), owner.clone(), name.clone())?)
+    } catch { e => .Err(e) }
+    match seen {
+        .Ok(_) => return .Taken,
+        .Err(e) => if !(e is .NotFound) { return .Failed { e } },
+    }
+    let attempt: std.Result<hades.github.Project, hades.github.GitHubError> = try {
+        .Ok(hades.github.GitHub.make_project(g.clone(), owner.clone(), name.clone(), private)?)
+    } catch { e => .Err(e) }
+    let e = match attempt {
+        .Ok(project) => return .Made { project },
+        .Err(e) => e,
+    }
+    if e is .Unclear {
+        let listed: std.Result<Vec<hades.github.Project>, hades.github.GitHubError> = try {
+            .Ok(hades.github.GitHub.projects(g.clone())?)
+        } catch { e2 => .Err(e2) }
+        match listed {
+            .Ok(all) => {
+                let want = std.text.lower("$owner/$name")
+                for p in all {
+                    if std.text.lower(p.name.clone()) == want { return .Made { project: p.clone() } }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    match e {
+        .Refused { why } => {
+            let low = std.text.lower(why.clone())
+            if why == "The owner or project name is not allowed." { .BadName }
+            else if why == "Repository creation failed." || low.contains("already exists") || low.contains("name already exists") { .Taken }
+            else { .Failed { e } }
+        }
+        _ => .Failed { e },
+    }
+}
+
+priv fn send_put_on(
+    dir: str, places: hades.connect.Places, w: Wires, mut h: HubRun, remote: HubRemote,
+    repo: str, owner: str, name: str, private: bool, branch: str, commit: str, ticked: bool
+) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call, ui.desktop.CredentialHost, charon.crypto.System } {
+    match origin_host_sentence(repo.clone()) {
+        .Err(_) => { hub_did(w, "put_on", GIT_UNREAD_HUB.clone()); return }
+        .Ok(.Some(sentence)) => { hub_did(w, "put_on", sentence); return }
+        .Ok(.None) => {}
+    }
+    let branch_now = branch_on_show(repo.clone())
+    if branch_now.is_empty() { hub_did(w, "put_on", NO_BRANCH.clone()); return }
+    let commit_now = match commit_on_show_result(repo.clone(), branch_now.clone()) {
+        .Ok(c) => c,
+        .Err(why) => { hub_did(w, "put_on", git_form_words(why)); return }
+    }
+    if commit_now.is_empty() { hub_did(w, "put_on", NO_COMMIT.clone()); return }
+    if branch_now != branch || commit_now != commit {
+        hub_did(w, "put_on", SEND_MOVED.clone())
+        return
+    }
+    let secrets = match secret_files_in_commit(repo.clone(), commit.clone()) {
+        .Ok(list) => list,
+        .Err(_) => { hub_did(w, "put_on", GIT_UNREAD_HUB.clone()); return }
+    }
+    if secrets.len() > 0u64 && !ticked {
+        hub_did(w, "put_on", "These files look like they hold passwords or keys. Everybody who can see the project can read them.")
+        return
+    }
+    let .Some(token) = ask_token(places.clone(), w, mut h, "put_on") else { return }
+    let g = hades.github.GitHub { api: places.github_api.clone(), token: token.clone() }
+    let known = match h.put_on_made.clone() {
+        .Some(old) => old.0 == repo && old.1 == owner && old.2 == name && old.3 == private,
+        .None => false,
+    }
+    if !known {
+        match put_on_make(g, owner.clone(), name.clone(), private) {
+            .Made { project } => {
+                if project.private != private {
+                    let word = if project.private { "private" } else { "public" }
+                    hub_did(w, "put_on", "GitHub made $owner/$name $word. Nothing was sent. Change that at GitHub or choose another name.")
+                    return
+                }
+                h.put_on_made = .Some((repo.clone(), owner.clone(), name.clone(), private, project.id.clone()))
+            }
+            .Taken => { hub_did(w, "put_on_taken", "$owner/$name is there already. Choose another name."); return }
+            .BadName => { hub_did(w, "put_on_taken", "That name cannot be used."); return }
+            .Failed { e } => { fail_github(w, mut h, "put_on", e); return }
+        }
+    }
+    let url = "https://github.com/$owner/$name.git"
+    let r = remote_of(dir, url.clone(), token.clone(), remote.clone())
+    let fake = hades.core.Task {
+        id: "put-on", title: "Put on GitHub", repo: repo.clone(),
+        base_branch: branch.clone(), base_commit: commit.clone(),
+    }
+    match hades.engine.push_new(repo.clone(), r, fake, branch.clone(), commit.clone(), { => !w.hub.is_closed() }) {
+        .Done => {}
+        .Taken => { hub_did(w, "put_on", "That branch name is taken on GitHub."); return }
+        .Behind => { hub_did(w, "put_on", "That branch has work on GitHub of its own."); return }
+        .Refused { why } => { hub_did(w, "put_on", why); return }
+        .NoAnswer => { hub_did(w, "put_on", "GitHub did not answer. Check your connection and try again."); return }
+    }
+    match ensure_origin(repo.clone(), owner.clone(), name.clone()) {
+        .Ok(_) => {}
+        .Err(why) => { hub_did(w, "put_on", why); return }
+    }
+    h.put_on_made = .None
+    hub_did(w, "put_on", "")
+}
+
+priv fn send_projects(
+    places: hades.connect.Places, w: Wires, mut h: HubRun
+) needs { http.Call, ui.desktop.CredentialHost, std.sys.Clock, charon.crypto.System } {
+    let .Some(token) = ask_token(places.clone(), w, mut h, "projects") else { return }
+    let g = hades.github.GitHub { api: places.github_api.clone(), token }
+    match try hades.github.GitHub.projects(g) {
+        .Ok(all) => { let _ = w.news.try_send(.Hub(.Projects { all })) }
+        .Err(e) => fail_github(w, mut h, "projects", e),
+    }
+}
+
+priv fn send_accounts(
+    places: hades.connect.Places, w: Wires, mut h: HubRun
+) needs { http.Call, ui.desktop.CredentialHost, std.sys.Clock, charon.crypto.System } {
+    let .Some(token) = ask_token(places.clone(), w, mut h, "accounts") else { return }
+    let g = hades.github.GitHub { api: places.github_api.clone(), token }
+    match try hades.github.GitHub.accounts(g) {
+        .Ok(all) => { let _ = w.news.try_send(.Hub(.Accounts { all })) }
+        .Err(e) => fail_github(w, mut h, "accounts", e),
+    }
+}
+
+priv fn copy_failed(w: Wires, why: str) {
+    let _ = w.news.try_send(.Start(.Failed { why: why.clone() }))
+}
+
+priv fn send_copy(
+    places: hades.connect.Places, w: Wires, mut h: HubRun, name: str, place: str
+) needs { http.Call, ui.desktop.CredentialHost, std.sys.Clock, charon.crypto.System } {
+    let typed = "https://github.com/$name"
+    let from = match hades.core.read_address(typed) {
+        .Ok(c) => c,
+        .Err(why) => { copy_failed(w, why); return }
+    }
+    let token = match try hades.connect.github_token(places) {
+        .Ok(t) => t,
+        .Err(e) => {
+            if e is .SignInAgain {
+                h.login = ""
+                h.stopped = true
+                let why = hades.app.github_trouble_sentence(e)
+                let _ = w.news.try_send(.Hub(.NotConnected { why: why.clone() }))
+            }
+            copy_failed(w, hades.app.github_trouble_sentence(e))
+            return
+        }
+    }
+    let _ = w.starts.try_send(StartJob.Copy {
+        address: from.url.clone(), place: place.clone(), token: Secret { text: token.clone() }
+    })
+}
+
+/// Handles the asks that do something at GitHub or look up what a form needs.
+pub fn hub_send_ask(
+    dir: str, places: hades.connect.Places, w: Wires, mut h: HubRun, remote: HubRemote, ask: HubAsk
+) needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call, ui.desktop.CredentialHost, charon.crypto.System } {
+    let wait_until = h.wait_until
+    if now_s() < wait_until {
+        let why = github_words(.WaitUntil { at_s: wait_until })
+        match ask.clone() {
+            .Open { .. } => hub_did(w, "open", why),
+            .PutOn { .. } => hub_did(w, "put_on", why),
+            .Projects { .. } => hub_did(w, "projects", why),
+            .Accounts => hub_did(w, "accounts", why),
+            .Copy { .. } => copy_failed(w, why),
+            _ => {}
+        }
+        return
+    }
+    match ask {
+        .Open { task, commit, title, body, branch, draft, ticked, to, private } => {
+            send_open(dir, places.clone(), w, mut h, remote.clone(), task, commit, title, body, branch, draft, ticked, to, private)
+        }
+        .PutOn { repo, owner, name, private, branch, commit, ticked } => {
+            send_put_on(dir, places.clone(), w, mut h, remote.clone(), repo, owner, name, private, branch, commit, ticked)
+        }
+        .Projects { search: _ } => send_projects(places.clone(), w, mut h),
+        .Accounts => send_accounts(places.clone(), w, mut h),
+        .Copy { name, place } => send_copy(places.clone(), w, mut h, name, place),
+        _ => {}
+    }
+}

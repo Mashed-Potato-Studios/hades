@@ -1,0 +1,179 @@
+/// More hub sends: automation files, a task that moved on, and the copy credential file.
+namespace hades.app
+
+test "Open refuses automation files without a tick and opens after the tick" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-open-auto")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = hs_make_repo(tmp.path(), true)?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        hs_seed_merge(r.repo.clone(), r.base.clone(), r.head.clone())?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4520)
+        let hr = HubRemote { url: "file://${r.bare}", allow_file: true }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(HubAsk.Open {
+                task: "t1", commit: r.head.clone(), title: "Show tides", body: "Body",
+                branch: "show-tides", draft: false, ticked: false, to: "you/tidepool", private: true
+            })
+            let (what1, why1) = hs_wait_did(w, 4_000_000_000)
+            assert what1 == "open" && why1.contains("These files run on GitHub and may use this project's passwords")
+            assert !hs_sh("git --git-dir='${r.bare}' show-ref --verify --quiet refs/heads/show-tides")
+            assert hs_drain(log).is_empty()
+            let _ = w.hub.try_send(HubAsk.Open {
+                task: "t1", commit: r.head.clone(), title: "Show tides", body: "Body",
+                branch: "show-tides", draft: false, ticked: true, to: "you/tidepool", private: true
+            })
+            let cmd2 = hs_wait_command(w, 5_000_000_000)
+            assert cmd2 is .Some(.RecordPull { .. })
+            assert hs_sh("git --git-dir='${r.bare}' show-ref --verify --quiet refs/heads/show-tides")
+            assert hs_drain_cmds(w).is_empty()
+            let logs = hs_drain(log)
+            assert hs_count(logs.clone(), "createPullRequest") == 1u64
+            assert hs_count(logs.clone(), HS_TOKEN) == 0u64
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "Open refuses a task that has moved on at the hub with the agreed sentence" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-open-moved")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        hs_seed_merge("/r", "b0", "movedcommit")?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4521)
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, HubRemote {}, control, log) ?? false }
+            let _ = w.hub.try_send(HubAsk.Open {
+                task: "t1", commit: "oldcommit", title: "Show tides", body: "Body",
+                branch: "show-tides", draft: false, ticked: true, to: "you/tidepool", private: true
+            })
+            let (what, why) = hs_wait_did(w, 4_000_000_000)
+            assert what == "open" && why == "The task has moved on. Look at it again before you send it."
+            assert hs_drain(log).is_empty()
+            assert hs_drain_cmds(w).is_empty()
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "a copy credential file is private, holds the token and is removed after the one command" {
+    provide { HsRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-copy-auth")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let requests = "${tmp.path()}/requests"
+        let got = hades.engine.copy_auth(requests.clone(), HS_TOKEN)
+        let .Some(auth) = got else { assert false; return }
+        assert hs_tree_has(requests.clone(), HS_TOKEN)
+        assert hs_sh("test \"$(if [ \"$(uname)\" = Darwin ]; then stat -f %Lp '${auth.folder}/cred'; else stat -c %a '${auth.folder}/cred'; fi)\" = 600")
+        let token_in_config = false
+        for c in auth.extra.config.clone() {
+            if c.contains(HS_TOKEN.clone()) { token_in_config = true }
+        }
+        assert !token_in_config && auth.extra.config.any { c => c.contains("credential.helper=store --file=") }
+        hades.engine.drop_copy_auth(auth)
+        assert !hs_tree_has(requests.clone(), HS_TOKEN)
+        assert hp_dir_empty(requests)
+    }
+}
+
+test "Open stops after finding nothing before it opens, and then opens once" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-open-failcreate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = hs_make_repo(tmp.path(), true)?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        hs_seed_merge(r.repo.clone(), r.base.clone(), r.head.clone())?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4522)
+        let hr = HubRemote { url: "file://${r.bare}", allow_file: true }
+        let ask = HubAsk.Open {
+            task: "t1", commit: r.head.clone(), title: "Show tides", body: "Body",
+            branch: "show-tides", draft: false, ticked: true, to: "you/tidepool", private: true
+        }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            let _ = control.try_send("mode:fail-create")
+            let _ = w.hub.try_send(ask.clone())
+            let (what1, why1) = hs_wait_did(w, 5_000_000_000)
+            assert what1 == "open" && !why1.is_empty()
+            assert hs_sh("git --git-dir='${r.bare}' show-ref --verify --quiet refs/heads/show-tides")
+            assert hs_drain_cmds(w).is_empty()
+            let _ = control.try_send("mode:ok")
+            let _ = w.hub.try_send(ask.clone())
+            let cmd2 = hs_wait_command(w, 5_000_000_000)
+            assert cmd2 is .Some(.RecordPull { .. })
+            assert hs_drain_cmds(w).is_empty()
+            let logs = hs_drain(log)
+            assert hs_count(logs.clone(), "PR @") == 1u64
+            assert hs_count(logs.clone(), "CREATE @") == 1u64
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+
+test "Open refuses a branch name that Git would not take" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-open-badb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = hs_make_repo(tmp.path(), true)?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir.clone())?
+        hs_put_record(28800)
+        hades.engine.open_store()?
+        hs_seed_merge(r.repo.clone(), r.base.clone(), r.head.clone())?
+        let w = new_wires()
+        let control = std.sync.Channel.unbounded<str>()
+        let log = std.sync.Channel.unbounded<str>()
+        let places = hs_places(4523)
+        let hr = HubRemote { url: "file://${r.bare}", allow_file: true }
+        scope {
+            let hub = fork { hs_part(dir.clone(), places.clone(), w, hr.clone(), control, log) ?? false }
+            let _ = w.hub.try_send(HubAsk.Open {
+                task: "t1", commit: r.head.clone(), title: "Show tides", body: "Body",
+                branch: "bad branch", draft: false, ticked: true, to: "you/tidepool", private: true
+            })
+            let (what, why) = hs_wait_did(w, 5_000_000_000)
+            assert what == "open" && why == "That branch name cannot be used."
+            assert hs_drain_cmds(w).is_empty()
+            let logs = hs_drain(log)
+            assert hs_count(logs.clone(), "createPullRequest") == 0u64
+            close_hub(w)
+            assert hub.join_ok()
+        }
+        std.sync.Channel.release(move control)
+        std.sync.Channel.release(move log)
+        drop_wires(move w)
+    }
+}
+

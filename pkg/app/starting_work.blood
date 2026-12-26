@@ -7,7 +7,7 @@ pub enum StartJob {
     Create { name: str, place: str }
     Look { folder: str }
     StartGit { folder: str, files: Vec<str>, write_ignore: bool }
-    Copy { address: str, place: str }
+    Copy { address: str, place: str, token: Secret = Secret {} }
 }
 
 /// What the starts thread tells the window.
@@ -38,10 +38,6 @@ pub fn start_stopped(w: Wires) -> bool {
         .Err(.Empty) => false,
         .Err(.Closed) => true,
     }
-}
-
-priv fn drain_stops(w: Wires) {
-    while w.start_stop.try_recv() is .Ok(_) {}
 }
 
 /// Runs one starting job and tells the window how it ended.
@@ -96,7 +92,7 @@ fn run_start_job(move job: StartJob, w: Wires, dir: str) needs { std.sys.Process
                 .Err(why) => start_tell(w, .Failed { why: why.clone() }),
             }
         }
-        .Copy { address, place } => {
+        .Copy { address, place, token } => {
             start_tell(w, .Busy { text: START_COPY_BUSY.clone() })
             let from = match hades.core.read_address(address.clone()) {
                 .Ok(c) => c,
@@ -105,14 +101,36 @@ fn run_start_job(move job: StartJob, w: Wires, dir: str) needs { std.sys.Process
                     return
                 },
             }
-            let got: std.Result<hades.engine.CopyEnd, str> = try {
-                .Ok(hades.engine.copy_project(
-                    from, place.clone(), hades.engine.GitExtra {},
-                    { text => start_tell(w, .Busy { text: text.clone() }) },
-                    { => !start_stopped(w) },
-                )?)
-            } catch {
-                hades.engine.StartError.Refused { why } => .Err(why.clone()),
+            let got: std.Result<hades.engine.CopyEnd, str> = if token.text.is_empty() {
+                try {
+                    .Ok(hades.engine.copy_project(
+                        from, place.clone(), hades.engine.GitExtra {},
+                        { text => start_tell(w, .Busy { text: text.clone() }) },
+                        { => !start_stopped(w) },
+                    )?)
+                } catch {
+                    hades.engine.StartError.Refused { why } => .Err(why.clone()),
+                }
+            } else {
+                let auth = match hades.engine.copy_auth("${dir}/requests", token.text.clone()) {
+                    .Some(a) => a,
+                    .None => {
+                        start_tell(w, .Failed { why: "The GitHub sign-in could not be prepared for copying." })
+                        return
+                    },
+                }
+                let extra = auth.extra.clone()
+                let done: std.Result<hades.engine.CopyEnd, str> = try {
+                    .Ok(hades.engine.copy_project(
+                        from, place.clone(), extra,
+                        { text => start_tell(w, .Busy { text: text.clone() }) },
+                        { => !start_stopped(w) },
+                    )?)
+                } catch {
+                    hades.engine.StartError.Refused { why } => .Err(why.clone()),
+                }
+                hades.engine.drop_copy_auth(auth)
+                done
             }
             match got {
                 .Ok(.Copied { repo, submodules }) => start_tell(w, .Copied { repo, submodules }),
@@ -131,12 +149,20 @@ priv fn run_starts_with(dir: str, w: Wires, run: |StartJob| -> ()) needs { std.s
         match w.starts.recv_timeout(START_WAIT_NS) {
             .Ok(job) => {
                 if w.starts.is_closed() { break }
-                drain_stops(w)
+                if start_stopped(w) {
+                    while w.start_stop.try_recv() is .Ok(_) {}
+                    continue
+                }
                 run(job)
+                while w.start_stop.try_recv() is .Ok(_) {}
                 if w.starts.is_closed() { break }
             }
             .Err(.Closed) => break,
-            .Err(.Timeout) => if w.starts.is_closed() { break },
+            .Err(.Timeout) => {
+                if w.starts.is_closed() { break }
+                // Nothing runs and nothing waits: a Stop left here came too late, and must not skip the next job.
+                while w.start_stop.try_recv() is .Ok(_) {}
+            }
         }
     }
 }
