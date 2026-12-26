@@ -93,6 +93,7 @@ priv fn create(e: Event) -> Task fails { RuleError } {
             }
         }
         .GoalCreated { .. } | .PartCreated { .. } => create_for_goal(e)?
+        .PullTaskCreated { .. } => create_pull_task(e)?
         _ => fail .NotCreated
     }
 }
@@ -128,7 +129,7 @@ priv fn change_owner(t: Task, by: Actor, s: Station, owner: Actor) -> Task fails
 }
 
 priv fn commit(t: Task, by: Actor, c: str) -> Task fails { RuleError } {
-    let base_moved = t.station is .Merge && by.kind is .Engine
+    let base_moved = t.station is .Merge && by.kind is .Engine && !(t.status is .OnGitHub)
     require(t.station is .Build || base_moved, .WrongStation)?
     require(base_moved || by == t.owner_of(.Build), .WrongActor)?
     require(!c.is_empty(), .EmptyValue)?
@@ -162,6 +163,7 @@ priv fn approve(t: Task, by: Actor, s: Station, c: str) -> Task fails { RuleErro
         }
         .Merge => {
             require(by.kind is .Person, .WrongActor)?
+            require(t.pull is .None, .NotReady)?
             require(c == t.head && c == t.reviewed_commit, .StaleCommit)?
             Task { status: .Queued, merge_commit: c.clone(), ..t.clone() }
         }
@@ -206,7 +208,7 @@ priv fn name_designer(t: Task, by: Actor, designer: Actor) -> Task fails { RuleE
 
 priv fn step(t: Task, by: Actor, body: Body) -> Task fails { RuleError } {
     match body {
-        .TaskCreated { .. } | .FollowUpCreated { .. } | .GoalCreated { .. } | .PartCreated { .. } => fail .AlreadyCreated
+        .TaskCreated { .. } | .FollowUpCreated { .. } | .GoalCreated { .. } | .PartCreated { .. } | .PullTaskCreated { .. } => fail .AlreadyCreated
         .PartsSubmitted { parts } => submit_parts(t, by, parts)?
         .OwnerChanged { station, owner } => change_owner(t, by, station, owner)?
         .StationStarted { station } => {
@@ -256,6 +258,8 @@ priv fn step(t: Task, by: Actor, body: Body) -> Task fails { RuleError } {
             Task { status: .Cancelled, last_reason: reason.clone(), network_asked: "", network_allowed: "", ..t.clone() }
         }
         .DesignerNamed { designer } => name_designer(t, by, designer)?
+        .PullOpened { .. } | .PullUpdated { .. } | .SentBack { .. } | .AnswersDrafted { .. }
+        | .PullWatched { .. } | .PullMerged { .. } | .PullClosed => pull_step(t, by, body)?
         .VisualSet { pages } => set_visual(t, by, pages)?
         .PictureTaken { path, commit: c, file, before } => add_picture(t, by, Picture { path: path.clone(), commit: c.clone(), file: file.clone(), before })?
         .NetworkRequested(_) | .NetworkApproved(_) | .NetworkRefused { .. } | .NetworkUsed(_) | .LocalNetworkChanged(_)
@@ -265,6 +269,7 @@ priv fn step(t: Task, by: Actor, body: Body) -> Task fails { RuleError } {
 
 /// Whether a finished spec, list of parts or change lies with the person.
 priv fn waits_for_answer(t: Task) -> bool {
+    if t.status is .OnGitHub { return false }
     match t.station {
         .Spec => t.criteria.len() > 0 || t.parts.len() > 0
         .Merge => t.merge_commit.is_empty()
@@ -276,6 +281,9 @@ priv fn waits_for_answer(t: Task) -> bool {
 /// task was waiting for one.
 priv fn resume(t: Task, by: Actor) -> Task fails { RuleError } {
     require(by.kind is .Person, .WrongActor)?
+    if t.is_sent() && t.station is .Merge {
+        return Task { status: .OnGitHub, rounds: 0, tokens: 0, ..t.clone() }
+    }
     let waiting = waits_for_answer(t)
     let status: Status = if waiting { .WaitingForPerson } else { .Queued }
     Task { status, rounds: 0, tokens: 0, ..t.clone() }
@@ -295,10 +303,13 @@ pub fn apply(prev: Option<Task>, e: Event) -> Task fails { RuleError } {
 priv fn reopen(t: Task, by: Actor, note: str) -> Task fails { RuleError } {
     require(by.kind is .Person, .WrongActor)?
     require(t.status is .Cancelled, .WrongStation)?
-    let waiting = waits_for_answer(t)
-    let status: Status = if waiting { .WaitingForPerson } else { .Queued }
     let notes = t.notes.clone()
     if !note.trim().is_empty() { notes.push(note.clone()) }
+    if t.is_sent() && t.station is .Merge {
+        return Task { status: .OnGitHub, rounds: 0, tokens: 0, notes, network_asked: "", network_allowed: "", ..t.clone() }
+    }
+    let waiting = waits_for_answer(t)
+    let status: Status = if waiting { .WaitingForPerson } else { .Queued }
     Task { status, rounds: 0, tokens: 0, notes: move notes, network_asked: "", network_allowed: "", ..t.clone() }
 }
 
@@ -310,18 +321,26 @@ priv fn advance_state(t: Task, e: Event) -> Task fails { RuleError } {
                 require(t.status is .Cancelled, .Finished)?
                 return reopen(t, e.actor, note)?
             }
+            .PullMerged { commit } => {
+                require(t.status is .Cancelled, .Finished)?
+                return merge_pull(t, e.actor, commit)?
+            }
             _ => fail .Finished
         }
     }
     if t.status is .Paused {
         match e.body {
             .Resumed { .. } => return resume(t, e.actor)?
-            .Cancelled { .. } | .OwnerChanged { .. } | .LocalNetworkChanged(_) => {}
+            .Cancelled { .. } | .OwnerChanged { .. } | .LocalNetworkChanged(_)
+            | .PullMerged { .. } | .PullClosed | .PullWatched { .. } => {}
             .MessageSent(_) => require(e.actor.kind is .Person, .TaskPaused)?
             _ => fail .TaskPaused
         }
     }
-    if !t.network_asked.is_empty() { require(allowed_while_asking(e), .NotReady)? }
+    let pull_news = e.body is .PullMerged(_) | .PullClosed | .PullWatched(_)
+    if !t.network_asked.is_empty() && !pull_news {
+        require(allowed_while_asking(e), .NotReady)?
+    }
     step(t, e.actor, e.body)?
 }
 
