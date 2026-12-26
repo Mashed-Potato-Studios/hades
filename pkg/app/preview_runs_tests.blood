@@ -601,15 +601,18 @@ test "on Linux the address waits for the forwarder, falls back to a free port, a
         let proc = "$root/proc"
         let fake = "$root/fake-pasta"
         std.sys.Fs.make_dir_all("$dir/preview")?
+        let first = first_port("t1", 8080u64)
         let script = r#"#!/bin/sh
 printf '%s\n' "$*" >> "ROOT/forwarder.log"
 case "$*" in
-  *"127.0.0.1/8080:8080"*) echo "Address already in use" >&2; exit 1 ;;
+  *"127.0.0.1/FIRST:8080"*) echo "Address already in use" >&2; exit 1 ;;
 esac
 echo "$$" > "ROOT/forwarder.pid"
 sleep 30
 "#
-        std.sys.write_text(fake, std.text.replace(script, "ROOT", root))?
+        let script = std.text.replace(script, "ROOT", root)
+        let script = std.text.replace(script, "FIRST", "${first}")
+        std.sys.write_text(fake, script)?
         pv_sh(root, "chmod 755 fake-pasta")?
         let app_script = "printf 'http://localhost:8080/\\n'; while true; do sleep 1; done"
         let policy = hades.engine.SandboxPolicy { worktree: root.clone(), private_dir: root.clone() }
@@ -631,7 +634,8 @@ sleep 30
                 let port = address_port(address) ?? 0u64
                 assert address.starts_with("http://localhost:")
                 assert port >= 49152u64 && port <= 65535u64 && port != 8080u64
-                assert log.contains("127.0.0.1/8080:8080") && log.contains("127.0.0.1/${port}:8080")
+                assert first >= 49152u64 && first <= 65535u64 && first != 8080u64
+                assert log.contains("127.0.0.1/${first}:8080") && log.contains("127.0.0.1/${port}:8080")
                 assert !fwd.trim().is_empty()
                 pv_gone(fwd.trim().clone())
                 pv_gone("$app_pid")
@@ -673,6 +677,8 @@ exit 1
         pv_gone("$app_pid")
         let lines = std.text.lines(log)
         assert lines.len() == 6u64
+        let first = first_port("t1", 8080u64)
+        assert lines[0].contains("127.0.0.1/${first}:8080")
         match got {
             .Some(PreviewNews.Changed { run: .Failed { why }, .. }) => {
                 assert why == "The app runs, but Hades could not open a way to it: Address already in use"
@@ -714,7 +720,8 @@ exit 9
         assert prepared && active.len() == 0u64
         pv_gone("$app_pid")
         let lines: Vec<str> = [l.clone() for l in std.text.lines(log) if !l.trim().is_empty()]
-        assert lines.len() == 2u64 && lines[0] == lines[1] && lines[0].contains("127.0.0.1/8080:8080")
+        let first = first_port("t1", 8080u64)
+        assert lines.len() == 2u64 && lines[0] == lines[1] && lines[0].contains("127.0.0.1/${first}:8080")
         match got {
             .Some(PreviewNews.Changed { run: .Failed { why }, .. }) => {
                 assert why == "The app runs, but Hades could not open a way to it: the forwarder ended"
@@ -859,7 +866,7 @@ PY
 
             let t3 = pv_task("t3", repo, base)
             let t4 = pv_task("t4", repo, base)
-            let _ = w.preview.try_send(PreviewJob.Run { task: t3, command: "APP_HOST=127.0.0.1 APP_PORT=5313 MARK=alpha sh start.sh", install: "" })
+            let _ = w.preview.try_send(PreviewJob.Run { task: t3.clone(), command: "APP_HOST=127.0.0.1 APP_PORT=5313 MARK=alpha sh start.sh", install: "" })
             let addr3 = match pv_wait(w, "t3", "running", "") {
                 PreviewNews.Changed { run: .Running { address }, .. } => address.clone(),
                 _ => "",
@@ -870,9 +877,24 @@ PY
                 _ => "",
             }
             assert addr3 != addr4
+            let port3 = address_port(addr3) ?? 0u64
+            let port4 = address_port(addr4) ?? 0u64
+            assert port3 >= 49152u64 && port4 >= 49152u64
             let (ok3, page3) = pv_http(addr3)
             let (ok4, page4) = pv_http(addr4)
             assert ok3 && page3.contains("alpha") && ok4 && page4.contains("beta")
+            // Stopping and starting the same task keeps its address.
+            let _ = w.preview.try_send(PreviewJob.Stop { task: "t3" })
+            let _ = pv_wait(w, "t3", "off", "")
+            assert pv_no_answer(addr3, 3000i64)
+            let _ = w.preview.try_send(PreviewJob.Run { task: t3, command: "APP_HOST=127.0.0.1 APP_PORT=5313 MARK=alpha sh start.sh", install: "" })
+            let addr3_again = match pv_wait(w, "t3", "running", "") {
+                PreviewNews.Changed { run: .Running { address }, .. } => address.clone(),
+                _ => "",
+            }
+            assert addr3_again == addr3
+            let (ok3_again, page3_again) = pv_http(addr3_again)
+            assert ok3_again && page3_again.contains("alpha")
             let _ = w.preview.try_send(PreviewJob.Stop { task: "t3" })
             let _ = pv_wait(w, "t3", "off", "")
             assert pv_no_answer(addr3, 3000i64)
