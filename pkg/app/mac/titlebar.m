@@ -49,3 +49,15 @@ void hades_titlebar_double_click(void) {
         [window performZoom:nil];
     }
 }
+
+// In full screen the system draws the window's empty toolbar as a solid strip over Hades' own top bar.
+// So the toolbar is away while the window fills the screen, and back with the window's three buttons.
+__attribute__((constructor)) static void keep_top_bar_clear(void) {
+    void (^show)(NSNotificationName, BOOL) = ^(NSNotificationName name, BOOL visible) {
+        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+            ((NSWindow *)note.object).toolbar.visible = visible;
+        }];
+    };
+    show(NSWindowWillEnterFullScreenNotification, NO);
+    show(NSWindowDidExitFullScreenNotification, YES);
+}
