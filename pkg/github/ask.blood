@@ -1,0 +1,395 @@
+/// Sending requests to GitHub, waiting when it asks, and saying what went wrong without a secret.
+namespace hades.github
+/// Where GitHub's API lives and the token this computer holds. It has no `Show`, because the token must not be printed.
+pub struct GitHub { pub api: str, pub token: str }
+@derive(Eq, Show)
+pub enum GitHubError { NoAnswer, Unclear, WaitUntil { at_s: u64 }, ConnectAgain, NotFound, MayNotUse, Refused { why: str } }
+priv const ACCEPT: str = "application/vnd.github+json"
+priv const API_VERSION: str = "2022-11-28"
+priv const USER_AGENT: str = "hades/1.0"
+priv const ANSWER_LIMIT: u64 = 8u64 * 1024u64 * 1024u64
+priv const LOG_LIMIT: u64 = 8u64 * 1024u64 * 1024u64
+priv const REDIRECT_LIMIT: u64 = 64_000u64
+priv const REQUEST_TIME: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 20_000, total_ms: 30_000, idle_ms: 20_000 }
+priv const WRITE_GAP_NS: u64 = 1_000_000_000u64
+priv const WHY_LONGEST: u64 = 300u64
+priv fn api_base(g: GitHub) -> str {
+    let base = g.api.clone()
+    while base.ends_with("/") { base = base[0..base.len - 1u64].clone() }
+    base
+}
+priv fn now_s() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
+}
+priv fn safe_why(message: str, token: str) -> str {
+    let text = message.clone()
+    if !token.is_empty() && text.contains(token) { text = text.replace(token, "[removed]") }
+    let out = charon.core.one_line(text, WHY_LONGEST)
+    if out.is_empty() { "GitHub refused the request." } else { out }
+}
+priv fn build_request(g: GitHub, method: http.Method, url: str, body: Option<str>, limit: u64, auth: bool) -> http.ClientRequest fails { GitHubError } {
+    let base = http.ClientRequest.new(method, url).with_timeout(REQUEST_TIME).with_max_response_bytes(limit)
+    try {
+        let r = base.with_header("Accept", ACCEPT)?.with_header("X-GitHub-Api-Version", API_VERSION)?.with_header("User-Agent", USER_AGENT)?
+        let r = if auth { r.with_bearer(g.token)? } else { r }
+        match body {
+            .Some(data) => { let with_type = r.with_header("Content-Type", "application/json")?; with_type.with_json_body(data) }
+            .None => r
+        }
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => fail .ConnectAgain
+    }
+}
+/// One request goes through here, and every write waits out this one-second gap here.
+priv fn exchange(move req: http.ClientRequest, write: bool) -> std.Result<http.ClientResponse, http.ClientError> needs { http.Call, std.sys.Clock } {
+    let result = try { .Ok(http.Call.execute(req)?) } catch { e => .Err(e) }
+    if write { std.sys.Clock.sleep(std.time.nanos(WRITE_GAP_NS)) }
+    result
+}
+priv fn send_raw(g: GitHub, method: http.Method, url: str, body: Option<str>, limit: u64, auth: bool, write: bool) -> http.ClientResponse needs { http.Call, std.sys.Clock } fails { GitHubError } {
+    let req = build_request(g, method, url, body, limit, auth)?
+    match exchange(req, write) {
+        .Ok(answer) => answer
+        .Err(err) => {
+            match err {
+                http.ClientError.Request { .. } => { let e: GitHubError = if write { .Unclear } else { .NoAnswer }; fail e }
+                http.ClientError.Response { kind, .. } => match kind {
+                    http.ResponseError.Status | http.ResponseError.BodyTooLarge { .. } | http.ResponseError.Decode { .. } | http.ResponseError.Malformed { .. } => {
+                        let e: GitHubError = if write { .Unclear } else { .NoAnswer }; fail e
+                    }
+                }
+            }
+        }
+    }
+}
+priv fn parse_epoch(text: str) -> Option<u64> {
+    try { .Some(std.text.parse_u64(text.trim())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+priv fn reset_at(answer: http.ClientResponse) -> Option<u64> {
+    match answer.headers.get("x-ratelimit-reset") { .Some(text) => parse_epoch(text), .None => .None }
+}
+priv fn wait_of(answer: http.ClientResponse, now: u64) -> Option<u64> {
+    match answer.headers.get("retry-after") {
+        .Some(raw) => {
+            if parse_epoch(raw) is .Some(seconds) { return .Some(now + seconds) }
+            match http.parse_date(raw.trim()) {
+                .Some(ts) => if ts.ns >= 0i64 { return .Some((ts.ns / 1_000_000_000i64).to_u64()) }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match answer.headers.get("x-ratelimit-remaining") {
+        .Some(left) => if left.trim() == "0" {
+            match reset_at(answer) { .Some(at) => return .Some(at), .None => return .Some(now + 60u64) }
+        }
+        .None => {}
+    }
+    .None
+}
+priv fn parsed_message(body: str) -> str {
+    let root = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return "" }
+    let plain = jstr(root, "message")
+    if !plain.is_empty() { return plain }
+    let error_text = match jval(root, "error") { .Str { value } => value.clone(), _ => "" }
+    if !error_text.is_empty() { return error_text }
+    for item in items_of(jval(root, "errors")) {
+        if item is .Object {
+            let text = jstr(item, "message")
+            if !text.is_empty() { return text }
+        }
+    }
+    ""
+}
+priv fn status_error(answer: http.ClientResponse, body: str, token: str, now: u64, write: bool) -> GitHubError {
+    if answer.status == 401u16 { return .ConnectAgain }
+    if answer.status == 403u16 || answer.status == 429u16 {
+        if wait_of(answer, now) is .Some(at) { return .WaitUntil { at_s: at } }
+        let message = parsed_message(body)
+        if message.contains("Resource not accessible by integration") { return .MayNotUse }
+        if answer.status == 429u16 { return .WaitUntil { at_s: now + 60u64 } }
+        return .Refused { why: safe_why(message, token) }
+    }
+    if answer.status == 404u16 { return .NotFound }
+    if answer.status == 408u16 || answer.status >= 500u16 {
+        return if write { .Unclear } else { .NoAnswer }
+    }
+    .Refused { why: safe_why(parsed_message(body), token) }
+}
+priv fn graphql_error(answer: http.ClientResponse, root: std.json.Value, token: str, now: u64) -> Option<GitHubError> {
+    let errors = items_of(jval(root, "errors"))
+    for item in errors {
+        if !(item is .Object) { continue }
+        let typ = jstr(item, "type")
+        let message = jstr(item, "message")
+        if message.contains("Resource not accessible by integration") { return .Some(.MayNotUse) }
+        if typ == "NOT_FOUND" { return .Some(.NotFound) }
+        if typ == "RATE_LIMITED" {
+            let at = match wait_of(answer, now) { .Some(x) => x, .None => match reset_at(answer) { .Some(x) => x, .None => now + 60u64 } }
+            return .Some(.WaitUntil { at_s: at })
+        }
+        return .Some(.Refused { why: safe_why(message, token) })
+    }
+    .None
+}
+priv fn graphql(g: GitHub, query: str, vars: str, write: bool) -> std.json.Value needs { http.Call, std.sys.Clock } fails { GitHubError } {
+    let body = "{\"query\":${std.json.encode(query)},\"variables\":$vars}"
+    let answer = send_raw(g, http.Method.Post, "${api_base(g)}/graphql", .Some(body), ANSWER_LIMIT, true, write)?
+    let text = std.text.from_utf8_lossy(answer.body.view_of())
+    let now = now_s()
+    if answer.status < 200u16 || answer.status >= 300u16 {
+        let e = status_error(answer, text, g.token, now, write); fail e
+    }
+    let root = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => { let e: GitHubError = if write { .Unclear } else { .NoAnswer }; fail e }
+    }
+    if graphql_error(answer, root, g.token, now) is .Some(e) { fail e }
+    root
+}
+priv fn rest_json(g: GitHub, method: http.Method, path: str, body: Option<str>, write: bool) -> std.json.Value needs { http.Call, std.sys.Clock } fails { GitHubError } {
+    let answer = send_raw(g, method, "${api_base(g)}$path", body, ANSWER_LIMIT, true, write)?
+    let text = std.text.from_utf8_lossy(answer.body.view_of())
+    let now = now_s()
+    if answer.status < 200u16 || answer.status >= 300u16 {
+        let e = status_error(answer, text, g.token, now, write); fail e
+    }
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => { let e: GitHubError = if write { .Unclear } else { .NoAnswer }; fail e }
+    }
+}
+pub fn GitHub.list(g: GitHub, owner: str, name: str) -> (Project, Vec<PullLine>) needs { http.Call, std.sys.Clock } fails { GitHubError } {
+    let vars = "{\"owner\":${std.json.encode(owner)},\"name\":${std.json.encode(name)}}"
+    let root = graphql(g, LIST_QUERY, vars, false)?
+    match read_list_answer(root, owner, name) {
+        .Some(found) => found
+        .None => fail .NotFound
+    }
+}
+pub fn GitHub.page(g: GitHub, owner: str, name: str, number: u64) -> PullPage needs { http.Call, std.sys.Clock } fails { GitHubError } {
+    let vars = "{\"owner\":${std.json.encode(owner)},\"name\":${std.json.encode(name)},\"number\":$number}"
+    let root = graphql(g, ONE_QUERY, vars, false)?
+    match read_one_answer(root, number) {
+        .Some(page) => page
+        .None => fail .NotFound
+    }
+}
+pub fn GitHub.find(g: GitHub, owner: str, name: str, branch: str) -> Option<Opened> needs { http.Call, std.sys.Clock } fails { GitHubError } {
+    let vars = "{\"owner\":${std.json.encode(owner)},\"name\":${std.json.encode(name)},\"branch\":${std.json.encode(branch)}}"
+    let root = graphql(g, FIND_QUERY, vars, false)?
+    read_opened_answer(root)
+}
+pub fn GitHub.open(g: GitHub, project: str, base: str, branch: str, title: str, body: str, draft: bool) -> Opened needs { http.Call, std.sys.Clock } fails { GitHubError } {
+    let draft_word = if draft { "true" } else { "false" }
+    let vars = "{\"input\":{\"repositoryId\":${std.json.encode(project)},\"baseRefName\":${std.json.encode(base)},\"headRefName\":${std.json.encode(branch)},\"title\":${std.json.encode(title)},\"body\":${std.json.encode(body)},\"draft\":$draft_word}}"
+    let root = graphql(g, CREATE_QUERY, vars, true)?
+    let pr = jval(jval(jval(root, "data"), "createPullRequest"), "pullRequest")
+    if !(pr is .Object) { fail .Unclear }
+    let number = jnum(pr, "number")
+    if number == 0u64 { fail .Unclear }
+    Opened { number, url: url_text(jstr(pr, "url")), commit: cut_line(jstr(pr, "headRefOid"), 80) }
+}
+pub fn GitHub.reply(g: GitHub, said: str, pull: str, text: str) needs { http.Call, std.sys.Clock } fails { GitHubError } {
+    if said.starts_with("thread:") {
+        let thread = said[7u64..said.len].clone()
+        let vars = "{\"input\":{\"pullRequestReviewThreadId\":${std.json.encode(thread)},\"body\":${std.json.encode(text)}}}"
+        let root = graphql(g, REPLY_THREAD_QUERY, vars, true)?
+        if !(jval(jval(root, "data"), "addPullRequestReviewThreadReply") is .Object) { fail .Unclear }
+    } else if said.starts_with("comment:") || said.starts_with("review:") {
+        let vars = "{\"input\":{\"subjectId\":${std.json.encode(pull)},\"body\":${std.json.encode(text)}}}"
+        let root = graphql(g, ADD_COMMENT_QUERY, vars, true)?
+        if !(jval(jval(root, "data"), "addComment") is .Object) { fail .Unclear }
+    } else {
+        fail .Refused { why: "That thing cannot be answered." }
+    }
+}
+pub fn GitHub.resolve(g: GitHub, thread: str) needs { http.Call, std.sys.Clock } fails { GitHubError } {
+    let id = if thread.starts_with("thread:") { thread[7u64..thread.len].clone() } else { thread.clone() }
+    let vars = "{\"input\":{\"threadId\":${std.json.encode(id)}}}"
+    let root = graphql(g, RESOLVE_QUERY, vars, true)?
+    if !(jval(jval(root, "data"), "resolveReviewThread") is .Object) { fail .Unclear }
+}
+pub fn GitHub.judge(g: GitHub, pull: str, commit: str, approve: bool, text: str) needs { http.Call, std.sys.Clock } fails { GitHubError } {
+    let event = if approve { "APPROVE" } else { "REQUEST_CHANGES" }
+    let vars = "{\"input\":{\"pullRequestId\":${std.json.encode(pull)},\"commitOID\":${std.json.encode(commit)},\"body\":${std.json.encode(text)},\"event\":\"$event\"}}"
+    let root = graphql(g, REVIEW_QUERY, vars, true)?
+    if !(jval(jval(root, "data"), "addPullRequestReview") is .Object) { fail .Unclear }
+}
+pub fn GitHub.ready(g: GitHub, pull: str) needs { http.Call, std.sys.Clock } fails { GitHubError } {
+    let vars = "{\"input\":{\"pullRequestId\":${std.json.encode(pull)}}}"
+    let root = graphql(g, READY_QUERY, vars, true)?
+    if !(jval(jval(root, "data"), "markPullRequestReadyForReview") is .Object) { fail .Unclear }
+}
+pub fn GitHub.merge(g: GitHub, pull: str, commit: str, squash: bool) -> str needs { http.Call, std.sys.Clock } fails { GitHubError } {
+    let method = if squash { "SQUASH" } else { "MERGE" }
+    let vars = "{\"input\":{\"pullRequestId\":${std.json.encode(pull)},\"expectedHeadOid\":${std.json.encode(commit)},\"mergeMethod\":\"$method\"}}"
+    let root = graphql(g, MERGE_QUERY, vars, true)?
+    let oid = jstr(jval(jval(jval(jval(root, "data"), "mergePullRequest"), "pullRequest"), "mergeCommit"), "oid")
+    if oid.is_empty() { let e: GitHubError = .Unclear; fail e }
+    cut_line(oid, 80)
+}
+priv fn valid_rest_part(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." { return false }
+    let bytes: [u8] = s
+    for b in bytes {
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !(letter || b == '-' || b == '_' || b == '.') { return false }
+    }
+    true
+}
+priv fn split_project(name: str) -> Option<(str, str)> {
+    let at = name.find("/") ?? name.len
+    if at >= name.len || name[at + 1u64..name.len].contains("/") { return .None }
+    let owner = name[0..at].clone()
+    let repo = name[at + 1u64..name.len].clone()
+    if !valid_rest_part(owner) || !valid_rest_part(repo) { return .None }
+    .Some((owner, repo))
+}
+priv fn read_rest_project(v: std.json.Value, owner: str, name: str) -> Project {
+    let raw_id = cut_line(jstr(v, "node_id"), 300)
+    if raw_id.is_empty() { let as_text = cut_line(jstr(v, "id"), 300); if !as_text.is_empty() { raw_id = as_text } }
+    let id = if raw_id.is_empty() { let n = jnum(v, "id"); if n > 0u64 { "$n" } else { "" } } else { raw_id }
+    let full = cut_line(jstr(v, "full_name"), 300)
+    if full.is_empty() {
+        let simple = cut_line(jstr(v, "name"), 300)
+        full = if !owner.is_empty() && !simple.is_empty() { "$owner/$simple" } else if !simple.is_empty() { simple } else if !name.is_empty() { name.clone() } else { "" }
+    }
+    let perms = jval(v, "permissions")
+    let may_write = jbool(perms, "push") || jbool(perms, "admin") || jbool(perms, "maintain")
+    let merge = jbool(v, "allow_merge_commit")
+    let squash = jbool(v, "allow_squash_merge")
+    let main = cut_line(jstr(v, "default_branch"), 300)
+    if main.is_empty() { main = cut_line(jstr(v, "main"), 300) }
+    Project {
+        id, name: full, private: jbool(v, "private"), main,
+        may_write, merge, squash, squash_first: !merge && squash
+    }
+}
+priv fn installation_list(g: GitHub) -> Vec<(u64, str)> needs { http.Call, std.sys.Clock } fails { GitHubError } {
+    let out: Vec<(u64, str)> = []
+    let page = 1u64
+    let more = true
+    let seen = 0u64
+    while more {
+        let path = if page == 1u64 { "/user/installations" } else { "/user/installations?page=$page" }
+        let root = rest_json(g, http.Method.Get, path, .None, false)?
+        let nodes = items_of(jval(root, "installations"))
+        for node in nodes {
+            if node is .Object {
+                let login = cut_line(jstr(jval(node, "account"), "login"), 80)
+                out.push((jnum(node, "id"), login))
+            }
+        }
+        seen += nodes.len()
+        let total = jnum(root, "total_count")
+        if nodes.len() == 0u64 || seen >= total || page >= 100u64 { more = false } else { page += 1u64 }
+    }
+    out
+}
+pub fn GitHub.accounts(g: GitHub) -> Vec<str> needs { http.Call, std.sys.Clock } fails { GitHubError } {
+    let user = rest_json(g, http.Method.Get, "/user", .None, false)?
+    let login = cut_line(jstr(user, "login"), 80)
+    let out: Vec<str> = []
+    if !login.is_empty() { out.push(login.clone()) }
+    for item in installation_list(g)? {
+        let who = item.1.clone()
+        if !who.is_empty() && !(out.any { x => std.text.lower(x) == std.text.lower(who) }) { out.push(who) }
+    }
+    out
+}
+priv struct Ranked { pub project: Project, pub key: str }
+pub fn GitHub.projects(g: GitHub) -> Vec<Project> needs { http.Call, std.sys.Clock } fails { GitHubError } {
+    let found: Vec<Ranked> = []
+    let ids: Vec<str> = []
+    for install in installation_list(g)? {
+        let id = install.0
+        let owner = install.1.clone()
+        let page = 1u64
+        let more = true
+        let seen = 0u64
+        while more {
+            let path = "/user/installations/$id/repositories?per_page=100&page=$page"
+            let root = rest_json(g, http.Method.Get, path, .None, false)?
+            let repos = items_of(jval(root, "repositories"))
+            for repo in repos {
+                if repo is .Object {
+                    let p = read_rest_project(repo, owner, "")
+                    if !ids.contains(p.id) {
+                        ids.push(p.id.clone())
+                        let key = cut_line(jstr(repo, "pushed_at"), 40)
+                        let updated = cut_line(jstr(repo, "updated_at"), 40)
+                        let created = cut_line(jstr(repo, "created_at"), 40)
+                        if updated > key { key = updated }
+                        if created > key { key = created }
+                        found.push(Ranked { project: p, key })
+                    }
+                }
+            }
+            seen += repos.len()
+            let total = jnum(root, "total_count")
+            if repos.len() == 0u64 || seen >= total || page >= 1000u64 { more = false } else { page += 1u64 }
+        }
+    }
+    found.sort_by(|a: Ranked, b: Ranked| -> std.Ordering { std.text.cmp(b.key, a.key) })
+    let out: Vec<Project> = []
+    for r in found { out.push(r.project.clone()) }
+    out
+}
+pub fn GitHub.make_project(g: GitHub, owner: str, name: str, private: bool) -> Project needs { http.Call, std.sys.Clock } fails { GitHubError } {
+    if !valid_rest_part(owner) || !valid_rest_part(name) { fail .Refused { why: "The owner or project name is not allowed." } }
+    let user = rest_json(g, http.Method.Get, "/user", .None, false)?
+    let login = jstr(user, "login")
+    let private_word = if private { "true" } else { "false" }
+    let body = "{\"name\":${std.json.encode(name)},\"private\":$private_word}"
+    let path = if !login.is_empty() && std.text.lower(login) == std.text.lower(owner) { "/user/repos" } else { "/orgs/$owner/repos" }
+    let root = rest_json(g, http.Method.Post, path, .Some(body), true)?
+    read_rest_project(root, owner, name)
+}
+/// Whether a log redirect is an https address on GitHub's storage, and nothing else.
+priv fn safe_log_address(address: str) -> bool {
+    if !address.starts_with("https://") || !charon.core.is_plain(address) { return false }
+    let rest = address[8u64..address.len].clone()
+    let bytes: [u8] = rest
+    let auth_end = 0u64
+    while auth_end < bytes.len && bytes[auth_end] != '/' && bytes[auth_end] != '?' && bytes[auth_end] != '#' { auth_end += 1u64 }
+    if auth_end == 0u64 { return false }
+    try { charon.core.check_address(address[0..8u64 + auth_end].clone())? } catch { charon.core.BadAddress.Refused { .. } => return false }
+    let authority = rest[0..auth_end].clone()
+    let host_end = authority.find(":") ?? authority.len
+    let host = authority[0..host_end].clone()
+    (host.len > 22u64 && host.ends_with(".blob.core.windows.net")) || (host.len > 22u64 && host.ends_with(".githubusercontent.com"))
+}
+pub fn GitHub.log_end(g: GitHub, name: str, job: u64) -> str needs { http.Call, std.sys.Clock } {
+    let .Some((owner, repo)) = split_project(name) else { return "The log could not be read." }
+    let url = "${api_base(g)}/repos/$owner/$repo/actions/jobs/$job/logs"
+    let req = try { build_request(g, http.Method.Get, url, .None, REDIRECT_LIMIT, true)? } catch {
+        GitHubError.NoAnswer | GitHubError.Unclear | GitHubError.WaitUntil { .. } | GitHubError.ConnectAgain
+        | GitHubError.NotFound | GitHubError.MayNotUse | GitHubError.Refused { .. } => return "The log could not be read."
+    }
+    let first = match exchange(req, false) { .Ok(a) => a, .Err(_) => return "The log could not be read." }
+    if first.status != 302u16 { return "The log could not be read." }
+    let location = match first.headers.get("location") { .Some(loc) => loc.clone(), .None => return "The log could not be read." }
+    if !safe_log_address(location) { return "The log could not be read." }
+    let req2 = try { build_request(g, http.Method.Get, location, .None, LOG_LIMIT, false)? } catch {
+        GitHubError.NoAnswer | GitHubError.Unclear | GitHubError.WaitUntil { .. } | GitHubError.ConnectAgain
+        | GitHubError.NotFound | GitHubError.MayNotUse | GitHubError.Refused { .. } => return "The log could not be read."
+    }
+    match exchange(req2, false) {
+        .Err(err) => match err {
+            http.ClientError.Request { .. } => return "The log could not be read."
+            http.ClientError.Response { kind, .. } => match kind {
+                http.ResponseError.BodyTooLarge { .. } => return "The log is too long. Open it on GitHub."
+                http.ResponseError.Status | http.ResponseError.Decode { .. } | http.ResponseError.Malformed { .. } => return "The log could not be read."
+            }
+        }
+        .Ok(answer) => {
+            if answer.status != 200u16 {
+                if answer.status == 413u16 { return "The log is too long. Open it on GitHub." }
+                return "The log could not be read."
+            }
+            if answer.body.len() > LOG_LIMIT { return "The log is too long. Open it on GitHub." }
+            clean_log(std.text.from_utf8_lossy(answer.body.view_of()))
+        }
+    }
+}

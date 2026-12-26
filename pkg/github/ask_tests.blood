@@ -1,0 +1,288 @@
+/// Asking GitHub: the requests, the answers, errors and the one-second gap between writes.
+namespace hades.github
+
+priv const TEST_API: str = "https://api.github.test"
+priv const TEST_TOKEN: str = "ghu_test_secret_token_123"
+
+@derive(Eq, Show)
+priv struct Reply {
+    pub status: u16 = 200u16,
+    pub headers: Vec<(str, str)> = [],
+    pub body: str = "",
+    pub down: bool = false,
+}
+
+priv fn ok_reply(body: str) -> Reply { Reply { body: body.clone() } }
+priv fn status_reply(status: u16, body: str) -> Reply { Reply { status, body: body.clone() } }
+priv fn reply_headers(status: u16, headers: Vec<(str, str)>, body: str) -> Reply { Reply { status, headers: headers.clone(), body: body.clone() } }
+priv fn down_reply() -> Reply { Reply { down: true } }
+
+@derive(Eq, Show)
+priv struct FakeHeld { gen: u32, body: Vec<u8> }
+
+/// A stand-in for the network that answers one kept reply for each request and writes down what was sent.
+priv layer Fake(replies: Vec<Reply>, seen: std.sync.Channel<str>): http.Call needs { std.sys.Clock } {
+    let next: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    let held: std.sync.Mutex<FakeHeld> = std.sync.Mutex.new(FakeHeld { gen: 0u32, body: [] })
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let lines = ""
+        for h in req.headers.entries() { lines.push("\n${h.name}: ${std.text.from_utf8_lossy(h.value)}") }
+        let body = match req.body {
+            .Empty => "",
+            .Bytes { data } => std.text.from_utf8_lossy(data),
+            .Text { data } => data.clone(),
+            .Json { data } => data.clone()
+        }
+        let _ = seen.try_send("t=${std.sys.Clock.now()}\n${http.method_name(req.method)} ${req.url}$lines\n\n$body")
+        let i = std.sync.Mutex.with(next, |mut n: u64| -> u64 { let cur = n; n += 1u64; cur })
+        let reply = if i < replies.len() { replies[i].clone() } else { Reply { status: 500u16, body: "" } }
+        if reply.down { fail .Request { method: req.method, url: req.url.clone(), kind: .Connect { detail: "down" } } }
+        let headers = http.ClientHeaders.new()
+        for pair in reply.headers { headers.append(pair.0, pair.1) ?? () }
+        let gen = std.sync.Mutex.with(held, |mut h: FakeHeld| -> u32 {
+            h.gen += 1u32
+            let bs: [u8] = reply.body
+            h.body = [b for b in bs]
+            h.gen
+        })
+        http.OpenedResponse.new(reply.status, move headers, http.BodyHandle.mint(cap, 0u32, gen))
+    }
+
+    fn read_body(mut handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let data = std.sync.Mutex.with(held, |mut h: FakeHeld| -> Vec<u8> {
+            let out: Vec<u8> = []
+            for b in h.body { out.push(b) }
+            h.body = []
+            out
+        })
+        http.ClientBodyChunk { data, done: true }
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let _ = http.BodyHandle.unpack(cap, move handle)
+    }
+}
+
+priv fn gh() -> GitHub { GitHub { api: TEST_API, token: TEST_TOKEN } }
+
+priv fn drain(list: std.sync.Channel<str>) -> Vec<str> {
+    let all: Vec<str> = []
+    while list.try_recv() is .Ok(s) { all.push(s.clone()) }
+    all
+}
+
+priv fn body_of(request: str) -> std.json.Value {
+    let at = request.find("\n\n") ?? request.len
+    if at + 2u64 > request.len { return .Null }
+    std.json.Value.parse(request[at + 2u64..request.len]) ?? .Null
+}
+
+priv fn list_result() -> str needs { http.Call, std.sys.Clock } {
+    let out = try { let _ = GitHub.list(gh(), "tidepool", "hades-practice")?; "ok" } catch {
+        GitHubError.NoAnswer => "NoAnswer"
+        GitHubError.Unclear => "Unclear"
+        GitHubError.WaitUntil { at_s } => "WaitUntil:$at_s"
+        GitHubError.ConnectAgain => "ConnectAgain"
+        GitHubError.NotFound => "NotFound"
+        GitHubError.MayNotUse => "MayNotUse"
+        GitHubError.Refused { why } => "Refused:$why"
+    }
+    assert !out.contains(TEST_TOKEN)
+    out
+}
+
+priv fn open_result() -> str needs { http.Call, std.sys.Clock } {
+    let out = try { let _ = GitHub.open(gh(), "R_1", "main", "b", "t", "", false)?; "ok" } catch {
+        GitHubError.NoAnswer => "NoAnswer"
+        GitHubError.Unclear => "Unclear"
+        GitHubError.WaitUntil { at_s } => "WaitUntil:$at_s"
+        GitHubError.ConnectAgain => "ConnectAgain"
+        GitHubError.NotFound => "NotFound"
+        GitHubError.MayNotUse => "MayNotUse"
+        GitHubError.Refused { why } => "Refused:$why"
+    }
+    assert !out.contains(TEST_TOKEN)
+    out
+}
+
+test "list sends the exact query with headers and reads the kept answer" {
+    provide { std.sys.SystemFs } {
+        let list_text = std.sys.Fs.read_text("pkg/github/examples/list.json")?
+        let seen = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move seen)
+        provide { Fake([ok_reply(list_text)], seen), std.sys.Clock.Test } {
+            let (project, lines) = GitHub.list(gh(), "tidepool", "hades-practice")?
+            assert project.id == "R_kgDOExample" && lines.len() == 2u64
+            let asked = drain(seen)
+            assert asked.len() == 1u64
+            let req = asked[0].clone()
+            assert req.contains("POST ${TEST_API}/graphql")
+            assert req.contains("Authorization: Bearer ${TEST_TOKEN}")
+            assert req.contains("Accept: application/vnd.github+json")
+            assert req.contains("X-GitHub-Api-Version: 2022-11-28")
+            let root = body_of(req)
+            assert jstr(root, "query") == LIST_QUERY
+            let vars = jval(root, "variables")
+            assert jstr(vars, "owner") == "tidepool" && jstr(vars, "name") == "hades-practice"
+        }
+    }
+}
+
+test "page sends the ONE query with a number and reads the full answer" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("pkg/github/examples/page.json")?
+        let seen = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move seen)
+        provide { Fake([ok_reply(text)], seen), std.sys.Clock.Test } {
+            let page = GitHub.page(gh(), "tidepool", "hades-practice", 43u64)?
+            assert page.id == "PR_kwDO43" && page.checks.len() == 3u64
+            let asked = drain(seen)
+            let root = body_of(asked[0].clone())
+            assert jstr(root, "query") == ONE_QUERY
+            let vars = jval(root, "variables")
+            assert jstr(vars, "owner") == "tidepool" && jnum(vars, "number") == 43u64
+        }
+    }
+}
+
+test "find sends WHOSE and open sends the create mutation with its input" {
+    let seen = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move seen)
+    let found = "{\"data\":{\"repository\":{\"pullRequests\":{\"nodes\":[{\"id\":\"P1\",\"number\":43,\"url\":\"https://github.com/o/n/pull/43\",\"headRefOid\":\"abc\"}]}}}}"
+    provide { Fake([ok_reply(found)], seen), std.sys.Clock.Test } {
+        let got = GitHub.find(gh(), "o", "n", "add-tide-charts")?
+        let .Some(opened) = got else { assert false; return }
+        assert opened.number == 43u64 && opened.commit == "abc"
+        let req = drain(seen)[0].clone()
+        let root = body_of(req)
+        assert jstr(root, "query") == FIND_QUERY
+        assert jstr(jval(root, "variables"), "branch") == "add-tide-charts"
+    }
+    let created = "{\"data\":{\"createPullRequest\":{\"pullRequest\":{\"number\":43,\"url\":\"https://github.com/o/n/pull/43\",\"headRefOid\":\"abc\"}}}}"
+    provide { Fake([ok_reply(created)], seen), std.sys.Clock.Test } {
+        let opened = GitHub.open(gh(), "R_1", "main", "branch", "Title", "Body", true)?
+        assert opened == Opened { number: 43u64, url: "https://github.com/o/n/pull/43", commit: "abc" }
+        let req = drain(seen)[0].clone()
+        let root = body_of(req)
+        assert jstr(root, "query") == CREATE_QUERY
+        let input = jval(jval(root, "variables"), "input")
+        assert jstr(input, "repositoryId") == "R_1" && jstr(input, "baseRefName") == "main"
+        assert jstr(input, "headRefName") == "branch" && jstr(input, "title") == "Title"
+        assert jstr(input, "body") == "Body" && jbool(input, "draft")
+    }
+}
+
+test "every write sends its mutation with the right input, and two writes are a second apart" {
+    let empty = "{\"data\":{\"addComment\":{\"clientMutationId\":null}}}"
+    let review_reply = "{\"data\":{\"addPullRequestReview\":{\"clientMutationId\":null}}}"
+    let resolve_reply = "{\"data\":{\"resolveReviewThread\":{\"clientMutationId\":null}}}"
+    let reply_thread = "{\"data\":{\"addPullRequestReviewThreadReply\":{\"clientMutationId\":null}}}"
+    let ready = "{\"data\":{\"markPullRequestReadyForReview\":{\"clientMutationId\":null}}}"
+    let merge_reply = "{\"data\":{\"mergePullRequest\":{\"pullRequest\":{\"mergeCommit\":{\"oid\":\"m1\"}}}}}"
+    let replies: Vec<Reply> = [
+        ok_reply(empty), ok_reply(empty), ok_reply(reply_thread), ok_reply(resolve_reply),
+        ok_reply(review_reply), ok_reply(review_reply), ok_reply(ready), ok_reply(merge_reply), ok_reply(merge_reply)
+    ]
+    let seen = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move seen)
+    provide { Fake(replies, seen), std.sys.Clock.Test } {
+        GitHub.reply(gh(), "comment:IC_1", "PR_43", "hello\nworld")?
+        GitHub.reply(gh(), "review:PRR_1", "PR_43", "note")?
+        GitHub.reply(gh(), "thread:PRRT_1", "PR_43", "answer")?
+        GitHub.resolve(gh(), "thread:PRRT_1")?
+        GitHub.judge(gh(), "PR_43", "abc", true, "Looks good")?
+        GitHub.judge(gh(), "PR_43", "abc", false, "Not yet")?
+        GitHub.ready(gh(), "PR_43")?
+        let m1 = GitHub.merge(gh(), "PR_43", "abc", true)?
+        let m2 = GitHub.merge(gh(), "PR_43", "abc", false)?
+        assert m1 == "m1" && m2 == "m1"
+        let reqs = drain(seen)
+        assert reqs.len() == 9u64
+        assert reqs[0].starts_with("t=0\n") && reqs[1].starts_with("t=1000000000\n")
+        let r0 = body_of(reqs[0].clone())
+        assert jstr(r0, "query") == ADD_COMMENT_QUERY
+        let i0 = jval(jval(r0, "variables"), "input")
+        assert jstr(i0, "subjectId") == "PR_43" && jstr(i0, "body") == "hello\nworld"
+        let r2 = body_of(reqs[2].clone())
+        let i2 = jval(jval(r2, "variables"), "input")
+        assert jstr(r2, "query") == REPLY_THREAD_QUERY && jstr(i2, "pullRequestReviewThreadId") == "PRRT_1"
+        let r3 = body_of(reqs[3].clone())
+        assert jstr(r3, "query") == RESOLVE_QUERY && jstr(jval(jval(r3, "variables"), "input"), "threadId") == "PRRT_1"
+        let r4 = body_of(reqs[4].clone())
+        let i4 = jval(jval(r4, "variables"), "input")
+        assert jstr(r4, "query") == REVIEW_QUERY && jstr(i4, "event") == "APPROVE" && jstr(i4, "commitOID") == "abc"
+        let i5 = jval(jval(body_of(reqs[5].clone()), "variables"), "input")
+        assert jstr(i5, "event") == "REQUEST_CHANGES" && jstr(i5, "body") == "Not yet"
+        let r6 = body_of(reqs[6].clone())
+        assert jstr(r6, "query") == READY_QUERY && jstr(jval(jval(r6, "variables"), "input"), "pullRequestId") == "PR_43"
+        let r7 = body_of(reqs[7].clone())
+        assert jstr(r7, "query") == MERGE_QUERY && jstr(jval(jval(r7, "variables"), "input"), "mergeMethod") == "SQUASH"
+        let r8 = body_of(reqs[8].clone())
+        assert jstr(jval(jval(r8, "variables"), "input"), "mergeMethod") == "MERGE"
+    }
+}
+
+test "answers with errors are told apart, and no error holds the token or an address" {
+    let refused_body = "{\"message\":\"bad\\n${TEST_TOKEN} value https://x.test/a\"}"
+    let forbidden = "{\"message\":\"Resource not accessible by integration\"}"
+    let not_found = "{\"errors\":[{\"type\":\"NOT_FOUND\",\"message\":\"Could not resolve\"}]}"
+    let integration = "{\"errors\":[{\"type\":\"FORBIDDEN\",\"message\":\"Resource not accessible by integration\"}]}"
+    let limited = "{\"errors\":[{\"type\":\"RATE_LIMITED\",\"message\":\"Slow down\"}]}"
+    let other = "{\"errors\":[{\"type\":\"FORBIDDEN\",\"message\":\"No ${TEST_TOKEN} here\"}]}"
+    let replies: Vec<Reply> = [
+        status_reply(401u16, "{}"),
+        reply_headers(403u16, [("retry-after", "90")], "{}"),
+        reply_headers(403u16, [("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "500")], "{}"),
+        status_reply(404u16, "{}"),
+        status_reply(403u16, forbidden),
+        status_reply(422u16, refused_body),
+        ok_reply(not_found),
+        ok_reply(integration),
+        reply_headers(200u16, [("x-ratelimit-reset", "777")], limited),
+        ok_reply(other),
+        status_reply(500u16, "oops"),
+        down_reply(),
+        ok_reply("not json"),
+        status_reply(500u16, "oops"),
+        down_reply(),
+        ok_reply("not json")
+    ]
+    let seen = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move seen)
+    provide { Fake(replies, seen), std.sys.Clock.Test } {
+        assert list_result() == "ConnectAgain"
+        assert list_result() == "WaitUntil:90"
+        assert list_result() == "WaitUntil:500"
+        assert list_result() == "NotFound"
+        assert list_result() == "MayNotUse"
+        let refused = list_result()
+        assert refused.starts_with("Refused:") && !refused.contains(TEST_TOKEN) && !refused.contains("\n")
+        assert list_result() == "NotFound"
+        assert list_result() == "MayNotUse"
+        assert list_result() == "WaitUntil:777"
+        let bad = list_result()
+        assert bad.starts_with("Refused:") && !bad.contains(TEST_TOKEN) && !bad.contains(TEST_API)
+        assert list_result() == "NoAnswer"
+        assert list_result() == "NoAnswer"
+        assert list_result() == "NoAnswer"
+        assert open_result() == "Unclear"
+        assert open_result() == "Unclear"
+        assert open_result() == "Unclear"
+        assert !bad.contains("https://x.test")
+    }
+}
+
+test "a zero byte in text is escaped before it reaches the network" {
+    let created = "{\"data\":{\"createPullRequest\":{\"pullRequest\":{\"number\":43,\"url\":\"https://github.com/o/n/pull/43\",\"headRefOid\":\"abc\"}}}}"
+    let seen = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move seen)
+    provide { Fake([ok_reply(created)], seen), std.sys.Clock.Test } {
+        let _ = GitHub.open(gh(), "R_1", "main", "branch", "ti\u{0}tle", "bo\u{0}dy", false)?
+        let req = drain(seen)[0].clone()
+        assert !req.contains("\u{0}")
+        let input = jval(jval(body_of(req), "variables"), "input")
+        assert jstr(input, "title") == "ti\u{0}tle" && jstr(input, "body") == "bo\u{0}dy"
+    }
+}

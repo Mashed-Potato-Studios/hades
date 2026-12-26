@@ -1,0 +1,134 @@
+/// REST: accounts, projects, creating a project, and the end of a job's log.
+namespace hades.github
+
+priv fn project_json(id: str, name: str, branch: str, private: bool, push: bool, pushed: str) -> str {
+    let private_word = if private { "true" } else { "false" }
+    let push_word = if push { "true" } else { "false" }
+    "{\"node_id\":\"$id\",\"full_name\":\"$name\",\"private\":$private_word,\"default_branch\":\"$branch\",\"permissions\":{\"push\":$push_word,\"admin\":false,\"maintain\":false},\"allow_merge_commit\":true,\"allow_squash_merge\":true,\"allow_rebase_merge\":false,\"pushed_at\":\"$pushed\"}"
+}
+
+test "accounts give the person first, then the organizations once" {
+    let seen = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move seen)
+    let user = "{\"login\":\"maya\"}"
+    let installations = "{\"total_count\":3,\"installations\":[{\"id\":11,\"account\":{\"login\":\"maya\"}},{\"id\":22,\"account\":{\"login\":\"tidepool\"}},{\"id\":33,\"account\":{\"login\":\"Tidepool\"}}]}"
+    provide { Fake([ok_reply(user), ok_reply(installations)], seen), std.sys.Clock.Test } {
+        assert GitHub.accounts(gh())? == ["maya", "tidepool"]
+        let asked = drain(seen)
+        assert asked.len() == 2u64
+        assert asked[0].contains("GET ${TEST_API}/user")
+        assert asked[1].contains("GET ${TEST_API}/user/installations")
+        assert asked[0].contains("Authorization: Bearer ${TEST_TOKEN}")
+    }
+}
+
+test "projects lists chosen projects newest first, across installations and pages" {
+    let seen = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move seen)
+    let installations = "{\"total_count\":2,\"installations\":[{\"id\":11,\"account\":{\"login\":\"maya\"}},{\"id\":22,\"account\":{\"login\":\"tidepool\"}}]}"
+    let first = "{\"total_count\":1,\"repositories\":[${project_json("R_old", "maya/old", "main", false, true, "2026-12-01T00:00:00Z")}]}"
+    let second = "{\"total_count\":2,\"repositories\":[${project_json("R_new", "tidepool/new", "trunk", true, false, "2026-12-26T00:00:00Z")},${project_json("R_mid", "tidepool/mid", "main", false, true, "2026-12-20T00:00:00Z")}]}"
+    provide { Fake([ok_reply(installations), ok_reply(first), ok_reply(second)], seen), std.sys.Clock.Test } {
+        let got = GitHub.projects(gh())?
+        assert got.len() == 3u64
+        assert got[0].id == "R_new" && got[0].name == "tidepool/new" && got[0].private && !got[0].may_write && got[0].main == "trunk"
+        assert got[1].id == "R_mid" && got[2].id == "R_old"
+        let asked = drain(seen)
+        assert asked[0].contains("GET ${TEST_API}/user/installations")
+        assert asked[1].contains("GET ${TEST_API}/user/installations/11/repositories?per_page=100&page=1")
+        assert asked[2].contains("GET ${TEST_API}/user/installations/22/repositories?per_page=100&page=1")
+    }
+}
+
+test "make_project posts to the person or the organization, and refuses bad owner or name before a request" {
+    let seen = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move seen)
+    let user = "{\"login\":\"maya\"}"
+    let made = project_json("R_new", "maya/new-repo", "main", true, true, "")
+    provide { Fake([ok_reply(user), status_reply(201u16, made)], seen), std.sys.Clock.Test } {
+        let p = GitHub.make_project(gh(), "Maya", "new-repo", true)?
+        assert p.id == "R_new" && p.name == "maya/new-repo" && p.private && p.may_write
+        let asked = drain(seen)
+        assert asked[1].contains("POST ${TEST_API}/user/repos")
+        let body = body_of(asked[1].clone())
+        assert jstr(body, "name") == "new-repo" && jbool(body, "private")
+    }
+    let org = project_json("R_org", "tidepool/tool", "main", false, true, "")
+    provide { Fake([ok_reply(user), status_reply(201u16, org)], seen), std.sys.Clock.Test } {
+        let p = GitHub.make_project(gh(), "tidepool", "tool", false)?
+        assert p.name == "tidepool/tool" && !p.private
+        let asked = drain(seen)
+        assert asked[1].contains("POST ${TEST_API}/orgs/tidepool/repos")
+    }
+    provide { Fake([ok_reply(user), status_reply(422u16, "{\"message\":\"name already exists\"}")], seen), std.sys.Clock.Test } {
+        let failed = try { let _ = GitHub.make_project(gh(), "maya", "taken", true)?; false } catch {
+            GitHubError.Refused { why } => why == "name already exists"
+            GitHubError.NoAnswer | GitHubError.Unclear | GitHubError.WaitUntil { .. } | GitHubError.ConnectAgain
+            | GitHubError.NotFound | GitHubError.MayNotUse => false
+        }
+        assert failed && drain(seen).len() == 2u64
+    }
+    provide { Fake([], seen), std.sys.Clock.Test } {
+        for pair in [("", "n"), (".", "n"), ("..", "n"), ("o/x", "n"), ("o", ""), ("o", ".."), ("o", "a b")] {
+            let failed = try { let _ = GitHub.make_project(gh(), pair.0, pair.1, true)?; false } catch {
+                GitHubError.Refused { .. } => true
+                GitHubError.NoAnswer | GitHubError.Unclear | GitHubError.WaitUntil { .. } | GitHubError.ConnectAgain
+                | GitHubError.NotFound | GitHubError.MayNotUse => false
+            }
+            assert failed
+        }
+        for bad in ["o", "o/n/x", "../n", "o/..", "o/", "o/a b", "o/n?x"] {
+            assert !(GitHub.log_end(gh(), bad, 1u64).is_empty())
+        }
+        assert drain(seen).len() == 0u64
+    }
+}
+
+test "log_end follows a safe redirect without the token, strips colour and time, and keeps the last 60,000 bytes" {
+    let seen = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move seen)
+    let location = "https://pipelines.blob.core.windows.net/log/1?token=not-ours"
+    let body = "\u{001B}[31m2026-12-26T13:14:15.1234567Z red\u{001B}[0m\n2026-12-26T13:14:16Z second\n"
+    let first = reply_headers(302u16, [("Location", location.clone())], "")
+    provide { Fake([first, ok_reply(body)], seen), std.sys.Clock.Test } {
+        let log = GitHub.log_end(gh(), "tidepool/hades-practice", 9001u64)
+        assert log.contains("red") && log.contains("second")
+        assert !log.contains("\u{001B}") && !log.contains("2026-12-26T")
+        let asked = drain(seen)
+        assert asked.len() == 2u64
+        assert asked[0].contains("GET ${TEST_API}/repos/tidepool/hades-practice/actions/jobs/9001/logs")
+        assert asked[0].contains("Authorization: Bearer ${TEST_TOKEN}")
+        assert asked[1].contains("GET $location")
+        assert !asked[1].contains(TEST_TOKEN) && !asked[1].contains("Authorization")
+    }
+    let long_body = "2026-12-26T13:14:15Z ${std.text.repeat("x", 70_000u64)}"
+    let first_long = reply_headers(302u16, [("Location", "https://x.githubusercontent.com/a")], "")
+    provide { Fake([first_long, ok_reply(long_body)], seen), std.sys.Clock.Test } {
+        let log = GitHub.log_end(gh(), "tidepool/hades-practice", 9002u64)
+        assert log.len() == 60_000u64 && !log.contains("2026-12-26T")
+    }
+    let too_big = std.text.repeat("y", 8u64 * 1024u64 * 1024u64 + 1u64)
+    let first_big = reply_headers(302u16, [("Location", "https://x.blob.core.windows.net/a")], "")
+    provide { Fake([first_big, ok_reply(too_big)], seen), std.sys.Clock.Test } {
+        assert GitHub.log_end(gh(), "tidepool/hades-practice", 9003u64) == "The log is too long. Open it on GitHub."
+    }
+}
+
+test "log_end refuses an unsafe redirect before the second request" {
+    for where in [
+        "http://x.blob.core.windows.net/a",
+        "https://evil.example/a",
+        "https://x.blob.core.windows.net.evil.example/a",
+        "https://blob.core.windows.net/a",
+        "https://user@x.blob.core.windows.net/a",
+    ] {
+        let seen = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move seen)
+        let first = reply_headers(302u16, [("Location", where.clone())], "")
+        provide { Fake([first, ok_reply("secret")], seen), std.sys.Clock.Test } {
+            let got = GitHub.log_end(gh(), "tidepool/hades-practice", 1u64)
+            assert !got.contains("secret") && !got.is_empty()
+            assert drain(seen).len() == 1u64
+        }
+    }
+}

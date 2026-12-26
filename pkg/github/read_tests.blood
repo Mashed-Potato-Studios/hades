@@ -1,0 +1,141 @@
+/// Reading GitHub's answers, including the kept examples.
+namespace hades.github
+
+priv fn example(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("pkg/github/examples/$name")?
+}
+
+test "the list answer gives the project and every open pull request" {
+    provide { std.sys.SystemFs } {
+        let root = std.json.Value.parse(example("list.json")?)?
+        let .Some((project, lines)) = read_list_answer(root, "tidepool", "hades-practice") else { assert false; return }
+        assert project == Project {
+            id: "R_kgDOExample", name: "tidepool/hades-practice", private: true, main: "main",
+            may_write: true, merge: true, squash: true, squash_first: true
+        }
+        assert lines.len() == 2u64
+        assert lines[0] == PullLine {
+            number: 43u64, title: "Add tide charts", author: "maya",
+            url: "https://github.com/tidepool/hades-practice/pull/43", draft: false,
+            head: "aaa111", branch: "add-tide-charts", base: "main", outside: false,
+            checks: .Failed, changes_asked: true, approved: false, comments: 3u64,
+            updated: "2026-12-26T13:14:15Z"
+        }
+        assert lines[1].number == 44u64 && lines[1].checks == .None && lines[1].author == "ghost"
+        assert lines[1].draft && lines[1].outside && lines[1].approved && lines[1].comments == 0u64
+    }
+}
+
+test "a null rollup is no checks, and the rollup state is read" {
+    let text = "{\"data\":{\"repository\":{\"id\":\"R\",\"nameWithOwner\":\"o/n\",\"viewerPermission\":\"READ\",\"viewerDefaultMergeMethod\":\"MERGE\",\"mergeCommitAllowed\":false,\"squashMergeAllowed\":true,\"defaultBranchRef\":null,\"pullRequests\":{\"nodes\":[{\"number\":1,\"title\":\"one\",\"author\":null,\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"PENDING\"}}}]}},{\"number\":2,\"title\":\"two\",\"author\":{\"login\":\"x\"},\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"SUCCESS\"}}}]}},{\"number\":3,\"title\":\"three\",\"commits\":null}]}}}}"
+    let root = std.json.Value.parse(text)?
+    let .Some((project, lines)) = read_list_answer(root, "o", "n") else { assert false; return }
+    assert !project.may_write && !project.merge && project.squash && !project.squash_first && project.main.is_empty()
+    assert lines[0].checks == .Waiting && lines[0].author == "ghost"
+    assert lines[1].checks == .Passed
+    assert lines[2].checks == .None
+}
+
+test "the page answer gives a whole pull request" {
+    provide { std.sys.SystemFs } {
+        let root = std.json.Value.parse(example("page.json")?)?
+        let .Some(page) = read_one_answer(root, 43u64) else { assert false; return }
+        assert page.id == "PR_kwDO43" && page.line.number == 43u64
+        assert page.line.title == "Add tide charts" && page.line.author == "maya"
+        assert page.line.checks == .Failed
+        assert !page.line.draft && page.line.changes_asked && !page.line.approved
+        assert page.body == "First line\nSecond line with <script>alert(1)</script>"
+        assert !page.mine && page.may_write && page.base_commit == "bbb222"
+        assert page.state == "CLEAN" && !page.queue && page.end is .Open && !page.cut
+        assert page.checks.len() == 3u64
+        assert page.checks[0] == Check {
+            id: "CR_1", job: 9001u64, name: "tests", state: .Failed, required: true,
+            words: "FAILURE", url: "https://github.com/tidepool/hades-practice/runs/9001"
+        }
+        assert page.checks[1].state == .Passed && page.checks[1].words == "SUCCESS"
+        assert page.checks[2].state == .Waiting && page.checks[2].job == 0u64
+        assert page.said.len() == 4u64
+        // Comments, reviews and threads are in the order of time.
+        assert page.said[0].id == "comment:IC_1" && page.said[0].text == "Please keep line breaks.\nSecond line."
+        assert page.said[1].id == "thread:PRRT_1" && page.said[1].path == "src/chart.blood" && page.said[1].line == 42u64
+        assert !page.said[1].resolved && page.said[1].may_reply && page.said[1].may_resolve
+        assert page.said[1].more.len() == 1u64 && page.said[1].more[0].who == "maya"
+        assert page.said[1].more[0].text == "Fixed in next commit."
+        assert page.said[2].id == "review:PRR_1" && page.said[2].asks
+        assert page.said[3].id == "review:PRR_2" && !page.said[3].asks
+    }
+}
+
+test "a check summary does not hide the single checks, and there may be none" {
+    let text = "{\"data\":{\"repository\":{\"pullRequest\":{\"id\":\"P\",\"number\":7,\"state\":\"OPEN\",\"headRefOid\":\"h\",\"baseRefName\":\"main\",\"headRefName\":\"b\",\"baseRefOid\":\"base\",\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"SUCCESS\",\"contexts\":{\"totalCount\":2,\"nodes\":[{\"__typename\":\"StatusContext\",\"id\":\"S1\",\"context\":\"ci\",\"state\":\"FAILURE\",\"description\":\"bad\",\"targetUrl\":\"https://x.test/1\",\"isRequired\":true},{\"__typename\":\"CheckRun\",\"id\":\"C1\",\"databaseId\":9,\"name\":\"unit\",\"status\":\"IN_PROGRESS\",\"conclusion\":null,\"detailsUrl\":\"https://x.test/2\",\"isRequired\":false}]}}}}]}}}}}"
+    let root = std.json.Value.parse(text)?
+    let .Some(page) = read_one_answer(root, 7u64) else { assert false; return }
+    assert page.line.checks == .Failed && page.checks.len() == 2u64
+    assert page.checks[0].state == .Failed && page.checks[1].state == .Waiting
+    let empty = "{\"data\":{\"repository\":{\"pullRequest\":{\"id\":\"P\",\"number\":8,\"state\":\"OPEN\",\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":null}}]}}}}}"
+    let .Some(none) = read_one_answer(std.json.Value.parse(empty)?, 8u64) else { assert false; return }
+    assert none.checks.len() == 0u64 && none.line.checks == .None
+}
+
+test "conclusions, statuses and aggregate checks follow the rules" {
+    let nodes = "[{\"__typename\":\"CheckRun\",\"id\":\"C1\",\"databaseId\":1,\"name\":\"a\",\"status\":\"COMPLETED\",\"conclusion\":\"TIMED_OUT\",\"isRequired\":true},{\"__typename\":\"CheckRun\",\"id\":\"C2\",\"databaseId\":2,\"name\":\"b\",\"status\":\"COMPLETED\",\"conclusion\":\"STARTUP_FAILURE\",\"isRequired\":false},{\"__typename\":\"CheckRun\",\"id\":\"C3\",\"databaseId\":3,\"name\":\"c\",\"status\":\"COMPLETED\",\"conclusion\":\"ACTION_REQUIRED\",\"isRequired\":false},{\"__typename\":\"CheckRun\",\"id\":\"C4\",\"databaseId\":4,\"name\":\"d\",\"status\":\"QUEUED\",\"conclusion\":null,\"isRequired\":false},{\"__typename\":\"CheckRun\",\"id\":\"C5\",\"databaseId\":5,\"name\":\"e\",\"status\":\"COMPLETED\",\"conclusion\":\"SKIPPED\",\"isRequired\":false},{\"__typename\":\"StatusContext\",\"id\":\"S1\",\"context\":\"s\",\"state\":\"ERROR\",\"description\":\"worse\",\"isRequired\":false}]"
+    let text = "{\"data\":{\"repository\":{\"pullRequest\":{\"id\":\"P\",\"number\":9,\"state\":\"OPEN\",\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"FAILURE\",\"contexts\":{\"totalCount\":6,\"nodes\":$nodes}}}}]}}}}}"
+    let .Some(page) = read_one_answer(std.json.Value.parse(text)?, 9u64) else { assert false; return }
+    assert page.checks[0].state == .Failed && page.checks[0].words == "TIMED_OUT"
+    assert page.checks[1].state == .Failed && page.checks[1].words == "STARTUP_FAILURE"
+    assert page.checks[2].state == .Failed && page.checks[2].words == "ACTION_REQUIRED"
+    assert page.checks[3].state == .Waiting
+    assert page.checks[4].state == .Passed
+    assert page.checks[5].state == .Failed && page.checks[5].words == "worse"
+    assert page.line.checks == .Failed
+}
+
+test "an empty page has defaults for every missing or null field" {
+    provide { std.sys.SystemFs } {
+        let root = std.json.Value.parse(example("page-empty.json")?)?
+        let .Some(page) = read_one_answer(root, 1u64) else { assert false; return }
+        assert page.line.author == "ghost" && page.body.is_empty() && page.mine && !page.may_write
+        assert page.line.checks == .None && page.checks.len() == 0u64 && page.said.len() == 0u64
+        assert page.queue == false && page.end is .Open && !page.cut
+        assert page.line.changes_asked == false && page.line.approved == false
+    }
+}
+
+test "hostile text is cut and cleaned, and line breaks in comments stay" {
+    provide { std.sys.SystemFs } {
+        let root = std.json.Value.parse(example("page-hostile.json")?)?
+        let .Some(page) = read_one_answer(root, 5u64) else { assert false; return }
+        assert page.line.title.len() == 300u64
+        assert !page.line.title.contains("\u{0000}") && !page.line.title.contains("\u{202E}")
+        assert page.body.len() <= 20_000u64 && page.body.contains("\n") && page.body.contains("</script>")
+        assert page.body.contains("https://evil.example/a")
+        assert !page.body.contains("\u{0001}") && !page.body.contains("\u{202E}")
+        assert page.said.len() >= 1u64
+        assert page.said[0].text.len() == 20_000u64
+        assert !page.said[0].text.contains("\u{0000}") && !page.said[0].text.contains("\u{202E}")
+        assert page.said[1].text.contains("\n") && page.said[1].text.contains("</")
+        assert !page.said[1].text.contains("\u{0007}")
+    }
+}
+
+test "more than 100 checks marks the page as cut" {
+    provide { std.sys.SystemFs } {
+        let root = std.json.Value.parse(example("page-cut.json")?)?
+        let .Some(page) = read_one_answer(root, 6u64) else { assert false; return }
+        assert page.checks.len() == 101u64 && page.cut
+    }
+}
+
+test "an open pull request answer is read, and an empty list is none" {
+    let text = "{\"data\":{\"repository\":{\"pullRequests\":{\"nodes\":[{\"id\":\"PR1\",\"number\":43,\"url\":\"https://github.com/o/n/pull/43\",\"headRefOid\":\"abc\"}]}}}}"
+    let .Some(found) = read_opened_answer(std.json.Value.parse(text)?) else { assert false; return }
+    assert found == Opened { number: 43u64, url: "https://github.com/o/n/pull/43", commit: "abc" }
+    let none = "{\"data\":{\"repository\":{\"pullRequests\":{\"nodes\":[]}}}}"
+    assert read_opened_answer(std.json.Value.parse(none)?) is .None
+}
+
+test "times parse as RFC 3339 and bad times are none" {
+    assert time_s("2026-12-26T13:14:15Z") == .Some(1_798_290_855u64)
+    assert time_s("2026-12-26T13:14:15+01:00") == .Some(1_798_287_255u64)
+    assert time_s("not a time") is .None
+}
