@@ -1,0 +1,245 @@
+/// The Mac disk image, the update archive and Apple's check.
+namespace hades.release
+
+/// One finished file for the site and the update file.
+@derive(Eq, Show)
+pub struct Made { pub system: str, pub name: str, pub path: str, pub size: u64, pub sha256: str }
+
+/// What Apple answered: `Accepted`, or why not, with the address-free lines of its log.
+@derive(Eq, Show)
+pub enum Verdict { Accepted, Refused { why: str }, NoAnswer { why: str } }
+
+@derive(std.Json)
+priv struct NotaryIssue { message: Option<str> = .None, path: Option<str> = .None, severity: Option<str> = .None }
+
+@derive(std.Json)
+priv struct NotaryAnswer { status: Option<str> = .None, id: Option<str> = .None, message: Option<str> = .None, issues: Vec<NotaryIssue> = [] }
+
+/// Decodes what Apple printed, or nothing when it printed something else.
+priv fn mi_answer(json: str) -> Option<NotaryAnswer> {
+    try { .Some(std.json.decode<NotaryAnswer>(json)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// One safe line of untrusted text, with control bytes gone and no web address left in it.
+priv fn mi_safe_line(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b == 9u8 || b == 10u8 || b == 13u8 || b < 32u8 || b == 127u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let cleaned = std.text.from_utf8_lossy(out.view_of())
+    let kept: Vec<str> = []
+    for word in std.text.split_whitespace(cleaned) {
+        let is_link = word.contains("://") || word.starts_with("mailto:")
+        let is_mail = word.contains("@") && word.contains(".") && !word.contains("/")
+        if is_link || is_mail { continue }
+        kept.push(word.clone())
+    }
+    let joined = std.text.join(kept, " ")
+    if joined.len() > 500u64 {
+        let cut = std.text.floor_char_boundary(joined, 500u64)
+        return joined[0..cut].trim().clone()
+    }
+    joined.trim().clone()
+}
+
+/// Names the issues from Apple's log, one safe line each.
+priv fn mi_issues_text(issues: Vec<NotaryIssue>) -> str {
+    let lines: Vec<str> = []
+    for issue in issues {
+        let path = match issue.path.clone() { .Some(p) => mi_safe_line(p), .None => "" }
+        let message = match issue.message.clone() { .Some(m) => mi_safe_line(m), .None => "" }
+        let line = if path.is_empty() { message } else if message.is_empty() { path } else { "$path: $message" }
+        if !line.is_empty() { lines.push("- $line".clone()) }
+    }
+    if lines.is_empty() { return "Apple refused this file." }
+    std.text.join(lines, "\n")
+}
+
+/// Reads what Apple answered to a submission or from its log.
+pub fn read_verdict(json: str) -> Verdict {
+    let answer = match mi_answer(json) {
+        .Some(a) => a,
+        .None => return .NoAnswer { why: "Apple's answer could not be read." },
+    }
+    let status = match answer.status.clone() { .Some(s) => s, .None => "" }
+    if std.text.eq_ignore_ascii_case(status, "Accepted") { return .Accepted }
+    if !answer.issues.is_empty() {
+        return .Refused { why: mi_issues_text(answer.issues) }
+    }
+    if std.text.eq_ignore_ascii_case(status, "Invalid") || std.text.eq_ignore_ascii_case(status, "Rejected") {
+        let message = match answer.message.clone() { .Some(m) => mi_safe_line(m), .None => "" }
+        let why = if message.is_empty() || std.text.eq_ignore_ascii_case(message, "Processing complete") {
+            "Apple refused this file."
+        } else {
+            "Apple refused this file: $message"
+        }
+        return .Refused { why }
+    }
+    if status.is_empty() { return .NoAnswer { why: "Apple did not answer." } }
+    .NoAnswer { why: "Apple did not finish the check: ${mi_safe_line(status)}" }
+}
+
+/// The submission's id, for fetching its log when Apple refuses it.
+priv fn mi_answer_id(json: str) -> str {
+    let answer = match mi_answer(json) { .Some(a) => a, .None => return "" }
+    match answer.id { .Some(id) => id, .None => "" }
+}
+
+/// The file's SHA-256 from the system, reading the finished file in pieces.
+priv fn mi_file_sha256(path: str) -> str needs { std.sys.Fs, charon.crypto.System } fails { ReleaseError } {
+    let fd = match try std.sys.Fs.open(path, .Read) {
+        .Ok(f) => f,
+        .Err(e) => fail ma_io_why("open $path for its SHA-256", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let all = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(64_000u64)
+    loop {
+        chunk.clear()
+        let got = match try std.sys.Fs.read_some(fd, mut chunk) {
+            .Ok(n) => n,
+            .Err(e) => fail ma_io_why("read $path for its SHA-256", e),
+        }
+        if got == 0u64 { break }
+        all.push_bytes(chunk.view_of())
+    }
+    std.enc.hex_32(charon.crypto.sha256(all.view_of()))
+}
+
+/// The finished file's size in bytes.
+priv fn mi_file_size(path: str) -> u64 needs { std.sys.Fs } fails { ReleaseError } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.len,
+        .Err(e) => fail ma_io_why("measure $path", e),
+    }
+}
+
+/// The last part of a path, the name inside its folder.
+priv fn mi_base_name(path: str) -> str {
+    let at: u64 = path.len
+    let i: u64 = 0u64
+    while i < path.len {
+        let hit = std.text.find_byte_in(path, i, path.len, 47u8)
+        if hit >= path.len { break }
+        at = hit
+        i = hit + 1u64
+    }
+    let cut = if at < path.len { at + 1u64 } else { 0u64 }
+    if cut < path.len { path[cut..path.len].clone() } else { path.clone() }
+}
+
+/// Waits the 1, 5 or 15 minutes before trying Apple again.
+priv fn mi_wait_before_retry(attempt: u64) needs { std.sys.Clock } {
+    if attempt == 0u64 { std.sys.Clock.sleep(std.time.seconds(60)) }
+    else if attempt == 1u64 { std.sys.Clock.sleep(std.time.seconds(300)) }
+    else { std.sys.Clock.sleep(std.time.seconds(900)) }
+}
+
+/// Runs `notarytool log ID` and turns its issues into a sentence, or keeps the first reason.
+priv fn mi_refusal_detail(step: str, submit_json: str, s: ReleaseSettings, out: str, logs: str, t: Tools, fallback: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    let id = mi_answer_id(submit_json)
+    if id.is_empty() { return fallback.clone() }
+    let args: Vec<str> = ["notarytool", "log", id.clone(), "--keychain-profile", s.notary_profile.clone()]
+    let log_text = run_step_limit("notary log", t.xcrun, args, out, logs, NOTARY_TIME_LIMIT_NS)?
+    match read_verdict(log_text) {
+        .Refused { why } => "Its log says:\n$why",
+        .NoAnswer { why } => "${fallback} The log could not be read: $why",
+        .Accepted => fallback.clone(),
+    }
+}
+
+/// Sends one file to Apple and waits, trying only a missing answer again.
+priv fn mi_submit(step: str, file: str, s: ReleaseSettings, out: str, logs: str, t: Tools) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    let attempt: u64 = 0u64
+    loop {
+        let args: Vec<str> = ["notarytool", "submit", file.clone(), "--keychain-profile", s.notary_profile.clone(), "--wait", "--timeout", "30m", "--output-format", "json"]
+        let answer = run_step_limit(step, t.xcrun, args, out, logs, NOTARY_TIME_LIMIT_NS)?
+        match read_verdict(answer) {
+            .Accepted => return,
+            .NoAnswer { why } => {
+                if attempt >= 3u64 {
+                    fail .Stopped { step: step.clone(), program: t.xcrun.clone(), why: "Apple did not answer after four tries: $why", tail: "" }
+                }
+                mi_wait_before_retry(attempt)
+                attempt += 1u64
+            }
+            .Refused { why } => {
+                let detail = mi_refusal_detail(step, answer, s, out, logs, t, why)?
+                fail .Refused { why: "Apple refused $file. $detail" }
+            }
+        }
+    }
+}
+
+/// Moves the finished files into place and measures each one.
+priv fn mi_finish_files(out: str, work: str, b: Build) -> Vec<Made> needs { std.sys.Fs, charon.crypto.System } fails { ReleaseError } {
+    let dmg_name = "Hades-${b.version}.dmg"
+    let tar_name = "Hades-${b.version}-mac-arm64.tar.gz"
+    let dmg_work = "$work/$dmg_name"
+    let tar_work = "$work/$tar_name"
+    let dmg_path = "$out/$dmg_name"
+    let tar_path = "$out/$tar_name"
+    try { std.sys.Fs.rename(dmg_work, dmg_path)? } catch { e => fail ma_io_why("put $dmg_name in $out", e) }
+    try { std.sys.Fs.rename(tar_work, tar_path)? } catch { e => fail ma_io_why("put $tar_name in $out", e) }
+    ma_remove_quiet(work)
+    let dmg = Made {
+        system: "mac-arm64",
+        name: dmg_name.clone(),
+        path: dmg_path.clone(),
+        size: mi_file_size(dmg_path)?,
+        sha256: mi_file_sha256(dmg_path)?,
+    }
+    let tar = Made {
+        system: "mac-arm64",
+        name: tar_name.clone(),
+        path: tar_path.clone(),
+        size: mi_file_size(tar_path)?,
+        sha256: mi_file_sha256(tar_path)?,
+    }
+    [dmg, tar]
+}
+
+/// Sends, waits, staples and packs. Gives `Hades-VERSION.dmg` and `Hades-VERSION-mac-arm64.tar.gz`.
+pub fn make_mac_files(app: str, out: str, b: Build, s: ReleaseSettings, t: Tools) -> Vec<Made> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, charon.crypto.System } fails { ReleaseError } {
+    if !signer_ok(s.signer) {
+        fail .Refused { why: "The signer is not 40 hexadecimal digits. Put the certificate's SHA-1 hash in settings.json before sending to Apple." }
+    }
+    if s.notary_profile.trim().is_empty() {
+        fail .Refused { why: "No notary profile is named in settings.json. Store one with xcrun notarytool store-credentials and put its name in notary_profile." }
+    }
+    let logs = "$out/logs"
+    let work = "$out/.mac-${b.number}"
+    ma_remove_quiet(work)
+    try { std.sys.Fs.make_dir_all(work)? } catch { e => fail ma_io_why("make the working folder", e) }
+    errdefer ma_remove_quiet(work)
+    let app_name = mi_base_name(app)
+    let app_parent = std.path.parent(app) ?? "/"
+    let zip = "$work/Hades.zip"
+    let _ = run_step("zip app", t.ditto, ["-c", "-k", "--keepParent", app.clone(), zip.clone()], out, logs)?
+    mi_submit("submit app", zip, s, out, logs, t)?
+    let _ = run_step("staple app", t.xcrun, ["stapler", "staple", app.clone()], out, logs)?
+    let tar_name = "Hades-${b.version}-mac-arm64.tar.gz"
+    let tar_work = "$work/$tar_name"
+    let _ = run_step_env("make update archive", t.tar, ["-czf", tar_work.clone(), "-C", app_parent, app_name.clone()], out, logs, ["COPYFILE_DISABLE=1"])?
+    let stage = "$work/image"
+    try { std.sys.Fs.make_dir_all(stage)? } catch { e => fail ma_io_why("make the image folder", e) }
+    let _ = run_step("copy app into image", t.ditto, [app.clone(), "$stage/$app_name".clone()], out, logs)?
+    match try std.sys.Fs.symlink("/Applications", "$stage/Applications") {
+        .Ok(_) => ()
+        .Err(e) => fail ma_io_why("link Applications in the image", e),
+    }
+    let dmg_name = "Hades-${b.version}.dmg"
+    let dmg_work = "$work/$dmg_name"
+    let _ = run_step("make disk image", t.hdiutil, ["create", "-volname", "Hades", "-srcfolder", stage.clone(), "-fs", "HFS+", "-format", "ULFO", "-ov", dmg_work.clone()], out, logs)?
+    let _ = say_stdout("Signing. macOS may ask for your password in a window of its own.")
+    let _ = run_step(SIGN_IMAGE_STEP, t.codesign, sign_args(s.signer, dmg_work), out, logs)?
+    mi_submit("submit image", dmg_work, s, out, logs, t)?
+    let _ = run_step("staple image", t.xcrun, ["stapler", "staple", dmg_work.clone()], out, logs)?
+    let _ = run_step("check image", t.spctl, ["-a", "-t", "open", "--context", "context:primary-signature", "-v", dmg_work.clone()], out, logs)?
+    mi_finish_files(out, work, b)?
+}

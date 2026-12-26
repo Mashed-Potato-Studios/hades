@@ -1,7 +1,7 @@
 /// The release commands, with a temporary repository and stand-in programs.
 namespace hades.release
 
-bundle CmdHost = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture }
+bundle CmdHost = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Stdio.Capture, charon.crypto.System }
 
 priv fn rl_script(dir: str, name: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = "$dir/$name"
@@ -28,6 +28,13 @@ priv fn rl_fail(got: Result<str, ReleaseError>) -> str {
     }
 }
 
+priv fn rl_fail_made(got: Result<Vec<Made>, ReleaseError>) -> str {
+    match got {
+        .Ok(_) => ""
+        .Err(e) => error_text(e)
+    }
+}
+
 priv fn rl_ok_blood(out: str, expected_line: str) -> str {
     "#!/bin/sh\nmkdir -p '$out/.new-20261227'\ncat > '$out/.new-20261227/Hades' <<'END'\n#!/bin/sh\necho '$expected_line'\nEND\nchmod +x '$out/.new-20261227/Hades'\nexit 0\n"
 }
@@ -48,7 +55,7 @@ priv fn rl_lab(tmp: str, version: str) -> CmdLab needs { std.r#test.Asserts, std
     rl_shell(repo, home, "git init -q -b main; git config user.name Pat; git config user.email pat@example.com; git add .; git commit -qm one; git rev-parse HEAD > '$root/head'")?
     let head = std.sys.Fs.read_text("$root/head")?.trim().clone()
     let log = "$root/calls.log"
-    let tools = Tools { blood: "$root/blood", git: "/usr/bin/git", codesign: "$root/codesign", security: "$root/security", ditto: "/usr/bin/ditto" }
+    let tools = Tools { blood: "$root/blood", git: "/usr/bin/git", codesign: "$root/codesign", security: "$root/security", ditto: "/usr/bin/ditto", xcrun: "$root/xcrun", hdiutil: "$root/hdiutil", tar: "$root/tar", spctl: "$root/spctl" }
     let settings = ReleaseSettings { signer: "0123456789ABCDEF0123456789ABCDEF01234567", notary_profile: "hades" }
     CmdLab { root, repo, out, home, head, log, tools, settings }
 }
@@ -205,4 +212,68 @@ test "an OUT inside the checkout but not ignored is refused before building" {
         assert !std.sys.Fs.exists("${l.root}/ran")?
         assert std.sys.Fs.read_text("${l.repo}/pkg/app/version.blood")?.contains("pub const BUILT: str = \"\"")
     }
+}
+
+test "release mac builds the given version, makes the image and archive, and prints each file with size and SHA-256" {
+    provide { CmdHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-release-mac")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = rl_lab(tmp.path(), "0.1.0-dev")?
+        let log = "${l.root}/mac-calls.log"
+        let expected_line = "Hades 0.1.0 (${l.head[0..12]}, 2026-12-27)"
+        let out_bin = "${l.out}/.new-20261227/Hades"
+        let blood = "#!/bin/sh\necho \"blood $$*\"\nprintf 'blood %s\\n' \"$$*\" >> '$log'\nmkdir -p '${l.out}/.new-20261227'\ncat > '$out_bin' <<'END'\n#!/bin/sh\necho '$expected_line'\nEND\nchmod +x '$out_bin'\nexit 0\n"
+        rl_script(l.root, "blood", blood)?
+        rl_script(l.root, "codesign", "printf 'codesign %s\\n' \"$$*\" >> '$log'\nexit 0\n")?
+        rl_script(l.root, "ditto", "printf 'ditto %s\\n' \"$$*\" >> '$log'\nif [ \"$$1\" = \"-c\" ]; then for last; do :; done; printf 'zip-bytes' > \"$$last\"; else for last; do :; done; mkdir -p \"$$last\"; fi\nexit 0\n")?
+        rl_script(l.root, "xcrun", "printf 'xcrun %s\\n' \"$$*\" >> '$log'\nif [ \"$$1\" = \"notarytool\" ] && [ \"$$2\" = \"submit\" ]; then printf '%s' '{\"status\":\"Accepted\",\"id\":\"job-ok\"}'; fi\nexit 0\n")?
+        rl_script(l.root, "tar", "printf 'tar %s\\n' \"$$*\" >> '$log'\nout=\"$$2\"\nprintf 'tar-bytes' > \"$$out\"\nexit 0\n")?
+        rl_script(l.root, "hdiutil", "printf 'hdiutil %s\\n' \"$$*\" >> '$log'\nfor last; do :; done\nprintf 'dmg-bytes' > \"$$last\"\nexit 0\n")?
+        rl_script(l.root, "spctl", "printf 'spctl %s\\n' \"$$*\" >> '$log'\nexit 0\n")?
+        let made = mac_command(l.repo, l.out, "0.1.0", l.settings, l.tools, "2026-12-27")?
+        assert made.len() == 2u64
+        let dmg = if made[0].name.ends_with(".dmg") { made[0].clone() } else { made[1].clone() }
+        let tar = if made[0].name.ends_with(".tar.gz") { made[0].clone() } else { made[1].clone() }
+        assert dmg.name == "Hades-0.1.0.dmg" && dmg.system == "mac-arm64"
+        assert tar.name == "Hades-0.1.0-mac-arm64.tar.gz" && tar.system == "mac-arm64"
+        assert dmg.size == 9u64 && dmg.sha256 == std.enc.hex_32(charon.crypto.sha256("dmg-bytes"))
+        assert tar.size == 9u64 && tar.sha256 == std.enc.hex_32(charon.crypto.sha256("tar-bytes"))
+        assert std.sys.Fs.exists(dmg.path)? && std.sys.Fs.exists(tar.path)?
+        let line = made_line(dmg)
+        assert line.contains(dmg.path) && line.contains("9 bytes") && line.contains(dmg.sha256)
+        assert std.sys.Fs.read_text("${l.out}/logs/build.log")?.contains("blood build")
+        assert std.sys.Fs.read_text("${l.repo}/pkg/app/version.blood")?.contains("pub const VERSION: str = \"0.1.0-dev\"")
+        let calls = std.sys.Fs.read_text(log)?
+        assert calls.contains("codesign --force --options runtime --timestamp --sign ${l.settings.signer}")
+        assert calls.contains("spctl -a -t open --context context:primary-signature -v")
+        let _ = expected_line
+    }
+}
+
+test "release mac without a signer lists only Developer ID certificates and runs no build" {
+    provide { CmdHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-release-mac-certs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = rl_lab(tmp.path(), "0.1.0-dev")?
+        rl_script(l.root, "security", "echo '  1) 1111111111111111111111111111111111111111 \"Developer ID Application: Pat (TEAM)\"'\necho '  2) 2222222222222222222222222222222222222222 \"Apple Development: Pat (TEAM)\"'\nexit 0\n")?
+        rl_script(l.root, "blood", "touch '${l.root}/ran'\nexit 0\n")?
+        let settings = ReleaseSettings { signer: "", notary_profile: "hades" }
+        let words = rl_fail_made(try mac_command(l.repo, l.out, "0.1.0", settings, l.tools, "2026-12-27"))
+        assert words.contains("1111111111111111111111111111111111111111")
+        assert !words.contains("2222222222222222222222222222222222222222")
+        assert words.contains("settings.json")
+        assert !std.sys.Fs.exists("${l.root}/ran")?
+    }
+}
+
+test "the command line accepts mac VERSION, with an optional OUT, and mac-app OUT [--unsigned]" {
+    assert cli_valid(["mac", "0.1.0"])
+    assert cli_valid(["mac", "0.1.0", "build/mac"])
+    assert cli_valid(["mac-app", "out"])
+    assert cli_valid(["mac-app", "out", "--unsigned"])
+    assert !cli_valid(["mac"])
+    assert !cli_valid(["mac", ""])
+    assert !cli_valid(["mac", "0.1.0", "out", "extra"])
+    assert !cli_valid(["mac-app", "out", "--bad"])
+    assert !cli_valid(["other", "x"])
 }
