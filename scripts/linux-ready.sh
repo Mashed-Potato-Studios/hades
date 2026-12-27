@@ -19,7 +19,7 @@ esac
 as_root=
 [ "$(id -u)" = 0 ] || as_root=sudo
 $as_root apt-get update -q
-$as_root env DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends ca-certificates curl unzip git make gcc openssl clang lld pkg-config \
+$as_root env DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends ca-certificates curl unzip git make gcc sqlite3 openssl clang lld pkg-config \
     libc6-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libharfbuzz-dev libfontconfig-dev \
     libfreetype-dev libdbus-1-dev libssl-dev wayland-protocols bubblewrap passt libsecret-tools python3
 
@@ -41,12 +41,13 @@ ln -sfn "toolchains/v$blood" "$HOME/.blood/default"
 ln -sfn ../default/blood "$HOME/.blood/bin/blood"
 mkdir -p "$to/wgpu"
 unzip -qo "$to/$wgpu_file" -d "$to/wgpu"
-# With only the archive there, the drawing library goes into the program.
-rm -f "$to/wgpu/lib/libwgpu_native.so"
+# Blood looks for the drawing library in /usr/local alone. With only the archive there, it goes into the program.
+$as_root cp -R "$to/wgpu/include/." /usr/local/include/
+$as_root cp "$to/wgpu/lib/libwgpu_native.a" /usr/local/lib/
 
 # Blood issue 229: its Linux window file needs inline assembly, which Blood switches off.
 printf '#!/bin/bash\na=(); for x in "$@"; do [ "$x" = -fno-gnu-inline-asm ] || a+=("$x"); done; exec clang "${a[@]}"\n' > "$to/cc"
 chmod 755 "$to/cc"
 cat > "$to/env" <<END
-export PATH="\$HOME/.blood/bin:\$PATH" BLOOD_CC="$to/cc" CPATH="$to/wgpu/include" LIBRARY_PATH="$to/wgpu/lib"
+export PATH="\$HOME/.blood/bin:\$PATH" BLOOD_CC="$to/cc"
 END

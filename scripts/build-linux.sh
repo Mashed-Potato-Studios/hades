@@ -22,6 +22,8 @@ blood build hades.app.main.main --release -o "$out/hades/hades"
 short=$(printf '%.12s' "$commit")
 said=$("$out/hades/hades" --version)
 [ "$said" = "Hades $version ($short, $day)" ] || { echo "the program says: $said" >&2; exit 1; }
+# Without the drawing library Blood still builds, and the window stays empty.
+if grep -aq 'built without the wgpu-native' "$out/hades/hades"; then echo "the drawing library is not in the program; run scripts/linux-ready.sh" >&2; exit 1; fi
 # The drawing library belongs into the program, and the system's OpenSSL is looked for when Hades starts.
 if ldd "$out/hades/hades" | grep -E 'wgpu|libcrypto|not found'; then echo "the program asks for a library it should not" >&2; exit 1; fi
 
