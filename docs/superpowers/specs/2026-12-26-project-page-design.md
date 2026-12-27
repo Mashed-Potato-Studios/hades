@@ -24,7 +24,9 @@
 
 It takes the middle whenever a project is open and no task is. With a task open, a press on the project's tab at the top leads to it; the task keeps running.
 
-From top to bottom, left-aligned, at most 720 points wide:
+**Changed on 2026-12-27**, after the person used 0.1.3: the page stood in the top left corner of a large window and stayed empty for a while. It is now up to 1440 points wide, in the centre of a wider middle. **New task** stands at the right end of the name's line. From 920 points of content there are three columns, **Latest work**, **Pull requests** (whole titles, a failed check in red) and **What Hades found**; without pull requests or with less room two, as below. As many commits show as fit, from 5 to 12. Before the first answer grey bars stand where the commits will be. A project is looked at once even when the window is not in front, and its last commit is told before Git's slower status.
+
+From top to bottom, left-aligned:
 
 1. **Name** of the folder in the heading typeface, and one sentence below: the first plain sentence of the readme, at most 160 letters. No readme, no line.
 2. **What is in the way**, in the red box, only when something is:

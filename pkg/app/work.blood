@@ -228,10 +228,37 @@ priv fn project_can_answer(mut s: Worker, w: Wires, q: ProjectQueued) -> bool ne
     true
 }
 
+/// What the commit `head` holds, from the last look or read now.
+priv fn Worker.facts_at(mut s: Worker, w: Wires, repo: str, head: str, end: u64, tries: u64) -> std.Result<hades.engine.ProjectFacts, hades.engine.LookError> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if s.cached_facts(repo.clone()) is .Some(f) && f.head == head { return .Ok(f) }
+    let got: std.Result<hades.engine.ProjectFacts, hades.engine.LookError> = try {
+        hades.engine.project_facts(repo.clone(), head.clone(), { => s.look_go(w, end, repo.clone(), tries, true) }, project_left(end))?
+    }
+    match got {
+        .Ok(facts) => s.remember_facts(repo.clone(), facts.clone()),
+        .Err(e) => if e is .Gone { s.forget_facts(repo.clone()) },
+    }
+    got
+}
+
+/// Reads the last commit first and tells it at once, because Git's status takes long in a large project.
 priv fn run_project_look(w: Wires, mut s: Worker, q: ProjectQueued, repo: str, patient: bool) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let limit = if patient { PROJECT_LOOK_NOW_NS } else { hades.engine.LOOK_DEADLINE_NS }
     let end = std.sys.Clock.now() + limit
     let tries = q.interrupted
+    let early: std.Result<str, hades.engine.LookError> = try {
+        hades.engine.project_head(repo.clone(), { => s.look_go(w, end, repo.clone(), tries, true) }, project_left(end))?
+    }
+    let told = ""
+    if early is .Ok(head) && !head.is_empty() {
+        // Trouble here is said by the status below, which meets the same.
+        if s.facts_at(w, repo.clone(), head.clone(), end, tries) is .Ok(facts) {
+            if !project_can_answer(mut s, w, q.clone()) { return }
+            s.remember_head(repo.clone(), head.clone())
+            tell(w, .Project(.Facts { repo: repo.clone(), facts }))
+            told = head.clone()
+        }
+    }
     let made: std.Result<hades.engine.ProjectNow, hades.engine.LookError> = try {
         hades.engine.project_now(repo.clone(), { => s.look_go(w, end, repo.clone(), tries, true) }, project_left(end))?
     }
@@ -240,27 +267,15 @@ priv fn run_project_look(w: Wires, mut s: Worker, q: ProjectQueued, repo: str, p
         .Err(e) => { project_failed(mut s, w, q.clone(), e); return }
     }
     s.remember_head(repo.clone(), now.head.clone())
-    let known = s.cached_facts(repo.clone())
-    let fresh = match known {
-        .Some(f) if f.head == now.head => f,
-        _ => {
-            let facts_got: std.Result<hades.engine.ProjectFacts, hades.engine.LookError> = try {
-                hades.engine.project_facts(repo.clone(), now.head.clone(), { => s.look_go(w, end, repo.clone(), tries, true) }, project_left(end))?
+    if told.is_empty() || told != now.head {
+        match s.facts_at(w, repo.clone(), now.head.clone(), end, tries) {
+            .Ok(facts) => {
+                if !project_can_answer(mut s, w, q.clone()) { return }
+                tell(w, .Project(.Facts { repo: repo.clone(), facts }))
             }
-            let facts = match facts_got {
-                .Ok(facts) => facts,
-                .Err(e) => {
-                    if e is .Gone { s.forget_facts(repo.clone()) }
-                    project_failed(mut s, w, q.clone(), e);
-                    return
-                }
-            }
-            s.remember_facts(repo.clone(), facts.clone());
-            facts
+            .Err(e) => { project_failed(mut s, w, q.clone(), e); return }
         }
-    };
-    if !project_can_answer(mut s, w, q.clone()) { return }
-    tell(w, .Project(.Facts { repo: repo.clone(), facts: fresh }))
+    } else if !project_can_answer(mut s, w, q.clone()) { return }
     tell(w, .Project(.Now { repo: repo.clone(), now }))
 }
 

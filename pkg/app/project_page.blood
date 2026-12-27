@@ -11,12 +11,12 @@ priv const PP_MODEL_LINE: str = "Your agents need a model from a service: OpenRo
 priv struct PPStyles {
     pub title: ui.StyleId, pub about: ui.StyleId, pub body: ui.StyleId, pub quiet: ui.StyleId,
     pub heading: ui.StyleId, pub label: ui.StyleId,
-    pub commit_hit: ui.StyleId, pub commit_title: ui.StyleId,
+    pub commit_hit: ui.StyleId, pub commit_title: ui.StyleId, pub bar: ui.StyleId,
 }
 
 /// Where the columns and text fit inside the middle, and the styles they draw with.
 @derive(Copy, Eq)
-priv struct PPLayout { pub content_w: f32, pub col_w: f32, pub narrow: bool, pub metrics: PPMetrics, pub styles: PPStyles }
+priv struct PPLayout { pub content_w: f32, pub cols: PPCols, pub pulls: u64, pub metrics: PPMetrics, pub styles: PPStyles }
 
 /// Makes the page's shared styles once for one frame.
 priv fn pp_styles(mut v: ui.View<Msg>) -> PPStyles {
@@ -29,6 +29,7 @@ priv fn pp_styles(mut v: ui.View<Msg>) -> PPStyles {
         quiet: quiet_ink(mut v), heading: ink(mut v, text(), 14.0, ui.FACE_SEMIBOLD),
         label: ink(mut v, muted(), 13.0, ui.FACE_REGULAR),
         commit_hit: hit, commit_title: ink(mut v, text(), 13.0, ui.FACE_MEDIUM),
+        bar: v.style(ui.Style { bg: .Some(raised().with_alpha(0.6)), radius: 4.0 }),
     }
 }
 
@@ -200,24 +201,60 @@ priv fn pp_draw_found_row(
     }
 }
 
-/// Draws one commit as two lines inside one real button.
+/// Draws a title with a quiet line below it, inside one real button.
+priv fn pp_two_lines(title: str, meta: str, meta_st: ui.StyleId, move msg: Msg, width: f32, metrics: PPMetrics, styles: PPStyles, mut v: ui.View<Msg>) {
+    let title_shown = fit_title(mut v, title, width, ui.Font.sized(13.0, ui.FACE_MEDIUM))
+    let meta_shown = fit_title(mut v, meta, width, ui.Font.sized(12.0, ui.FACE_REGULAR))
+    let button_h = pp_commit_slot(metrics) - PP_COMMIT_GAP
+    v.col("face", ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 2.0, pad: ui.Insets { left: 0.0, top: PP_COMMIT_PAD, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.text_box("title", title_shown, .Fixed { pt: width }, .Hug, styles.commit_title)
+        v.text_box("meta", meta_shown, .Fixed { pt: width }, .Hug, meta_st)
+    }
+    v.button_box("open", "$title, $meta", .Fixed { pt: width }, .Fixed { pt: button_h }, styles.commit_hit, move msg)
+}
+
 priv fn pp_commit_button(
     s: State, c: hades.engine.LastCommit, show_author: bool, width: f32, metrics: PPMetrics, styles: PPStyles, mut v: ui.View<Msg>
 ) {
-    let title = fit_title(mut v, c.title, width, ui.Font.sized(13.0, ui.FACE_MEDIUM))
     let ago = ago_words(s.hub.now_s, c.at_s)
-    let meta = if show_author { "${c.author}, $ago" } else { ago }
-    let meta_shown = fit_title(mut v, meta, width, ui.Font.sized(12.0, ui.FACE_REGULAR))
-    let label = "${c.title}, $meta"
-    let button_h = pp_commit_slot(metrics) - PP_COMMIT_GAP
-    v.col("face", ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 2.0, pad: ui.Insets { left: 0.0, top: PP_COMMIT_PAD, right: 0.0, bottom: 0.0 } }) { mut v =>
-        v.text_box("title", title, .Fixed { pt: width }, .Hug, styles.commit_title)
-        v.text_box("meta", meta_shown, .Fixed { pt: width }, .Hug, styles.quiet)
-    }
-    v.button_box("open", label, .Fixed { pt: width }, .Fixed { pt: button_h }, styles.commit_hit, .Project(.OpenCommit { id: c.id.clone() }))
+    pp_two_lines(c.title, if show_author { "${c.author}, $ago" } else { ago }, styles.quiet, .Project(.OpenCommit { id: c.id.clone() }), width, metrics, styles, mut v)
 }
 
-/// Draws the row below New task that holds both columns: headings, first commits and What Hades found.
+/// Two grey bars where a commit will stand. Their lengths differ a little, as titles do.
+priv fn pp_waiting_bars(ix: u64, width: f32, styles: PPStyles, mut v: ui.View<Msg>) {
+    let part = [0.72f32, 0.58, 0.8, 0.5, 0.66][ix % 5u64]
+    v.col("waiting", ui.Box { w: .Fill, h: .Hug, gap: 7.0, pad: ui.Insets { left: 0.0, top: PP_COMMIT_PAD + 3.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.rect("title", ui.Box { style: styles.bar, w: .Fixed { pt: std.num.min(width, 560.0) * part }, h: .Fixed { pt: 11.0 } })
+        v.rect("meta", ui.Box { style: styles.bar, w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 9.0 } })
+    }
+}
+
+/// How high the pull requests' column is with `shown` of `all` lines.
+priv fn pp_pulls_h(all: u64, shown: u64, metrics: PPMetrics) -> f32 {
+    metrics.heading + PP_HEAD_GAP + shown.to_f32() * pp_commit_slot(metrics) + if all > shown { PP_ACTION_H } else { 0.0 }
+}
+
+/// Draws the pull requests with their whole titles, in the sidebar's words.
+priv fn pp_draw_pulls(s: State, layout: PPLayout, mut v: ui.View<Msg>) {
+    let lines = pp_pulls(s)
+    let metrics = layout.metrics
+    v.stack_ix(0u64, ui.Box { w: .Fill, h: .Fixed { pt: metrics.heading + PP_HEAD_GAP } }) { mut v =>
+        v.text("heading", "Pull requests", layout.styles.heading)
+    }
+    for i in 0..layout.pulls {
+        v.stack_ix(1u64 + i, ui.Box { w: .Fill, h: .Fixed { pt: pp_commit_slot(metrics) } }) { mut v =>
+            let msg: Msg = .OpenPull { repo: github_repo(s), number: lines[i].number }
+            pp_two_lines(safe_pull_line(lines[i].title, 300), pull_second_line(lines[i]), pull_line_ink(mut v, lines[i]), msg, layout.cols.pulls, metrics, layout.styles, mut v)
+        }
+    }
+    if lines.len() > layout.pulls {
+        v.stack_ix(1u64 + layout.pulls, ui.Box { w: .Fill, h: .Fixed { pt: PP_ACTION_H } }) { mut v =>
+            action(mut v, "all", "Show all ${lines.len()}", .Plain, .ShowAllPulls)
+        }
+    }
+}
+
+/// Draws the row that holds the columns: headings, first commits, pull requests and What Hades found.
 priv fn pp_draw_wide(
     s: State, e: ProjectEntry, row: PRow, show_author: bool, layout: PPLayout,
     commits: Vec<hades.engine.LastCommit>, facts: hades.engine.ProjectFacts,
@@ -225,22 +262,27 @@ priv fn pp_draw_wide(
 ) {
     let metrics = layout.metrics
     let styles = layout.styles
+    let cols = layout.cols
     let head_slot = metrics.heading + PP_HEAD_GAP
     let commit_slot = pp_commit_slot(metrics)
     v.row("cols", ui.Box { w: .Fill, h: .Fixed { pt: row.h }, gap: PP_COL_GAP, align: .Start }) { mut v =>
-        v.col("left", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("left", ui.Box { w: .Fixed { pt: cols.latest }, h: .Fill }) { mut v =>
             v.stack_ix(0u64, ui.Box { w: .Fill, h: .Fixed { pt: head_slot } }) { mut v =>
                 v.text("heading", "Latest work", styles.heading)
             }
-            if pp_head(e).is_empty() {
-                let h = pp_text_h(mut v, PP_NOTHING_TEXT, ui.Font.sized(13.0, ui.FACE_REGULAR), layout.col_w, metrics.body)
+            if pp_waiting(e) {
+                for i in 0..row.first_commits {
+                    v.stack_ix(1u64 + i, ui.Box { w: .Fill, h: .Fixed { pt: commit_slot } }) { mut v => pp_waiting_bars(i, cols.latest, styles, mut v) }
+                }
+            } else if pp_head(e).is_empty() {
+                let h = pp_text_h(mut v, PP_NOTHING_TEXT, ui.Font.sized(13.0, ui.FACE_REGULAR), cols.latest, metrics.body)
                 v.stack_ix(1u64, ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
                     v.text_box("nothing", PP_NOTHING_TEXT, .Fill, .Hug, styles.body)
                 }
             } else {
                 for i in 0..row.first_commits {
                     v.stack_ix(1u64 + i, ui.Box { w: .Fill, h: .Fixed { pt: commit_slot } }) { mut v =>
-                        if i < commits.len() { pp_commit_button(s, commits[i].clone(), show_author, layout.col_w, metrics, styles, mut v) }
+                        if i < commits.len() { pp_commit_button(s, commits[i].clone(), show_author, cols.latest, metrics, styles, mut v) }
                     }
                 }
                 if row.show_all_inside {
@@ -250,11 +292,23 @@ priv fn pp_draw_wide(
                 }
             }
         }
+        if cols.pulls > 0.0 {
+            v.col("pulls", ui.Box { w: .Fixed { pt: cols.pulls }, h: .Fill }) { mut v => pp_draw_pulls(s, layout, mut v) }
+        }
         v.col("right", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            if !found.is_empty() {
+            if !found.is_empty() || pp_waiting(e) {
                 v.stack_ix(0u64, ui.Box { w: .Fill, h: .Fixed { pt: head_slot } }) { mut v =>
                     v.text("heading", "What Hades found", styles.heading)
                 }
+            }
+            if pp_waiting(e) {
+                for i in 0..4u64 {
+                    v.row_ix(1u64 + i, ui.Box { w: .Fill, h: .Fixed { pt: PP_FOUND_LINE_H + PP_FOUND_GAP }, gap: PP_LABEL_GAP + PP_LABEL_W - 64.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                        v.rect("label", ui.Box { style: styles.bar, w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 11.0 } })
+                        v.rect("value", ui.Box { style: styles.bar, w: .Fixed { pt: 96.0 }, h: .Fixed { pt: 11.0 } })
+                    }
+                }
+            } else {
                 for fi in 0..found.len() {
                     let kind = found[fi]
                     v.stack_ix(1u64 + fi, ui.Box { w: .Fill, h: .Fixed { pt: found_h[fi] } }) { mut v =>
@@ -266,6 +320,19 @@ priv fn pp_draw_wide(
     }
 }
 
+/// The name, with New task at the other end of its line unless the project is gone.
+priv fn pp_draw_name(s: State, e: ProjectEntry, width: f32, styles: PPStyles, mut v: ui.View<Msg>) {
+    if pp_fatal(e) {
+        v.text_box("name", fit_title(mut v, pp_name(s, e), width, ui.Font.sized(30.0, FACE_SIGN)), .Fill, .Hug, styles.title)
+        return
+    }
+    let shown = fit_title(mut v, pp_name(s, e), std.num.max(40.0, width - PP_NEW_TASK_ROOM), ui.Font.sized(30.0, FACE_SIGN))
+    v.row("head", ui.Box { w: .Fill, h: .Hug, gap: PP_GAP, align: .Center }) { mut v =>
+        v.text_box("name", shown, .Fill, .Hug, styles.title)
+        action(mut v, "new_task", "New task", .Main, .ShowNewTask)
+    }
+}
+
 /// Draws one item of the page.
 priv fn pp_draw_item(
     s: State, e: ProjectEntry, item: PItem, show_author: bool, width: f32, layout: PPLayout,
@@ -274,10 +341,7 @@ priv fn pp_draw_item(
     let metrics = layout.metrics
     let styles = layout.styles
     match item {
-        .Name => {
-            let shown = fit_title(mut v, pp_name(s, e), width, ui.Font.sized(30.0, FACE_SIGN))
-            v.text_box("name", shown, .Fill, .Hug, styles.title)
-        }
+        .Name => pp_draw_name(s, e, width, styles, mut v),
         .About => if !facts.about.is_empty() { v.text_box("about", facts.about, .Fill, .Hug, styles.about) },
         .Slow => {
             v.col("slow", ui.Box { w: .Fill, h: .Hug, gap: PP_SLOW_GAP }) { mut v =>
@@ -290,9 +354,9 @@ priv fn pp_draw_item(
             let info = pp_red_info(s, e, pp_branch(s))
             v.text_box("new_files", pp_fresh_words(info.fresh), .Fill, .Hug, styles.quiet)
         }
-        .NewTask => action(mut v, "new_task", "New task", .Main, .ShowNewTask),
         .LatestHead => v.text("heading", "Latest work", styles.heading),
         .Nothing => v.text_box("nothing", PP_NOTHING_TEXT, .Fill, .Hug, styles.body),
+        .Waiting { ix } => pp_waiting_bars(ix, width, styles, mut v),
         .Commit { ix } => if ix < commits.len() { pp_commit_button(s, commits[ix].clone(), show_author, width, metrics, styles, mut v) },
         .ShowAll => action(mut v, "show_all", "Show all", .Plain, .Project(.ShowAll)),
         .FoundHead => v.text("heading", "What Hades found", styles.heading),
@@ -316,7 +380,7 @@ priv fn pp_draw_row(
         if row.wide {
             pp_draw_wide(s, e, row, show_author, layout, commits, facts, found, found_h, mut v)
         } else if row.item is .Some(item) {
-            let width = if row.in_left { layout.col_w } else { layout.content_w }
+            let width = if row.in_left { layout.cols.latest } else { layout.content_w }
             pp_draw_item(s, e, item, show_author, width, layout, commits, facts, mut v)
         }
     }
@@ -328,18 +392,24 @@ priv fn pp_draw_loaded(s: State, e: ProjectEntry, width: f32, height: f32, mut v
     let styles = pp_styles(mut v)
     let facts = pp_facts(e)
     let commits = pp_commits(e)
-    let limit = if e.show_all { commits.len() } else { std.num.min(commits.len(), 5u64) }
-    let show_author = pp_show_author(commits, limit)
     let content_w = pp_content_w(width)
-    let narrow = width < PAGE_TWO_MIN_W
-    let col_w = if narrow { content_w } else { std.num.max(0.0, (content_w - PP_COL_GAP) / 2.0) }
-    let layout = PPLayout { content_w, col_w, narrow, metrics, styles }
+    let pulls = if pp_github_here(s) && !s.hub.login.is_empty() && !(s.hub.trouble is .NotOnGitHub) { pp_pulls(s).len() } else { 0u64 }
+    let cols = pp_cols(content_w, width < PAGE_TWO_MIN_W, pulls > 0u64)
+    let with_pulls = cols.pulls > 0.0
     let branch = pp_branch(s)
-    let found = pp_found_rows(s, e)
-    let found_h = pp_found_heights(s, e, found, facts, col_w, mut v)
+    let found = pp_found_rows(s, e, with_pulls)
+    let found_h = pp_found_heights(s, e, found, facts, cols.found, mut v)
     let all_rows = if pp_fatal(e) { pp_gone_rows(s, e, content_w, metrics, mut v) }
         else { pp_above_rows(s, e, branch, content_w, facts, metrics, mut v) }
-    for r in pp_column_rows(s, e, commits, limit, content_w, width, found, found_h, facts, metrics, mut v) { all_rows.push(r) }
+    let above = 0.0
+    for r in all_rows { above += r.h }
+    let fit = if cols.narrow { PP_FEWEST_ROWS } else { pp_rows_that_fit(height - HEAD_TOP - above, metrics) }
+    let limit = if e.show_all { commits.len() } else if pp_waiting(e) { fit } else { std.num.min(commits.len(), fit) }
+    let show_author = pp_show_author(commits, limit)
+    let pulls_shown = if s.pulls.all { pulls } else { std.num.min(pulls, fit) }
+    let pulls_h = if with_pulls { pp_pulls_h(pulls, pulls_shown, metrics) } else { 0.0 }
+    let layout = PPLayout { content_w, cols, pulls: pulls_shown, metrics, styles }
+    for r in pp_column_rows(s, e, commits, limit, cols, pulls_h, found, found_h, facts, metrics, mut v) { all_rows.push(r) }
     let offsets: Vec<f32> = [0.0]
     let total = 0.0
     for r in all_rows {
@@ -350,7 +420,8 @@ priv fn pp_draw_loaded(s: State, e: ProjectEntry, width: f32, height: f32, mut v
     let vh = if s.project.page_view_h > 0.0 { std.num.min(s.project.page_view_h, room) } else { room }
     let (at, _y) = list_window(offsets, s.project.page_scroll, vh, room)
     let max_y = std.num.max(0.0, total - vh)
-    v.col("page", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: PAGE_PAD, top: HEAD_TOP, right: PAGE_PAD, bottom: 0.0 } }) }) { mut v =>
+    let side = std.num.max(PAGE_PAD, (width - PAGE_MAX_W) / 2.0)
+    v.col("page", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: side, top: HEAD_TOP, right: side, bottom: 0.0 } }) }) { mut v =>
         v.list("content", ui.Box { w: .Fill, h: .Fill, max_w: PAGE_MAX_W }, at, |mut v| {
             for i in at.first..at.end {
                 pp_draw_row(s, e, all_rows[i], i, show_author, layout, commits, facts, found, found_h, mut v)

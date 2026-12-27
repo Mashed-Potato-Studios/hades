@@ -1,10 +1,15 @@
 /// The rows the project page is made of, and how high each one is.
 namespace hades.app
 
-/// The widest the page's content may be.
-pub const PAGE_MAX_W: f32 = 720.0
+/// The widest the page's content may be. On a wider middle it stands in the centre.
+pub const PAGE_MAX_W: f32 = 1440.0
 /// The middle's width below which the two columns stand one above the other.
 pub const PAGE_TWO_MIN_W: f32 = 560.0
+/// The content's width from which the pull requests get a column of their own.
+priv const PP_THREE_MIN_W: f32 = 920.0
+priv const PP_FOUND_W: f32 = 280.0
+/// What New task takes from the name's line.
+priv const PP_NEW_TASK_ROOM: f32 = 120.0
 priv const PP_ACTION_H: f32 = 32.0
 priv const PP_GAP: f32 = 16.0
 priv const PP_COLUMNS_GAP: f32 = 28.0
@@ -17,7 +22,7 @@ priv const PP_BOX_PAD_Y: f32 = 12.0
 priv const PP_HEAD_GAP: f32 = 10.0
 priv const PP_FOUND_LINE_H: f32 = 20.0
 priv const PP_FOUND_GAP: f32 = 6.0
-priv const PP_FIRST_COMMITS: u64 = 5
+priv const PP_FEWEST_ROWS: u64 = 5
 priv const PP_COMMIT_GAP: f32 = 8.0
 priv const PP_COMMIT_PAD: f32 = 4.0
 priv const PP_SLOW_GAP: f32 = 8.0
@@ -33,7 +38,7 @@ priv enum PFound { Written, Files, Tests, Runs, Github }
 /// One item the page can draw.
 @derive(Copy, Eq, Show)
 priv enum PItem {
-    Name, About, Slow, Box, FreshAlone, NewTask, LatestHead, Nothing,
+    Name, About, Slow, Box, FreshAlone, LatestHead, Nothing, Waiting { ix: u64 },
     Commit { ix: u64 }, ShowAll, FoundHead, FoundRow { kind: PFound },
     ErrorWhy, ErrorPath, OpenAnother,
 }
@@ -47,6 +52,38 @@ priv struct PRow {
     pub show_all_inside: bool = false,
     pub in_left: bool = false,
     pub h: f32 = 0.0,
+}
+
+/// The columns below the name. `latest` has the commits, `found` what Hades found. `pulls` is 0 without a column of its own.
+@derive(Copy, Eq, Show)
+priv struct PPCols { pub narrow: bool, pub latest: f32, pub pulls: f32, pub found: f32 }
+
+/// How wide each column is in `width` points of content.
+priv fn pp_cols(width: f32, narrow: bool, with_pulls: bool) -> PPCols {
+    if narrow { return PPCols { narrow, latest: width, pulls: 0.0, found: width } }
+    if with_pulls && width >= PP_THREE_MIN_W {
+        let half = (width - PP_FOUND_W - PP_COL_GAP * 2.0) / 2.0
+        return PPCols { narrow, latest: half, pulls: half, found: PP_FOUND_W }
+    }
+    let half = std.num.max(0.0, (width - PP_COL_GAP) / 2.0)
+    PPCols { narrow, latest: half, pulls: 0.0, found: half }
+}
+
+/// How many commits and pull requests fit into `room` points below the columns' headings.
+priv fn pp_rows_that_fit(room: f32, metrics: PPMetrics) -> u64 {
+    let left = room - metrics.heading - PP_HEAD_GAP - PP_ACTION_H - PP_GAP
+    let slot = pp_commit_slot(metrics)
+    let n = PP_FEWEST_ROWS
+    while n < hades.engine.FACT_COMMITS && (n + 1u64).to_f32() * slot <= left { n += 1u64 }
+    n
+}
+
+/// Whether nothing at all is known of the project yet.
+priv fn pp_waiting(e: ProjectEntry) -> bool { e.facts is .None && e.now is .None && e.trouble is .None }
+
+/// Whether more commits can follow the ones on show.
+priv fn pp_more_commits(e: ProjectEntry, facts: hades.engine.ProjectFacts, limit: u64) -> bool {
+    !e.show_all && !pp_head(e).is_empty() && (facts.commits.len() > limit || facts.commits.len() >= hades.engine.FACT_COMMITS)
 }
 
 /// The line heights that match the drawing text system. Headless text measures 7.8 points a
@@ -135,14 +172,14 @@ priv fn pp_found_row_h(
 }
 
 /// The answers shown under What Hades found, in their order.
-priv fn pp_found_rows(s: State, e: ProjectEntry) -> Vec<PFound> {
+priv fn pp_found_rows(s: State, e: ProjectEntry, with_pulls: bool) -> Vec<PFound> {
     let facts = pp_facts(e)
     let out: Vec<PFound> = []
     if !facts.languages.is_empty() { out.push(.Written) }
     if !facts.head.is_empty() { out.push(.Files) }
     if !facts.tests.is_empty() { out.push(.Tests) }
     if !pp_run(s).is_empty() { out.push(.Runs) }
-    if pp_github_answer(s) { out.push(.Github) }
+    if !with_pulls && pp_github_answer(s) { out.push(.Github) }
     out
 }
 
@@ -209,14 +246,14 @@ priv fn pp_gone_rows(s: State, e: ProjectEntry, width: f32, metrics: PPMetrics, 
     rows
 }
 
-/// The rows above the columns: name, sentence, trouble, red box and New task.
+/// The rows above the columns: name with New task, sentence, trouble and red box.
 priv fn pp_above_rows(
     s: State, e: ProjectEntry, branch: str, width: f32, facts: hades.engine.ProjectFacts, metrics: PPMetrics, mut v: ui.View<Msg>
 ) -> Vec<PRow> {
     let rows: Vec<PRow> = []
     rows.push(pp_top_row(PItem.Name, metrics.title, PP_GAP))
-    if e.facts is .None && e.now is .None && e.trouble is .None {
-        rows.push(pp_top_row(PItem.NewTask, PP_ACTION_H, PP_COLUMNS_GAP))
+    if pp_waiting(e) {
+        rows[0].h += PP_COLUMNS_GAP - PP_GAP
         return rows
     }
     if !facts.about.is_empty() {
@@ -234,7 +271,8 @@ priv fn pp_above_rows(
         let h = pp_text_h(mut v, pp_fresh_words(info.fresh), ui.Font.sized(12.0, ui.FACE_REGULAR), width, metrics.quiet)
         rows.push(pp_top_row(PItem.FreshAlone, h, PP_GAP))
     }
-    rows.push(pp_top_row(PItem.NewTask, PP_ACTION_H, PP_COLUMNS_GAP))
+    let last = rows.len() - 1u64
+    rows[last].h += PP_COLUMNS_GAP - PP_GAP
     rows
 }
 
@@ -252,12 +290,16 @@ priv fn pp_narrow_rows(
     let slot = pp_commit_slot(metrics)
     rows.push(pp_top_row(PItem.LatestHead, metrics.heading, PP_HEAD_GAP))
     let last_gap = PP_HEAD_GAP
+    if pp_waiting(e) {
+        for i in 0..PP_FEWEST_ROWS { rows.push(pp_top_row(PItem.Waiting { ix: i }, slot - PP_COMMIT_GAP, PP_COMMIT_GAP)) }
+        return rows
+    }
     if pp_head(e).is_empty() {
         let h = pp_text_h(mut v, PP_NOTHING_TEXT, ui.Font.sized(13.0, ui.FACE_REGULAR), width, metrics.body)
         rows.push(pp_top_row(PItem.Nothing, h, PP_HEAD_GAP))
     } else {
         for i in 0..limit { rows.push(pp_top_row(PItem.Commit { ix: i }, slot - PP_COMMIT_GAP, PP_COMMIT_GAP)) }
-        if !e.show_all && facts.commits.len() >= PP_FIRST_COMMITS {
+        if pp_more_commits(e, facts, limit) {
             rows.push(pp_top_row(PItem.ShowAll, PP_ACTION_H, PP_COL_GAP))
             last_gap = PP_COL_GAP
         }
@@ -272,45 +314,50 @@ priv fn pp_narrow_rows(
     rows
 }
 
-/// The wide layout: the first row holds both columns, and further commits are rows below it.
+/// The wide layout: the first row holds the columns, and further commits are rows below it.
 priv fn pp_wide_rows(
-    s: State, e: ProjectEntry, commits: Vec<hades.engine.LastCommit>, limit: u64, width: f32,
+    s: State, e: ProjectEntry, limit: u64, cols: PPCols, pulls_h: f32,
     found: Vec<PFound>, found_h: Vec<f32>, facts: hades.engine.ProjectFacts, metrics: PPMetrics, mut v: ui.View<Msg>
 ) -> Vec<PRow> {
     let rows: Vec<PRow> = []
-    let col_w = std.num.max(0.0, (width - PP_COL_GAP) / 2.0)
     let slot = pp_commit_slot(metrics)
     let head_slot = metrics.heading + PP_HEAD_GAP
-    let show_inside = !e.show_all && facts.commits.len() >= PP_FIRST_COMMITS && !pp_head(e).is_empty()
-    let right_total = 0.0
+    let found_total = 0.0
     if !found.is_empty() {
-        right_total = head_slot
-        for h in found_h { right_total += h }
+        found_total = head_slot
+        for h in found_h { found_total += h }
     }
+    let beside = std.num.max(found_total, pulls_h)
+    if pp_waiting(e) {
+        rows.push(PRow { wide: true, first_commits: limit, h: std.num.max(head_slot + limit.to_f32() * slot, beside) })
+        return rows
+    }
+    let show_inside = pp_more_commits(e, facts, limit)
     let first_n = 0u64
     let left_total = head_slot
     if pp_head(e).is_empty() {
-        left_total = head_slot + pp_text_h(mut v, PP_NOTHING_TEXT, ui.Font.sized(13.0, ui.FACE_REGULAR), col_w, metrics.body)
+        left_total = head_slot + pp_text_h(mut v, PP_NOTHING_TEXT, ui.Font.sized(13.0, ui.FACE_REGULAR), cols.latest, metrics.body)
     } else {
-        first_n = std.num.min(limit, PP_FIRST_COMMITS)
+        first_n = std.num.min(limit, PP_FEWEST_ROWS)
         let show_h = if show_inside { PP_ACTION_H } else { 0.0 }
-        while first_n < limit && left_total + first_n.to_f32() * slot + show_h < right_total { first_n += 1u64 }
+        // Without Show all below them, further commits are rows of their own, so that only those in sight are drawn.
+        while first_n < limit && (show_inside || left_total + first_n.to_f32() * slot < beside) { first_n += 1u64 }
         left_total = left_total + first_n.to_f32() * slot + show_h
     }
-    rows.push(PRow { wide: true, first_commits: first_n, show_all_inside: show_inside, h: std.num.max(left_total, right_total) })
+    rows.push(PRow { wide: true, first_commits: first_n, show_all_inside: show_inside, h: std.num.max(left_total, beside) })
     for i in first_n..limit { rows.push(PRow { item: .Some(PItem.Commit { ix: i }), in_left: true, h: slot }) }
     rows
 }
 
-/// The rows below New task, in the narrow or wide layout.
+/// The rows below the name and the red box, in the narrow or wide layout.
 priv fn pp_column_rows(
-    s: State, e: ProjectEntry, commits: Vec<hades.engine.LastCommit>, limit: u64, width: f32,
-    middle_w: f32, found: Vec<PFound>, found_h: Vec<f32>, facts: hades.engine.ProjectFacts, metrics: PPMetrics, mut v: ui.View<Msg>
+    s: State, e: ProjectEntry, commits: Vec<hades.engine.LastCommit>, limit: u64, cols: PPCols, pulls_h: f32,
+    found: Vec<PFound>, found_h: Vec<f32>, facts: hades.engine.ProjectFacts, metrics: PPMetrics, mut v: ui.View<Msg>
 ) -> Vec<PRow> {
     let none: Vec<PRow> = []
-    if pp_fatal(e) || !(e.now is .Some(_) || e.facts is .Some(_)) { return none }
-    if middle_w < PAGE_TWO_MIN_W { return pp_narrow_rows(s, e, commits, limit, width, found, found_h, facts, metrics, mut v) }
-    pp_wide_rows(s, e, commits, limit, width, found, found_h, facts, metrics, mut v)
+    if pp_fatal(e) || (e.trouble is .Some(_) && e.now is .None && e.facts is .None) { return none }
+    if cols.narrow { return pp_narrow_rows(s, e, commits, limit, cols.latest, found, found_h, facts, metrics, mut v) }
+    pp_wide_rows(s, e, limit, cols, pulls_h, found, found_h, facts, metrics, mut v)
 }
 
 /// The head commit of the project, or empty before its first commit.
