@@ -1,0 +1,35 @@
+/// The project's own values for an app, and what stays out of a task.
+namespace hades.engine
+
+priv fn as_lines(xs: Vec<EnvPair>) -> Vec<str> { [ "${x.name}=${x.value}" for x in xs ] }
+
+test "the lines of an .env file are read the way the common tools read them" {
+    let text = "# a note\nA=1\r\nexport B = two words  # why\nC=\"x # y\" # z\nD='it \\n stays'\nE=\"one\\ntwo\"\nF=\"-----BEGIN\nabc=\n-----END\"\nG=\n9X=no\nno line\nH=a=b==\nA=2\nJ=`t'\"`\nI=\"open"
+    assert as_lines(parse_env(text)) == [
+        "B=two words", "C=x # y", "D=it \\n stays", "E=one\ntwo", "F=-----BEGIN\nabc=\n-----END", "G=", "H=a=b==", "A=2", "J=t'\"", "I=\"open",
+    ]
+    assert parse_env("").len() == 0 && parse_env("=x\n=").len() == 0
+}
+
+test "an app gets the values git does not carry, from the person's folder only" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-env")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        l.run("printf '.env\\n.env.local\\n' > .gitignore; echo OPEN=carried > .env.development; git add .; git commit -qm more")?
+        let w = open_workspace(l.data, task_in(l, head_of(l, "main")?))?
+        assert project_env(l.repo, w).note == "" && project_env(l.repo, w).pairs.len() == 0
+        std.sys.write_text("${l.repo}/.env", "KEY=sk-0123456789\nPATH=/evil\nMODE=development\nSITE=http://localhost:3000\nBOTH=base")?
+        std.sys.write_text("${l.repo}/.env.local", "BOTH=local\n")?
+        std.sys.write_text("${w.worktree}/.env", "KEY=planted\nMORE=planted\n")?
+        let e = project_env(l.repo, w)
+        assert as_lines(e.pairs) == ["BOTH=local", "KEY=sk-0123456789", "MODE=development", "SITE=http://localhost:3000"]
+        assert e.note == "Hades gives this app 4 values from .env.local, .env in your project.\n"
+        assert e.secrets() == ["sk-0123456789"]
+        std.sys.Fs.remove("${l.repo}/.env")?
+        std.sys.write_text("${l.root}/other", "X=1\n")?
+        std.sys.Fs.symlink("${l.root}/other", "${l.repo}/.env")?
+        let linked = project_env(l.repo, w)
+        assert as_lines(linked.pairs) == ["BOTH=local"] && linked.note.contains("could not read .env in your project")
+    }
+}

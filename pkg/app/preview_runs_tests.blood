@@ -920,3 +920,40 @@ PY
         drop_wires(move w)
     }
 }
+
+test "the app gets the project's own values, the installation does not, and the output hides them" {
+    provide { PreviewRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let listen = pv_linux_listen(4793)
+        let body = r#"printf 'app %s %s\n' "$API_KEY" "$TWO"
+printf '%s|%s' "$API_KEY" "$TWO" > seen.txt; env | grep -c HADES_APP_ > left.txt
+printf 'http://localhost:4793/\n'
+while true; do sleep 1; done"#
+        let (repo, base) = pv_repo(root, "{}", "${listen}${body}")?
+        std.sys.write_text("$repo/.env", "API_KEY=\"sk $$HOME; 0123456789\"\nTWO='2 b'\nPATH=/nowhere\n")?
+        let dir = "$root/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let w = new_wires()
+        scope {
+            let pv = fork { hades.app.run_previews(dir, w); true }
+            let _ = w.preview.try_send(PreviewJob.Run { task: pv_task("t1", repo.clone(), base.clone()), command: "sh start.sh", install: "printf 'install <%s>\\n' \"$$API_KEY\"" })
+            match pv_wait(w, "t1", "running", "") {
+                .Changed { output, .. } => {
+                    assert output.contains("install <>")
+                    assert output.contains("Hades gives this app 2 values from .env in your project.")
+                    assert output.contains("app [key removed] 2 b") && !output.contains("0123456789")
+                }
+                _ => std.r#test.fail_msg("did not reach running")
+            }
+            let _ = w.preview.try_send(PreviewJob.Stop { task: "t1" })
+            std.sync.Channel.close(w.preview)
+            assert pv.join_ok()
+        }
+        drop_wires(move w)
+        assert std.sys.Fs.read_text("$dir/worktrees/t1/seen.txt")? == "sk $$HOME; 0123456789|2 b"
+        assert std.sys.Fs.read_text("$dir/worktrees/t1/left.txt")?.trim() == "0"
+        assert !pv_exists("$dir/worktrees/t1/.env")
+    }
+}

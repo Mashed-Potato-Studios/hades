@@ -1,0 +1,121 @@
+/// The values in a project's own `.env` files, for an app that runs in a task's copy.
+///
+/// These files hold keys, so git does not carry them into a task and no agent finds them there. Only the
+/// running app gets them: not an agent's command, and not the installation, which reaches the internet.
+namespace hades.engine
+
+/// The files, the one that counts most first.
+priv const ENV_FILES: [str; 4] = [".env.development.local", ".env.local", ".env.development", ".env"]
+priv const ENV_FILE_MAX: u64 = 262_144
+/// What the sandbox itself decides.
+priv const ENV_KEPT: [str; 3] = ["HOME", "TMPDIR", "PATH"]
+
+pub struct EnvPair { pub name: str, pub value: str }
+
+pub struct ProjectEnv {
+    pub pairs: Vec<EnvPair> = []
+    /// What the person reads above the app's output, or empty.
+    pub note: str = ""
+}
+
+priv fn is_env_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0 || (b[0] >= '0' && b[0] <= '9') { return false }
+    for c in b { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false } }
+    true
+}
+
+/// Where the quote that opened just before `from` closes, or `.None`.
+priv fn closing_quote(text: str, from: u64, quote: u8) -> Option<u64> {
+    let b: [u8] = text
+    let i = from
+    while i < b.len {
+        if b[i] == '\\' { i += 2; continue }
+        if b[i] == quote { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn put_pair(xs: Vec<EnvPair>, name: str, value: str) -> Vec<EnvPair> {
+    let out: Vec<EnvPair> = [x.clone() for x in xs if x.name != name]
+    out.push(EnvPair { name: name.clone(), value: value.clone() })
+    out
+}
+
+/// Reads `NAME=value` lines the way the common tools do: `export` in front, comments, and quotes that may span lines.
+// ponytail: `${OTHER}` inside a value stays as it is written; put it in when a project needs it.
+pub fn parse_env(raw: str) -> Vec<EnvPair> {
+    let text = std.text.replace(raw, "\r\n", "\n")
+    let b: [u8] = text
+    let out: Vec<EnvPair> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let end = i + (text[i..text.len()].find("\n") ?? (text.len() - i))
+        let next = end + 1
+        let line = text[i..end].trim()
+        let eq = i + (text[i..end].find("=") ?? 0)
+        let left = text[i..eq].trim()
+        let name = if left.starts_with("export ") { left[7..left.len()].trim().clone() } else { left.clone() }
+        if !line.starts_with("#") && is_env_name(name) {
+            let at = eq + 1
+            while at < end && (b[at] == ' ' || b[at] == '\t') { at += 1 }
+            let quoted = at < end && (b[at] == '"' || b[at] == '\'' || b[at] == '`')
+            let close: Option<u64> = if quoted { closing_quote(text, at + 1, b[at]) } else { .None }
+            let value = match close {
+                .Some(c) => {
+                    next = c + (text[c..text.len()].find("\n") ?? (text.len() - c)) + 1
+                    let inner = text[at + 1..c].clone()
+                    if b[at] == '"' { std.text.replace(std.text.replace(inner, "\\n", "\n"), "\\r", "\r") } else { inner }
+                }
+                .None => {
+                    let plain = text[at..end].clone()
+                    plain[0..plain.find("#") ?? plain.len()].trim().clone()
+                }
+            }
+            if !value.contains("\0") { out = put_pair(out, name, value) }
+        }
+        i = next
+    }
+    out
+}
+
+/// The values for an app in this task. A file that git carries is in the task's copy already, maybe changed there, so
+/// only the others count. They are read from the person's own folder, never from the copy, where agents write.
+pub fn project_env(repo: str, w: Workspace) -> ProjectEnv needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let asked: Vec<str> = ["ls-files", "--"]
+    for f in ENV_FILES { asked.push(f.clone()) }
+    let carried = try { git_read(w.place(), asked)? } catch { GitError.Failed { .. } | std.sys.IoError { .. } => return ProjectEnv {} }
+    let tracked: Vec<str> = [l.clone() for l in carried.lines()]
+    let pairs: Vec<EnvPair> = []
+    let read: Vec<str> = []
+    let unread: Vec<str> = []
+    for f in ENV_FILES {
+        if tracked.contains(f) { continue }
+        let text = try { std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded_nofollow("$repo/$f", ENV_FILE_MAX)?.view_of()) } catch {
+            std.sys.IoError { kind, path: _ } => { if !(kind is .NotFound) { unread.push(f.clone()) }; continue }
+        }
+        read.push(f.clone())
+        for p in parse_env(text) {
+            if !(ENV_KEPT.any { k => k == p.name }) && !(pairs.any { x => x.name == p.name }) { pairs.push(p.clone()) }
+        }
+    }
+    let count = pairs.len()
+    let note = if count == 0 { "" } else { "Hades gives this app $count ${if count == 1 { "value" } else { "values" }} from ${std.text.join(read, ", ")} in your project.\n" }
+    if unread.len() > 0 { note.push("Hades could not read ${std.text.join(unread, ", ")} in your project, so this app runs without it.\n") }
+    ProjectEnv { pairs, note }
+}
+
+/// The values to keep out of what is shown and out of what agents read. A plain word such as `development`
+/// and an address on this computer are no secrets, and the output would be hard to read without them.
+pub fn ProjectEnv.secrets(e: ProjectEnv) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in e.pairs {
+        let bytes: [u8] = p.value
+        let word = true
+        for c in bytes { if !(c >= 'a' && c <= 'z') { word = false } }
+        let here = printed_address(p.value) is .Some(a) && a == p.value
+        if !word && !here { out.push(p.value.clone()) }
+    }
+    out
+}
