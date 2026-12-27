@@ -1,0 +1,201 @@
+/// Draws a Markdown file as a page.
+namespace hades.app
+
+/// How far beyond the edges of the screen the page is laid out, so that one turn of the wheel stays exact.
+priv const MD_AHEAD: f32 = 1200.0
+priv const MD_FOOT: f32 = 24.0
+
+priv fn md_color(r: MdRun) -> ui.Color { if r.gone || r.quiet { muted() } else { text() } }
+
+priv fn draw_md_piece(p: MdPiece, r: MdRun, t: MdType, target: Option<Msg>, j: u64, mut v: ui.View<Msg>) {
+    let font = md_font(r, t)
+    if r.code {
+        let box = ui.Style { bg: .Some(raised()), radius: 4.0, pad: ui.Insets.xy(MD_CHIP_PAD, 1.0) }
+        if target is .Some(m) {
+            let st = v.style(ui.Style { font, color: .Some(text()), hover_bg: .Some(edge()), border_w: 0.0, ..box })
+            v.button_box("s$j", p.text.clone(), .Hug, .Hug, st, m.clone())
+            return
+        }
+        v.row("s$j", ui.Box { w: .Hug, h: .Hug, style: v.style(box) }) { mut v => v.text("words", p.text.clone(), v.style(ui.Style { font, color: .Some(text()) })) }
+        return
+    }
+    if target is .None && !r.gone {
+        v.text("s$j", p.text.clone(), v.style(ui.Style { font, color: .Some(md_color(r)) }))
+        return
+    }
+    // A line under a link, and a line through what no longer holds.
+    v.stack("s$j", ui.Box { w: .Hug, h: .Fixed { pt: t.line_h } }) { mut v =>
+        let over = v.style(ui.Style { blocks_input: false })
+        v.row("words", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+            if target is .Some(m) {
+                let st = v.style(ui.Style {
+                    font, color: .Some(md_color(r)), bg: .Some(ground().with_alpha(0.0)), hover_bg: .Some(raised()), pressed_bg: .Some(raised())
+                    radius: 3.0, border_w: 0.0, pad: ui.Insets.zero()
+                })
+                v.button_box("link", p.text.clone(), .Hug, .Fixed { pt: t.line_h }, st, m.clone())
+            } else { v.text("gone", p.text.clone(), v.style(ui.Style { font, color: .Some(md_color(r)) })) }
+        }
+        v.col("line", ui.Box { w: .Fill, h: .Fill, justify: if r.gone { .Center } else { .End }, style: over }) { mut v =>
+            v.decorative()
+            v.rect("ink", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(muted()) }) })
+            v.rect("low", ui.Box { w: .Fill, h: .Fixed { pt: if r.gone { 0.0 } else { 2.0 } } })
+        }
+    }
+}
+
+priv fn draw_md_lines(s: State, lines: Vec<Vec<MdPiece>>, runs: Vec<MdRun>, t: MdType, width: f32, side: ui.Justify, mut v: ui.View<Msg>) {
+    v.col("lines", ui.Box { w: .Fixed { pt: width }, h: .Hug }) { mut v =>
+        for i in 0..lines.len() {
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: t.line_h }, gap: 0.0, align: .Center, justify: side }) { mut v =>
+                for j in 0..lines[i].len() {
+                    let p = lines[i][j]
+                    let r = runs[p.run]
+                    let target = if r.link.is_empty() { Option<Msg>.None } else { md_target(s.files.path, r.link, s.files.all) }
+                    draw_md_piece(p, r, t, target, j, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_md_code(lines: Vec<FilesCodeLine>, rows: Vec<FilesCodeRow>, top: bool, end: bool, width: f32, height: f32, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(tint(text(), 0.07)), clip_children: true, radius: if top && end { 8.0 } else { 0.0 }
+        pad: ui.Insets { left: MD_CODE_PAD, top: if top { MD_CODE_PAD } else { 0.0 }, right: MD_CODE_PAD, bottom: if end { MD_CODE_PAD } else { 0.0 } }
+    })
+    v.col("code", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: height }, style: st }) { mut v =>
+        for i in 0..rows.len() {
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: CODE_ROW_H }, gap: 0.0 }) { mut v => draw_line_runs(lines[rows[i].line], rows[i], mut v) }
+        }
+    }
+}
+
+priv fn md_justify(side: md.Align) -> ui.Justify { match side { .Right => .End, .Center => .Center, .None | .Left => .Start } }
+
+priv fn draw_md_table(s: State, head: Vec<Vec<MdRun>>, sides: Vec<md.Align>, rows: Vec<Vec<Vec<MdRun>>>, widths: Vec<f32>, laid: Vec<Vec<Vec<Vec<MdPiece>>>>, heights: Vec<f32>, mut v: ui.View<Msg>) {
+    let total: f32 = 0.0
+    for w in widths { total += w }
+    let line = v.style(ui.Style { bg: .Some(edge()) })
+    let t = md_words_type()
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(MD_CELL_PAD, MD_CELL_PAD_Y) })
+    let bold: Vec<Vec<MdRun>> = [md_bold(c) for c in head]
+    v.col("table", ui.Box { w: .Fixed { pt: total }, h: .Hug }) { mut v =>
+        for i in 0..laid.len() {
+            v.stack_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: heights[i] } }) { mut v =>
+                v.row("cells", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                    for c in 0..widths.len() {
+                        v.col_ix(c, ui.Box { w: .Fixed { pt: widths[c] }, h: .Fill, style: pad }) { mut v =>
+                            let runs = if i == 0u64 { bold[c].clone() } else { rows[i - 1u64][c].clone() }
+                            draw_md_lines(s, laid[i][c], runs, t, widths[c] - MD_CELL_PAD * 2.0, md_justify(sides[c]), mut v)
+                        }
+                    }
+                }
+                v.col("under", ui.Box { w: .Fill, h: .Fill, justify: .End, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+                    v.decorative()
+                    v.rect("ink", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_md_mark(mark: MdMark, mut v: ui.View<Msg>) {
+    let quiet = ink(mut v, muted(), 13.0, ui.FACE_REGULAR)
+    match mark {
+        .None => {}
+        .Dot => v.rect("dot", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: v.style(ui.Style { bg: .Some(muted()), corners: .Capsule }) })
+        .Number { n } => v.text("number", "$n.", quiet)
+        .Box { done } => {
+            let st = v.style(ui.Style { bg: .Some(if done { muted() } else { side() }), border_w: 1.0, border: .Some(muted()), radius: 3.0 })
+            v.row("box", ui.Box { w: .Fixed { pt: 13.0 }, h: .Fixed { pt: 13.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+                v.describe(0u8, if done { "Done" } else { "Not done" })
+                if done { icon(mut v, "check", "checkmark", 10.0, 9.0, 2u8, side()) }
+            }
+        }
+    }
+}
+
+/// How many quotes, counted from the outside, two parts have in common.
+priv fn md_shared(a: Vec<MdLevel>, b: Vec<MdLevel>) -> u64 {
+    let n = 0u64
+    while n < a.len() && n < b.len() && (a[n] is .Quote) == (b[n] is .Quote) { n += 1u64 }
+    n
+}
+
+priv fn draw_md_part(s: State, p: MdPart, before: Option<MdPart>, b: MdBlock, width: f32, mut v: ui.View<Msg>) {
+    let shared = match before { .Some(q) => md_shared(p.levels, q.levels), .None => 0u64 }
+    let room = std.num.max(40.0, width - md_indent(p))
+    v.row("part", ui.Box { w: .Fill, h: .Fixed { pt: b.above + b.height }, gap: 0.0, align: .Start }) { mut v =>
+        for i in 0..p.levels.len() {
+            v.col_at("level", i, ui.Box { w: .Fixed { pt: MD_LEVEL_W }, h: .Fill }) { mut v =>
+                match p.levels[i] {
+                    // The line beside a quote does not break between its parts.
+                    .Quote => {
+                        let joined = i < shared
+                        if !joined { v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: b.above }) }
+                        v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(muted().with_alpha(0.6)) }) })
+                    }
+                    .Item { mark } => {
+                        v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: b.above })
+                        v.row("mark", ui.Box { w: .Fill, h: .Fixed { pt: MD_LINE_H }, align: .Center }) { mut v => draw_md_mark(mark, mut v) }
+                    }
+                }
+            }
+        }
+        v.col("body", ui.Box { w: .Fixed { pt: room }, h: .Fill }) { mut v =>
+            v.spacer("above", .Fixed { pt: 1.0 }, .Fixed { pt: b.above })
+            match b.laid {
+                .Lines { runs, lines, face } => draw_md_lines(s, lines, runs, face, room, .Start, mut v)
+                .Code { rows } => if p.body is .Code { lines, top, end } { draw_md_code(lines, rows, top, end, room, b.height, mut v) }
+                .Grid { widths, rows: laid, heights } => if p.body is .Table { head, sides, rows } { draw_md_table(s, head, sides, rows, widths, laid, heights, mut v) }
+                .Rule => v.rect("rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(edge()) }) })
+            }
+        }
+    }
+}
+
+/// The page in a pane `w` by `view_h`. Only the parts near the screen are laid out.
+pub fn draw_md_page(s: State, w: f32, view_h: f32, mut v: ui.View<Msg>) {
+    let parts = s.files.page
+    let count = parts.len()
+    let from = if s.files.page_at.part < count { s.files.page_at } else { MdPlace {} }
+    let near: Vec<MdBlock> = []
+    let first = from.part
+    let up: f32 = 0.0
+    while first > 0u64 && up < MD_AHEAD {
+        first -= 1u64
+        let b = md_lay(mut v, parts[first], if first > 0u64 { .Some(parts[first - 1u64].clone()) } else { .None }, w)
+        up += b.above + b.height
+        near.push(move b)
+    }
+    near.reverse()
+    let down: f32 = 0.0
+    let next = from.part
+    while next < count && down < from.within + view_h + MD_AHEAD {
+        let b = md_lay(mut v, parts[next], if next > 0u64 { .Some(parts[next - 1u64].clone()) } else { .None }, w)
+        down += b.above + b.height
+        near.push(move b)
+        next += 1u64
+    }
+    let heights: Vec<f32> = [near[i].above + near[i].height + (if first + i + 1u64 == count { MD_FOOT } else { 0.0 }) for i in 0..near.len()]
+    // A wider window or a shorter file can leave the old place past the end.
+    let at = md_moved(from, 0.0, heights, first, count, view_h)
+    let end = at.part
+    let seen = -at.within
+    while end < first + near.len() && seen < view_h {
+        seen += heights[end - first]
+        end += 1u64
+    }
+    let window = ui.ListAt { first: at.part, end, anchor: at.part, top: -at.within, sticky: .None, count }
+    v.list("page", ui.Box { w: .Fill, h: .Fill }, window, |mut v| {
+        for i in at.part..end {
+            v.col_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: heights[i - first] } }) { mut v =>
+                draw_md_part(s, parts[i], if i > 0u64 { .Some(parts[i - 1u64].clone()) } else { .None }, near[i - first], w, mut v)
+            }
+        }
+    })
+    v.on_input { move e => match e.kind {
+        .Wheel { dy, .. } => .Send(.Files(.ScrollPage { to: md_moved(at, dy, heights, first, count, view_h) })),
+        _ => .Pass
+    } }
+}

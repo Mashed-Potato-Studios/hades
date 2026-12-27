@@ -1,0 +1,308 @@
+/// Puts the words of a Markdown page on lines and says how high each part is.
+namespace hades.app
+
+pub const MD_LINE_H: f32 = 20.0
+/// Lines longer than this are hard to read, however wide the window is. Code and tables may be wider.
+pub const MD_WORDS_W: f32 = 720.0
+pub const MD_LEVEL_W: f32 = 22.0
+pub const MD_CELL_PAD: f32 = 12.0
+pub const MD_CELL_PAD_Y: f32 = 6.0
+pub const MD_CODE_PAD: f32 = 12.0
+priv const MD_PT: f32 = 13.0
+/// The ground of a piece of code reaches this far past its letters on each side.
+pub const MD_CHIP_PAD: f32 = 4.0
+
+/// A stretch of one line that looks the same. `run` is its place among the runs.
+@derive(Eq, Show)
+pub struct MdPiece { pub run: u64, pub text: str, pub w: f32 }
+
+@derive(Copy, Eq, Show)
+pub struct MdType { pub pt: f32, pub face: u8, pub line_h: f32 }
+
+pub fn md_words_type() -> MdType { MdType { pt: MD_PT, face: ui.FACE_REGULAR, line_h: MD_LINE_H } }
+
+pub fn md_heading_type(level: u64) -> MdType {
+    match level {
+        1 => MdType { pt: 26.0, face: FACE_SIGN, line_h: 32.0 }
+        2 => MdType { pt: 20.0, face: FACE_SIGN, line_h: 26.0 }
+        3 => MdType { pt: 15.0, face: ui.FACE_SEMIBOLD, line_h: 22.0 }
+        _ => MdType { pt: 13.0, face: ui.FACE_SEMIBOLD, line_h: 20.0 }
+    }
+}
+
+/// The font of a run inside text of type `t`.
+pub fn md_font(r: MdRun, t: MdType) -> ui.Font {
+    if r.code { return ui.Font.sized(t.pt - 1.0, ui.FACE_MONO) }
+    let face = if t.face != ui.FACE_REGULAR { t.face } else if r.strong { ui.FACE_SEMIBOLD } else if r.soft { ui.FACE_MEDIUM } else { t.face }
+    ui.Font.sized(t.pt, face)
+}
+
+/// The lines being filled.
+priv struct MdLines { done: Vec<Vec<MdPiece>> = [], row: Vec<MdPiece> = [], used: f32 = 0.0 }
+
+priv fn md_chip(r: MdRun) -> f32 { if r.code { MD_CHIP_PAD * 2.0 } else { 0.0 } }
+
+/// Adds letters `w` wide to the piece before them when they look the same, or starts a new piece.
+priv fn MdLines.put(mut l: MdLines, runs: Vec<MdRun>, run: u64, text: str, w: f32) {
+    let n = l.row.len()
+    if n > 0u64 && l.row[n - 1u64].run == run {
+        l.row[n - 1u64] = MdPiece { run, text: "${l.row[n - 1u64].text}$text", w: l.row[n - 1u64].w + w }
+        l.used += w
+    } else {
+        let whole = w + md_chip(runs[run])
+        l.row.push(MdPiece { run, text: text.clone(), w: whole })
+        l.used += whole
+    }
+}
+
+priv fn MdLines.turn(mut l: MdLines) {
+    l.done.push(std.mem.take(mut l.row))
+    l.used = 0.0
+}
+
+/// Puts a word, which may change its look in the middle, after the space before it or on a new line.
+priv fn MdLines.word(mut l: MdLines, mut v: ui.View<Msg>, runs: Vec<MdRun>, t: MdType, limit: f32, space: Option<MdPiece>, word: Vec<MdPiece>) {
+    let w: f32 = 0.0
+    for p in word { w += p.w + md_chip(runs[p.run]) }
+    let gap = match space { .Some(sp) => sp.w, .None => 0.0 }
+    if l.used + gap + w <= limit {
+        if space is .Some(sp) { l.put(runs, sp.run, sp.text, sp.w) }
+        for p in word { l.put(runs, p.run, p.text, p.w) }
+        return
+    }
+    if l.used > 0.0 { l.turn() }
+    if w <= limit {
+        for p in word { l.put(runs, p.run, p.text, p.w) }
+        return
+    }
+    // Longer than a whole line, as an address can be: it breaks between letters.
+    for p in word {
+        let font = md_font(runs[p.run], t)
+        let at = 0u64
+        while at < p.text.len() {
+            let next = std.text.next_grapheme(p.text, at)
+            let one = p.text[at..next].clone()
+            let cw = v.measure_text(one, font)
+            if l.used > 0.0 && l.used + cw + md_chip(runs[p.run]) > limit { l.turn() }
+            l.put(runs, p.run, one, cw)
+            at = next
+        }
+    }
+}
+
+/// `runs` on lines no wider than `width`. There is always one line.
+pub fn md_flow(mut v: ui.View<Msg>, runs: Vec<MdRun>, t: MdType, width: f32) -> Vec<Vec<MdPiece>> {
+    // Drawn words can be a little wider than their measured parts together.
+    let limit = std.num.max(24.0, width - 4.0)
+    let l = MdLines {}
+    let word: Vec<MdPiece> = []
+    let space: Option<MdPiece> = .None
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.stop {
+            if !word.is_empty() { l.word(mut v, runs, t, limit, space, std.mem.take(mut word)) }
+            space = .None
+            l.turn()
+            continue
+        }
+        let font = md_font(r, t)
+        let at = 0u64
+        while at < r.text.len() {
+            let blank = r.text.byte(at) == 32u8 || r.text.byte(at) == 10u8 || r.text.byte(at) == 9u8
+            let end = at
+            while end < r.text.len() && (r.text.byte(end) == 32u8 || r.text.byte(end) == 10u8 || r.text.byte(end) == 9u8) == blank { end += 1u64 }
+            if blank {
+                if !word.is_empty() { l.word(mut v, runs, t, limit, space, std.mem.take(mut word)); space = .None }
+                // A line does not begin with a space.
+                if l.used > 0.0 && space is .None { space = .Some(MdPiece { run: i, text: " ", w: v.measure_text(" ", font) }) }
+            } else {
+                let part = r.text[at..end].clone()
+                word.push(MdPiece { run: i, w: v.measure_text(part, font), text: part })
+            }
+            at = end
+        }
+    }
+    if !word.is_empty() { l.word(mut v, runs, t, limit, space, word) }
+    if !l.row.is_empty() || l.done.is_empty() { l.turn() }
+    l.done.clone()
+}
+
+/// The width of the widest line.
+pub fn md_widest(lines: Vec<Vec<MdPiece>>) -> f32 {
+    let best: f32 = 0.0
+    for line in lines {
+        let w: f32 = 0.0
+        for p in line { w += p.w }
+        best = std.num.max(best, w)
+    }
+    best
+}
+
+/// The widths of columns that would like to be `wants` wide, in `room`. Narrow columns keep what they
+/// want and the wide ones share the rest. None when a column would be narrower than its longest word, in
+/// `least`: each row of such a table becomes a small list.
+pub fn md_columns(wants: Vec<f32>, least: Vec<f32>, room: f32) -> Option<Vec<f32>> {
+    let total: f32 = 0.0
+    for w in wants { total += w }
+    if total <= room { return .Some(wants.clone()) }
+    let open = wants.len()
+    let share = room / open.to_f32()
+    // Each round some more columns fit in an even share, so there are never more rounds than columns.
+    for _ in 0..wants.len() {
+        let rest = room
+        let wide = 0u64
+        for w in wants { if w <= share { rest -= w } else { wide += 1u64 } }
+        if wide == open || wide == 0u64 { break }
+        open = wide
+        share = rest / wide.to_f32()
+    }
+    for i in 0..wants.len() { if std.num.min(wants[i], share) < least[i] { return .None } }
+    .Some([std.num.min(w, share) for w in wants])
+}
+
+/// A part put on lines for one width.
+pub enum MdLaid {
+    Lines { runs: Vec<MdRun>, lines: Vec<Vec<MdPiece>>, face: MdType }
+    Code { rows: Vec<FilesCodeRow> }
+    /// The rows with the head first. `widths` holds the space beside the words too.
+    Grid { widths: Vec<f32>, rows: Vec<Vec<Vec<Vec<MdPiece>>>>, heights: Vec<f32> }
+    Rule
+}
+
+pub struct MdBlock { pub laid: MdLaid, pub above: f32, pub height: f32 }
+
+priv fn md_bold(runs: Vec<MdRun>) -> Vec<MdRun> { [MdRun { strong: true, ..r.clone() } for r in runs] }
+
+/// The rows of a table too narrow for its columns: under each other, every cell after its column's name.
+priv fn md_stacked(head: Vec<Vec<MdRun>>, rows: Vec<Vec<Vec<MdRun>>>) -> Vec<MdRun> {
+    let out: Vec<MdRun> = []
+    if rows.is_empty() { for cell in head { for r in md_bold(cell) { out.push(r.clone()) }; out.push(MdRun { stop: true }) } }
+    for i in 0..rows.len() {
+        if i > 0u64 { out.push(MdRun { stop: true }) }
+        for c in 0..head.len() {
+            for r in md_bold(head[c]) { out.push(r.clone()) }
+            out.push(MdRun { text: ": ", strong: true })
+            for r in rows[i][c] { out.push(r.clone()) }
+            out.push(MdRun { stop: true })
+        }
+    }
+    out
+}
+
+/// The width of the longest word of a run.
+priv fn md_longest(mut v: ui.View<Msg>, r: MdRun, t: MdType) -> f32 {
+    let best: f32 = 0.0
+    for word in std.text.split(r.text, " ") { best = std.num.max(best, v.measure_text(word, md_font(r, t))) }
+    best + md_chip(r)
+}
+
+priv fn md_grid(mut v: ui.View<Msg>, head: Vec<Vec<MdRun>>, rows: Vec<Vec<Vec<MdRun>>>, width: f32) -> (MdLaid, f32) {
+    let t = md_words_type()
+    let all: Vec<Vec<Vec<MdRun>>> = [[md_bold(c) for c in head]]
+    for r in rows { all.push(r.clone()) }
+    let wants: Vec<f32> = []
+    let least: Vec<f32> = []
+    let beside = 5.0 + MD_CELL_PAD * 2.0
+    for c in 0..head.len() {
+        let want: f32 = 0.0
+        let word: f32 = 0.0
+        for r in all {
+            want = std.num.max(want, md_widest(md_flow(mut v, r[c], t, 100_000.0)))
+            for run in r[c] { word = std.num.max(word, md_longest(mut v, run, t)) }
+        }
+        wants.push(std.f32.ceil(want) + beside)
+        least.push(std.f32.ceil(word) + beside)
+    }
+    let .Some(widths) = md_columns(wants, least, width) else {
+        let runs = md_stacked(head, rows)
+        let lines = md_flow(mut v, runs, t, std.num.min(width, MD_WORDS_W))
+        let tall = lines.len().to_f32() * t.line_h
+        return (MdLaid.Lines { runs, lines, face: t }, tall)
+    }
+    let laid: Vec<Vec<Vec<Vec<MdPiece>>>> = []
+    let heights: Vec<f32> = []
+    let tall: f32 = 0.0
+    for r in all {
+        let cells = [md_flow(mut v, r[c], t, widths[c] - MD_CELL_PAD * 2.0) for c in 0..head.len()]
+        let most = 1u64
+        for c in cells { most = std.num.max(most, c.len()) }
+        let h = most.to_f32() * t.line_h + MD_CELL_PAD_Y * 2.0
+        laid.push(move cells)
+        heights.push(h)
+        tall += h
+    }
+    (MdLaid.Grid { widths, rows: laid, heights }, tall)
+}
+
+/// The space between a part and the one before it.
+priv fn md_above(p: MdPart, before: Option<MdPart>) -> f32 {
+    let .Some(b) = before else { return 0.0 }
+    if p.body is .Code { top: false, .. } { return 0.0 }
+    if p.body is .Heading { level, .. } { return if b.body is .Heading { .. } { 10.0 } else if level <= 2u64 { 26.0 } else { 18.0 } }
+    if b.body is .Heading { .. } { return 8.0 }
+    if p.close && b.close && !p.fresh { return 4.0 }
+    if p.body is .Rule || b.body is .Rule { return 16.0 }
+    12.0
+}
+
+/// How far the words of a part stand to the right of the page's edge.
+pub fn md_indent(p: MdPart) -> f32 { p.levels.len().to_f32() * MD_LEVEL_W }
+
+/// The columns of code in a block `width` wide.
+priv fn md_code_cols(mut v: ui.View<Msg>, width: f32) -> u64 {
+    let ten = v.measure_text("0000000000", ui.Font.sized(12.0, ui.FACE_MONO))
+    if ten > 0.0 { std.f32.floor(std.num.max(10.0, width - MD_CODE_PAD * 2.0 - 2.0) * 10.0 / ten).to_u64() } else { 80u64 }
+}
+
+pub fn md_lay(mut v: ui.View<Msg>, p: MdPart, before: Option<MdPart>, width: f32) -> MdBlock {
+    let above = md_above(p, before)
+    let room = std.num.max(40.0, width - md_indent(p))
+    let words_w = std.num.min(room, MD_WORDS_W)
+    match p.body {
+        .Words { runs } => {
+            let t = md_words_type()
+            let lines = md_flow(mut v, runs, t, words_w)
+            let h = lines.len().to_f32() * t.line_h
+            MdBlock { laid: .Lines { runs: runs.clone(), lines, face: t }, above, height: h }
+        }
+        .Heading { level, runs } => {
+            let t = md_heading_type(level)
+            let lines = md_flow(mut v, runs, t, words_w)
+            let h = lines.len().to_f32() * t.line_h
+            MdBlock { laid: .Lines { runs: runs.clone(), lines, face: t }, above, height: h }
+        }
+        .Code { lines, top, end } => {
+            let (rows, n) = code_rows(lines, md_code_cols(mut v, room), 0u64, 1_000_000u64)
+            let pad = (if top { MD_CODE_PAD } else { 0.0 }) + (if end { MD_CODE_PAD } else { 0.0 })
+            MdBlock { laid: .Code { rows }, above, height: n.to_f32() * CODE_ROW_H + pad }
+        }
+        .Rule => MdBlock { laid: .Rule, above, height: 1.0 }
+        .Table { head, rows, .. } => {
+            let (laid, h) = md_grid(mut v, head, rows, room)
+            MdBlock { laid, above, height: h }
+        }
+    }
+}
+
+/// Where a page is scrolled to: the part at the top edge and how much of it is above the edge.
+@derive(Copy, Eq, Show)
+pub struct MdPlace { pub part: u64 = 0, pub within: f32 = 0.0 }
+
+/// The place `dy` points from `from`. `heights` holds the parts from `first` on, each with the space above
+/// it. The page stops at its first line, and when its last line reaches the bottom of `view_h`.
+pub fn md_moved(from: MdPlace, dy: f32, heights: Vec<f32>, first: u64, count: u64, view_h: f32) -> MdPlace {
+    if heights.is_empty() || from.part < first || from.part >= first + heights.len() { return from }
+    let y = from.within
+    for i in 0..(from.part - first) { y += heights[i] }
+    if dy.is_finite() { y += dy }
+    let total: f32 = 0.0
+    for h in heights { total += h }
+    // Only when the end is among the heights is it known where the page stops.
+    let most = if first + heights.len() >= count { total - view_h } else { total - 1.0 }
+    y = std.num.max(0.0, std.num.min(y, most))
+    for i in 0..heights.len() {
+        if y < heights[i] || i + 1u64 == heights.len() { return MdPlace { part: first + i, within: y } }
+        y -= heights[i]
+    }
+    from
+}

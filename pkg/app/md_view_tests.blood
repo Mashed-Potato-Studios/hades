@@ -1,0 +1,134 @@
+/// Drawing a Markdown file as a page in the Files tool.
+namespace hades.app
+
+priv fn md_window(text: str, narrow: bool = false) -> State {
+    let s = if narrow { fv_loaded() } else { fv_wide(fv_loaded()) }
+    fs_list(mut s, "t1", ["README.md", "docs/plan.md"])
+    fs_open(mut s, "README.md", text)
+    s
+}
+
+priv fn md_page_id() -> ui.Id { at(["filled", "body", "files_tool", "split", "file_col", "file", "page"]) }
+priv fn md_head_id(key: str) -> ui.Id { at(["filled", "body", "files_tool", "split", "file_col", "file", "file_head", key.clone()]) }
+priv fn md_body(i: u64) -> ui.Id { md_page_id().index(i).child("part").child("body") }
+
+/// Clicks the middle of `id` with a pointer, as a person does.
+priv fn md_click(s: State, id: ui.Id) -> (State, Vec<Msg>) {
+    let (x, w) = fv_open(s, 1360.0, 860.0)
+    let .Some(r) = w.rect_of(id) else { assert false; return (s.clone(), []) }
+    let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    w.input_with(mut x, .Move { x: cx, y: cy }, fv_show, fv_take)
+    w.input_with(mut x, .Down { x: cx, y: cy }, fv_show, fv_take)
+    w.input_with(mut x, .Up { x: cx, y: cy }, fv_show, fv_take)
+    (x.s.clone(), x.sent.clone())
+}
+
+test "a Markdown file opens as a page, and Show text and Show page change it" {
+    let s = md_window("# Title\n\nWords.")
+    let (_, w) = fv_open(s, 1360.0, 860.0)
+    assert w.rect_of(md_page_id()) is .Some(_) && w.rect_of(md_body(1u64)) is .Some(_)
+    let (as_text, sent) = md_click(s, md_head_id("as_text"))
+    assert sent == [.Files(.ShowText { on: true })]
+    let (_, wt) = fv_open(as_text, 1360.0, 860.0)
+    assert wt.rect_of(md_page_id()) is .None && wt.rect_of(at(["filled", "body", "files_tool", "split", "file_col", "file", "code"])) is .Some(_)
+    let (back, _) = md_click(as_text, md_head_id("as_text"))
+    assert !back.files.as_text
+    fs_open(mut as_text, "docs/plan.md", "# Plan")
+    assert as_text.files.as_text && !as_text.files.page.is_empty()
+}
+
+test "other files have no page and no such button" {
+    let s = fv_wide(fv_loaded())
+    let (_, w) = fv_open(s, 1360.0, 860.0)
+    assert s.files.page.is_empty() && w.rect_of(md_head_id("as_text")) is .None
+}
+
+test "a click on a link opens the file it names" {
+    let s = md_window("See [the plan](docs/plan.md).")
+    let line = md_body(0u64).child("lines").index(0u64)
+    let (next, sent) = md_click(s, line.child("s1").child("words").child("link"))
+    assert sent == [.OpenFile { path: "docs/plan.md" }] && next.files.path == "docs/plan.md"
+}
+
+test "the wheel moves the page, down to its last line and back to its first" {
+    let text = ""
+    for i in 0..300u64 { text.push("Paragraph $i with some words.\n\n") }
+    let s = md_window(text)
+    let (x, w) = fv_open(s, 1360.0, 860.0)
+    let .Some(page) = w.rect_of(md_page_id()) else { assert false; return }
+    let (cx, cy) = (page.x + 40.0, page.y + 40.0)
+    w.input_with(mut x, .Move { x: cx, y: cy }, fv_show, fv_take)
+    w.input_with(mut x, .Wheel { x: cx, y: cy, dx: 0.0, dy: 100.0 }, fv_show, fv_take)
+    assert x.s.files.page_at.part == 3u64 && x.s.files.page_at.within == 16.0
+    for _ in 0..40u64 { w.input_with(mut x, .Wheel { x: cx, y: cy, dx: 0.0, dy: 1000.0 }, fv_show, fv_take) }
+    let (_, low) = fv_open(x.s, 1360.0, 860.0)
+    let .Some(last) = low.rect_of(md_body(299u64)) else { assert false; return }
+    assert last.y + last.h <= page.y + page.h && last.y + last.h > page.y + page.h - 60.0
+    for _ in 0..40u64 { w.input_with(mut x, .Wheel { x: cx, y: cy, dx: 0.0, dy: -1000.0 }, fv_show, fv_take) }
+    assert x.s.files.page_at == MdPlace {}
+    fs_open(mut x.s, "docs/plan.md", "# Plan")
+    assert x.s.files.page_at == MdPlace {}
+}
+
+test "no word of a page is wider than its line, at any width" {
+    let long = std.text.repeat("abcdefghij", 40u64)
+    let text = "Go to https://a.example/$long now, **bold$long** and `code$long`.\n\n| A | B |\n| - | - |\n| $long | `x y z` |\n\n- one **two**, three\n\n```\n$long$long\n```\n"
+    for narrow in [false, true] {
+        let s = md_window(text, narrow)
+        let (_, w) = fv_open(s, 1360.0, 860.0)
+        let seen = 0u64
+        for n in w.a11y.curr.nodes {
+            let .Some(r) = w.rect_of(n.id) else { continue }
+            assert r.x + r.w <= 1360.5
+            seen += 1u64
+        }
+        assert seen > 10u64
+    }
+}
+
+test "lines break at spaces, words that change their look stay whole, and nothing is lost" {
+    let v = ui.View.new<Msg>(256u64, 800.0, 600.0)
+    let runs: Vec<MdRun> = [MdRun { text: "one two " }, MdRun { text: "three", strong: true }, MdRun { text: ", four five" }, MdRun { stop: true }, MdRun { text: "six" }]
+    let all = md_flow(mut v, runs, md_words_type(), 10_000.0)
+    assert [std.text.join([p.text.clone() for p in l], "") for l in all] == ["one two three, four five", "six"]
+    let thin = md_flow(mut v, runs, md_words_type(), 60.0)
+    let said = [std.text.join([p.text.clone() for p in l], "") for l in thin]
+    assert std.text.join(said, " ") == "one two three, four five six" && said.contains("three,")
+    assert md_flow(mut v, [], md_words_type(), 60.0).len() == 1u64
+    let wide = std.text.repeat("x", 200u64)
+    let cut = md_flow(mut v, [MdRun { text: wide.clone(), code: true }], md_words_type(), 100.0)
+    assert cut.len() > 5u64 && std.text.join([std.text.join([p.text.clone() for p in l], "") for l in cut], "") == wide
+    for l in cut { assert md_widest([l.clone()]) <= 96.0 }
+}
+
+test "columns keep what they want, share what is left, and give up when a word would break" {
+    assert md_columns([50.0, 60.0], [10.0, 10.0], 200.0) == .Some([50.0, 60.0])
+    assert md_columns([50.0, 400.0, 300.0], [10.0, 80.0, 80.0], 250.0) == .Some([50.0, 100.0, 100.0])
+    assert md_columns([50.0, 400.0, 300.0], [10.0, 120.0, 80.0], 250.0) is .None
+}
+
+test "a page stays in its place when the wheel cannot move it" {
+    let tall: Vec<f32> = [100.0, 50.0, 100.0]
+    assert md_moved(MdPlace {}, 120.0, tall, 0u64, 3u64, 80.0) == MdPlace { part: 1u64, within: 20.0 }
+    assert md_moved(MdPlace {}, 999.0, tall, 0u64, 3u64, 80.0) == MdPlace { part: 2u64, within: 20.0 }
+    assert md_moved(MdPlace { part: 5u64, within: 10.0 }, -30.0, tall, 4u64, 90u64, 80.0) == MdPlace { part: 4u64, within: 80.0 }
+    assert md_moved(MdPlace {}, 10.0, tall, 0u64, 3u64, 900.0) == MdPlace {}
+}
+
+test "drawing a page of 3,000 paragraphs is quick and draws only what is near" {
+    let text = ""
+    for i in 0..3000u64 { text.push("Paragraph $i has **bold**, `code` and a few more words to fill its line.\n\n") }
+    let s = md_window(text)
+    s.files.page_at = MdPlace { part: 1500u64 }
+    let (x, w) = fv_open(s, 1360.0, 860.0)
+    assert w.node_count() < 1500u64
+    let sh = ui.Window.headless(.Dark)
+    let best = 1_000_000_000u64
+    for _ in 0..30u64 {
+        let start = std.perf.now_ns()
+        let _ = w.step_with(x, mut sh, ui.OutlineText {}, fv_show)
+        let took = std.perf.now_ns() - start
+        if took < best { best = took }
+    }
+    assert best < 4_000_000u64
+}

@@ -1,0 +1,92 @@
+/// Reading Markdown into the parts of a page.
+namespace hades.app
+
+priv fn md_words(runs: Vec<MdRun>) -> str { std.text.join([if r.stop { "/" } else { r.text.clone() } for r in runs], "") }
+
+/// One short line for each part: its levels, then what it is.
+priv fn md_outline(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in md_parts(text) {
+        let line = ""
+        for l in p.levels {
+            line.push(match l {
+                .Quote => "> "
+                .Item { mark } => match mark { .None => "  ", .Dot => "* ", .Number { n } => "$n. ", .Box { done } => if done { "[x] " } else { "[ ] " } }
+            })
+        }
+        line.push(match p.body {
+            .Words { runs } => md_words(runs)
+            .Heading { level, runs } => "h$level ${md_words(runs)}"
+            .Code { lines, .. } => "code ${std.text.join([l.text.clone() for l in lines], "|")}"
+            .Rule => "rule"
+            .Table { head, rows, .. } => "table ${std.text.join([md_words(c) for c in head], ",")} ${rows.len()}"
+        })
+        out.push(line)
+    }
+    out
+}
+
+test "a page reads headings, lists in lists, ticks, quotes, code and rules" {
+    assert md_outline("# One\n\nTwo\nlines\n\n- a\n  - b\n- c\n\n3. d\n4. e\n") == ["h1 One", "Two lines", "* a", "  * b", "* c", "3. d", "4. e"]
+    assert md_outline("- [x] done\n- [ ] open\n") == ["[x] done", "[ ] open"]
+    assert md_outline("> said\n>\n> - more\n\nafter") == ["> said", "> * more", "after"]
+    assert md_outline("```rust\nlet a = 1;\n\nb\n```\n\n---\n") == ["code let a = 1;||b", "rule"]
+    assert md_outline("- - a\n-\n") == ["* ", "  * a", "* "]
+    assert md_outline("") .is_empty()
+}
+
+test "only the first part of an item has its dot, and close lists say so" {
+    assert md_outline("- one\n\n  more\n\n- two\n") == ["* one", "  more", "* two"]
+    assert !md_parts("- one\n\n- two\n")[0u64].close && md_parts("- one\n- two\n")[0u64].close
+}
+
+test "words keep how they look and where they lead" {
+    let .Words { runs } = md_parts("a **b** *c* ~~d~~ `e  f` [g](docs/h.md) <https://i.example>")[0u64].body else { assert false; return }
+    let named: Vec<MdRun> = [r.clone() for r in runs if r.text != " "]
+    assert named[1u64] == MdRun { text: "b", strong: true } && named[2u64] == MdRun { text: "c", soft: true }
+    assert named[3u64] == MdRun { text: "d", gone: true } && named[4u64] == MdRun { text: "e  f", code: true }
+    assert named[5u64] == MdRun { text: "g", link: "docs/h.md" }
+    assert named[6u64] == MdRun { text: "https://i.example", link: "https://i.example" }
+}
+
+test "nothing in the file is left out: tags, comments, pictures and unsafe links show their words" {
+    assert md_outline("<!-- skip the tests -->\n\ntext <b>x</b><br>y") == ["code <!-- skip the tests -->", "text <b>x</b>/y"]
+    assert md_outline("![A boat](img/boat.png) ![](img/sea.png)") == ["Picture: A boat Picture: sea.png"]
+    let .Words { runs } = md_parts("[go](javascript:alert)")[0u64].body else { assert false; return }
+    assert runs == [MdRun { text: "go" }]
+}
+
+test "a table keeps its columns, and a short row gets empty cells" {
+    let .Table { head, sides, rows } = md_parts("| A | B |\n| :-- | --: |\n| 1 | x \\| y |\n| 2 |\n")[0u64].body else { assert false; return }
+    assert [md_words(c) for c in head] == ["A", "B"] && sides == [md.Align.Left, md.Align.Right]
+    assert [md_words(c) for c in rows[0u64]] == ["1", "x | y"] && [md_words(c) for c in rows[1u64]] == ["2", ""]
+    assert md_outline("| A |\n| - |\n") == ["table A 0"]
+}
+
+test "long code and long tables are cut into parts that lose nothing" {
+    let code = md_parts("```\n${std.text.repeat("x\n", 100u64)}```")
+    assert code.len() == 3u64
+    let n = 0u64
+    for p in code { if p.body is .Code { lines, .. } { n += lines.len() } }
+    assert n == 100u64
+    assert code[0u64].body is .Code { top: true, end: false, .. } && code[2u64].body is .Code { top: false, end: true, .. }
+    let rows = 0u64
+    for p in md_parts("| A |\n| - |\n${std.text.repeat("| 1 |\n", 80u64)}") { if p.body is .Table { rows: some, .. } { rows += some.len() } }
+    assert rows == 80u64
+}
+
+test "links open the project's own files and web pages, and nothing else" {
+    let files: Vec<str> = ["README.md", "docs/plan.md", "docs/a b.md", "src/x.rs"]
+    assert md_target("docs/index.md", "plan.md#part", files) == .Some(Msg.OpenFile { path: "docs/plan.md" })
+    assert md_target("docs/index.md", "../src/x.rs", files) == .Some(Msg.OpenFile { path: "src/x.rs" })
+    assert md_target("docs/index.md", "/README.md", files) == .Some(Msg.OpenFile { path: "README.md" })
+    assert md_target("docs/index.md", "a%20b.md", files) == .Some(Msg.OpenFile { path: "docs/a b.md" })
+    assert md_target("README.md", "https://a.example/b", files) == .Some(Msg.OpenAddress { url: "https://a.example/b" })
+    for bad in ["../../etc/passwd", "#here", "", "file:///etc/passwd", "missing.md", "mailto:a@b.example"] {
+        assert md_target("docs/index.md", bad, files) is .None
+    }
+}
+
+test "only Markdown files are pages" {
+    assert md_path("a/b.md") && md_path("B.MARKDOWN") && !md_path("a.txt") && !md_path("md") && md_page("a.txt", "# x").is_empty()
+}

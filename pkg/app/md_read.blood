@@ -1,0 +1,246 @@
+/// Reads a Markdown file into the parts the Files tool shows as a page.
+namespace hades.app
+
+/// Lines of one code block, and rows of one table, that stay together. A longer one is cut into several
+/// parts, so that only what is near the screen is ever measured.
+pub const MD_CHUNK: u64 = 40
+
+/// Words that look the same all through.
+@derive(Eq, Show)
+pub struct MdRun {
+    pub text: str = ""
+    pub strong: bool = false
+    pub soft: bool = false
+    pub gone: bool = false
+    pub code: bool = false
+    /// What the file says and a page would not show, such as a tag.
+    pub quiet: bool = false
+    /// Where it leads, as written in the file.
+    pub link: str = ""
+    /// The line ends here. Such a run has no words.
+    pub stop: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum MdMark { None, Dot, Number { n: u64 }, Box { done: bool } }
+
+/// What a part stands in, from the outside in.
+@derive(Copy, Eq, Show)
+pub enum MdLevel { Quote, Item { mark: MdMark } }
+
+@derive(Eq, Show)
+pub enum MdBody {
+    Words { runs: Vec<MdRun> }
+    Heading { level: u64, runs: Vec<MdRun> }
+    /// `top` and `end` say whether the block begins and ends here.
+    Code { lines: Vec<FilesCodeLine>, top: bool, end: bool }
+    Rule
+    Table { head: Vec<Vec<MdRun>>, sides: Vec<md.Align>, rows: Vec<Vec<Vec<MdRun>>> }
+}
+
+@derive(Eq, Show)
+pub struct MdPart {
+    pub levels: Vec<MdLevel> = []
+    /// Belongs to a list whose lines stand close together.
+    pub close: bool = false
+    /// The first line of a list that is in no other list.
+    pub fresh: bool = false
+    pub body: MdBody
+}
+
+/// Whether the Files tool can show `path` as a page.
+pub fn md_path(path: str) -> bool {
+    let ext = match std.path.extension_view_in(std.path.host_flavor(), path) {
+        .Some(e) => std.text.lower(e.to_owned()),
+        .None => return false
+    }
+    ext == "md" || ext == "markdown"
+}
+
+priv fn md_str(bytes: [u8]) -> str {
+    try { std.text.from_utf8_slice(bytes)? } catch { _ => "" }
+}
+
+priv fn file_name_of(dest: str) -> str {
+    let parts = std.text.split(dest, "/")
+    if parts.is_empty() { dest.clone() } else { parts[parts.len() - 1u64].clone() }
+}
+
+priv fn br_tag(tag: str) -> bool {
+    let t = std.text.lower(tag)
+    t == "<br>" || t == "<br/>" || t == "<br />"
+}
+
+/// Collects the runs of one paragraph, heading or cell.
+priv struct MdPen { runs: Vec<MdRun> = [], now: MdRun = MdRun {}, picture: str = "", named: bool = false }
+
+priv fn MdPen.put(mut p: MdPen, move text: str) {
+    if text.is_empty() { return }
+    p.named = true
+    p.runs.push(MdRun { text: text, ..p.now.clone() })
+}
+
+priv fn MdPen.take(mut p: MdPen, ev: md.Inline) {
+    match ev {
+        .Text { text } => p.put(md_str(text))
+        .Code { text } => p.runs.push(MdRun { text: md_str(text), code: true, ..p.now.clone() })
+        .Html { text } => {
+            let tag = md_str(text)
+            if br_tag(tag) { p.runs.push(MdRun { stop: true }) } else { p.runs.push(MdRun { text: tag, quiet: true, ..p.now.clone() }) }
+        }
+        .Autolink { kind, text, safe } => {
+            let words = md_str(text)
+            let to = match kind {
+                .Www => "http://$words"
+                .Uri | .Address => if safe { words.clone() } else { "" }
+                .Email => ""
+            }
+            p.runs.push(MdRun { text: words, link: to, ..p.now.clone() })
+        }
+        .Open { tag } => match tag { .Strong => p.now.strong = true, .Em => p.now.soft = true, .Del => p.now.gone = true }
+        .Close { tag } => match tag { .Strong => p.now.strong = false, .Em => p.now.soft = false, .Del => p.now.gone = false }
+        .Link { dest, safe, .. } => p.now.link = if safe { md_str(dest) } else { "" }
+        .EndLink => p.now.link = ""
+        .Image { dest, .. } => {
+            p.runs.push(MdRun { text: "Picture: ", quiet: true, ..p.now.clone() })
+            p.picture = file_name_of(md_str(dest))
+            p.named = false
+        }
+        .EndImage => {
+            if !p.named { let name = p.picture.clone(); p.put(move name) }
+            p.picture = ""
+        }
+        .Break { kind } => if kind is .Hard { p.runs.push(MdRun { stop: true }) } else { p.runs.push(MdRun { text: " ", ..p.now.clone() }) }
+    }
+}
+
+priv fn md_runs(mut inl: md.Inlines, text: [u8]) -> Vec<MdRun> {
+    let pen = MdPen {}
+    inl.parse(text, |ev| { pen.take(ev) })
+    pen.runs.clone()
+}
+
+priv fn md_cell(mut inl: md.Inlines, text: [u8]) -> Vec<MdRun> {
+    let pen = MdPen {}
+    inl.parse_cell(text, |ev| { pen.take(ev) })
+    pen.runs.clone()
+}
+
+/// The colours of a code block whose fence says `info`.
+priv fn md_language(info: str) -> str {
+    let words = std.text.split(info.trim(), " ")
+    if words.is_empty() || words[0].is_empty() { return "plain" }
+    let known = language_for_path("x.${words[0]}")
+    if known == "plain" { words[0].clone() } else { known }
+}
+
+/// The parts read so far, and what the next one stands in.
+priv struct MdBook { parts: Vec<MdPart> = [], levels: Vec<MdLevel> = [], fresh: bool = false }
+
+/// Adds a part. A list's dot or number belongs to the first part of its item only.
+priv fn MdBook.add(mut b: MdBook, move body: MdBody, close: bool = false) {
+    b.parts.push(MdPart { levels: b.levels.clone(), close, fresh: b.fresh, body: body })
+    b.fresh = false
+    b.levels = [match l { .Quote => MdLevel.Quote, .Item { .. } => MdLevel.Item { mark: .None } } for l in b.levels]
+}
+
+/// An item with nothing in it yet still shows its dot, before a list inside it begins or it ends.
+priv fn MdBook.settle(mut b: MdBook) {
+    if b.levels.any({ l => l is .Item { mark } && !(mark is .None) }) { b.add(.Words { runs: [] }, true) }
+}
+
+priv fn MdBook.leave(mut b: MdBook, count: u64) {
+    b.settle()
+    for _ in 0..count { let _ = b.levels.pop() ?? break }
+}
+
+priv fn MdBook.code(mut b: MdBook, language: str, text: str) {
+    let all = code_lines_in(language, text)
+    if all.is_empty() { b.add(.Code { lines: [], top: true, end: true }); return }
+    let at = 0u64
+    while at < all.len() {
+        let to = std.num.min(all.len(), at + MD_CHUNK)
+        b.add(.Code { lines: [all[i].clone() for i in at..to], top: at == 0u64, end: to == all.len() })
+        at = to
+    }
+}
+
+priv fn MdBook.table(mut b: MdBook, batch: md.Batch, mut inl: md.Inlines, text: md.Span, layout: md.TableLayout) {
+    let bytes = text.slice(batch.text)
+    let head: Vec<Vec<MdRun>> = []
+    let sides: Vec<md.Align> = []
+    for i in layout.start..layout.end {
+        let col = batch.columns[i]
+        head.push(md_cell(mut inl, col.cell.slice(bytes)))
+        sides.push(col.align)
+    }
+    let rows: Vec<Vec<Vec<MdRun>>> = []
+    let cells: Vec<md.Span> = []
+    let at = layout.body
+    while at < bytes.len {
+        let stop = std.bytes.find_byte(bytes, at, bytes.len, 10u8)
+        let line = bytes[at..stop]
+        md.split_table_row(line, mut cells)
+        rows.push([if i < cells.len() { md_cell(mut inl, cells[i].slice(line)) } else { [] } for i in 0..head.len()])
+        if rows.len() == MD_CHUNK {
+            b.add(.Table { head: head.clone(), sides: sides.clone(), rows: std.mem.take(mut rows) })
+        }
+        at = stop + 1u64
+    }
+    if !rows.is_empty() || layout.body >= bytes.len { b.add(.Table { head, sides, rows }) }
+}
+
+priv fn MdBook.take(mut b: MdBook, batch: md.Batch, mut inl: md.Inlines) {
+    for i in 0..batch.events.len {
+        match batch.events[i] {
+            .Quote { count } => for _ in 0..count { b.levels.push(.Quote) }
+            .EndQuote { count } => b.leave(count)
+            .EndList { count, .. } => b.leave(count)
+            .EndItem => b.leave(1u64)
+            .Item { kind, position, task } => {
+                b.settle()
+                if position is .First { .. } && !b.levels.any({ l => l is .Item { .. } }) { b.fresh = true }
+                let mark: MdMark = match task {
+                    .Checked => MdMark.Box { done: true }
+                    .Unchecked => MdMark.Box { done: false }
+                    .None => match kind { .Bullet => MdMark.Dot, .Ordered { start } => MdMark.Number { n: start } }
+                }
+                b.levels.push(.Item { mark })
+            }
+            .Heading { level, text } => { let runs = md_runs(mut inl, text.slice(batch.text)); b.add(.Heading { level, runs }) }
+            .Para { text, .. } => {
+                let runs = md_runs(mut inl, text.slice(batch.text))
+                b.add(.Words { runs }, md.is_tight_para(batch.events, i))
+            }
+            .Rule => b.add(.Rule)
+            .Code { info, text } => b.code(md_language(md_str(info.slice(batch.text))), md_str(text.slice(batch.text)))
+            // A page would leave these out. Nothing an agent wrote stays unseen, so they show as they are.
+            .Raw { text } => b.code("plain", md_str(text.slice(batch.text)))
+            .Table { text, layout } => b.table(batch, mut inl, text, layout)
+        }
+    }
+}
+
+/// The parts of a Markdown file, from top to bottom.
+pub fn md_parts(text: str) -> Vec<MdPart> {
+    let book = MdBook {}
+    md.parse_events(text, .Gfm, |batch, mut inl| { book.take(batch, mut inl) })
+    book.parts.clone()
+}
+
+/// The parts of `path`, or none when it is no Markdown file.
+pub fn md_page(path: str, text: str) -> Vec<MdPart> { if md_path(path) { md_parts(text) } else { [] } }
+
+/// What pressing a link of the page `path` does, or none when it leads nowhere Hades can go.
+pub fn md_target(path: str, link: str, files: Vec<str>) -> Option<Msg> {
+    let low = std.text.lower(link)
+    if low.starts_with("http://") || low.starts_with("https://") { return .Some(.OpenAddress { url: link.clone() }) }
+    let end = std.num.min(std.text.find_byte_in(link, 0u64, link.len(), 35u8), std.text.find_byte_in(link, 0u64, link.len(), 63u8))
+    let bare = std.text.replace(link[0u64..end].clone(), "%20", " ")
+    if bare.is_empty() { return .None }
+    let slash = std.text.rfind(path, "/") ?? 0u64
+    let folder = path[0u64..slash].clone()
+    let whole = if bare.starts_with("/") { bare[1u64..].clone() } else if folder.is_empty() { bare } else { "$folder/$bare" }
+    let there = std.path.normalize(whole)
+    if files.contains(there) { .Some(.OpenFile { path: there }) } else { .None }
+}
