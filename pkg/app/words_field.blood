@@ -1,0 +1,254 @@
+/// A field with several lines: its text, its selection and what every key does to them. The
+/// toolkit hands no typed letters to its own editor, so Hades keeps this one. No drawing here.
+namespace hades.app
+
+/// Every letter is one step to undo, so the history is long enough to go back to the start.
+priv const WORDS_STEPS: u64 = 100_000u64
+priv const WORDS_HISTORY_BYTES: u64 = 8_388_608u64
+
+/// Which of the app's fields a message is for.
+@derive(Eq, Show)
+pub enum WordsAt {
+    Pull { repo: str, number: u64, place: str }
+    Back { repo: str, number: u64 }
+    Send
+    Update { item: str }
+    Files
+}
+
+/// What a person did. A place (`at`) belongs to the text numbered `rev`, and an old one is dropped.
+/// Letters and deleting need no place: they act on the selection as it is when they arrive.
+@derive(Eq, Show)
+pub enum WordsAct {
+    Text { text: str }
+    Compose { text: str }
+    Enter
+    Delete { unit: ui.CaretUnit, right: bool }
+    Step { unit: ui.CaretUnit, right: bool, extend: bool }
+    Place { at: u64, rev: u64, extend: bool }
+    Press { at: u64, rev: u64, extend: bool }
+    Word { at: u64, rev: u64 }
+    Release
+    Ends { end: bool, extend: bool }
+    SelectAll
+    Copy
+    Cut
+    Paste
+    Pasted { text: str }
+    Undo
+    Redo
+    Scroll { dy: f32, most: u64 }
+    Focus { on: bool }
+}
+
+/// `top` is the first line that was on show when the person acted, and `spot` is where the caret
+/// stood in the window, for the list of a composing keyboard.
+@derive(Eq, Show)
+pub struct WordsMsg {
+    pub at: WordsAt
+    pub act: WordsAct
+    pub top: u64 = 0u64
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+/// What the field asks of the window: the clipboard can only be reached from there.
+@derive(Eq, Show)
+pub enum WordsWant {
+    Nothing
+    Copy { text: str }
+    Paste
+}
+
+pub struct WordsField {
+    pub doc: ui.doc.Document
+    pub sel: ui.doc.Selection
+    pub composing: str = ""
+    pub focused: bool = false
+    pub dragging: bool = false
+    /// The first line on show, and whether the caret is kept in sight.
+    pub top: u64 = 0u64
+    pub follow: bool = true
+    pub wheel: f32 = 0.0
+    pub spot_x: f32 = 0.0
+    pub spot_y: f32 = 0.0
+}
+
+impl std.Eq for WordsField {
+    fn eq(a: Self, b: Self) -> bool {
+        ui.doc.Document.rev(a.doc) == ui.doc.Document.rev(b.doc)
+            && a.sel.anchor == b.sel.anchor && a.sel.caret == b.sel.caret
+            && a.composing == b.composing && a.focused == b.focused && a.dragging == b.dragging
+            && a.top == b.top && a.follow == b.follow
+    }
+}
+
+impl std.Show for WordsField {
+    fn show(x: Self, mut s: str) { s.push(ui.doc.Document.to_str(x.doc)) }
+}
+
+pub fn words_new(move text: str) -> WordsField {
+    let limit = ui.doc.HistoryLimit { edits: WORDS_STEPS, bytes: WORDS_HISTORY_BYTES }
+    WordsField { doc: ui.doc.Document.new(move text, limit), sel: ui.doc.Selection {} }
+}
+
+pub fn WordsField.text(f: WordsField) -> str { ui.doc.Document.to_str(f.doc) }
+
+/// The number that grows with each change of the text.
+pub fn WordsField.rev(f: WordsField) -> u64 { ui.doc.Document.rev(f.doc) }
+
+/// Text from outside with plain line breaks and without control characters.
+pub fn words_plain(text: str) -> str {
+    let lines = std.text.replace(std.text.replace(text, "\r\n", "\n"), "\r", "\n")
+    let out = ""
+    let from = 0u64
+    for i in 0..lines.len() {
+        let b = lines.byte(i)
+        if (b < 32u8 && b != 10u8 && b != 9u8) || b == 127u8 {
+            out.push(lines[from..i])
+            from = i + 1u64
+        }
+    }
+    out.push(lines[from..lines.len()])
+    out
+}
+
+priv fn WordsField.range(f: WordsField) -> (u64, u64) {
+    let (a, c) = (f.sel.anchor, f.sel.caret)
+    if a < c { (a, c) } else { (c, a) }
+}
+
+priv fn WordsField.put(mut f: WordsField, at: u64, extend: bool) {
+    f.sel = ui.doc.Selection { anchor: if extend { f.sel.anchor } else { at }, caret: at }
+    f.follow = true
+}
+
+priv fn WordsField.edit(mut f: WordsField, edit: ui.doc.Edit) -> bool {
+    let rev = f.rev()
+    let .Some(d) = ui.doc.Document.apply(mut f.doc, rev, edit) else { return false }
+    f.put(d.at + d.inserted_len, false)
+    true
+}
+
+priv fn WordsField.replace(mut f: WordsField, from: u64, to: u64, text: str) {
+    let sel = ui.doc.Selection { anchor: from, caret: to }
+    // The same letters put over themselves change nothing, but the caret still moves past them.
+    if !f.edit(.Replace { selection: sel, text: text.clone() }) { f.put(to, false) }
+}
+
+/// Puts text where the selection is. A file with Windows line ends keeps them.
+priv fn WordsField.insert(mut f: WordsField, text: str) {
+    let plain = words_plain(text)
+    if plain.is_empty() { return }
+    let whole = if f.text().contains("\r\n") { std.text.replace(plain, "\n", "\r\n") } else { plain }
+    let (from, to) = f.range()
+    f.replace(from, to, whole)
+}
+
+/// Where one step from the caret lands.
+priv fn WordsField.stepped(f: WordsField, unit: ui.CaretUnit, right: bool) -> u64 {
+    let text = f.text()
+    let c = f.sel.caret
+    match unit {
+        .Grapheme => {
+            if right { std.num.min(text.len, std.text.next_grapheme(text, c)) }
+            else if c == 0u64 { 0u64 } else { std.text.prev_grapheme(text, c) }
+        }
+        .Word => ui.edit_step(std.bytes.of_str(text).view_of(), 0u64, text.len, c, right, .Word),
+        .Line => {
+            let i = c
+            if right { while i < text.len && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1u64 } }
+            else { while i > 0u64 && text.byte(i - 1u64) != '\n' { i -= 1u64 } }
+            i
+        }
+    }
+}
+
+priv fn WordsField.erase(mut f: WordsField, unit: ui.CaretUnit, right: bool) {
+    let (from, to) = f.range()
+    if from != to { f.replace(from, to, ""); return }
+    let other = f.stepped(unit, right)
+    if other != from { f.replace(std.num.min(from, other), std.num.max(from, other), "") }
+}
+
+priv fn WordsField.step(mut f: WordsField, unit: ui.CaretUnit, right: bool, extend: bool) {
+    let (from, to) = f.range()
+    // An arrow with a selection goes to its end on that side.
+    if !extend && from != to && unit is .Grapheme { f.put(if right { to } else { from }, false); return }
+    f.put(f.stepped(unit, right), extend)
+}
+
+priv fn WordsField.picked(f: WordsField) -> str {
+    let (from, to) = f.range()
+    f.text()[from..to].clone()
+}
+
+priv fn WordsField.scroll(mut f: WordsField, dy: f32, most: u64, line_h: f32) {
+    f.wheel += dy
+    let lines = std.f32.floor(f.wheel / line_h)
+    f.wheel -= lines * line_h
+    let top = f.top.to_f32() + lines
+    f.top = if top <= 0.0 { 0u64 } else { std.num.min(most, top.to_u64()) }
+    f.follow = false
+}
+
+/// The height of one line of a field.
+pub const WORDS_LINE_H: f32 = 18.0
+
+pub fn WordsField.apply(mut f: WordsField, m: WordsMsg) -> WordsWant {
+    f.top = m.top
+    f.spot_x = m.x
+    f.spot_y = m.y
+    match m.act {
+        .Text { text } => { f.composing = ""; f.insert(text) }
+        .Compose { text } => { f.composing = words_plain(text); f.follow = true }
+        .Enter => f.insert("\n"),
+        .Delete { unit, right } => f.erase(unit, right),
+        .Step { unit, right, extend } => f.step(unit, right, extend),
+        .Ends { end, extend } => f.put(if end { f.text().len } else { 0u64 }, extend),
+        .SelectAll => f.sel = ui.doc.Selection { anchor: 0u64, caret: f.text().len },
+        .Copy => {
+            let text = f.picked()
+            if !text.is_empty() { return .Copy { text } }
+        }
+        .Cut => {
+            let text = f.picked()
+            if !text.is_empty() {
+                f.erase(.Grapheme, false)
+                return .Copy { text }
+            }
+        }
+        .Paste => return .Paste,
+        .Pasted { text } => f.insert(text),
+        .Undo => { let _ = f.edit(.Undo) }
+        .Redo => { let _ = f.edit(.Redo) }
+        _ => f.apply_pointer(m.act),
+    }
+    .Nothing
+}
+
+priv fn WordsField.apply_pointer(mut f: WordsField, act: WordsAct) {
+    match act {
+        .Press { at, rev, extend } => {
+            if rev != f.rev() { return }
+            f.focused = true
+            f.dragging = true
+            f.put(at, extend)
+        }
+        .Place { at, rev, extend } => { if rev == f.rev() { f.put(at, extend) } }
+        .Word { at, rev } => {
+            if rev != f.rev() { return }
+            let text = f.text()
+            let (from, to) = ui.edit_run(std.bytes.of_str(text).view_of(), 0u64, text.len, at)
+            f.focused = true
+            f.sel = ui.doc.Selection { anchor: from, caret: to }
+        }
+        .Release => f.dragging = false,
+        .Scroll { dy, most } => f.scroll(dy, most, WORDS_LINE_H),
+        .Focus { on } => {
+            f.focused = on
+            if !on { f.dragging = false; f.composing = "" }
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,302 @@
+/// The field with several lines: keys, the pointer and what a screen shows.
+namespace hades.app
+
+priv struct WfRig { pub f: WordsField, pub wants: Vec<WordsWant> = [], pub saved: u64 = 0u64, pub left: u64 = 0u64 }
+
+priv fn wf_show(x: WfRig, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fixed { pt: 200.0 }, h: .Hug, gap: 8.0 }) { mut v =>
+        v.key(.Char { ch: 115u32 }, ui.Mods { cmd: true }, .Files(.Save))
+        v.key(.Escape, ui.Mods {}, .Files(.SearchEscape))
+        action(mut v, "before", "Before", .Plain, .Tick)
+        words_field_view(x.f, .Files, WordsSpec { key: "field", name: "Write an answer", width: 200.0, rows_max: 3u64 }, mut v)
+        action(mut v, "after", "After", .Plain, .Tick)
+    }
+}
+
+priv fn wf_take(mut x: WfRig, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match m {
+        .Words(w) => {
+            let want = x.f.apply(w)
+            if !(want is .Nothing) { x.wants.push(want) }
+        }
+        .Files(.Save) => x.saved += 1u64,
+        .Files(.SearchEscape) => x.left += 1u64,
+        _ => {}
+    }
+    cmds
+}
+
+priv struct Wf { x: WfRig, w: ui.Scene<Msg>, sh: ui.Window }
+
+priv fn wf(text: str) -> Wf {
+    let x = WfRig { f: words_new(text.clone()) }
+    let w = ui.Scene.open<Msg>(16384, 200.0, 400.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, wf_show)
+    Wf { x, w, sh }
+}
+
+priv fn wf_id() -> ui.Id { ui.key("root").child("field").child("input") }
+
+/// One event, and the drawing that follows it, as in the window.
+priv fn wf_send(mut t: Wf, ev: ui.Input) {
+    t.w.input_with(mut t.x, ev, wf_show, wf_take)
+    let _ = t.w.step_with(t.x, mut t.sh, ui.OutlineText {}, wf_show)
+}
+
+priv fn wf_at(t: Wf, dx: f32, line: u64) -> (f32, f32) {
+    let r = t.w.rect_of(wf_id()) ?? ui.Rect.zero()
+    (r.x + 8.0 + dx, r.y + 8.0 + line.to_f32() * 18.0 + 9.0)
+}
+
+priv fn wf_click(mut t: Wf, dx: f32, line: u64) {
+    let (x, y) = wf_at(t, dx, line)
+    wf_send(mut t, .Move { x, y })
+    wf_send(mut t, .Down { x, y })
+    wf_send(mut t, .Up { x, y })
+}
+
+priv fn wf_type(mut t: Wf, text: str) { wf_send(mut t, .Commit { text: text.clone() }) }
+
+priv fn wf_key(mut t: Wf, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { wf_send(mut t, .Key { key, mods }) }
+
+priv fn cmd() -> ui.Mods { ui.Mods { cmd: true } }
+priv fn shift() -> ui.Mods { ui.Mods { shift: true } }
+priv fn alt() -> ui.Mods { ui.Mods { opt: true } }
+
+priv fn wf_char(mut t: Wf, ch: u32) { wf_key(mut t, .Char { ch }, cmd()) }
+
+priv fn wf_act(mut f: WordsField, move act: WordsAct) -> WordsWant { f.apply(WordsMsg { at: .Files, act }) }
+
+/// The words a row of the field shows.
+/// The words drawn at `id`. The lines are not spoken on their own: the control says the text.
+priv fn wf_shown(t: Wf, id: ui.Id) -> str {
+    for i in 0..t.w.slab.v.decl.id.len() {
+        if t.w.slab.v.decl.id[i] != id { continue }
+        let at = t.w.slab.v.decl.text_at[i].to_u64()
+        let len = t.w.slab.v.decl.text_len[i].to_u64()
+        return std.text.from_utf8_lossy(t.w.slab.v.decl.bytes.view_of()[at..at + len])
+    }
+    ""
+}
+
+priv fn wf_line(t: Wf, row: u64) -> str {
+    wf_shown(t, ui.key("root").child("field").child("lines").index(row).child("line").child("text"))
+}
+
+priv fn wf_says(t: Wf) -> str {
+    if t.w.a11y.node(wf_id()) is .None { return "" }
+    t.w.a11y.speak(wf_id()).clone()
+}
+
+priv fn wf_drawn(t: Wf, row: u64, part: str) -> bool {
+    t.w.rect_of(ui.key("root").child("field").child("lines").index(row).child("line").child(part)) is .Some(_)
+}
+
+test "a click and typed letters change the text, and Enter makes a new line" {
+    let t = wf("")
+    wf_click(mut t, 2.0, 0u64)
+    wf_type(mut t, "H")
+    wf_type(mut t, "i")
+    wf_key(mut t, .Space)
+    wf_type(mut t, "all")
+    wf_key(mut t, .Enter)
+    wf_type(mut t, "two")
+    let got = t.x.f.text()
+    assert got == "Hi all\ntwo"
+    assert t.w.focused() == wf_id()
+    let first = wf_line(t, 0u64)
+    let second = wf_line(t, 1u64)
+    assert first == "Hi all" && second == "two"
+    assert wf_drawn(t, 1u64, "caret") && !wf_drawn(t, 0u64, "caret")
+}
+
+test "two hundred letters before the next drawing are all there" {
+    let f = words_new("")
+    for _ in 0..200u64 { let _ = wf_act(mut f, .Text { text: "a" }) }
+    let got = f.text()
+    assert got.len == 200u64 && f.sel.caret == 200u64
+}
+
+test "one Backspace takes away a letter of several bytes and a joined emoji" {
+    let t = wf("aé👩‍👩‍👧")
+    wf_click(mut t, 180.0, 0u64)
+    wf_key(mut t, .Backspace)
+    let one = t.x.f.text()
+    assert one == "aé"
+    wf_key(mut t, .Backspace)
+    let two = t.x.f.text()
+    assert two == "a"
+}
+
+test "a click past the end of a wrapped line stays on that line" {
+    let t = wf("wordwordword wordwordword wordwordword")
+    let first = wf_line(t, 0u64)
+    wf_click(mut t, 180.0, 0u64)
+    wf_type(mut t, "X")
+    let at = t.x.f.sel.caret
+    let got = t.x.f.text()
+    assert first.len < got.len
+    assert at <= first.len && got[0u64..at].ends_with("X")
+    assert wf_drawn(t, 0u64, "caret")
+}
+
+test "a place that was made for text which has changed since is dropped" {
+    let f = words_new("abc")
+    let old = f.rev()
+    let _ = wf_act(mut f, .Text { text: "x" })
+    let _ = wf_act(mut f, .Place { at: 3u64, rev: old, extend: false })
+    assert f.sel.caret == 1u64
+    let now = f.rev()
+    let _ = wf_act(mut f, .Place { at: 3u64, rev: now, extend: false })
+    assert f.sel.caret == 3u64
+}
+
+test "pasted Windows line ends become plain ones, and a file that has them keeps them" {
+    let f = words_new("")
+    let _ = wf_act(mut f, .Pasted { text: "a\r\nb\rc\u{7}" })
+    let got = f.text()
+    assert got == "a\nb\nc"
+    let dos = words_new("x\r\ny")
+    let _ = wf_act(mut dos, .Ends { end: true, extend: false })
+    let _ = wf_act(mut dos, .Enter)
+    let _ = wf_act(mut dos, .Pasted { text: "z\r\nw" })
+    let kept = dos.text()
+    assert kept == "x\r\ny\r\nz\r\nw"
+}
+
+test "arrows, Home, End and Shift move and select, by word and to the ends too" {
+    let t = wf("one two\nthree")
+    wf_click(mut t, 0.0, 0u64)
+    wf_key(mut t, .Right)
+    wf_type(mut t, "1")
+    wf_key(mut t, .End)
+    wf_type(mut t, "2")
+    wf_key(mut t, .Down)
+    wf_key(mut t, .Home)
+    wf_type(mut t, "3")
+    wf_key(mut t, .Up)
+    wf_key(mut t, .Home)
+    wf_key(mut t, .Right, alt())
+    wf_type(mut t, "4")
+    let a = t.x.f.text()
+    assert a == "o1ne4 two2\n3three"
+    wf_key(mut t, .Left, shift())
+    wf_key(mut t, .Left, shift())
+    wf_type(mut t, "_")
+    let b = t.x.f.text()
+    assert b == "o1n_ two2\n3three"
+    wf_key(mut t, .Down, cmd())
+    wf_type(mut t, "!")
+    wf_key(mut t, .Up, cmd())
+    wf_key(mut t, .Delete)
+    wf_key(mut t, .Delete, alt())
+    let c = t.x.f.text()
+    assert c == " two2\n3three!"
+}
+
+test "select all, copy, cut, paste, undo and redo" {
+    let t = wf("abc")
+    wf_click(mut t, 0.0, 0u64)
+    wf_char(mut t, 97u32)
+    assert wf_drawn(t, 0u64, "picked")
+    wf_char(mut t, 99u32)
+    wf_char(mut t, 120u32)
+    let gone = t.x.f.text()
+    assert gone == ""
+    wf_char(mut t, 118u32)
+    assert t.x.wants == [WordsWant.Copy { text: "abc" }, WordsWant.Copy { text: "abc" }, WordsWant.Paste]
+    let _ = wf_act(mut t.x.f, .Pasted { text: "xy" })
+    wf_char(mut t, 122u32)
+    let undone = t.x.f.text()
+    assert undone == ""
+    wf_char(mut t, 122u32)
+    let back = t.x.f.text()
+    assert back == "abc"
+    wf_key(mut t, .Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true })
+    let again = t.x.f.text()
+    assert again == ""
+}
+
+test "a double click selects a word, and a drag selects what it passes" {
+    let t = wf("alpha beta")
+    wf_click(mut t, 3.0, 0u64)
+    wf_click(mut t, 3.0, 0u64)
+    wf_type(mut t, "A")
+    let a = t.x.f.text()
+    assert a == "A beta"
+    let t2 = wf("alpha beta")
+    let (x0, y) = wf_at(t2, 0.0, 0u64)
+    let (x1, _) = wf_at(t2, 180.0, 0u64)
+    wf_send(mut t2, .Move { x: x0, y })
+    wf_send(mut t2, .Down { x: x0, y })
+    wf_send(mut t2, .Move { x: x1, y })
+    wf_send(mut t2, .Up { x: x1, y })
+    assert !t2.x.f.dragging
+    wf_type(mut t2, "B")
+    let b = t2.x.f.text()
+    assert b == "B"
+}
+
+test "Tab leaves the field, Shift-Tab goes back, and Escape and Save reach the window" {
+    let t = wf("abc")
+    wf_click(mut t, 0.0, 0u64)
+    wf_key(mut t, .Tab)
+    assert t.w.focused() != wf_id() && !t.x.f.focused
+    wf_key(mut t, .Tab, shift())
+    assert t.w.focused() == wf_id()
+    wf_char(mut t, 115u32)
+    wf_key(mut t, .Escape)
+    assert t.x.saved == 1u64 && t.x.left == 1u64
+    let got = t.x.f.text()
+    assert got == "abc"
+}
+
+test "composed text shows underlined at the caret and goes in when finished" {
+    let t = wf("ab")
+    wf_click(mut t, 180.0, 0u64)
+    wf_send(mut t, .Preedit { text: "にほ" })
+    let during = t.x.f.text()
+    let shown = wf_line(t, 0u64)
+    assert during == "ab" && shown == "abにほ" && wf_drawn(t, 0u64, "composed")
+    wf_send(mut t, .Preedit { text: "" })
+    wf_type(mut t, "日本")
+    let got = t.x.f.text()
+    assert got == "ab日本" && !wf_drawn(t, 0u64, "composed")
+}
+
+test "a field with a highest height keeps the caret in sight and scrolls with the wheel" {
+    let t = wf("")
+    wf_click(mut t, 0.0, 0u64)
+    for i in 0..8u64 {
+        wf_type(mut t, "$i")
+        wf_key(mut t, .Enter)
+    }
+    wf_type(mut t, "last")
+    let r = t.w.rect_of(wf_id()) ?? ui.Rect.zero()
+    assert r.h == 3.0 * 18.0 + 16.0
+    let last = wf_line(t, 8u64)
+    assert last == "last" && wf_drawn(t, 8u64, "caret")
+    let (x, y) = wf_at(t, 10.0, 1u64)
+    wf_send(mut t, .Wheel { x, y, dy: 0.0 - 1000.0 })
+    let first = wf_line(t, 0u64)
+    assert first == "0"
+    wf_type(mut t, "!")
+    let after = wf_line(t, 8u64)
+    assert after == "last!"
+}
+
+test "the field says its name and its text, takes the cursor on command and shows a hint while empty" {
+    let t = wf("")
+    let hint = wf_shown(t, ui.key("root").child("field").child("lines").child("hint").child("text"))
+    assert hint == "Write an answer"
+    let name = wf_says(t)
+    assert name.starts_with("Write an answer")
+    let t2 = wf("some words")
+    let out = wf_says(t2)
+    assert out.contains("Write an answer") && out.contains("some words")
+    wf_send(mut t2, .Focus { id: wf_id() })
+    wf_type(mut t2, "Z")
+    let got = t2.x.f.text()
+    assert got == "Zsome words" && t2.w.focused() == wf_id()
+}
