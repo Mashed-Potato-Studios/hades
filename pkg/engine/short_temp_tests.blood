@@ -1,0 +1,47 @@
+/// Socket files in a task's temporary folder, with the real sandbox.
+namespace hades.engine
+
+priv const TALK: str = "python3 -c 'import os, socket, sys; p = sys.argv[1] + \"/nitro-worker-58608-2-1-8262.sock\"; s = socket.socket(socket.AF_UNIX); s.bind(p); s.listen(1); c = socket.socket(socket.AF_UNIX); c.connect(p); os.remove(p)' "
+
+test "a program can open a socket file in its temporary folder, however long the way to the private folder is" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("hades-sock")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let b = make_box(t.path())?
+        let home = "${b.dir}/Library/Application Support/a folder with a long name/Hades/private/t1789990000000"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all("${b.dir}/t")?
+        // Tests have a long `TMPDIR` of their own.
+        let temp = short_temp(home, "/private/tmp")
+        defer { if temp != home { let _ = try std.sys.Fs.remove(temp) } }
+        let p = SandboxPolicy { private_dir: home.clone(), temp_dir: temp.clone(), ..b.policy.clone() }
+        for n in [NetworkAccess.None, NetworkAccess.Local] {
+            let with = SandboxPolicy { network: n, ..p.clone() }
+            if std.os.target() is .MacOs {
+                let r = run_in(with, "$TALK \"$$TMPDIR\"")?
+                if !r.ok { std.r#test.fail_msg(r.text) }
+                assert !run_in(with, "$TALK ${b.dir}/t")?.ok
+                assert !run_in(with, "$TALK \"$$PWD\"")?.ok
+            }
+            assert run_in(with, "echo x > \"$$TMPDIR/a\" && cat \"$$HOME/a\"")? == Ran { ok: true, text: "x\n" }
+        }
+    }
+}
+
+test "the short way is made once, and one that leads elsewhere is put right" {
+    provide { Real } {
+        let t = std.r#test.TempDir.with_prefix("hades-short")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.path.resolve(t.path())?
+        let home = "$root/private/t1"
+        assert short_temp(home, "") == home
+        if !(std.os.target() is .MacOs) { assert short_temp(home, root) == home; return }
+        assert short_temp(home, "$root/missing") == home
+        let link = short_temp(home, "$root/")
+        assert link == "$root/${short_name(home)}" && short_temp(home, root) == link
+        assert short_name(home).len() <= 16 && short_name(home) != short_name("$root/private/t2")
+        assert std.sys.Fs.read_link(link)? == home
+        point_link(link, "$root/other")?
+        assert short_temp(home, root) == link && std.sys.Fs.read_link(link)? == home
+    }
+}

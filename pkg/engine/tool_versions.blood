@@ -1,0 +1,38 @@
+/// The versions of pnpm and yarn the person uses. Without them, Node's corepack fetches the newest one
+/// into a task's empty home, and a project made with an older one may not install or run.
+namespace hades.engine
+
+/// Where corepack notes them, below a home folder.
+priv const COREPACK_FOLDER: str = ".cache/node/corepack"
+priv const COREPACK_NOTE: str = "lastKnownGood.json"
+priv const COREPACK_MAX: u64 = 4096
+
+/// The note in this folder, or empty when there is none or it is no list of names.
+priv fn corepack_note(folder: str) -> str needs { std.sys.Fs } {
+    let text = try { std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded_nofollow("$folder/$COREPACK_NOTE", COREPACK_MAX)?.view_of()) } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    let value = try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { .. } => return "" }
+    if value is .Object { .. } { text } else { "" }
+}
+
+/// The person's own folder for that note, or empty.
+priv fn corepack_folder() -> str needs { std.sys.Env } {
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if !cache.is_empty() { return "$cache/node/corepack" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { "" } else { "$home/$COREPACK_FOLDER" }
+}
+
+/// Gives a task the versions noted in the folder `from`. It is written inside the sandbox, because an agent could have
+/// left a link in that folder. A task works without it, so nothing that goes wrong here stops one.
+priv fn share_tool_versions(w: Workspace, from: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let theirs = if from.is_empty() { "" } else { corepack_note(from) }
+    if theirs.is_empty() || corepack_note("${w.private_dir}/$COREPACK_FOLDER") == theirs { return }
+    let policy = SandboxPolicy { worktree: w.worktree.clone(), private_dir: w.private_dir.clone(), worktree_writable: false }
+    let job = SandboxJob {
+        script: "mkdir -p \"$$HOME/$COREPACK_FOLDER\" && printf %s \"$$1\" > \"$$HOME/$COREPACK_FOLDER/$COREPACK_NOTE\""
+        args: [theirs], timeout_ns: 5_000_000_000, drop_stderr: true
+    }
+    let _ = try { run_job(policy, job, { _ => true })? } catch { std.sys.IoError { .. } | SandboxError.BadPath | SandboxError.NotReady { .. } => return }
+}
