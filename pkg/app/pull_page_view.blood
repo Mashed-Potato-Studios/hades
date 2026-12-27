@@ -22,6 +22,8 @@ priv struct PullMetrics { pub body: f32, pub title: f32, pub meta: f32 }
 @derive(Copy, Eq, Show)
 priv enum PullRowKind {
     Title, Meta, State,
+    /// The switch that keeps a task's pull request fixed.
+    Watch,
     Check { check: u64 },
     PassedSummary { count: u64 },
     PassedCheck { check: u64 },
@@ -55,6 +57,7 @@ priv fn conversation_like(kind: PullRowKind) -> bool {
 priv fn row_pad_top(kind: PullRowKind, prev: Option<PullRowKind>) -> f32 {
     match kind {
         .Title | .Meta | .State => 0.0,
+        .Watch => PULL_ROW_PAD,
         .SaidReply { .. } => 6.0,
         .Check { .. } | .PassedSummary { .. } | .PassedCheck { .. } => PULL_ROW_PAD,
         .Description | .SaidRoot { .. } | .Resolved { .. } => match prev {
@@ -69,6 +72,7 @@ priv fn rows_of(s: State, page: hades.github.PullPage) -> Vec<PullRow> {
     rows.push(PullRow { kind: .Title })
     rows.push(PullRow { kind: .Meta })
     rows.push(PullRow { kind: .State })
+    if s.pulls.open is .Some(o) && watch_offered(s, o.repo, page) is .Some(_) { rows.push(PullRow { kind: .Watch }) }
     for i in 0..page.checks.len() {
         if page.checks[i].state is .Failed {
             rows.push(PullRow { kind: .Check { check: i } })
@@ -227,6 +231,8 @@ priv fn row_height(page: hades.github.PullPage, row: PullRow, width: f32, metric
             wrapped_height(mut v, meta_label(page), font, width, metrics.meta, 0.0)
         }
         .State => metrics.body,
+        // Measured where the state is at hand: its lines come from the task and the hub.
+        .Watch => 0.0,
         .Check { .. } => row.pad_top + if tick { std.num.max(TICK_PT, metrics.body) } else { metrics.body },
         .PassedSummary { .. } => row.pad_top + PULL_FOLD_BODY_H,
         .PassedCheck { .. } => row.pad_top + metrics.body,
@@ -353,6 +359,9 @@ priv fn draw_pull_row_body(s: State, repo: str, page: hades.github.PullPage, row
                 v.text_box("state", pull_state_words(page), .Hug, .Hug, ink(mut v, text(), 13.0, ui.FACE_MEDIUM))
                 v.text_box("zone", "Times are UTC.", .Fill, .Hug, quiet_ink(mut v))
             }
+        }
+        .Watch => {
+            if watch_offered(s, repo, page) is .Some(t) { draw_watch(s, t, page, mut v) }
         }
         .Check { check } => {
             let c = page.checks[check]
@@ -483,6 +492,12 @@ pub fn draw_pull_page(s: State, open: OpenPull, w: f32, h: f32, mut v: ui.View<M
         let ids: Vec<str> = if back_shows_ticks(s, open.repo, page) { [t.item.id.clone() for t in tickable(page)] } else { [] }
         // A tick beside a line can make the line taller, so measured heights depend on it too.
         let folds = ui.stamp_mix(folds_stamp(s.pulls.open_folds.clone()), ui.Stamp.stamp(ids.len()))
+        // What the switch's row says changes its height and how it looks.
+        let watch_face = match watch_offered(s, open.repo, page) {
+            .Some(t) => std.text.show((t.pull.clone(), watch_lines(s, t, page))),
+            .None => "",
+        }
+        let folds = ui.stamp_mix(folds, ui.Stamp.stamp(watch_face.clone()))
         let probe_font = ui.Font.sized(PULL_TITLE_PT, FACE_SIGN)
         let probe_text = "Tide charts for every station"
         let probe = v.measure_text(probe_text, probe_font)
@@ -500,7 +515,10 @@ pub fn draw_pull_page(s: State, open: OpenPull, w: f32, h: f32, mut v: ui.View<M
         if cache.heights.len() > rows.len() { cache.heights.truncate(rows.len()) }
         for i in 0..rows.len() {
             if cache.heights[i] <= 0.0 {
-                cache.heights[i] = row_height(page, rows[i], width, metrics, ids, mut v)
+                cache.heights[i] = match (rows[i].kind, watch_offered(s, open.repo, page)) {
+                    (.Watch, .Some(t)) => rows[i].pad_top + watch_height(s, t, page, width, mut v),
+                    _ => row_height(page, rows[i], width, metrics, ids, mut v),
+                }
                 cache.measured += 1u64
             }
             rows[i].height = cache.heights[i]
@@ -525,6 +543,7 @@ pub fn draw_pull_page(s: State, open: OpenPull, w: f32, h: f32, mut v: ui.View<M
         let ticked = std.text.join([t.item.id.clone() for t in back_ticks(s, open.repo, open.number)], " ")
         let base_stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(ticked))
         let base_stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(ids.len()))
+        let base_stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(watch_face))
         let repo = open.repo.clone()
         v.list("rows", ui.Box { w: .Fill, h: .Fill }, at, |mut v| {
             for i in at.first..at.end {

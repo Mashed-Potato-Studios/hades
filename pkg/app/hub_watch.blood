@@ -1,0 +1,124 @@
+/// The switch's rounds. After a look the hub sends a watched pull request's failed checks and
+/// members' words back to the team, the way a press does. It starts work and never sends.
+namespace hades.app
+
+/// How long a round handed to the desk is not started again while its event is not there.
+priv const ROUND_WAIT_S: u64 = 300
+
+priv struct Round { items: Vec<hades.github.Said>, task: hades.core.Task, pull: hades.core.Pull }
+
+/// The owner and name in a pull request's address.
+priv fn pull_url_name(url: str) -> str {
+    let from = "https://github.com/"
+    if !url.starts_with(from) { return "" }
+    let at = url.find("/pull/") ?? 0u64
+    if at <= from.len { return "" }
+    url[from.len..at].clone()
+}
+
+/// The commits the branch had before the one Hades sent last. A page that shows one is behind.
+priv fn older_heads(events: Vec<hades.core.Event>, sent: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in events {
+        let commit = match e.body {
+            .PullTaskCreated { base_commit, .. } => base_commit.clone(),
+            .PullOpened { commit, .. } => commit.clone(),
+            .PullUpdated { commit } => commit.clone(),
+            _ => "",
+        }
+        if !commit.is_empty() && commit != sent && !out.contains(commit.clone()) { out.push(commit) }
+    }
+    out
+}
+
+/// What there is to send for this task now, read from the store: the look may be older than a press.
+priv fn round_work(task: str, page: hades.github.PullPage) -> Option<Round> needs { sql.Db, std.sys.Clock } {
+    let .Some(t) = current_task(task.clone()) else { return .None }
+    let .Some(p) = t.pull.clone() else { return .None }
+    let open = page.end is .Open && !page.line.outside && page.may_write
+    if !(t.status is .OnGitHub) || !p.watched || !p.merged.is_empty() || p.number != page.line.number || !open { return .None }
+    let events: std.Result<Vec<hades.core.Event>, ()> = try { .Ok(hades.engine.load(task)?) } catch {
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation
+        | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction
+        | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => .Err(()),
+        hades.engine.StoreError.Unreadable { .. } => .Err(()),
+    }
+    // Without the log it is not known which commits are old, so nothing starts.
+    let .Ok(log) = events else { return .None }
+    let items = hades.github.fresh_work(page, p.handled.clone(), now_s(), older_heads(log, p.sent))
+    if items.is_empty() { return .None }
+    .Some(Round { items, task: t.clone(), pull: p.clone() })
+}
+
+/// Why no new work may begin today, or `None`. What cannot be read counts against beginning.
+priv fn day_hold(dir: str) -> WatchHold needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    let limit = match saved_config(dir) { .Ok(c) => c.day_tokens, .Err(why) => return .Why { text: safe_pull_line(why, 300) } }
+    let used: std.Result<u64, ()> = try { .Ok(hades.engine.used_today()?) } catch {
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation
+        | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction
+        | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => .Err(()),
+    }
+    match used {
+        .Ok(n) => if n >= limit { .DayLimit } else { .None },
+        .Err(_) => .Why { text: "Hades could not read its tasks." },
+    }
+}
+
+/// The first of the things that one round can hold. The rest goes with the next one.
+priv fn round_fit(ticks: Vec<Tickable>) -> (u64, Vec<SentCheck>, Vec<hades.core.SentItem>) {
+    let words = 0u64
+    let checks: Vec<SentCheck> = []
+    let comments: Vec<hades.core.SentItem> = []
+    for t in ticks {
+        if checks.len() + comments.len() >= 50u64 { break }
+        match t.check {
+            .Some(c) => checks.push(c.clone()),
+            .None => {
+                let size = std.num.min(t.item.text.len, ITEM_MOST)
+                if words + size > ALL_MOST { break }
+                words += size
+                comments.push(t.item.clone())
+            }
+        }
+    }
+    (words, checks, comments)
+}
+
+/// Keeps what the window was last told about each task, so it hears only of changes.
+priv fn say_hold(w: Wires, mut h: HubRun, task: str, hold: WatchHold) {
+    let before = match (h.holds.find { p => p.0 == task }) { .Some(p) => p.1.clone(), .None => WatchHold.None }
+    if before == hold { return }
+    h.holds = [p.clone() for p in h.holds if p.0 != task]
+    h.holds.push((task.clone(), hold.clone()))
+    let _ = w.news.try_send(.Hub(.Watch { task: task.clone(), hold: hold.clone() }))
+}
+
+/// One round for a task's pull request, if the switch is on and there is something to send.
+priv fn watch_round(
+    dir: str, w: Wires, mut h: HubRun, remote: HubRemote, g: hades.github.GitHub, token: str, rg: RepoGit,
+    page: hades.github.PullPage, task: str
+) needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call } {
+    let .Some(round) = round_work(task, page) else { say_hold(w, mut h, task, .None); return }
+    if round.pull.tries >= hades.core.MAX_TRIES { say_hold(w, mut h, task, .Tried); return }
+    let day = day_hold(dir)
+    if !(day is .None) { say_hold(w, mut h, task, day); return }
+    // The address changed: the number would mean another pull request.
+    if std.text.lower(pull_url_name(round.pull.url)) != std.text.lower(rg.name.clone()) {
+        say_hold(w, mut h, task, .Why { text: PULL_ADDRESS_CHANGED.clone() })
+        return
+    }
+    let (words, checks, comments) = round_fit(round_ticks(page, round.items))
+    let ids: Vec<str> = [c.id.clone() for c in checks]
+    for c in comments { ids.push(c.id.clone()) }
+    if ids.is_empty() { return }
+    let now = now_s()
+    if (h.begun.any { b => b.0 == task && b.1 == ids && now < b.2 + ROUND_WAIT_S }) { return }
+    let got = match gather_back(dir, w, remote, g, rg, token, round.task.repo.clone(), page, words, checks, comments) {
+        .Ok(got) => got,
+        .Err(why) => { say_hold(w, mut h, task, .Why { text: why }); return }
+    }
+    h.begun = [b.clone() for b in h.begun if b.0 != task]
+    h.begun.push((task.clone(), ids, now))
+    let _ = w.commands.try_send(.RecordPull { task: task.clone(), person: false, body: .SentBack { text: "", items: got.items } })
+    say_hold(w, mut h, task, .None)
+}

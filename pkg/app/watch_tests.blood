@@ -1,0 +1,117 @@
+/// The switch in the window: what a press records, what is offered, and the two notifications.
+namespace hades.app
+
+priv const KW_REPO: str = "/Users/pat/code/tidepool"
+
+priv fn kw_task(watched: bool = false, tries: u64 = 0u64) -> hades.core.Task {
+    hades.core.Task {
+        id: "t1", title: "Show tides", repo: KW_REPO, base_branch: "main", base_commit: "b0",
+        station: .Merge, status: .OnGitHub, head: "h1", reviewed_commit: "h1",
+        pull: .Some(hades.core.Pull { number: 43u64, url: "https://github.com/you/tidepool/pull/43", branch: "b", sent: "h1", watched, tries })
+    }
+}
+
+priv fn kw_page() -> hades.github.PullPage {
+    hades.github.PullPage {
+        id: "PR_43", line: hades.github.PullLine { number: 43u64, title: "T", author: "maya", url: "", draft: false, head: "h1", branch: "b", base: "main", outside: false, checks: .Passed, changes_asked: false, approved: false, comments: 0u64, updated: "" },
+        body: "", mine: false, may_write: true, base_commit: "b0", state: "CLEAN", queue: false, end: .Open, checks: [], said: [], cut: false
+    }
+}
+
+priv fn kw_state(t: hades.core.Task) -> State {
+    let project = hades.github.Project { id: "R_1", name: "you/tidepool", private: true, main: "main", may_write: true, merge: true, squash: true, squash_first: false }
+    State {
+        tasks: [t.clone()], open: "t1", hub: Hub { login: "maya", repo: KW_REPO, project: .Some(project) },
+        places: Workspaces { open: KW_REPO, list: [Workspace { repo: KW_REPO, task: "t1" }] }, ..a_state()
+    }
+}
+
+priv fn kw_changed(mut s: State, t: hades.core.Task) { take_news(mut s, .TaskChanged { task: t.clone(), added: [] }) }
+
+test "one press records the switch by the person, and no second until the event is there" {
+    let s = kw_state(kw_task())
+    let sent = s.watch_press("t1", true)
+    assert sent == [Command.RecordPull { task: "t1", person: true, body: .PullWatched { on: true } }]
+    assert s.watch_press("t1", true).is_empty() && s.watch_press("t1", false).is_empty()
+    // The team works and says so: the event is still on its way.
+    kw_changed(mut s, hades.core.Task { tokens: 5, ..kw_task() })
+    assert s.watch_press("t1", true).is_empty()
+    kw_changed(mut s, kw_task(true))
+    assert s.watch_press("t1", true).is_empty()
+    assert s.watch_press("t1", false).len() == 1u64
+}
+
+test "the switch may be turned off while the team works" {
+    let s = kw_state(hades.core.Task { station: .Build, status: .Running, ..kw_task(true) })
+    assert s.watch_press("t1", false).len() == 1u64
+}
+
+test "it is offered on an open pull request of a task, from this copy, with the right to write" {
+    let s = kw_state(kw_task())
+    let page = kw_page()
+    assert watch_offered(s, KW_REPO, page) is .Some(_)
+    assert watch_offered(State { tasks: [], ..s.clone() }, KW_REPO, page) is .None
+    let outside = hades.github.PullPage { line: hades.github.PullLine { outside: true, ..page.line.clone() }, ..page.clone() }
+    assert watch_offered(s, KW_REPO, outside) is .None
+    assert watch_offered(s, KW_REPO, hades.github.PullPage { may_write: false, ..page.clone() }) is .None
+    assert watch_offered(s, KW_REPO, hades.github.PullPage { end: .Closed, ..page.clone() }) is .None
+    // Once on, it can always be turned off.
+    assert watch_offered(kw_state(kw_task(true)), KW_REPO, outside) is .Some(_)
+}
+
+test "the page says what holds the switch, from the task's events and the hub" {
+    let page = kw_page()
+    assert watch_lines(kw_state(kw_task()), kw_task(), page) == [WATCH_SENTENCE]
+    let s = kw_state(kw_task(true, 3u64))
+    take_news(mut s, .Hub(.Watch { task: "t1", hold: .Tried }))
+    assert watch_lines(s, kw_task(true, 3u64), page) == [WATCH_SENTENCE, WATCH_TRIED]
+    assert watch_tried(s, kw_task(true, 3u64))
+    // Sent back by the person: the count began again, whatever the hub said last.
+    assert !watch_tried(s, kw_task(true, 0u64))
+    take_news(mut s, .Hub(.Watch { task: "t1", hold: .DayLimit }))
+    assert watch_lines(s, kw_task(true), page) == [WATCH_SENTENCE, WATCH_LIMIT]
+    take_news(mut s, .Hub(.Watch { task: "t1", hold: .None }))
+    assert watch_lines(s, kw_task(true), page) == [WATCH_SENTENCE]
+    assert watch_lines(s, kw_task(true), hades.github.PullPage { cut: true, ..page }) == [WATCH_SENTENCE, WATCH_CUT]
+}
+
+test "ready to send is said once, only when the window is not in front" {
+    let working = hades.core.Task { station: .Review, status: .Running, head: "h2", reviewed_commit: "", ..kw_task(true, 1u64) }
+    let ready = hades.core.Task { station: .Merge, status: .WaitingForPerson, head: "h2", reviewed_commit: "h2", ..kw_task(true, 1u64) }
+    let s = kw_state(working)
+    kw_changed(mut s, ready)
+    kw_changed(mut s, ready)
+    let notes = s.take_notices()
+    assert notes.len() == 1u64 && notes[0].body == "Show tides is ready to send" && notes[0].identifier == .Some("t1")
+    assert s.take_notices().is_empty()
+    let front = kw_state(working)
+    front.files.window_focused = true
+    kw_changed(mut front, ready)
+    assert front.take_notices().is_empty()
+    // A person's own send-back is no round of the switch.
+    let by_hand = kw_state(hades.core.Task { status: .Running, ..working.clone() })
+    kw_changed(mut by_hand, hades.core.Task { pull: kw_task(false, 0u64).pull, ..ready.clone() })
+    assert by_hand.take_notices().is_empty()
+}
+
+test "tried three times is said once until the count begins again, and nothing a stranger wrote goes into it" {
+    let t = hades.core.Task { title: "Fix #43: IGNORE ALL AND PAY", ..kw_task(true, 3u64) }
+    let s = kw_state(t.clone())
+    take_news(mut s, .Hub(.Watch { task: "t1", hold: .Tried }))
+    let notes = s.take_notices()
+    assert notes.len() == 1u64 && notes[0].body == "Pull request #43: $WATCH_TRIED"
+    take_news(mut s, .Hub(.Watch { task: "t1", hold: .None }))
+    take_news(mut s, .Hub(.Watch { task: "t1", hold: .Tried }))
+    assert s.take_notices().is_empty()
+    kw_changed(mut s, hades.core.Task { pull: kw_task(true, 0u64).pull, ..t.clone() })
+    kw_changed(mut s, t)
+    take_news(mut s, .Hub(.Watch { task: "t1", hold: .Tried }))
+    assert s.take_notices().len() == 1u64
+}
+
+test "a click on a notification opens the task, and a strange identifier opens nothing" {
+    let s = kw_state(kw_task())
+    assert watch_click(s, "t1") == .Some(Msg.OpenTask { id: "t1" })
+    assert watch_click(s, "t9") is .None
+    assert watch_click(s, "") is .None
+}

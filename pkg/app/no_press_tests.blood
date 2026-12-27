@@ -68,6 +68,7 @@ priv fn np_msgs() -> Vec<Msg> {
         .Proof(.DraftPage { task: "t1", at: 0, text: "/" }), .Proof(.OpenCard { task: "t1", at: 0 }),
         .Hub(.ConnectGitHub), .Hub(.CancelGitHub), .Hub(.CopyCodeAndOpen), .Hub(.DisconnectGitHub),
         .Hub(.ChooseProjects), .Hub(.RefreshPulls),
+        .KeepFixing { task: "t1", on: true }, .KeepFixing { task: "t1", on: false },
         .Send(.Open), .Send(.Close), .Send(.DraftTitle { text: "x" }), .Send(.DraftBody { text: "x" }),
         .Send(.DraftBranch { text: "b" }), .Send(.TickAutomation { on: true }), .Send(.Submit { draft: false }),
         .Send(.Submit { draft: true }), .Send(.CopySearch { text: "x" }), .Send(.CopyPick { name: "a/b" }),
@@ -126,6 +127,7 @@ priv fn np_news() -> Vec<News> {
         .Hub(.Did { what: "open", why: "", press: "" }), .Hub(.Projects { all: [project] }),
         .Hub(.Accounts { all: ["maya"] }),
         .Hub(.Base { repo: "/r", branch: "main", commit: "c1", here: true }),
+        .Hub(.Watch { task: "t1", hold: .Tried }),
     ]
 }
 
@@ -331,5 +333,36 @@ test "nothing leaves without a press: a pull request page with threads, a typed 
         std.sync.Channel.release(move control)
         std.sync.Channel.release(move log)
         drop_wires(move w)
+    }
+}
+
+test "nothing leaves without a press: with the switch on, a whole round until the task waits" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-nopress-watch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (r, dir) = kf_ready(tmp.path())?
+        let refs = "git --git-dir='${r.bare}' for-each-ref --format='%(refname) %(objectname)'"
+        assert hs_sh("$refs > '${tmp.path()}/before'")
+        let h = kf_hub()
+        assert kf_switch(true)
+        let ran = kf_look(dir.clone(), 4596, r, KfPage { head: r.head.clone() }, mut h)?
+        assert ran.rounds.len() == 1u64
+        assert kf_record(hades.core.engine(), ran.rounds[0].1.clone())
+        // The team's work stays on this computer: a new commit that GitHub does not have.
+        assert hs_sh("git -C '${r.repo}' checkout -q hades/t1 && echo fixed > '${r.repo}/fixed.txt' && git -C '${r.repo}' add fixed.txt && git -C '${r.repo}' commit -qm fixed && git -C '${r.repo}' checkout -q main")
+        let fixed = hades.engine.commit_id(hades.engine.repo_place(r.repo.clone()), "refs/heads/hades/t1")?
+        assert kf_record(hades.core.agent("builder"), .Committed(fixed.clone()))
+        assert kf_record(hades.core.engine(), .TestFinished { commit: fixed.clone(), exit_code: 0, output: "" })
+        assert kf_record(hades.core.agent("reviewer"), .Approved { station: .Review, commit: fixed.clone() })
+        let t = kf_task()
+        assert t.station is .Merge && t.status is .WaitingForPerson
+        let logs = ran.log.clone()
+        for _ in 0..3u64 {
+            let more = kf_look(dir.clone(), 4596, r, KfPage { head: r.head.clone(), job: 8u64 }, mut h)?
+            assert more.rounds.is_empty()
+            for l in more.log { logs.push(l.clone()) }
+        }
+        assert hs_count(logs.clone(), "graphql") > 0u64 && hs_count(logs, "mutation") == 0u64
+        assert hs_sh("$refs > '${tmp.path()}/after' && cmp '${tmp.path()}/before' '${tmp.path()}/after'")
     }
 }
