@@ -1,0 +1,173 @@
+/// The hub updating a task's pull request: send the branch, tell the desk, then answer one by one.
+namespace hades.app
+
+priv const TASK_MOVED: str = "The task has moved on. Look at it again before you send it."
+
+/// How one answer ended.
+priv enum ReplyEnd {
+    Sent
+    /// It did not arrive, or Hades cannot tell.
+    Unclear { end: WriteEnd }
+    Failed { e: hades.github.GitHubError }
+}
+
+/// Sends one answer to a thread or to everybody. A press that may have arrived is looked for first, and
+/// remembered under `key`, so the same words never go twice.
+priv fn reply_once(
+    g: hades.github.GitHub, owner: str, name: str, number: u64, page: hades.github.PullPage, key: str, place: str,
+    text: str, mut h: HubRun
+) -> ReplyEnd needs { http.Call, std.sys.Clock } {
+    let since = unclear_since(h, key)
+    let stamp = now_s()
+    if since is .Some(first) {
+        let want = hades.github.pull_text(text, 20_000u64)
+        if found_reply(page.clone(), place, want, first) {
+            keep_unclear(mut h, key, first, .Done)
+            return .Sent
+        }
+    }
+    let said = if place == PULL_EVERYBODY { "comment:" } else { place.clone() }
+    match try hades.github.GitHub.reply(g.clone(), said, page.id.clone(), text.clone()) {
+        .Ok(_) => {
+            keep_unclear(mut h, key, stamp, .Done)
+            .Sent
+        }
+        .Err(e) => if e is .Unclear {
+            let end = reply_end(g, owner, name, number, place, text, stamp)
+            keep_unclear(mut h, key, since ?? stamp, end)
+            if end == .Done { .Sent } else { .Unclear { end } }
+        } else { .Failed { e } },
+    }
+}
+
+/// What one press of Update asked for.
+priv struct PushAsk {
+    repo: str
+    to: str
+    number: u64
+    task: str
+    commit: str
+    private: bool
+    ticked: bool
+    answers: Vec<hades.core.Answer>
+    press: str
+}
+
+priv fn push_failed(w: Wires, ask: PushAsk, why: str) { hub_did_press(w, "update", why, ask.press) }
+
+/// Sends the commit to the pull request's branch. Empty when GitHub has it, or why it does not.
+priv fn push_commit(
+    g: hades.github.GitHub, r: hades.engine.Remote, w: Wires, ask: PushAsk, owner: str, name: str, branch: str
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call } {
+    match hades.engine.push_more(ask.repo.clone(), r, branch.clone(), ask.commit.clone(), { => !w.hub.is_closed() }) {
+        .Done => "",
+        .Behind | .Taken => UPDATE_BEHIND.clone(),
+        .Refused { why } => safe_pull_line(why, 300),
+        // It may have arrived all the same.
+        .NoAnswer => match page_for_number(g, owner, name, ask.number) {
+            .Ok(after) => if after.line.head == ask.commit { "" } else { "GitHub did not answer. Check your connection and try again." },
+            .Err(_) => "GitHub did not answer. Check your connection and try again.",
+        },
+    }
+}
+
+/// Why this change may not go, from what is true now; empty when it may.
+priv fn push_refusal(
+    g: hades.github.GitHub, t: hades.core.Task, p: hades.core.Pull, ask: PushAsk, owner: str, name: str
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, http.Call } {
+    let since = if p.sent.is_empty() { t.base_commit.clone() } else { p.sent.clone() }
+    let auto = match send_automation(t.repo.clone(), since, ask.commit.clone()) {
+        .Ok(files) => files,
+        .Err(_) => return GIT_UNREAD_HUB.clone(),
+    }
+    if !auto.is_empty() && !ask.ticked {
+        return "These files run on GitHub and may use this project's passwords. Read them before you send."
+    }
+    match try hades.github.GitHub.list(g, owner.clone(), name.clone()) {
+        .Ok((project, _)) => if project.private != ask.private { ADDRESS_CHANGED.clone() }
+            else if !project.may_write { "Hades may not write to $owner/$name." }
+            else { "" },
+        .Err(e) => github_words(e),
+    }
+}
+
+/// What an answer that may have arrived is remembered under. Two that go to everybody must not
+/// forget each other, so the item is part of it.
+priv fn draft_key(ask: PushAsk, place: str, item: str) -> str {
+    answer_press(ask.repo, ask.to, ask.number, "$place\n$item", "")
+}
+
+/// The answers, one at a time. The GitHub client waits a second after each write.
+priv fn send_answers(
+    g: hades.github.GitHub, w: Wires, mut h: HubRun, ask: PushAsk, owner: str, name: str, page: hades.github.PullPage
+) needs { http.Call, std.sys.Clock } {
+    let stop = ""
+    for a in ask.answers {
+        let press = "${ask.press}\n${a.item}"
+        if w.hub.is_closed() { return }
+        if !stop.is_empty() { hub_did_press(w, "update_answer", stop, press); continue }
+        let at = hades.github.answer_place(page, a.item.clone())
+        let place = pull_place(at)
+        let key = draft_key(ask, place, a.item)
+        match reply_once(g.clone(), owner.clone(), name.clone(), ask.number, page.clone(), key, place, a.text.clone(), mut h) {
+            .Sent => hub_did_press(w, "update_answer", "", press),
+            .Unclear { end } => write_failed_end(w, "update_answer", press, end),
+            .Failed { e } => {
+                if e is .WaitUntil { .. } | .ConnectAgain { stop = github_words(e.clone()) }
+                fail_answer(w, mut h, "update_answer", press, e)
+            }
+        }
+    }
+}
+
+priv fn push_update(
+    dir: str, places: hades.connect.Places, w: Wires, mut h: HubRun, remote: HubRemote, ask: PushAsk
+) needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call, ui.desktop.CredentialHost, charon.crypto.System } {
+    if !answer_wait_guard(w, h, "update", ask.press) { return }
+    let .Some(rg) = hub_origin_checked(w, ask.repo, ask.to, "update", ask.press) else { return }
+    let .Some(t) = current_task(ask.task.clone()) else { push_failed(w, ask, "This task is not here any more."); return }
+    let .Some(p) = t.pull.clone() else { push_failed(w, ask, TASK_MOVED.clone()); return }
+    let waiting = t.station is .Merge && t.status is .WaitingForPerson && t.head == ask.commit && t.reviewed_commit == ask.commit
+    // The desk has written it already: only answers are left, and nothing is sent to the branch. The team
+    // may be at work on the next round by now.
+    let done = !waiting && p.sent == ask.commit
+    if p.number != ask.number || t.repo != ask.repo || !(done || waiting) { push_failed(w, ask, TASK_MOVED.clone()); return }
+    let .Some(token) = answer_token(places.clone(), w, mut h, "update", ask.press) else { return }
+    let g = hades.github.GitHub { api: places.github_api.clone(), token: token.clone() }
+    let (owner, name) = owner_name(rg.name.clone())
+    let page = match page_for_number(g.clone(), owner.clone(), name.clone(), ask.number) {
+        .Ok(found) => found,
+        .Err(e) => { fail_answer(w, mut h, "update", ask.press, e); return }
+    }
+    if !done {
+        if page.line.branch != p.branch || page.line.outside { push_failed(w, ask, ADDRESS_CHANGED.clone()); return }
+        // Hades may have been closed after the push: then GitHub has the commit already.
+        if page.line.head != ask.commit {
+            if !(page.end is .Open) { push_failed(w, ask, "This pull request is not open any more."); return }
+            let why = push_refusal(g.clone(), t.clone(), p.clone(), ask, owner.clone(), name.clone())
+            if !why.is_empty() { push_failed(w, ask, why); return }
+            let r = remote_of(dir, rg.url.clone(), token.clone(), remote)
+            let why = push_commit(g.clone(), r, w, ask, owner.clone(), name.clone(), p.branch.clone())
+            if !why.is_empty() { push_failed(w, ask, why); return }
+            if !ask.answers.is_empty() { std.sys.Clock.sleep(std.time.seconds(1)) }
+        }
+        let _ = w.commands.try_send(.RecordPull { task: t.id.clone(), person: true, body: .PullUpdated(ask.commit.clone()) })
+    }
+    send_answers(g, w, mut h, ask, owner, name, page)
+    push_failed(w, ask, "")
+}
+
+pub fn hub_push_ask(
+    dir: str, places: hades.connect.Places, w: Wires, mut h: HubRun, remote: HubRemote, ask: HubAsk
+) needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call, ui.desktop.CredentialHost, charon.crypto.System } {
+    match ask {
+        .Update { repo, to, number, task, commit, private, ticked, answers } => {
+            let press = update_press(repo.clone(), to.clone(), number, task.clone(), commit.clone())
+            push_update(dir, places.clone(), w, mut h, remote.clone(), PushAsk {
+                repo: repo.clone(), to: to.clone(), number, task: task.clone(), commit: commit.clone(), private, ticked,
+                answers: answers.clone(), press
+            })
+        }
+        _ => {}
+    }
+}

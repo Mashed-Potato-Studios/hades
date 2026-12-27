@@ -1,0 +1,200 @@
+/// The hub sending a pull request back to the team. It reads the page again, fetches what was ticked,
+/// and lets the desk write the event.
+namespace hades.app
+
+priv const MOVED_ON: str = "The task has moved on. Look at it again before you send it."
+/// What one item of `SentBack` may hold, in bytes. The rules in `hades.core` refuse more.
+priv const ITEM_MOST: u64 = 60_000
+/// What one press may hold in all, in bytes, so that a model can still read it.
+priv const ALL_MOST: u64 = 200_000
+/// What a log keeps at least, however much else is ticked.
+priv const LOG_LEAST: u64 = 2_000
+priv const TOO_MUCH: str = "This is too much at once. Choose fewer things."
+
+/// The end of `text` that fits in `most` bytes, never cut inside a character.
+priv fn end_that_fits(text: str, most: u64) -> str {
+    if text.len <= most { return text.clone() }
+    let at = text.len - most
+    while at < text.len && std.text.floor_char_boundary(text, at) != at { at += 1u64 }
+    text[at..text.len].clone()
+}
+
+priv fn start_that_fits(text: str, most: u64) -> str {
+    if text.len <= most { return text.clone() }
+    text[0u64..std.text.floor_char_boundary(text, most)].clone()
+}
+
+/// The bytes of every ticked comment and the person's own words.
+priv fn words_size(ask: BackAsk) -> u64 {
+    let n = ask.text.len
+    for it in ask.items { n += std.num.min(it.text.len, ITEM_MOST) }
+    n
+}
+
+/// The room of each log beside the comments: they share what is left.
+priv fn log_room(words: u64, checks: u64) -> u64 {
+    if checks == 0u64 { return 0u64 }
+    let left = if words < ALL_MOST { ALL_MOST - words } else { 0u64 }
+    std.num.min(ITEM_MOST, std.num.max(LOG_LEAST, left / checks))
+}
+
+/// A failed check as the team reads it. The log is cut first, from its beginning.
+priv fn check_item(c: SentCheck, log: str, most: u64 = ITEM_MOST) -> hades.core.SentItem {
+    let text = if c.job > 0u64 {
+        let head = "The check \"${c.name}\" failed (${c.words}). The end of its log:\n"
+        let room = if head.len < most { most - head.len } else { 0u64 }
+        "$head${end_that_fits(log, room)}"
+    } else {
+        "The check \"${c.name}\" failed.\n${c.words}\n${c.url}"
+    }
+    hades.core.SentItem { id: c.id.clone(), who: c.name.clone(), place: "", text: start_that_fits(text, most) }
+}
+
+priv fn may_go_back(t: hades.core.Task, repo: str, number: u64) -> bool {
+    let has = match t.pull { .Some(p) => p.number == number, .None => false }
+    has && t.repo == repo && (t.status is .OnGitHub || (t.station is .Merge && t.status is .WaitingForPerson))
+}
+
+/// The unfinished task that has this pull request. `.Err` means the tasks could not be read.
+priv fn task_with_pull(repo: str, number: u64) -> std.Result<Option<hades.core.Task>, str> needs { sql.Db } {
+    try { .Ok(find_task(read_tasks()?, repo, number)) } catch {
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation
+        | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction
+        | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => .Err("Hades could not read its tasks."),
+        hades.engine.StoreError.Unreadable { .. } => .Err("Hades could not read its tasks."),
+    }
+}
+
+/// Whether both fetched commits are in the task's commit already. `.Err` when Git cannot say.
+priv fn holds_both(t: hades.core.Task, head: str, base: str) -> std.Result<bool, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let mine = if t.head.is_empty() { t.base_commit.clone() } else { t.head.clone() }
+    let at = hades.engine.repo_place(t.repo)
+    try {
+        .Ok(hades.engine.git_asks(at.clone(), ["merge-base", "--is-ancestor", head.clone(), mine.clone()])?
+            && hades.engine.git_asks(at, ["merge-base", "--is-ancestor", base.clone(), mine])?)
+    } catch {
+        hades.engine.GitError.Failed { .. } => .Err(GIT_UNREAD_HUB.clone()),
+        std.sys.IoError { .. } => .Err(GIT_UNREAD_HUB.clone()),
+    }
+}
+
+/// What one press asked to be sent back.
+priv struct BackAsk {
+    repo: str
+    number: u64
+    task: str
+    commit: str
+    text: str
+    items: Vec<hades.core.SentItem>
+    checks: Vec<SentCheck>
+    press: str
+}
+
+priv fn back_failed(w: Wires, ask: BackAsk, why: str) { hub_did_press(w, "send_back", why, ask.press) }
+
+priv fn record_back(w: Wires, task: str, body: hades.core.Body) {
+    let _ = w.commands.try_send(.RecordPull { task: task.clone(), person: true, body: body.clone() })
+}
+
+/// A new task that begins at somebody else's pull request, with the person's own words after it.
+priv fn start_from_pull(w: Wires, ask: BackAsk, page: hades.github.PullPage, head: str, items: Vec<hades.core.SentItem>) needs { std.sys.Clock } {
+    let id = "t${std.sys.Clock.wall().ns / 1_000_000i64}"
+    record_back(w, id, .PullTaskCreated {
+        title: follow_title("Fix #${ask.number}: ${page.line.title}"), repo: ask.repo.clone(),
+        base_branch: page.line.base.clone(), base_commit: head.clone(), local_network: false,
+        number: ask.number, url: page.line.url.clone(), branch: page.line.branch.clone(), items: items.clone()
+    })
+    if !ask.text.is_empty() { record_back(w, id, .MessageSent(ask.text.clone())) }
+}
+
+/// Which task the items go to, or none for a new one. `.Err` says why nothing may be sent.
+priv fn target_task(ask: BackAsk) -> std.Result<Option<hades.core.Task>, str> needs { sql.Db } {
+    if !ask.task.is_empty() {
+        return match current_task(ask.task.clone()) {
+            .Some(t) => if may_go_back(t, ask.repo, ask.number) { .Ok(.Some(t.clone())) } else { .Err(MOVED_ON.clone()) },
+            .None => .Err("This task is not here any more."),
+        }
+    }
+    match task_with_pull(ask.repo.clone(), ask.number) {
+        .Err(why) => .Err(why.clone()),
+        .Ok(.Some(_)) => .Err("A task is working on this pull request already."),
+        .Ok(.None) => .Ok(.None),
+    }
+}
+
+priv fn send_back(
+    dir: str, places: hades.connect.Places, w: Wires, mut h: HubRun, remote: HubRemote, ask: BackAsk, to: str
+) needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call, ui.desktop.CredentialHost, charon.crypto.System } {
+    if !answer_wait_guard(w, h, "send_back", ask.press) { return }
+    let task = match target_task(ask) {
+        .Ok(t) => t,
+        .Err(why) => { back_failed(w, ask, why); return }
+    }
+    let words = words_size(ask)
+    if words > ALL_MOST { back_failed(w, ask, TOO_MUCH.clone()); return }
+    let bring = ask.text.is_empty() && ask.items.is_empty() && ask.checks.is_empty()
+    if bring && task is .None { back_failed(w, ask, MOVED_ON.clone()); return }
+    let .Some(rg) = hub_origin_checked(w, ask.repo, to, "send_back", ask.press) else { return }
+    let .Some(token) = answer_token(places.clone(), w, mut h, "send_back", ask.press) else { return }
+    let g = hades.github.GitHub { api: places.github_api.clone(), token: token.clone() }
+    let (owner, name) = owner_name(rg.name.clone())
+    let page = match page_for_number(g.clone(), owner.clone(), name.clone(), ask.number) {
+        .Ok(p) => p,
+        .Err(e) => { fail_answer(w, mut h, "send_back", ask.press, e); return }
+    }
+    if !ask.commit.is_empty() && page.line.head != ask.commit { back_failed(w, ask, PULL_SOMEBODY_ADDED.clone()); return }
+    if !(page.end is .Open) { back_failed(w, ask, "This pull request is not open any more."); return }
+    if task is .None {
+        if page.line.outside || !page.may_write { back_failed(w, ask, BACK_CANNOT.clone()); return }
+        match try hades.github.GitHub.list(g.clone(), owner.clone(), name.clone()) {
+            .Ok((project, _)) => if !project.may_write { back_failed(w, ask, BACK_CANNOT.clone()); return },
+            .Err(e) => { fail_answer(w, mut h, "send_back", ask.press, e); return }
+        }
+    }
+    let r = remote_of(dir, rg.url.clone(), token.clone(), remote)
+    let (head, base) = match try hades.engine.fetch_pull(ask.repo.clone(), r, ask.number, page.line.base.clone(), { => !w.hub.is_closed() }) {
+        .Ok(got) => got,
+        .Err(e) => {
+            match e { hades.engine.RemoteError.Failed { why } => back_failed(w, ask, safe_pull_line(why, 300)) }
+            return
+        }
+    }
+    if head != page.line.head { back_failed(w, ask, PULL_SOMEBODY_ADDED.clone()); return }
+    if bring {
+        let .Some(t) = task else { return }
+        match holds_both(t, head, base) {
+            .Err(why) => back_failed(w, ask, why),
+            .Ok(true) => back_failed(w, ask, BACK_UP_TO_DATE.clone()),
+            .Ok(false) => {
+                record_back(w, t.id, .SentBack { text: "", items: [] })
+                back_failed(w, ask, "")
+            }
+        }
+        return
+    }
+    let items: Vec<hades.core.SentItem> = []
+    for c in ask.checks {
+        let log = if c.job > 0u64 { hades.github.GitHub.log_end(g.clone(), rg.name.clone(), c.job) } else { "" }
+        items.push(check_item(c, log, log_room(words, ask.checks.len())))
+    }
+    for it in ask.items { items.push(hades.core.SentItem { text: start_that_fits(it.text, ITEM_MOST), ..it.clone() }) }
+    match task {
+        .Some(t) => record_back(w, t.id, .SentBack { text: ask.text.clone(), items }),
+        .None => start_from_pull(w, ask, page, head, items),
+    }
+    back_failed(w, ask, "")
+}
+
+/// Handles the ask to send back to the team. An ask without anything only brings the task up to date.
+pub fn hub_work_ask(
+    dir: str, places: hades.connect.Places, w: Wires, mut h: HubRun, remote: HubRemote, ask: HubAsk
+) needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call, ui.desktop.CredentialHost, charon.crypto.System } {
+    match ask {
+        .Send { repo, to, number, task, commit, text, items, checks } => {
+            let press = back_press(repo.clone(), to.clone(), number, task.clone(), commit.clone())
+            let what = BackAsk { repo: repo.clone(), number, task: task.clone(), commit: commit.clone(), text: text.clone(), items: items.clone(), checks: checks.clone(), press }
+            send_back(dir, places.clone(), w, mut h, remote.clone(), what, to)
+        }
+        _ => {}
+    }
+}

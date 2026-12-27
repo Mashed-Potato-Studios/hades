@@ -1,0 +1,174 @@
+/// What the window keeps and sends for one press of sending back and of updating.
+namespace hades.app
+
+priv const BK_REPO: str = "/r"
+
+priv fn bk_said(n: u64, text: str) -> hades.github.Said {
+    hades.github.Said {
+        id: "thread:$n", who: "ines", at: "2026-12-26T13:02:00Z", text: text.clone(), member: true, mine: false,
+        program: false, path: "a.swift", line: 2u64, resolved: false, outdated: false, may_reply: true,
+        may_resolve: true, asks: false, more: []
+    }
+}
+
+priv fn bk_page(said: Vec<hades.github.Said>) -> hades.github.PullPage {
+    let line = hades.github.PullLine {
+        number: 43u64, title: "Add tide charts", author: "maya", url: "https://github.com/you/tidepool/pull/43",
+        draft: false, head: "h2", branch: "add-tide-charts", base: "main", outside: false, checks: .Passed,
+        changes_asked: false, approved: false, comments: 1u64, updated: ""
+    }
+    hades.github.PullPage {
+        id: "P", line, body: "", mine: false, may_write: true, base_commit: "b0", state: "CLEAN", queue: false,
+        end: .Open, checks: [], said: said.clone(), cut: false
+    }
+}
+
+/// A task at Merge with its own pull request and two drafted answers, and that page on show.
+priv fn bk_state() -> State {
+    let s = np_base(BK_REPO, "b0", "c9")
+    let pull = hades.core.Pull {
+        number: 43u64, url: "https://github.com/you/tidepool/pull/43", branch: "add-tide-charts", sent: "h2",
+        asked: [
+            hades.core.SentItem { id: "thread:1", who: "ines", place: "a.swift:2", text: "Loops forever." },
+            hades.core.SentItem { id: "comment:1", who: "nadia", place: "", text: "Keep the labels." }
+        ],
+        answers: [
+            hades.core.Answer { item: "thread:1", text: "It stops now." },
+            hades.core.Answer { item: "comment:1", text: "They are back." }
+        ]
+    }
+    s.tasks = [hades.core.Task { pull: .Some(pull), ..s.tasks[0u64].clone() }]
+    s.hub.page_repo = BK_REPO.clone()
+    s.hub.page = .Some(bk_page([bk_said(1u64, "Loops forever.")]))
+    s.pulls.open = .Some(OpenPull { repo: BK_REPO.clone(), number: 43u64 })
+    s
+}
+
+priv fn bk_tick(mut s: State) { let _ = s.back_msg(.Tick { repo: BK_REPO.clone(), number: 43u64, id: "thread:1" }) }
+
+priv fn bk_send(mut s: State) -> Vec<Command> { s.back_msg(.Send { repo: BK_REPO.clone(), number: 43u64 }) }
+
+test "a tick whose line says something else is dropped, and typed words stay" {
+    let s = bk_state()
+    bk_tick(mut s)
+    let _ = s.back_msg(.Words { repo: BK_REPO.clone(), number: 43u64, text: "Mind the width." })
+    assert back_mode(s, BK_REPO, 43u64) && back_ticked(s, BK_REPO, 43u64, "thread:1")
+    s.back_prune(BK_REPO, bk_page([bk_said(1u64, "Loops forever.")]))
+    assert back_ticked(s, BK_REPO, 43u64, "thread:1")
+    s.back_prune(BK_REPO, bk_page([bk_said(1u64, "Something newer.")]))
+    assert !back_ticked(s, BK_REPO, 43u64, "thread:1") && back_note(s, BK_REPO, 43u64) == BACK_CHANGED
+    assert back_words(s, BK_REPO, 43u64) == "Mind the width."
+}
+
+test "sending back takes one press, and only its own answer ends the wait" {
+    let s = bk_state()
+    assert bk_send(mut s).is_empty()
+    bk_tick(mut s)
+    let cmds = bk_send(mut s)
+    assert cmds.len() == 1u64
+    let .Hub(.Send { task, commit, items, .. }) = cmds[0u64].clone() else { assert false; return }
+    assert task == "t1" && commit == "h2" && items.len() == 1u64 && items[0u64].text == "Loops forever."
+    assert bk_send(mut s).is_empty()
+    let .Some(p) = s.back.pending.clone() else { assert false; return }
+    s.take_back_did("send_back", "", "another press")
+    assert s.back.pending is .Some(_)
+    s.take_back_did("send_back", "Somebody added to it. Look again.", p.press)
+    assert s.back.pending is .None && back_ticked(s, BK_REPO, 43u64, "thread:1")
+    let again = bk_send(mut s)
+    assert again.len() == 1u64
+    s.take_back_did("send_back", "", p.press)
+    assert back_ticks(s, BK_REPO, 43u64).is_empty() && !back_mode(s, BK_REPO, 43u64)
+}
+
+test "the update form sends a sent answer once and keeps a failed one" {
+    let s = bk_state()
+    assert update(mut s, .Approve).is_empty()
+    let _ = s.update_msg(.Open { task: "t1" })
+    assert s.update.show
+    let submit = UpdateMsg.Submit { answer: true }
+    assert s.update_msg(submit.clone()).is_empty()
+    s.take_update_facts("t1", "c9", 1u64, 1u64, [], "")
+    let _ = s.update_msg(.Draft { item: "comment:1", text: "Typed by me." })
+    let _ = s.update_msg(.Close)
+    let _ = s.update_msg(.Open { task: "t1" })
+    assert answer_text(s.update.form.answers[1u64]) == "Typed by me."
+    s.take_update_facts("t1", "c9", 1u64, 1u64, [], "")
+    let cmds = s.update_msg(submit.clone())
+    let .Hub(.Update { answers, .. }) = cmds[0u64].clone() else { assert false; return }
+    assert answers.len() == 2u64 && answers[1u64].text == "Typed by me."
+    assert s.update_msg(submit.clone()).is_empty()
+    let .Some(p) = s.update.pending.clone() else { assert false; return }
+    s.take_update_did("update_answer", "", "${p.press}\nthread:1")
+    s.take_update_did("update_answer", "GitHub said no.", "${p.press}\ncomment:1")
+    s.take_update_did("update", "GitHub said no.", p.press)
+    s.take_update_did("update", "", "another press")
+    assert s.update.form.answers.len() == 1u64 && s.update.form.answers[0u64].why == "GitHub said no."
+}
+
+test "typed answers stay when Hades brings the branch in first, and one that failed goes along with the next round" {
+    let s = bk_state()
+    let _ = s.update_msg(.Open { task: "t1" })
+    s.take_update_facts("t1", "c9", 1u64, 1u64, [], "")
+    let _ = s.update_msg(.Draft { item: "comment:1", text: "Typed by me." })
+    let _ = s.update_msg(.Submit { answer: true })
+    let .Some(p) = s.update.pending.clone() else { assert false; return }
+    s.take_update_did("update", UPDATE_BEHIND, p.press)
+    assert s.update_msg(.Bring).len() == 1u64
+    let .Some(b) = s.update.pending.clone() else { assert false; return }
+    s.take_update_did("send_back", "", b.press)
+    assert !s.update.show && s.update.pending is .None
+    s.tasks[0u64].head = "c10"
+    let _ = s.update_msg(.Open { task: "t1" })
+    assert s.update.form.commit == "c10" && !s.update.form.ready
+    assert answer_text(s.update.form.answers[1u64]) == "Typed by me."
+
+    s.take_update_facts("t1", "c10", 1u64, 1u64, [], "")
+    let _ = s.update_msg(.Submit { answer: true })
+    let .Some(q) = s.update.pending.clone() else { assert false; return }
+    s.take_update_did("update_answer", "", "${q.press}\nthread:1")
+    s.take_update_did("update_answer", "GitHub said no.", "${q.press}\ncomment:1")
+    s.take_update_did("update", "", q.press)
+    let _ = s.update_msg(.Close)
+    let .Some(pull) = s.tasks[0u64].pull.clone() else { assert false; return }
+    s.tasks[0u64] = hades.core.Task { head: "c11", pull: .Some(hades.core.Pull { sent: "c10", asked: [], answers: [], ..pull }), ..s.tasks[0u64].clone() }
+    let _ = s.update_msg(.Open { task: "t1" })
+    assert !s.update.form.pushed && s.update.form.answers.len() == 1u64
+    assert answer_text(s.update.form.answers[0u64]) == "Typed by me."
+}
+
+test "an automation file blocks updating until it is ticked, and an emptied answer is not sent" {
+    let s = bk_state()
+    let _ = s.update_msg(.Open { task: "t1" })
+    s.take_update_facts("t1", "c9", 1u64, 1u64, [".github/workflows/ci.yml"], "")
+    let _ = s.update_msg(.Draft { item: "comment:1", text: "" })
+    assert !update_can_send(s) && s.update_msg(.Submit { answer: true }).is_empty()
+    let _ = s.update_msg(.Tick { on: true })
+    let cmds = s.update_msg(.Submit { answer: true })
+    let .Hub(.Update { answers, ticked, .. }) = cmds[0u64].clone() else { assert false; return }
+    assert ticked && answers.len() == 1u64 && answers[0u64].item == "thread:1"
+}
+
+test "with ticks, words and a ready update form, no other message and no news sends" {
+    let s = bk_state()
+    bk_tick(mut s)
+    let _ = s.back_msg(.Words { repo: BK_REPO.clone(), number: 43u64, text: "Mind the width." })
+    let _ = s.update_msg(.Open { task: "t1" })
+    s.take_update_facts("t1", "c9", 1u64, 1u64, [], "")
+    assert update_can_send(s)
+    let sends = 0u64
+    let others: Vec<Msg> = [
+        .Back(.Tick { repo: BK_REPO.clone(), number: 43u64, id: "thread:1" }),
+        .Back(.Turn { repo: BK_REPO.clone(), number: 43u64, on: false }),
+        .Back(.Words { repo: BK_REPO.clone(), number: 43u64, text: "x" }),
+        .Updating(.Open { task: "t1" }), .Updating(.Close), .Updating(.Tick { on: true }),
+        .Updating(.Draft { item: "thread:1", text: "x" })
+    ]
+    for m in others { for c in update(mut s.clone(), m.clone()) { if c is .Hub(.Send { .. }) || c is .Hub(.Update { .. }) { sends += 1 } } }
+    for m in np_msgs() { for c in update(mut s.clone(), m.clone()) { if c is .Hub(.Send { .. }) || c is .Hub(.Update { .. }) { sends += 1 } } }
+    for n in np_news() {
+        let one = s.clone()
+        take_news(mut one, n.clone())
+        for c in update(mut one, .Tick) { if c is .Hub(.Send { .. }) || c is .Hub(.Update { .. }) { sends += 1 } }
+    }
+    assert sends == 0u64
+}
