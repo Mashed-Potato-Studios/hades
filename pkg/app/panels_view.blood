@@ -21,7 +21,8 @@ pub struct Surface {
 pub fn surface_of(s: State, vw: f32, vh: f32) -> Surface {
     let layout = s.visible_layout()
     let top = TOP_BAR
-    let h = if vh > top { vh - top } else { 0.0 }
+    let bar_h = if bottom_line_shown(s) { BOTTOM_LINE_H } else { 0.0 }
+    let h = std.num.max(0.0, vh - top - bar_h)
     let arranged = hades.panels.arrange(layout.clone(), vw, h)
     Surface { layout, arranged, w: vw, h, top, files: change_files(s) }
 }
@@ -47,11 +48,85 @@ pub fn tool_key(t: hades.panels.Tool) -> str {
     }
 }
 
+/// One commit on show in Change, found among the page's commits.
+priv fn commit_of(e: ProjectEntry, id: str) -> Option<hades.engine.LastCommit> {
+    match e.facts {
+        .Some(f) => for c in f.commits { if c.id == id { return .Some(c.clone()) } },
+        .None => {}
+    }
+    match e.commits {
+        .Some(list) => for c in list { if c.id == id { return .Some(c.clone()) } },
+        .None => {}
+    }
+    .None
+}
+
+priv fn commit_meta(s: State, c: hades.engine.LastCommit) -> str {
+    let author = charon.core.one_line(c.author.clone(), 80u64)
+    let ago = if c.at_s > 0u64 { ago_words(s.hub.now_s, c.at_s) } else { "" }
+    if author.is_empty() { ago } else if ago.is_empty() { author } else { "$author, $ago" }
+}
+
+priv fn commit_trouble_words(what: hades.engine.LookError) -> str {
+    match what {
+        .TooSlow => "The change could not be read in time.",
+        .Gone { why } => "The change could not be read: $why",
+        .NoGit { why } => "The change could not be read: $why",
+    }
+}
+
+/// The Change tool for one commit of the project page: its head, then its patch.
+pub fn draw_commit_change(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let pad = tool_pad(mut v)
+    let entry = match s.project_entry() { .Some(e) => e.clone(), .None => ProjectEntry {} }
+    let id = entry.open_commit.clone()
+    let info = match commit_of(entry.clone(), id.clone()) {
+        .Some(c) => c,
+        .None => hades.engine.LastCommit { id: id.clone(), title: "", author: "", at_s: 0u64 }
+    }
+    let short = first_n(id.clone(), 12u64)
+    let title = charon.core.one_line(info.title.clone(), 200u64)
+    let meta = commit_meta(s, info)
+    let title_font = ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+    let title_shown = fit_title(mut v, title.clone(), std.num.max(40.0, w - 120.0), title_font)
+    let mono = ink(mut v, muted(), 12.0, ui.FACE_MONO)
+    let title_st = ink(mut v, text(), 14.0, ui.FACE_SEMIBOLD)
+    let quiet = quiet_ink(mut v)
+    let patch: Option<ProjectPatch> = match entry.patch.clone() { .Some(p) if p.id == id => .Some(p), _ => .None }
+    let loading = patch is .None
+    let trouble: Option<hades.engine.LookError> = match patch.clone() { .Some(p) => p.trouble.clone(), .None => .None }
+    let text = match patch { .Some(p) => p.text.clone(), .None => "" }
+    let cut = !loading && trouble is .None && patch_cut(text.clone())
+    v.col("change_tool", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: pad }) { mut v =>
+        v.col("commit_head", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("id", short, .Hug, .Hug, mono)
+                if !title.is_empty() { v.text_box("title", title_shown, .Fill, .Hug, title_st) }
+            }
+            if !meta.is_empty() { v.text_box("meta", meta, .Fill, .Hug, quiet) }
+        }
+        let extra = if cut { 20.0 } else { 0.0 }
+        let body_h = std.num.max(0.0, h - 76.0 - extra)
+        if cut { v.text_box("cut", PATCH_CUT_NOTE, .Fill, .Hug, quiet) }
+        if loading {
+            draw_change_body(s, false, true, "Reading the change…", w, body_h, mut v)
+        } else if trouble is .Some(err) {
+            let why = match trouble { .Some(e) => commit_trouble_words(e), .None => "" }
+            draw_change_body(s, false, true, why, w, body_h, mut v)
+        } else {
+            let empty = s.change.rows.is_empty()
+            let trimmed = text.trim().clone()
+            let message = if !empty { "" } else if trimmed.is_empty() { "No changes in this commit." } else { trimmed }
+            draw_change_body(s, false, empty, message, w, body_h, mut v)
+        }
+    }
+}
+
 /// One tool in a body `w` by `h`.
 pub fn draw_tool(s: State, t: hades.panels.Tool, w: f32, h: f32, mut v: ui.View<Msg>) {
     match t {
         .Spec => draw_spec_tool(s, mut v)
-        .Change => draw_change_tool(s, w, h, mut v)
+        .Change => if project_commit_shown(s) { draw_commit_change(s, w, h, mut v) } else { draw_change_tool(s, w, h, mut v) }
         .Files => draw_files_tool(s, w, h, mut v)
         .Terminal => draw_terminal_tool(s, w, h, mut v)
         .Browser => draw_browser_tool(s, w, h, mut v)

@@ -1,0 +1,266 @@
+/// The three small panels above the line: files, a station's tasks and the day's tokens.
+namespace hades.app
+
+pub const LINE_PANEL_W: f32 = 320.0
+pub const LINE_PANEL_MAX_H: f32 = 360.0
+priv const LINE_PANEL_GAP: f32 = 6.0
+priv const LINE_PANEL_PAD: f32 = 12.0
+priv const LINE_PANEL_EDGE: f32 = 8.0
+
+priv fn line_panel_x(g: LineGeom, panel: ProjectPanel, w: f32) -> f32 {
+    let want = match panel {
+        .Files => g.pad
+        .Station { station } => {
+            let i = station_index(station).to_f32()
+            g.pad + g.side_w + i * g.cell_w + g.cell_w * 0.5 - w * 0.5
+        }
+        .Tokens => g.vw - g.pad - w
+    }
+    let hi = std.num.max(LINE_PANEL_EDGE, g.vw - LINE_PANEL_EDGE - w)
+    std.num.min(std.num.max(LINE_PANEL_EDGE, want), hi)
+}
+
+/// Draws the open panel above its part of the line, over the content and below the dialogs.
+pub fn draw_bottom_panel(s: State, g: LineGeom, panel: ProjectPanel, mut v: ui.View<Msg>) {
+    let panel_w = std.num.min(LINE_PANEL_W, std.num.max(0.0, g.vw - LINE_PANEL_EDGE * 2.0))
+    let x = line_panel_x(g, panel, panel_w)
+    let avail_h = std.num.max(0.0, g.top - LINE_PANEL_GAP - LINE_PANEL_EDGE)
+    let panel_cap = std.num.min(LINE_PANEL_MAX_H, avail_h)
+    let content_cap = std.num.max(0.0, panel_cap - LINE_PANEL_PAD * 2.0)
+    let outer = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("line_panel", ui.Box { w: .Fixed { pt: g.vw }, h: .Fixed { pt: g.top }, style: outer }) { mut v =>
+        let backdrop_st = v.style(ui.Style { bg: .Some(side().with_alpha(0.0)), pad: ui.Insets.zero() })
+        v.rect("backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        v.on_click(Msg.Project(.ClosePanel))
+        v.decorative()
+        let place_pad = ui.Insets { left: x, top: 0.0, right: 0.0, bottom: LINE_PANEL_GAP }
+        let place_st = v.style(ui.Style { blocks_input: false, pad: place_pad })
+        v.col("place", ui.Box { w: .Fill, h: .Fill, justify: .End, style: place_st }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(side())
+                border_w: 1.0
+                border: .Some(edge())
+                radius: 10.0
+                pad: ui.Insets.all(LINE_PANEL_PAD)
+                shadow_blur: 24.0
+                shadow_dy: 8.0
+                shadow_alpha: 0.5
+            })
+            v.col("panel", ui.Box { w: .Fixed { pt: panel_w }, h: .Hug, style: panel_st }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, Msg.Project(.ClosePanel))
+                v.scroll("scroll", ui.Box { w: .Fill, h: .Hug, max_h: content_cap }) { mut v =>
+                    draw_panel_content(s, panel, panel_w - LINE_PANEL_PAD * 2.0, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_panel_content(s: State, panel: ProjectPanel, width: f32, mut v: ui.View<Msg>) {
+    match panel {
+        .Files => draw_files_panel(s, width, mut v),
+        .Station { station } => draw_station_panel(s, station, width, mut v),
+        .Tokens => draw_tokens_panel(s, width, mut v),
+    }
+}
+
+priv fn draw_files_panel(s: State, width: f32, mut v: ui.View<Msg>) {
+    let entry = s.project_entry()
+    let looked = match entry.clone() {
+        .Some(e) => e.now is .Some(_) && e.trouble is .None,
+        .None => false,
+    }
+    let has_now = match entry.clone() { .Some(e) => e.now is .Some(_), .None => false }
+    let tracked: hades.engine.ProjectNow = match entry {
+        .Some(e) => match e.now { .Some(n) => n.clone(), .None => hades.engine.ProjectNow {} },
+        .None => hades.engine.ProjectNow {},
+    }
+    v.col("files", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        if has_now {
+            let now = tracked.clone()
+            draw_files_changed(now.clone(), width, mut v)
+            if looked && now.changed_total == 0u64 && now.fresh_total == 0u64 {
+                v.text_box("clean", "Everything is committed.", .Fill, .Hug, body_ink(mut v))
+            }
+            if now.fresh_total > 0u64 {
+                let head_st = ink(mut v, muted(), 11.0, ui.FACE_MEDIUM)
+                v.text("fresh_head", "Not in Git yet", head_st)
+                let font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+                for i in 0..now.fresh.len() {
+                    let shown = fit_title(mut v, now.fresh[i].clone(), width, font)
+                    v.text("fresh_$i", shown.clone(), quiet_ink(mut v))
+                }
+                if now.fresh_total > now.fresh.len() {
+                    let more = "and ${grouped(now.fresh_total - now.fresh.len())} more"
+                    v.text("fresh_more", more.clone(), quiet_ink(mut v))
+                }
+            }
+            let ahead = now.ahead ?? 0u64
+            if ahead > 0u64 && s.hub.trouble is .None && !s.hub.repo.is_empty() && s.hub.repo == s.places.open {
+                let words = if ahead == 1u64 { "1 commit is not at GitHub yet" } else { "${grouped(ahead)} commits are not at GitHub yet" }
+                v.text_box("ahead", words, .Fill, .Hug, body_ink(mut v))
+            }
+        }
+        if tracked.changed_total + tracked.fresh_total > 0u64 {
+            v.text_box("note", "Commit them in the Terminal or in your editor.", .Fill, .Hug, quiet_ink(mut v))
+        }
+    }
+}
+
+priv fn draw_files_changed(now: hades.engine.ProjectNow, width: f32, mut v: ui.View<Msg>) {
+    v.col("changed", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        let font_path = ui.Font.sized(12.0, ui.FACE_REGULAR)
+        let font_num = ui.Font.sized(11.0, ui.FACE_MONO)
+        for i in 0..now.changed.len() {
+            let f = now.changed[i].clone()
+            let add_text = match f.added { .Some(n) => "+${n}", .None => "" }
+            let rem_text = match f.removed { .Some(n) => "-${n}", .None => "" }
+            let add_w = if add_text.is_empty() { 0.0 } else { v.measure_text(add_text.clone(), font_num) }
+            let rem_w = if rem_text.is_empty() { 0.0 } else { v.measure_text(rem_text.clone(), font_num) }
+            let both_gap = if !add_text.is_empty() && !rem_text.is_empty() { 4.0 } else { 0.0 }
+            let nums_w = add_w + rem_w + both_gap
+            let path_gap = if nums_w > 0.0 { 8.0 } else { 0.0 }
+            let path_max = std.num.max(20.0, width - nums_w - path_gap)
+            let shown = fit_title(mut v, f.shown.clone(), path_max, font_path)
+            v.row("file_$i", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, gap: 4.0, align: .Center }) { mut v =>
+                let path_st = ink(mut v, text(), 12.0, ui.FACE_REGULAR)
+                v.text("path", shown.clone(), path_st)
+                v.spacer("gap", .Fill, .Fixed { pt: 0.0 })
+                if !add_text.is_empty() {
+                    let add_st = ink(mut v, added(), 11.0, ui.FACE_MONO)
+                    v.text("added", add_text.clone(), add_st)
+                }
+                if !rem_text.is_empty() {
+                    let rem_st = ink(mut v, removed(), 11.0, ui.FACE_MONO)
+                    v.text("removed", rem_text.clone(), rem_st)
+                }
+            }
+        }
+        if now.changed_total > now.changed.len() {
+            let more = "and ${grouped(now.changed_total - now.changed.len())} more"
+            v.text_box("more", more, .Fill, .Hug, quiet_ink(mut v))
+        }
+    }
+}
+
+priv fn line_task_actor(t: hades.core.Task, station: hades.core.Station) -> hades.core.Actor {
+    if needs_person(t) { return hades.core.person("") }
+    match holder_actor(t, station) {
+        .Some(a) => a,
+        .None => hades.core.engine(),
+    }
+}
+
+priv fn line_task_second(s: State, t: hades.core.Task) -> str {
+    let on_github = t.status is .OnGitHub && t.pull is .Some(_)
+    if on_github {
+        match pull_line_for_task(s, t.clone()) {
+            .Some(line) => pull_second_line(line),
+            .None => status_words(t.clone()),
+        }
+    } else {
+        let folder = folder_name(t.repo.clone())
+        "$folder, ${status_words(t.clone())}"
+    }
+}
+
+priv fn draw_station_task(s: State, team: Team, t: hades.core.Task, station: hades.core.Station, width: f32, i: u64, mut v: ui.View<Msg>) {
+    let title_safe = safe_text(t.title.clone(), 1000u64)
+    let font = ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    let title = fit_title(mut v, title_safe.clone(), width - 16.0, font)
+    let second = line_task_second(s, t.clone())
+    let actor = line_task_actor(t.clone(), station)
+    let who_name = if actor.kind is .Person { "You" } else { team.name(actor.clone()) }
+    let who_spoken = team.spoken(actor.clone())
+    let label = "${title.clone()}. ${second.clone()}. ${who_spoken.clone()}."
+    let msg = Msg.OpenTask { id: t.id.clone() }
+    let hit = v.style(ui.Style {
+        bg: .Some(raised().with_alpha(0.0))
+        hover_bg: .Some(raised().with_alpha(0.5))
+        pressed_bg: .Some(raised().with_alpha(0.7))
+        radius: 7.0
+        font: ui.Font.sized(0.0, 0u8)
+        pad: ui.Insets.zero()
+        animate: true
+    })
+    let face_pad = ui.Insets { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 }
+    let face_st = v.style(ui.Style { blocks_input: false, pad: face_pad })
+    v.stack("task_$i", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.button_box("open", label.clone(), .Fill, .Fill, hit, msg)
+        v.col("face", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: face_st }) { mut v =>
+            let title_st = ink(mut v, text(), 13.0, ui.FACE_MEDIUM)
+            v.text("title", title.clone(), title_st)
+            v.row("meta", ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, gap: 4.0, align: .Center }) { mut v =>
+                let second_max = std.num.max(40.0, width - 96.0)
+                let font12 = ui.Font.sized(12.0, ui.FACE_REGULAR)
+                let second_shown = fit_title(mut v, second.clone(), second_max, font12)
+                let status_st = ink(mut v, move_color(t.clone()), 12.0, ui.FACE_REGULAR)
+                v.text("second", second_shown.clone(), status_st)
+                v.spacer("gap", .Fill, .Fixed { pt: 0.0 })
+                v.stack("portrait", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 } }) { mut v =>
+                    portrait(team, actor.clone(), "face", 20.0, mut v)
+                }
+                let who_st = quiet_ink(mut v)
+                v.text("who", who_name.clone(), who_st)
+            }
+        }
+    }
+}
+
+priv fn draw_station_panel(s: State, station: hades.core.Station, width: f32, mut v: ui.View<Msg>) {
+    let counts = s.line_stations()
+    let ids: Vec<str> = []
+    for c in counts {
+        if c.station == station { for id in c.tasks { ids.push(id.clone()) } }
+    }
+    let tasks = s.shown_tasks()
+    let shown: Vec<hades.core.Task> = []
+    for id in ids {
+        for k in 0..tasks.len() {
+            if tasks[k].id == id { shown.push(tasks[k].clone()) }
+        }
+    }
+    if shown.is_empty() {
+        v.text_box("empty", "No task is here.", .Fill, .Hug, body_ink(mut v))
+        return
+    }
+    let team = s.team()
+    v.col("tasks", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        for i in 0..shown.len() {
+            draw_station_task(s, team.clone(), shown[i].clone(), station, width, i, mut v)
+        }
+    }
+}
+
+priv fn draw_tokens_panel(s: State, width: f32, mut v: ui.View<Msg>) {
+    let c = s.saved ?? s.settings.config
+    let team = s.team()
+    let rows = s.day_by.clone()
+    rows.sort_by(|a: hades.engine.UsedBy, b: hades.engine.UsedBy| -> std.Ordering { b.tokens.cmp(a.tokens) })
+    v.col("tokens", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        for i in 0..rows.len() {
+            let row = rows[i].clone()
+            let name = if row.actor.kind is .Person { "You" } else { team.name(row.actor.clone()) }
+            let num = grouped(row.tokens)
+            v.row("mate_$i", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+                v.stack("portrait", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 } }) { mut v =>
+                    portrait(team, row.actor.clone(), "face", 20.0, mut v)
+                }
+                let name_st = body_ink(mut v)
+                v.text_box("name", name.clone(), .Fill, .Hug, name_st)
+                let num_st = ink(mut v, text(), 12.0, ui.FACE_MEDIUM)
+                v.text("tokens", num.clone(), num_st)
+            }
+        }
+        let limit_text = if c.day_tokens > 0u64 {
+            "${grouped(c.day_tokens)} tokens a day."
+        } else {
+            "No limit for a day."
+        }
+        let quiet = quiet_ink(mut v)
+        v.text_box("limit", limit_text.clone(), .Fill, .Hug, quiet)
+    }
+}
