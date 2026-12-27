@@ -1,0 +1,234 @@
+/// One whole release in order: every night from `main`, or a preview of a chosen commit. Nothing goes online unless
+/// every step on every system went well.
+namespace hades.release
+
+/// What the last run did, for `release status`.
+@derive(Eq, Show, std.Json)
+priv struct LastRun { at: str = "", version: str = "", went_well: bool = false, words: str = "" }
+
+/// A release needs this much room for builds and files.
+priv const NEEDED_KB: u64 = 6u64 * 1024u64 * 1024u64
+priv const KEPT_LOG_DAYS: i64 = 14
+/// `status` speaks up this long before the certificate ends.
+priv const CERTIFICATE_WARNING_S: u64 = 60u64 * 86_400u64
+priv const NIGHT_LABEL: str = "studio.mashedpotato.hades-release"
+/// git asks GitHub's own program for the sign-in, so no password lies in a file.
+priv const GH_SIGN_IN: str = "credential.https://github.com.helper"
+
+/// Runs one release at a time and remembers how it ended. `version` is empty for a nightly.
+pub fn night_command(d: Desk, version: str, commit: str) -> str needs { Keychain, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, charon.crypto.System } fails { ReleaseError } {
+    try { std.sys.Fs.make_dir_all(d.folder)? } catch { e => fail ma_io_why("make the release folder", e) }
+    let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${d.folder}/release.lock"), .ReadWriteCreate, 0o600) ?? { fail .Refused { why: "Could not write to the release folder." } }
+    defer std.sys.Fs.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) { fail .Refused { why: "Another release is still running. Wait until it is done." } }
+    match try whole_release(d, version, commit) {
+        .Ok(words) => { write_last(d, version, true, words); words }
+        .Err(e) => {
+            let words = error_text(e)
+            write_last(d, version, false, words)
+            tell_person(d, words)
+            fail e
+        }
+    }
+}
+
+priv fn write_last(d: Desk, version: str, went_well: bool, words: str) needs { std.sys.Fs } {
+    let _ = try write_own("${d.folder}/last.json", std.json.encode_pretty(LastRun { at: d.now.clone(), version: version.clone(), went_well, words: words.clone() }))
+}
+
+/// A notification on this Mac. The words go in as an argument, so nothing in them is run.
+priv fn tell_person(d: Desk, words: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let first = std.text.split(words, "\n")[0].clone()
+    let _ = try run_step("notify", d.tools.osascript, ["-e", "on run argv", "-e", "display notification (item 1 of argv) with title \"No new Hades\"", "-e", "end run", first], d.folder, "${d.folder}/logs")
+}
+
+priv fn whole_release(d: Desk, asked: str, asked_commit: str) -> str needs { Keychain, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, charon.crypto.System } fails { ReleaseError } {
+    drop_old_logs(d)
+    check_room(d)?
+    let logs = "${d.folder}/logs/${d.today}-${if asked.is_empty() { "nightly" } else { asked }}"
+    let checkout = "${d.folder}/checkout"
+    let head = fetch_main(d, checkout, logs)?
+    let versions = read_kept(d.folder)?
+    let last_night = newest_kept(versions, "nightly")
+    if asked.is_empty() && last_night is .Some(k) && k.commit == head { return "Nothing changed since version ${k.version}, so there is no new nightly." }
+    let commit = if asked_commit.is_empty() { head } else { asked_commit.clone() }
+    let _ = run_step("commit on main", d.tools.git, ["merge-base", "--is-ancestor", commit.clone(), "FETCH_HEAD"], checkout, logs)?
+    let _ = run_step("check out", d.tools.git, ["checkout", "-q", "--detach", "--force", commit.clone()], checkout, logs)?
+    let version = if asked.is_empty() { nightly_version(version_in(checkout)?, versions, d.today) } else { asked.clone() }
+    let news = release_news(d, checkout, version, commit, last_night, logs)?
+
+    let o = LinuxOrder { version: version.clone(), commit: commit.clone(), day: d.today.clone(), ticket: new_secret()?[0..16].clone() }
+    // GitHub works while this Mac does the same.
+    let run = start_linux(d, o, logs)?
+    let out = "${d.folder}/build"
+    ma_remove_quiet(out)
+    let _ = run_step("check types", d.tools.blood, ["check"], checkout, logs)?
+    let _ = run_step("tests", d.tools.blood, ["test", "pkg", "charon", "--all-reaching", "--timeout", "60"], checkout, logs)?
+    let _ = mac_command(checkout, out, version, d.settings, d.tools, d.today)?
+    let _ = fetch_linux(d, o, run, out, logs)?
+
+    let kept = keep_version(d.folder, out, version, commit, d.today, news)?
+    let here = Desk { root: checkout.clone(), ..desk_copy(d) }
+    match try publish(here, read_kept(d.folder)?, read_invites(d.folder)?) {
+        .Ok(_) => {}
+        .Err(e) => {
+            // Nobody has it, so its number may be used again.
+            write_kept(d.folder, versions)?
+            ma_remove_quiet("${d.folder}/files/${kept.folder}")
+            fail e
+        }
+    }
+    ma_remove_quiet(out)
+    // The compiler's own store grows by gigabytes with every build.
+    ma_remove_quiet("$checkout/.blood/store-main")
+    "Version $version is online."
+}
+
+priv fn desk_copy(d: Desk) -> Desk { Desk { root: d.root.clone(), folder: d.folder.clone(), settings: d.settings.clone(), tools: d.tools.clone(), key: d.key.clone(), keys: d.keys.clone(), today: d.today.clone(), now: d.now.clone() } }
+
+/// Brings the release program's own checkout up to `main` and gives the commit.
+priv fn fetch_main(d: Desk, checkout: str, logs: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    if d.settings.github_repo.is_empty() { fail .Refused { why: "settings.json in the release folder names no project at GitHub. Add \"github_repo\", such as \"owner/hades\"." } }
+    if !(std.sys.Fs.exists("$checkout/.git") ?? false) { let _ = run_step("make the checkout", d.tools.git, ["init", "-q", checkout.clone()], d.folder, logs)? }
+    let from = "https://github.com/${d.settings.github_repo}.git"
+    let _ = run_step("fetch main", d.tools.git, ["-c", "$GH_SIGN_IN=", "-c", "$GH_SIGN_IN=!'${d.tools.gh}' auth git-credential", "fetch", "-q", "--no-tags", from, "main"], checkout, logs)?
+    run_step("read commit", d.tools.git, ["rev-parse", "FETCH_HEAD"], checkout, logs)?.trim().clone()
+}
+
+priv fn version_in(checkout: str) -> str needs { std.sys.Fs } fails { ReleaseError } {
+    let path = "$checkout/pkg/app/version.blood"
+    let text = std.sys.Fs.read_text(path) ?? ""
+    const_value(text, "VERSION") ?? { fail .Refused { why: "$path has no VERSION." } }
+}
+
+/// The nightly's name: before the version `main` works on, or before the next one when that version is out already.
+/// A second one in a day gets a number.
+pub fn nightly_version(base: str, versions: Vec<Kept>, today: str) -> str {
+    let parts = std.text.split(std.text.split(base, "-")[0].clone(), ".")
+    let plain = std.text.join(parts, ".")
+    let out = versions.any { k => k.channel == "preview" && !hades.update.is_newer(plain, k.version) }
+    let next = if out && parts.len() == 3 { "${parts[0]}.${parts[1]}.${(std.text.parse_u64(parts[2]) ?? 0) + 1}" } else { plain }
+    let first = "$next-nightly.${std.text.replace(today, "-", "")}"
+    let name = first.clone()
+    let count: u64 = 1
+    while (versions.any { k => k.version == name }) { count += 1; name = "$first.$count" }
+    name
+}
+
+/// What is new: a preview's own page, or for a nightly the titles of the commits since the one before.
+priv fn release_news(d: Desk, checkout: str, version: str, commit: str, before: Option<Kept>, logs: str) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    if channel_of(version) == "preview" {
+        let text = read_own("$checkout/site/new/$version.md")? ?? { fail .Refused { why: "site/new/$version.md is missing in that commit. Write what is new in $version first; people see it before they change over." } }
+        return news_lines(text)
+    }
+    // A version built elsewhere may come from a commit that is not here.
+    let range = match before {
+        .Some(k) => if (try run_step("commit before", d.tools.git, ["merge-base", "--is-ancestor", k.commit.clone(), commit.clone()], checkout, logs)) is .Ok(_) { "${k.commit}..$commit" } else { commit.clone() },
+        .None => commit.clone()
+    }
+    commit_news(run_step("commits", d.tools.git, ["log", "--no-merges", "--max-count=60", "--format=%s", range], checkout, logs)?)
+}
+
+/// Titles of new things and repairs, without the word in front.
+pub fn commit_news(titles: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.split(titles, "\n") {
+        let at = line.find(": ") ?? continue
+        let kind = line[0..at].clone()
+        if !(kind.starts_with("feat") || kind.starts_with("fix")) || out.len() >= hades.update.MAX_NEWS_LINES { continue }
+        let words = line[at + 2..].trim().clone()
+        if !words.is_empty() { out.push("${std.text.upper(words[0..1])}${words[1..]}") }
+    }
+    if out.is_empty() { out.push("Small changes inside.") }
+    out
+}
+
+priv fn check_room(d: Desk) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    let text = run_step("free space", d.tools.df, ["-Pk", d.folder.clone()], d.folder, "${d.folder}/logs")?
+    let lines = std.text.split(text.trim(), "\n")
+    let cells = std.text.split(lines[lines.len() - 1], " ").filter { c => !c.is_empty() }
+    let free = if cells.len() > 3 { std.text.parse_u64(cells[3]) ?? 0 } else { 0u64 }
+    if free < NEEDED_KB { fail .Refused { why: "Only ${free / 1_048_576} GB are free on this Mac, and a release needs 6. Make room, then run it again." } }
+}
+
+priv fn drop_old_logs(d: Desk) needs { std.sys.Fs } {
+    let today = std.time.parse_date(d.today) ?? return
+    let there = std.sys.Fs.list("${d.folder}/logs") ?? return
+    for e in there {
+        if e.name.len() < 11 { continue }
+        let day = std.time.parse_date(e.name[0..10].clone()) ?? continue
+        if std.time.days_from_civil(today) - std.time.days_from_civil(day) > KEPT_LOG_DAYS { ma_remove_quiet("${d.folder}/logs/${e.name}") }
+    }
+}
+
+/// What the last run did, and what the person should see to.
+pub fn status_command(d: Desk) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    let lines: Vec<str> = []
+    let last = match read_own("${d.folder}/last.json")? { .Some(text) => std.json.decode<LastRun>(text) ?? LastRun {}, .None => LastRun {} }
+    lines.push(if last.at.is_empty() { "No release has run yet." } else { "${last.at}: ${last.words}" })
+    for channel in ["preview", "nightly"] {
+        if newest_kept(read_kept(d.folder)?, channel) is .Some(k) { lines.push("Newest $channel: ${k.version} of ${k.made}, with ${k.files.len()} files.") }
+    }
+    lines.push(if std.sys.Fs.exists(night_file()) ?? false { "A nightly is made at 03:00." } else { "No nightly is made by itself. \"release nights on\" starts that." })
+    lines.push(certificate_words(d)?)
+    if !d.settings.spare_put_away { lines.push("The spare key is not put away yet. If this Mac is lost, nobody can be given a new version without it.") }
+    std.text.join(lines, "\n")
+}
+
+/// How long the certificate still signs.
+priv fn certificate_words(d: Desk) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    let logs = "${d.folder}/logs"
+    let all = run_step("certificates", d.tools.security, ["find-certificate", "-a", "-Z", "-p"], d.folder, logs)?
+    let parts = std.text.split(all, "SHA-1 hash: ")
+    for part in parts {
+        if !part.starts_with(std.text.upper(d.settings.signer)) || d.settings.signer.is_empty() { continue }
+        let at = part.find("-----BEGIN") ?? continue
+        let file = "$logs/certificate.pem"
+        write_own(file, part[at..].clone())?
+        let ends = run_step("certificate ends", d.tools.openssl, ["x509", "-in", file.clone(), "-noout", "-enddate"], d.folder, logs)?.trim().clone()
+        let soon = (try run_step("certificate soon", d.tools.openssl, ["x509", "-in", file, "-noout", "-checkend", "$CERTIFICATE_WARNING_S"], d.folder, logs)) is .Err(_)
+        let day = std.text.replace(ends, "notAfter=", "")
+        return if soon { "The certificate ends soon: $day. Make a new one at Apple now." } else { "The certificate is good until $day." }
+    }
+    "The certificate named in settings.json is not in this Mac's Keychain."
+}
+
+priv fn night_file() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? ""}/Library/LaunchAgents/$NIGHT_LABEL.plist" }
+
+/// What macOS reads to start the release program at 03:00, or when the Mac wakes after that.
+pub fn night_plist(program: str, log: str) -> str {
+    std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">",
+        "<plist version=\"1.0\"><dict>",
+        "<key>Label</key><string>$NIGHT_LABEL</string>",
+        "<key>ProgramArguments</key><array><string>${ma_xml(program)}</string><string>nightly</string></array>",
+        "<key>StartCalendarInterval</key><dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>0</integer></dict>",
+        "<key>StandardOutPath</key><string>${ma_xml(log)}</string>",
+        "<key>StandardErrorPath</key><string>${ma_xml(log)}</string>",
+        "</dict></plist>",
+        "",
+    ], "\n")
+}
+
+/// Turns the nightly at 03:00 on or off.
+pub fn nights_command(d: Desk, on: bool) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    let program = "${d.folder}/release"
+    if on && !(std.sys.Fs.exists(program) ?? false) { fail .Refused { why: "The release program is not in its folder yet. Run \"release install\" first." } }
+    let logs = "${d.folder}/logs"
+    let who = run_step("who", "/usr/bin/id", ["-u"], d.folder, logs)?.trim().clone()
+    let file = night_file()
+    let there = std.sys.Fs.exists(file) ?? false
+    // An answer that it was not running is fine here.
+    if there { let _ = try run_step("stop nights", d.tools.launchctl, ["bootout", "gui/$who/$NIGHT_LABEL"], d.folder, logs) }
+    if !on {
+        if there { try { std.sys.Fs.remove(file)? } catch { e => fail ma_io_why("take away the nightly", e) } }
+        return "No nightly is made by itself any more."
+    }
+    try { std.sys.Fs.make_dir_all(parent_of(file))? } catch { e => fail ma_io_why("make the LaunchAgents folder", e) }
+    write_own(file, night_plist(program, "$logs/night.log"))?
+    let _ = run_step("start nights", d.tools.launchctl, ["bootstrap", "gui/$who", file], d.folder, logs)?
+    "A nightly is made at 03:00 every night, or when this Mac wakes after that."
+}
+
+priv fn parent_of(path: str) -> str { path[0..(path.rfind("/") ?? 0)].clone() }

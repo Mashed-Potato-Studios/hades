@@ -1,0 +1,47 @@
+/// The Linux files: GitHub builds them from a commit on `main`, and this starts the build and fetches what it made.
+namespace hades.release
+
+priv const LINUX_FLOW: str = "linux.yml"
+priv const LINUX_SYSTEMS: [str; 2] = ["linux-x64", "linux-arm64"]
+/// A build has 30 minutes on GitHub, and may wait for a free computer first.
+priv const LINUX_WAIT_NS: u64 = 40u64 * 60u64 * 1_000_000_000u64
+/// How often and how long to look for a run that was just asked for.
+priv const FIND_TRIES: u64 = 20
+
+/// Which build to ask for. `ticket` is a word made up for this run, so that it is found and no other.
+pub struct LinuxOrder { pub version: str, pub commit: str, pub day: str, pub ticket: str }
+
+priv fn gh_step(d: Desk, step: str, args: Vec<str>, logs: str, limit_ns: u64) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    let all: Vec<str> = args.clone()
+    for a in ["--repo", d.settings.github_repo.clone()] { all.push(a.clone()) }
+    run_step_limit(step, d.tools.gh, all, d.folder, logs, limit_ns)?
+}
+
+/// Asks GitHub for a build and gives the number of its run.
+pub fn start_linux(d: Desk, o: LinuxOrder, logs: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    if d.settings.github_repo.is_empty() { fail .Refused { why: "settings.json in the release folder names no project at GitHub. Add \"github_repo\", such as \"owner/hades\"." } }
+    let _ = gh_step(d, "start linux build", ["workflow", "run", LINUX_FLOW.clone(), "--ref", "main", "-f", "commit=${o.commit}", "-f", "version=${o.version}", "-f", "day=${o.day}", "-f", "ticket=${o.ticket}"], logs, STEP_TIME_LIMIT_NS)?
+    for _ in 0..FIND_TRIES {
+        let id = gh_step(d, "find linux build", ["run", "list", "--workflow", LINUX_FLOW.clone(), "--limit", "20", "--json", "databaseId,displayTitle", "--jq", ".[]|select(.displayTitle|contains(\"${o.ticket}\"))|.databaseId"], logs, STEP_TIME_LIMIT_NS)?.trim().clone()
+        if (std.text.parse_u64(id) ?? 0) > 0 { return id }
+        std.sys.Clock.sleep(std.time.millis(d.tools.pause_ms))
+    }
+    fail .Refused { why: "GitHub took the Linux build but does not show its run. Look at Actions on the project's page." }
+}
+
+/// Waits for the run, fetches both archives into `out` and compares them with the SHA-256 each job printed.
+pub fn fetch_linux(d: Desk, o: LinuxOrder, id: str, out: str, logs: str) -> Vec<Made> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } fails { ReleaseError } {
+    let _ = gh_step(d, "linux build", ["run", "watch", id.clone(), "--exit-status", "--interval", "30"], logs, LINUX_WAIT_NS)?
+    let printed = gh_step(d, "linux log", ["run", "view", id.clone(), "--log"], logs, STEP_TIME_LIMIT_NS)?
+    let made: Vec<Made> = []
+    for system in LINUX_SYSTEMS {
+        let name = "hades-${o.version}-$system.tar.gz"
+        let path = "$out/$name"
+        let _ = try std.sys.Fs.remove(path)
+        let _ = gh_step(d, "fetch $system", ["run", "download", id.clone(), "--name", system.clone(), "--dir", out.clone()], logs, STEP_TIME_LIMIT_NS)?
+        let sha256 = mi_file_sha256(path)?
+        if !printed.contains("$sha256  $name") { fail .Refused { why: "$name arrived different from what its build at GitHub printed. Nothing was kept." } }
+        made.push(Made { system: system.clone(), name, path: path.clone(), size: mi_file_size(path)?, sha256 })
+    }
+    made
+}

@@ -1,0 +1,149 @@
+/// A whole release with stand-ins for Blood, Apple, GitHub and Vercel, and a small repository in place of the real one.
+namespace hades.release
+
+/// `blood`: a build is a script that tells its version, as `make_mac_app` asks it.
+priv const NT_BLOOD: str = """
+echo "blood $$1" >> "ROOT/calls.log"
+[ -e "ROOT/fail-$$1" ] && { echo "$$1 went wrong"; exit 1; }
+[ "$$1" = build ] || exit 0
+for last; do :; done
+v=$$(sed -n 's/^pub const VERSION: str = "\\(.*\\)"/\\1/p' pkg/app/version.blood)
+c=$$(sed -n 's/^pub const COMMIT: str = "\\(.*\\)"/\\1/p' pkg/app/version.blood | cut -c1-12)
+b=$$(sed -n 's/^pub const BUILT: str = "\\(.*\\)"/\\1/p' pkg/app/version.blood)
+printf '#!/bin/sh\\necho "Hades %s (%s, %s)"\\n' "$$v" "$$c" "$$b" > "$$last"; chmod 755 "$$last"
+"""
+
+/// `gh`: the run's files hold the version it was asked for.
+priv const NT_GH: str = """
+echo "gh $$1 $$2" >> "ROOT/calls.log"
+case "$$1 $$2" in
+  "workflow run") for a; do case "$$a" in version=*) echo "$${a#version=}" > "ROOT/asked" ;; esac; done ;;
+  "run list") echo 77 ;;
+  "run watch") [ -e "ROOT/fail-linux" ] && { echo "tests failed"; exit 1; }; true ;;
+  "run view") v=$$(cat "ROOT/asked"); for s in linux-x64 linux-arm64; do
+      h=$$(printf '%s %s' "$$v" $$s | /usr/bin/openssl dgst -sha256 | sed 's/.* //'); [ -e "ROOT/spoil-linux" ] && h=0000
+      printf 'build\\tpack\\t%s  hades-%s-%s.tar.gz\\n' "$$h" "$$v" $$s; done ;;
+  "run download") v=$$(cat "ROOT/asked"); printf '%s %s' "$$v" "$$5" > "$$7/hades-$$v-$$5.tar.gz" ;;
+esac
+"""
+
+priv const NT_XCRUN: str = "[ \"$$1 $$2\" = 'notarytool submit' ] && printf '%s' '{\"status\":\"Accepted\",\"id\":\"job\"}'\nexit 0\n"
+priv const NT_LAST_FILE: str = "for last; do :; done\nmkdir -p \"$${last%/*}\"\n[ -d \"$$last\" ] || printf bytes > \"$$last\"\n"
+
+/// `up_desk` with a repository at "GitHub" that git reaches through a folder.
+priv fn nt_desk(tmp: str) -> Desk needs { std.r#test.Asserts, std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, ReleaseError } {
+    let d = up_desk(tmp)?
+    for (name, body) in [("blood", NT_BLOOD), ("gh", NT_GH), ("xcrun", NT_XCRUN), ("codesign", "exit 0\n"), ("spctl", "exit 0\n"), ("hdiutil", NT_LAST_FILE), ("ditto", NT_LAST_FILE), ("tar", "printf mac > \"$$2\"\n"), ("osascript", "for last; do :; done\necho \"$$last\" >> \"ROOT/told\"\n"), ("launchctl", "echo \"$$1\" >> \"ROOT/calls.log\"\n"), ("df", "echo Filesystem; if [ -e \"ROOT/full\" ]; then echo '/dev/x 100 90 1000 99% /'; else echo '/dev/x 100 90 99999999 9% /'; fi\n")] {
+        rl_script(tmp, name, std.text.replace(body, "ROOT", tmp))?
+    }
+    let origin = "$tmp/origin/owner/hades.git"
+    std.sys.Fs.make_dir_all("$origin/pkg/app/icon")?
+    std.sys.write_text("$tmp/.gitconfig", "[user]\nname = Pat\nemail = pat@example.com\n[url \"file://$tmp/origin/\"]\ninsteadOf = https://github.com/\n")?
+    std.sys.write_text("$origin/pkg/app/version.blood", version_file(Build { version: "0.1.4", commit: "", built: "", number: "1" }))?
+    std.sys.write_text("$origin/pkg/app/icon/hades.icns", "icon")?
+    rl_shell(origin, tmp, "cp -R '${d.root}/site' site; cp '${d.root}/pkg/app/icon/hades.svg' pkg/app/icon/; cp '${d.root}/pkg/app/face_pictures.blood' pkg/app/; cp -R '${d.root}/pkg/app/fonts' pkg/app/fonts; printf -- '- **Better** than before\\n' > site/new/0.1.4.md; git init -q -b main; git add -A; git commit -qm 'feat: one thing'")?
+    let tools = Tools { blood: "$tmp/blood", gh: "$tmp/gh", xcrun: "$tmp/xcrun", codesign: "$tmp/codesign", spctl: "$tmp/spctl", hdiutil: "$tmp/hdiutil", ditto: "$tmp/ditto", tar: "$tmp/tar", osascript: "$tmp/osascript", launchctl: "$tmp/launchctl", df: "$tmp/df", pause_ms: 1, ..d.tools }
+    let settings = ReleaseSettings { signer: "0123456789ABCDEF0123456789ABCDEF01234567", github_repo: "owner/hades", ..d.settings }
+    Desk { tools, settings, ..d }
+}
+
+priv fn nt_text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+test "a nightly builds on both systems, goes online, and is not made twice from one commit" {
+    provide { UpHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-night")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let d = nt_desk(root)?
+        let (invited, ada) = with_invite([], "Ada", "nightly", d.today)?
+        write_invites(d.folder, invited)?
+        up_build(root, "0.1.3")?
+        let _ = keep_version(d.folder, "$root/built", "0.1.3", "abc", "2026-12-26", ["Good."])?
+        assert night_command(d, "", "")? == "Version 0.1.4-nightly.20261227 is online."
+        let kept = read_kept(d.folder)?.filter { k => k.version != "0.1.3" }
+        assert kept.len() == 1 && kept[0].channel == "nightly" && kept[0].files.len() == 4 && kept[0].news == ["One thing"]
+        let calls = nt_text("$root/calls.log")
+        // GitHub starts before the Mac's own work and is waited for after it.
+        assert (calls.find("gh workflow") ?? 9999) < (calls.find("blood check") ?? 0)
+        assert (calls.find("blood test") ?? 9999) < (calls.find("blood build") ?? 0)
+        assert (calls.find("blood build") ?? 9999) < (calls.find("gh run watch") ?? 0)
+        assert std.sys.Fs.exists("$root/public/f/${kept[0].folder}/hades-0.1.4-nightly.20261227-linux-arm64.tar.gz")?
+        assert std.sys.Fs.exists("$root/public/i/${ada.secret}/nightly.json.sig")?
+        assert nt_text("$root/told").is_empty()
+        assert night_command(d, "", "")?.contains("Nothing changed")
+        assert status_command(d)?.contains("Nothing changed") && status_command(d)?.contains("spare key")
+    }
+}
+
+test "a preview takes its news from its own page" {
+    provide { UpHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-night")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let d = nt_desk(root)?
+        let head = run_step("head", "/usr/bin/git", ["rev-parse", "HEAD"], "$root/origin/owner/hades.git", "$root/logs")?.trim().clone()
+        assert night_command(d, "0.1.4", head)? == "Version 0.1.4 is online."
+        assert read_kept(d.folder)?[0].news == ["Better than before"]
+        assert rl_fail(try night_command(d, "0.1.5", head)).contains("site/new/0.1.5.md is missing")
+    }
+}
+
+test "whatever goes wrong, nothing is kept or sent, and the person is told once" {
+    provide { UpHost } {
+        for (mark, words) in [("fail-check", "check types"), ("fail-test", "tests"), ("fail-build", "build"), ("fail-linux", "linux build"), ("spoil-linux", "arrived different"), ("fail-deploy", "no room for"), ("full", "GB are free")] {
+            let tmp = std.r#test.TempDir.with_prefix("hades-night")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = std.path.resolve(tmp.path())?
+            let d = nt_desk(root)?
+            std.sys.write_text("$root/$mark", "")?
+            let said = rl_fail(try night_command(d, "", ""))
+            assert !said.is_empty() && said.contains(words)
+            assert read_kept(d.folder)?.is_empty() && !std.sys.Fs.exists("$root/public")?
+            assert std.text.split(nt_text("$root/told").trim(), "\n").len() == 1 && !nt_text("$root/told").is_empty()
+            assert nt_text("${d.folder}/last.json").contains("false")
+        }
+    }
+}
+
+test "two releases do not run at once" {
+    provide { UpHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-night")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = nt_desk(std.path.resolve(tmp.path())?)?
+        let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${d.folder}/release.lock"), .ReadWriteCreate, 0o600)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        assert rl_fail(try night_command(d, "", "")).contains("still running")
+    }
+}
+
+priv fn nt_kept(version: str) -> Kept { Kept { version: version.clone(), channel: channel_of(version), commit: "", made: "", folder: "", news: [], files: [] } }
+
+test "a nightly's name lies before the version it leads to" {
+    assert nightly_version("0.1.4", [], "2026-12-27") == "0.1.4-nightly.20261227"
+    assert nightly_version("0.1.4", [nt_kept("0.1.3")], "2026-12-27") == "0.1.4-nightly.20261227"
+    assert nightly_version("0.1.4", [nt_kept("0.1.4")], "2026-12-27") == "0.1.5-nightly.20261227"
+    assert nightly_version("0.1.4", [nt_kept("0.1.4-nightly.20261227")], "2026-12-27") == "0.1.4-nightly.20261227.2"
+    assert hades.update.is_newer(nightly_version("0.1.4", [nt_kept("0.1.4")], "2026-12-27"), "0.1.4")
+}
+
+test "a nightly's news are the new things and repairs" {
+    assert commit_news("feat: a way\nfix(app): the button\ndocs: words\nMerge x\n") == ["A way", "The button"]
+    assert commit_news("docs: words\n") == ["Small changes inside."]
+}
+
+test "nights are turned on and off through macOS" {
+    provide { UpHost } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-night")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let d = nt_desk(root)?
+        assert rl_fail(try nights_command(d, true)).contains("release install")
+        std.sys.write_text("${d.folder}/release", "")?
+        assert nights_command(d, true)?.contains("03:00")
+        let file = "$root/Library/LaunchAgents/studio.mashedpotato.hades-release.plist"
+        rl_shell(root, root, "if [ -x /usr/bin/plutil ]; then /usr/bin/plutil -lint '$file'; fi")?
+        assert nt_text(file).contains("<string>${d.folder}/release</string><string>nightly</string>")
+        assert nights_command(d, false)?.contains("any more") && !std.sys.Fs.exists(file)?
+    }
+}

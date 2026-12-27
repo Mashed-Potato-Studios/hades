@@ -1,0 +1,32 @@
+# Making a release
+
+Everything runs on the release Mac, from `~/Library/Application Support/Hades Release`. The program there is `release`. `release` alone prints every command.
+
+## Once
+
+1. `release install` builds and signs the program. Run it again after a change in `pkg/release`.
+2. `settings.json` holds `signer` (the certificate's SHA-1), `notary_profile`, `vercel_team`, `vercel_project` and `github_repo` ("owner/name").
+3. `release keys make` makes the key that signs new versions, in the login Keychain. Its public half goes into `pkg/update/keys.blood`.
+4. The spare key, on a USB stick that is then put away:
+   - `openssl genrsa -aes256 -out /Volumes/STICK/hades-spare.pem 3072`
+   - `openssl rsa -in /Volumes/STICK/hades-spare.pem -pubout -out spare.pub.pem`
+   - `release keys spare spare.pub.pem` prints what goes into `SPARE_KEY`. Then set `"spare_put_away": true` in `settings.json`.
+   - Without both keys nobody who has Hades can be given a new version any more.
+
+## A preview
+
+1. Set `VERSION` in `pkg/app/version.blood` and write `site/new/VERSION.md`. The points at its top are what people see before they change over.
+2. Push `main` to GitHub.
+3. `release preview VERSION COMMIT`
+
+It builds and tests on the Mac and, through `.github/workflows/linux.yml`, for Linux x64 and ARM. It sends the Mac app to Apple's check, signs `newest.json`, sends the site to Vercel and looks at what arrived. When any step fails, nothing goes online.
+
+By hand, without GitHub: `release mac VERSION`, on Linux `scripts/linux-ready.sh` and `scripts/build-linux.sh`, put all files into one folder, then `release add VERSION COMMIT FOLDER` and `release upload`.
+
+## Every night
+
+`release nights on` makes a nightly at 03:00 from `main`, `release nights off` stops that. A nightly from an unchanged `main` is not made. `release status` says what the last one did and what needs a person.
+
+## Invites
+
+`release invite "Name"` prints a link, once. `--nightly` adds nightly versions. `release uninvite "Name"` takes it away. Each sends the site again.
