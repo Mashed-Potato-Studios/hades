@@ -74,7 +74,7 @@ priv fn choose_folder(mut s: hades.app.State, w: hades.app.Wires) needs { ui.des
     }
 }
 
-priv fn open_window(move s: hades.app.State, w: hades.app.Wires, account: charon.client.Wires) needs { ui.WindowHost, ui.desktop.Host } {
+priv fn open_window(move s: hades.app.State, w: hades.app.Wires, account: charon.client.Wires, avatars: hades.app.Avatars) needs { ui.WindowHost, ui.desktop.Host, hades.app.TitleBar } {
     let still = s.still
     let r = ui.app.Runner.open<ui.app.Main, hades.app.Msg>()
     r.set_fonts(hades.app.fonts())
@@ -88,20 +88,24 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, account: charon
         { _, s, mut v => hades.app.draw(s, mut v) },
         { mut s, move m, mut cmds =>
             if m is .Quit { cmds.quit() }
+            if m is .TitleBarDoubleClick { hades.app.TitleBar.double_click() }
             while w.news.try_recv() is .Ok(n) { hades.app.take_news(mut s, n) }
             s.take_auth(account)
             if m is .Auth(a) { s.auth.update(a, account) }
             if m is .ChooseFolder { choose_folder(mut s, w) }
             for c in hades.app.update(mut s, m) { let _ = w.commands.try_send(c.clone()) }
         },
-    ) { hades.app.keep_window(mut follow, mut r, mut s) }
+    ) {
+        avatars.refresh(mut r, mut s)
+        hades.app.keep_window(mut follow, mut r, mut s)
+    }
     // A layout moved just before the window closed has not been saved yet.
     for c in hades.app.flush_layout(mut s) { let _ = w.commands.try_send(c.clone()) }
     r.close()
 }
 
 /// A window with nothing behind it, for a start that failed. Otherwise the person would see nothing at all.
-priv fn show_stopped(why: str, file: str) needs { ui.WindowHost, ui.desktop.Host } {
+priv fn show_stopped(why: str, file: str) needs { ui.WindowHost, ui.desktop.Host, hades.app.TitleBar } {
     let s = hades.app.State { screen: .Stopped, stopped: hades.app.Stopped { why: why.clone(), file: file.clone() }, settings: hades.app.draft_of(hades.app.default_config("mac")) }
     let r = ui.app.Runner.open<ui.app.Main, hades.app.Msg>()
     r.set_fonts(hades.app.fonts())
@@ -111,6 +115,7 @@ priv fn show_stopped(why: str, file: str) needs { ui.WindowHost, ui.desktop.Host
         { _, s, mut v => hades.app.draw(s, mut v) },
         { mut s, move m, mut cmds =>
             if m is .Quit { cmds.quit() }
+            if m is .TitleBarDoubleClick { hades.app.TitleBar.double_click() }
             if m is .ShowFile { try { ui.desktop.reveal_file(s.stopped.file)? } catch { e => s.problem = "Finder could not show it: $e" } }
         },
     ) {}
@@ -144,7 +149,7 @@ priv fn open_home(dir: str) -> std.os.Fd needs { std.sys.Process, std.sys.Clock,
 }
 
 /// Opens everything saved and runs until the window closes.
-priv fn run_app(dir: str) needs { Mac, hades.accounts.Machine, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
+priv fn run_app(dir: str) needs { Mac, hades.accounts.Machine, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, hades.app.TitleBar, hades.app.AvatarDecoder } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
     let lock = open_home(dir)?
     defer std.sys.Fs.close_quiet(move lock)
     let config = hades.app.load_config(dir)?
@@ -155,12 +160,15 @@ priv fn run_app(dir: str) needs { Mac, hades.accounts.Machine, ui.WindowHost, ui
         let key = try { charon.core.new_secret()? } catch { _ => fail std.sys.IoError { kind: .Invalid, path: "/dev/urandom" } }
         let w = hades.app.new_wires()
         let a = Account { wires: charon.client.new_wires(), up: hades.accounts.new_up(), stop: std.sync.Channel.unbounded<bool>(), key }
+        let avatars = hades.app.new_avatars()
         scope {
+            let avatar = fork { avatars.work() }
             let desk = fork { part_thread(.Desk { config: config.clone() }, dir, w) }
             let line = fork { part_thread(.Line, dir, w) }
             let accounts = fork { serve_accounts(dir, a, w) }
             let account = fork { keep_account(a) }
-            open_window(hades.app.State { screen: .Splash, settings: hades.app.draft_of(config), still }, w, a.wires)
+            open_window(hades.app.State { screen: .Splash, settings: hades.app.draft_of(config), still }, w, a.wires, avatars)
+            avatars.requests.close()
             charon.client.stop(a.wires)
             let _ = a.stop.try_send(true)
             let _ = w.commands.try_send(.Quit)
@@ -168,7 +176,9 @@ priv fn run_app(dir: str) needs { Mac, hades.accounts.Machine, ui.WindowHost, ui
             line.join_ok()
             accounts.join_ok()
             account.join_ok()
+            avatar.join_ok()
         }
+        hades.app.drop_avatars(move avatars)
         let Account { wires, up, stop, key: _ } = move a
         charon.client.drop_wires(move wires)
         hades.accounts.drop_up(move up)
@@ -178,7 +188,7 @@ priv fn run_app(dir: str) needs { Mac, hades.accounts.Machine, ui.WindowHost, ui
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, charon.client.Keychain, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Env.Snapshot, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { ui.WindowHost, hades.app.TitleBar, hades.app.AvatarDecoder, ui.desktop.DesktopSys, ui.desktop.Host.Live, charon.client.Keychain, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Env.Snapshot, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         let args = std.os.args()
         let dir = if args.len() > 0 { args[0].clone() } else { "${std.sys.Env.var("HOME") ?? "/var/empty"}/Library/Application Support/Hades" }
         let (why, file) = try {
