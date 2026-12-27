@@ -107,6 +107,30 @@ priv fn start_from_pull(w: Wires, ask: BackAsk, page: hades.github.PullPage, hea
     if !ask.text.is_empty() { record_back(w, id, .MessageSent(ask.text.clone())) }
 }
 
+/// The branch's newest commit and the base's, and what goes back to the team.
+priv struct BackGot { head: str, base: str, items: Vec<hades.core.SentItem> }
+
+/// The way a press and a round of the switch both go: the newest commits, then each ticked check
+/// with the end of its log, then the comments, all cut to what a model can read.
+priv fn gather_back(
+    dir: str, w: Wires, remote: HubRemote, g: hades.github.GitHub, rg: RepoGit, token: str, repo: str,
+    page: hades.github.PullPage, words: u64, checks: Vec<SentCheck>, comments: Vec<hades.core.SentItem>
+) -> std.Result<BackGot, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call } {
+    let r = remote_of(dir, rg.url.clone(), token.clone(), remote)
+    let (head, base) = match try hades.engine.fetch_pull(repo.clone(), r, page.line.number, page.line.base.clone(), { => !w.hub.is_closed() }) {
+        .Ok(got) => got,
+        .Err(e) => match e { hades.engine.RemoteError.Failed { why } => return .Err(safe_pull_line(why, 300)) },
+    }
+    if head != page.line.head { return .Err(PULL_SOMEBODY_ADDED.clone()) }
+    let items: Vec<hades.core.SentItem> = []
+    for c in checks {
+        let log = if c.job > 0u64 { hades.github.GitHub.log_end(g.clone(), rg.name.clone(), c.job) } else { "" }
+        items.push(check_item(c, log, log_room(words, checks.len())))
+    }
+    for it in comments { items.push(hades.core.SentItem { text: start_that_fits(it.text, ITEM_MOST), ..it.clone() }) }
+    .Ok(BackGot { head, base, items })
+}
+
 /// Which task the items go to, or none for a new one. `.Err` says why nothing may be sent.
 priv fn target_task(ask: BackAsk) -> std.Result<Option<hades.core.Task>, str> needs { sql.Db } {
     if !ask.task.is_empty() {
@@ -151,15 +175,11 @@ priv fn send_back(
             .Err(e) => { fail_answer(w, mut h, "send_back", ask.press, e); return }
         }
     }
-    let r = remote_of(dir, rg.url.clone(), token.clone(), remote)
-    let (head, base) = match try hades.engine.fetch_pull(ask.repo.clone(), r, ask.number, page.line.base.clone(), { => !w.hub.is_closed() }) {
+    let got = match gather_back(dir, w, remote, g, rg, token, ask.repo.clone(), page, words, ask.checks, ask.items) {
         .Ok(got) => got,
-        .Err(e) => {
-            match e { hades.engine.RemoteError.Failed { why } => back_failed(w, ask, safe_pull_line(why, 300)) }
-            return
-        }
+        .Err(why) => { back_failed(w, ask, why); return }
     }
-    if head != page.line.head { back_failed(w, ask, PULL_SOMEBODY_ADDED.clone()); return }
+    let BackGot { head, base, items } = got
     if bring {
         let .Some(t) = task else { return }
         match holds_both(t, head, base) {
@@ -172,12 +192,6 @@ priv fn send_back(
         }
         return
     }
-    let items: Vec<hades.core.SentItem> = []
-    for c in ask.checks {
-        let log = if c.job > 0u64 { hades.github.GitHub.log_end(g.clone(), rg.name.clone(), c.job) } else { "" }
-        items.push(check_item(c, log, log_room(words, ask.checks.len())))
-    }
-    for it in ask.items { items.push(hades.core.SentItem { text: start_that_fits(it.text, ITEM_MOST), ..it.clone() }) }
     match task {
         .Some(t) => record_back(w, t.id, .SentBack { text: ask.text.clone(), items }),
         .None => start_from_pull(w, ask, page, head, items),

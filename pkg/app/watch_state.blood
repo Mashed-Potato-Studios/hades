@@ -1,0 +1,105 @@
+/// The window's side of the switch: the press, what holds it, and the two notifications.
+namespace hades.app
+
+pub const WATCH_LABEL: str = "Keep fixing by itself"
+pub const WATCH_SENTENCE: str = "Hades sends failed checks and members' comments back to the team, up to 3 times. You still send the result."
+pub const WATCH_TRIED: str = "Tried 3 times. Look at it."
+pub const WATCH_LIMIT: str = "Today's limit is reached. It goes on tomorrow."
+pub const WATCH_CUT: str = "The conversation is too long to read whole, so Hades sends only failed checks."
+
+/// A notification that is to be shown. `task` is opened by a click on it.
+@derive(Eq, Show)
+pub struct WatchNote { pub task: str, pub body: str }
+
+@derive(Eq, Show)
+pub struct WatchState {
+    pub holds: Vec<(str, WatchHold)> = [],
+    /// The press whose event is not there yet.
+    pub pressed: Option<(str, bool)> = .None,
+    /// Tasks already named as tried, until their count begins again.
+    pub told: Vec<str> = [],
+    pub due: Vec<WatchNote> = [],
+    /// Set once a notification was shown, so clicks are asked for only then.
+    pub shown: bool = false,
+}
+
+priv fn watch_find(s: State, id: str) -> Option<hades.core.Task> { s.tasks.find { t => t.id == id } }
+
+priv fn watch_hold(s: State, id: str) -> WatchHold {
+    match (s.watch.holds.find { p => p.0 == id }) { .Some(p) => p.1.clone(), .None => WatchHold.None }
+}
+
+/// Whether the switch stopped after its rounds and there is something it would send.
+pub fn watch_tried(s: State, t: hades.core.Task) -> bool {
+    let .Some(p) = t.pull.clone() else { return false }
+    p.watched && t.status is .OnGitHub && p.tries >= hades.core.MAX_TRIES && watch_hold(s, t.id) is .Tried
+}
+
+/// The task's title for a notification. A task made from somebody's pull request is named by its
+/// number, because its title holds what they wrote.
+priv fn note_title(t: hades.core.Task) -> str {
+    let number = match t.pull { .Some(p) => p.number, .None => 0u64 }
+    if t.title.starts_with("Fix #$number: ") { "Pull request #$number" } else { safe_pull_line(t.title, 80) }
+}
+
+priv fn ready_after_round(t: hades.core.Task) -> bool {
+    let .Some(p) = t.pull.clone() else { return false }
+    p.tries > 0u64 && t.station is .Merge && t.status is .WaitingForPerson && !t.is_sent()
+}
+
+/// What a changed task means for the switch. Called before the window takes the new one.
+fn State.watch_task_changed(mut s: State, t: hades.core.Task) {
+    let watched = match t.pull { .Some(p) => p.watched, .None => false }
+    if s.watch.pressed is .Some(p) && p.0 == t.id && (p.1 == watched || t.pull is .None || t.is_finished()) {
+        s.watch.pressed = .None
+    }
+    let tries = match t.pull { .Some(p) => p.tries, .None => 0u64 }
+    if tries < hades.core.MAX_TRIES { s.watch.told = s.watch.told.filter { id => id != t.id } }
+    let was_ready = match watch_find(s, t.id) { .Some(old) => ready_after_round(old), .None => true }
+    if !was_ready && ready_after_round(t) {
+        s.watch.due.push(WatchNote { task: t.id.clone(), body: "${note_title(t)} is ready to send" })
+    }
+}
+
+fn State.take_watch_hold(mut s: State, task: str, hold: WatchHold) {
+    s.watch.holds = s.watch.holds.filter { p => p.0 != task }
+    s.watch.holds.push((task.clone(), hold.clone()))
+    let .Some(t) = watch_find(s, task) else { return }
+    if watch_tried(s, t) && !s.watch.told.contains(task.clone()) {
+        s.watch.told.push(task.clone())
+        s.watch.due.push(WatchNote { task: task.clone(), body: "${note_title(t)}: $WATCH_TRIED" })
+    }
+}
+
+/// Records the switch by the person. Nothing while an earlier press has no event yet.
+pub fn State.watch_press(mut s: State, task: str, on: bool) -> Vec<Command> {
+    if s.watch.pressed is .Some(_) { return [] }
+    let .Some(t) = watch_find(s, task) else { return [] }
+    let .Some(p) = t.pull.clone() else { return [] }
+    if p.watched == on || t.is_finished() { return [] }
+    s.watch.pressed = .Some((task.clone(), on))
+    [.RecordPull { task: task.clone(), person: true, body: .PullWatched { on } }]
+}
+
+/// The notifications to show now. While Hades' window is the active one there are none.
+pub fn State.take_notices(mut s: State) -> Vec<ui.desktop.Notification> {
+    let out: Vec<ui.desktop.Notification> = []
+    if !s.files.window_focused {
+        for n in s.watch.due {
+            out.push(ui.desktop.Notification { title: "Hades", body: n.body.clone(), identifier: .Some(n.task.clone()) })
+        }
+    }
+    s.watch.due = []
+    out
+}
+
+/// What a click on the notification with this identifier asks for.
+pub fn watch_click(s: State, identifier: str) -> Option<Msg> {
+    // It came from outside: the system hands back whatever a notification carried.
+    let good = try { ui.desktop.validate_notification_identifier(identifier)?; true } catch {
+        ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. }
+        | ui.desktop.Error.Failed { .. } => false
+    }
+    if !good || watch_find(s, identifier) is .None { return .None }
+    .Some(.OpenTask { id: identifier.clone() })
+}

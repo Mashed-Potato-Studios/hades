@@ -1,0 +1,267 @@
+/// The switch's rounds, against a small GitHub on 127.0.0.1 and real repositories.
+namespace hades.app
+
+priv const KF_STRANGER: str = "STRANGER-WORDS-for-the-switch"
+priv const KF_LOG_URL: str = "https://pipelines.blob.core.windows.net/log/7"
+
+/// What the pretend GitHub says about #43: the check's job, and whether it still runs.
+@derive(Eq, Show)
+priv struct KfPage { pub head: str, pub job: u64 = 7u64, pub running: bool = false }
+
+priv fn kf_said(id: str, who: str, text: str, member: bool) -> str {
+    let assoc = if member { "MEMBER" } else { "NONE" }
+    "{\"id\":\"$id\",\"body\":\"$text\",\"createdAt\":\"2020-01-01T00:00:00Z\",\"authorAssociation\":\"$assoc\",\"viewerDidAuthor\":false,\"author\":{\"login\":\"$who\",\"__typename\":\"User\"}}"
+}
+
+priv fn kf_page_json(p: KfPage) -> str {
+    let thread = "{\"id\":\"T1\",\"isResolved\":false,\"isOutdated\":false,\"path\":\"b.txt\",\"line\":1,\"viewerCanReply\":true,\"viewerCanResolve\":true,\"comments\":{\"nodes\":[${kf_said("r0", "ines", "This loop can run forever.", true)},${kf_said("r2", "eve", KF_STRANGER, false)}]}}"
+    let done = if p.running { "\"status\":\"IN_PROGRESS\",\"conclusion\":null" } else { "\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\"" }
+    let rollup = if p.running { "PENDING" } else { "FAILURE" }
+    let check = "{\"__typename\":\"CheckRun\",\"id\":\"C${p.job}\",\"databaseId\":${p.job},\"name\":\"tests\",$done,\"detailsUrl\":\"https://github.com/x\",\"isRequired\":true}"
+    "{\"data\":{\"repository\":{\"pullRequest\":{\"id\":\"PR_43\",\"number\":43,\"title\":\"Add tide charts\",\"url\":\"https://github.com/you/tidepool/pull/43\",\"body\":\"\",\"state\":\"OPEN\",\"isDraft\":false,\"updatedAt\":\"2020-01-01T00:00:00Z\",\"headRefOid\":\"${p.head}\",\"headRefName\":\"show-tides\",\"baseRefName\":\"main\",\"baseRefOid\":\"b\",\"isCrossRepository\":false,\"viewerDidAuthor\":false,\"viewerCanUpdate\":true,\"mergeStateStatus\":\"CLEAN\",\"isMergeQueueEnabled\":false,\"reviewDecision\":\"\",\"mergeCommit\":null,\"author\":{\"login\":\"maya\"},\"comments\":{\"nodes\":[${kf_said("c1", "nadia", "Keep the labels.", true)}]},\"reviews\":{\"nodes\":[]},\"reviewThreads\":{\"nodes\":[$thread]},\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"$rollup\",\"contexts\":{\"totalCount\":1,\"nodes\":[$check]}}}}]}}}}}"
+}
+
+priv layer KfGitHub(page: KfPage, log: std.sync.Channel<str>): http.App needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_lossy(req.path())
+        let body = std.text.from_utf8_lossy(req.body_bytes())
+        let _ = log.try_send("$path $body")
+        if path.ends_with("/logs") { return http.Response.text(302, "").with_header("Location", KF_LOG_URL) }
+        if path == "/log/7" { return http.Response.text(200, "2020-01-01T00:00:00.0000000Z the tide test failed\n") }
+        if path != "/graphql" { return http.Response.empty(404) }
+        let root = std.json.Value.parse(body) ?? .Null
+        let query = match root.get("query") ?? .Null { .Str { value } => value.clone(), _ => "" }
+        if query == hades.github.ONE_QUERY { return hs_json(200, kf_page_json(page)) }
+        if query == hades.github.LIST_QUERY {
+            return hs_json(200, "{\"data\":{\"repository\":{\"id\":\"R_1\",\"nameWithOwner\":\"you/tidepool\",\"isPrivate\":true,\"viewerPermission\":\"WRITE\",\"viewerDefaultMergeMethod\":\"MERGE\",\"mergeCommitAllowed\":true,\"squashMergeAllowed\":true,\"defaultBranchRef\":{\"name\":\"main\"},\"pullRequests\":{\"totalCount\":0,\"nodes\":[]}}}}")
+        }
+        http.Response.empty(404)
+    }
+}
+
+/// The same moment a day later.
+priv layer NextDay: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + 86_400_000_000_000i64 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+/// A hub as it is just after it started: it remembers nothing.
+priv fn kf_hub() -> HubRun {
+    HubRun {
+        look: Look {}, login: "maya", stopped: false, wait_until: 0u64,
+        last_list: .None, last_page: .None, last_page_repo: "", last_page_number: 0u64,
+        last_page_seen_s: 0u64, last_diff: "", diff_of: .None, not_found: [],
+        last_look_s: 0u64, last_problem: "", look_trouble: false
+    }
+}
+
+/// What one look led to.
+priv struct KfRan {
+    pub rounds: Vec<(str, hades.core.Body)> = []
+    pub holds: Vec<WatchHold> = []
+    pub log: Vec<str> = []
+    pub shown: str = ""
+}
+
+priv fn kf_look(dir: str, port: u16, repo: HsRepo, page: KfPage, mut h: HubRun, bare: str = "") -> KfRan needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost, charon.crypto.System, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { sql.Error, hades.engine.StoreError } {
+    let w = new_wires()
+    let log = std.sync.Channel.unbounded<str>()
+    let from = if bare.is_empty() { repo.bare.clone() } else { bare.clone() }
+    let hr = HubRemote { url: "file://$from", allow_file: true }
+    let looked = provide { KfGitHub(page.clone(), log), http.Call.Loopback, HsBrowser } {
+        kf_once(dir.clone(), hs_places(port), w, mut h, hr.clone()) ?? false
+    }
+    let out = KfRan { log: if looked { [] } else { ["the look failed"] } }
+    for c in hs_drain_cmds(w) {
+        out.shown.push(std.text.show(c.clone()))
+        if c is .RecordPull { task, person, body, .. } {
+            if body is .SentBack { .. } {
+                assert !person
+                out.rounds.push((task.clone(), body.clone()))
+            }
+        }
+    }
+    while w.news.try_recv() is .Ok(n) {
+        out.shown.push(std.text.show(n.clone()))
+        if n is .Hub(.Watch { hold, .. }) { out.holds.push(hold.clone()) }
+    }
+    for l in hs_drain(log) { out.log.push(l.clone()) }
+    for l in out.log { out.shown.push(l.clone()) }
+    std.sync.Channel.release(move log)
+    drop_wires(move w)
+    out
+}
+
+priv fn kf_once(dir: str, places: hades.connect.Places, w: Wires, mut h: HubRun, remote: HubRemote) -> bool needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Call, ui.desktop.CredentialHost, charon.crypto.System } fails { sql.Error, hades.engine.StoreError } {
+    hub_look(dir, places, w, mut h, remote)?
+    true
+}
+
+priv fn kf_task() -> hades.core.Task needs { sql.Db } {
+    match current_task("t1") { .Some(t) => t, .None => hades.core.Task { id: "none", title: "", repo: "", base_branch: "", base_commit: "" } }
+}
+
+priv fn kf_record(who: hades.core.Actor, body: hades.core.Body) -> bool needs { sql.Db, std.sys.Clock } {
+    try { let _ = hades.engine.record("dev", kf_task(), who, body.clone())?; true } catch { _ => false }
+}
+
+priv fn kf_switch(on: bool) -> bool needs { sql.Db, std.sys.Clock } { kf_record(hades.core.person("dev"), .PullWatched { on }) }
+
+/// A new commit of the team's, which GitHub then has as the pull request's head.
+priv fn kf_commit(r: HsRepo, n: u64) -> str needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Env } fails { hades.engine.GitError, std.sys.IoError } {
+    assert hs_sh("cd '${r.repo}' && git checkout -q hades/t1 && echo $n > round$n.txt && git add . && git commit -qm round$n && git push -qf 'file://${r.bare}' HEAD:refs/heads/show-tides HEAD:refs/pull/43/head && git checkout -q main")
+    hades.engine.commit_id(hades.engine.repo_place(r.repo.clone()), "refs/heads/hades/t1")?
+}
+
+/// The team does its work and the person sends it: the task is at GitHub again.
+priv fn kf_team_and_update(head: str) needs { sql.Db, std.sys.Clock, std.r#test.Asserts } {
+    assert kf_record(hades.core.agent("builder"), .Committed(head.clone()))
+    assert kf_record(hades.core.engine(), .TestFinished { commit: head.clone(), exit_code: 0, output: "" })
+    assert kf_record(hades.core.agent("reviewer"), .Approved { station: .Review, commit: head.clone() })
+    assert kf_record(hades.core.person("dev"), .PullUpdated(head.clone()))
+}
+
+priv fn kf_ready(root: str) -> (HsRepo, str) needs { std.r#test.Asserts, sql.Db, sql.sqlite.Sqlite, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost } fails { std.sys.IoError, hades.engine.GitError, sql.Error } {
+    let (r, dir) = hw_ready(root)?
+    hs_put_record(400_000)
+    hw_open_pull(r)?
+    (r, dir)
+}
+
+test "one round: failed checks and members' words go back once, and nothing of a stranger's" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-watch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (r, dir) = kf_ready(tmp.path())?
+        let h = kf_hub()
+        let off = kf_look(dir.clone(), 4591, r, KfPage { head: r.head.clone() }, mut h)?
+        assert off.rounds.is_empty()
+        assert kf_switch(true)
+        let waiting = kf_look(dir.clone(), 4591, r, KfPage { head: r.head.clone(), running: true }, mut h)?
+        assert waiting.rounds.is_empty()
+        // Another project is on show: the watched task is asked about all the same.
+        h.look = Look { repo: "${tmp.path()}/elsewhere", number: 0u64, front: false }
+        let ran = kf_look(dir.clone(), 4591, r, KfPage { head: r.head.clone() }, mut h)?
+        assert ran.rounds.len() == 1u64
+        let .SentBack { text, items } = ran.rounds[0].1.clone() else { assert false; return }
+        assert text == ""
+        assert std.text.join([i.id.clone() for i in items], " ") == "check:7 comment:c1 thread:T1"
+        assert items[0].text.contains("the tide test failed")
+        assert !ran.shown.contains(KF_STRANGER)
+        for i in items { assert !i.text.contains(KF_STRANGER) }
+        assert !ran.shown.contains(HS_TOKEN) && !ran.shown.contains(HS_REFRESH) && !hs_tree_has(dir.clone(), HS_TOKEN) && !hs_tree_has(r.repo.clone(), HS_TOKEN)
+        // A second look before the desk has written it starts nothing and reads no log again.
+        let again = kf_look(dir.clone(), 4591, r, KfPage { head: r.head.clone() }, mut h)?
+        assert again.rounds.is_empty() && hs_count(again.log, "/logs") == 0u64
+        assert kf_record(hades.core.engine(), ran.rounds[0].1.clone())
+        let t = kf_task()
+        assert t.station is .Build
+        assert !std.text.show(t).contains(KF_STRANGER) && !std.text.show(hs_load("t1")).contains(KF_STRANGER)
+        // Started again in the middle: the task is not at GitHub, so nothing begins.
+        let fresh = kf_hub()
+        let later = kf_look(dir.clone(), 4591, r, KfPage { head: r.head.clone(), job: 8u64 }, mut fresh)?
+        assert later.rounds.is_empty()
+    }
+}
+
+test "three rounds, then it says so once, again after a restart, and the switch begins the count anew" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-watch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (r, dir) = kf_ready(tmp.path())?
+        let h = kf_hub()
+        assert kf_switch(true)
+        let head = r.head.clone()
+        for job in [7u64, 8u64, 9u64] {
+            let ran = kf_look(dir.clone(), 4592, r, KfPage { head: head.clone(), job }, mut h)?
+            assert ran.rounds.len() == 1u64
+            assert kf_record(hades.core.engine(), ran.rounds[0].1.clone())
+            head = kf_commit(r, job)?
+            kf_team_and_update(head.clone())
+        }
+        // Nothing to send yet: no word about having tried.
+        let quiet = kf_look(dir.clone(), 4592, r, KfPage { head: head.clone(), job: 9u64 }, mut h)?
+        assert quiet.rounds.is_empty() && !quiet.holds.contains(.Tried)
+        let fourth = kf_look(dir.clone(), 4592, r, KfPage { head: head.clone(), job: 10u64 }, mut h)?
+        assert fourth.rounds.is_empty() && fourth.holds == [WatchHold.Tried]
+        let same = kf_look(dir.clone(), 4592, r, KfPage { head: head.clone(), job: 10u64 }, mut h)?
+        assert same.rounds.is_empty() && same.holds.is_empty()
+        let fresh = kf_hub()
+        let restarted = kf_look(dir.clone(), 4592, r, KfPage { head: head.clone(), job: 10u64 }, mut fresh)?
+        assert restarted.holds == [WatchHold.Tried]
+        assert kf_switch(true)
+        let anew = kf_look(dir.clone(), 4592, r, KfPage { head: head.clone(), job: 10u64 }, mut fresh)?
+        assert anew.rounds.len() == 1u64 && anew.holds == [WatchHold.None]
+    }
+}
+
+test "today's limit holds a round, and the next day it goes on by itself" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-watch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (r, dir) = kf_ready(tmp.path())?
+        save_config(dir.clone(), Config { day_tokens: 1000, ..default_config("dev") })?
+        let _ = hades.engine.append("dev", "t9", hades.core.agent("builder"), .TokensUsed { input: 900, output: 200 })?
+        assert kf_switch(true)
+        let h = kf_hub()
+        let held = kf_look(dir.clone(), 4593, r, KfPage { head: r.head.clone() }, mut h)?
+        assert held.rounds.is_empty() && held.holds == [WatchHold.DayLimit] && hs_count(held.log, "/logs") == 0u64
+        assert kf_task().pull.clone() is .Some(p) && p.tries == 0u64
+        provide { NextDay } {
+            let next = kf_look(dir.clone(), 4593, r, KfPage { head: r.head.clone() }, mut h)?
+            assert next.rounds.len() == 1u64 && next.holds == [WatchHold.None]
+        }
+    }
+}
+
+test "switched off while the team works: what has begun finishes, and no other round follows" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-watch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (r, dir) = kf_ready(tmp.path())?
+        let h = kf_hub()
+        assert kf_switch(true)
+        let ran = kf_look(dir.clone(), 4594, r, KfPage { head: r.head.clone() }, mut h)?
+        assert kf_record(hades.core.engine(), ran.rounds[0].1.clone())
+        assert kf_switch(false)
+        let head = kf_commit(r, 1u64)?
+        kf_team_and_update(head.clone())
+        let after = kf_look(dir.clone(), 4594, r, KfPage { head, job: 8u64 }, mut h)?
+        assert after.rounds.is_empty()
+    }
+}
+
+test "what could not be fetched is said once and counts no try, and another address waits" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-watch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (r, dir) = kf_ready(tmp.path())?
+        let h = kf_hub()
+        assert kf_switch(true)
+        let gone = "${tmp.path()}/gone.git"
+        let failed = kf_look(dir.clone(), 4595, r, KfPage { head: r.head.clone() }, mut h, gone.clone())?
+        assert failed.rounds.is_empty() && failed.holds.len() == 1u64 && failed.holds[0] is .Why { .. }
+        let still = kf_look(dir.clone(), 4595, r, KfPage { head: r.head.clone() }, mut h, gone)?
+        assert still.rounds.is_empty() && still.holds.is_empty()
+        assert kf_task().pull.clone() is .Some(p) && p.tries == 0u64
+        assert hs_sh("git -C '${r.repo}' remote set-url origin https://github.com/you/other")
+        let other = kf_look(dir.clone(), 4595, r, KfPage { head: r.head.clone() }, mut h)?
+        assert other.rounds.is_empty() && other.holds == [WatchHold.Why { text: PULL_ADDRESS_CHANGED }]
+    }
+}
+
+priv fn kf_event(move body: hades.core.Body) -> hades.core.Event {
+    hades.core.Event { event_id: "e", task_id: "t1", actor: hades.core.person("dev"), at_ms: 0, version: 1u64, body }
+}
+
+test "the branch's earlier commits are stale, and the one Hades sent last is not" {
+    let events: Vec<hades.core.Event> = [
+        kf_event(.PullTaskCreated { title: "T", repo: "/r", base_branch: "main", base_commit: "b0", local_network: false, number: 43u64, url: "u", branch: "b", items: [] }),
+        kf_event(.PullUpdated("c1")), kf_event(.PullUpdated("c2")),
+    ]
+    assert older_heads(events, "c2") == ["b0", "c1"]
+    assert older_heads(events, "c1") == ["b0", "c2"]
+}
