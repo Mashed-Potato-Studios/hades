@@ -37,6 +37,41 @@ priv fn is_plain_id(id: str) -> bool {
     bytes[0] != '-'
 }
 
+/// How often to try again while other tasks' worktrees are being made, 50 milliseconds apart.
+priv const WORKTREE_TRIES: u64 = 40
+
+/// git reads the record of every worktree, and fails on one that another task's git has made only halfway.
+priv fn met_half_made(said: str) -> bool { said.contains("/worktrees/") && said.contains("commondir") }
+
+/// Every worktree of the repository, as `git worktree list --porcelain -z` prints them.
+fn worktree_list(repo: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let args: Vec<str> = ["worktree", "list", "--porcelain", "-z"]
+    for _ in 1..WORKTREE_TRIES {
+        let r = git_raw(repo_place(repo), args.clone(), true)?
+        if r.code == 0 { return r.text }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    git_read(repo_place(repo), args)?
+}
+
+priv fn add_worktree(t: hades.core.Task, worktree: str, branch: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, GitError } {
+    let place = repo_place(t.repo)
+    for n in 1..WORKTREE_TRIES + 1 {
+        let all: Vec<str> = ["worktree", "add", "--quiet"]
+        // A crash can leave git's record of a worktree whose folder is gone. Only this task's own record is
+        // replaced: `worktree prune` would also take the one that another task is making at this moment.
+        if std.sys.Fs.exists("${t.repo}/.git/worktrees/${t.id}")? { all.push("--force"); all.push("--force") }
+        // An attempt that failed may have made the branch already.
+        let exists = git_asks(place, ["show-ref", "--verify", "--quiet", "refs/heads/$branch"])?
+        let args: Vec<str> = if exists { [worktree.clone(), branch.clone()] } else { ["-b", branch.clone(), worktree.clone(), t.base_commit.clone()] }
+        for a in args { all.push(a.clone()) }
+        let r = git_raw(place, all.clone())?
+        if r.code == 0 { return }
+        if n == WORKTREE_TRIES || !met_half_made(r.text) { fail .Failed { command: std.text.join(all, " "), detail: r.text.trim() } }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
 /// Opens the task's worktree, creating it at `base_commit` the first time.
 pub fn open_workspace(data_dir: str, t: hades.core.Task) -> Workspace needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, GitError } {
     if !is_plain_id(t.id) { fail GitError.Failed { command: "open workspace", detail: "unusable task ID" } }
@@ -46,15 +81,7 @@ pub fn open_workspace(data_dir: str, t: hades.core.Task) -> Workspace needs { st
     let worktree = "$root/worktrees/${t.id}"
     let branch = "hades/${t.id}"
     let place = repo_place(t.repo)
-    if !std.sys.Fs.exists(worktree)? {
-        // A crash can leave git's record of a worktree whose folder is gone.
-        let _ = git(place, ["worktree", "prune"])?
-        let exists = git_asks(place, ["show-ref", "--verify", "--quiet", "refs/heads/$branch"])?
-        let args: Vec<str> = if exists { [worktree.clone(), branch.clone()] } else { ["-b", branch.clone(), worktree.clone(), t.base_commit.clone()] }
-        let all: Vec<str> = ["worktree", "add", "--quiet"]
-        for a in args { all.push(a.clone()) }
-        let _ = git(place, all)?
-    }
+    if !std.sys.Fs.exists(worktree)? { add_worktree(t, worktree, branch)? }
     let private_dir = "$root/private/${t.id}"
     let temp_dir = short_temp(private_dir, std.sys.Env.var("TMPDIR") ?? "")
     let w = Workspace { task_id: t.id.clone(), branch, git_dir: "${t.repo}/.git/worktrees/${t.id}", worktree, private_dir, temp_dir }
