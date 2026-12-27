@@ -33,11 +33,20 @@ Your system enforces the rules about files and network, not the agent's good wil
 
 **The terminal is yours.** It is an ordinary terminal with all your rights. No agent types in it.
 
+## GitHub
+
+If you connect GitHub, only Hades itself talks to it. Agents never get the sign-in, and their commands cannot reach GitHub.
+
+- **You press.** Hades sends, answers, approves and merges only when you do.
+- **You choose the projects.** Hades can write to the projects you pick on GitHub, so pick only those you need.
+- **Strangers have to go through you.** Comments by people outside the project reach an agent only when you tick them.
+- **Automation files are shown in red.** They run on GitHub and may use the project's passwords, so Hades asks you to read them before it sends them.
+
 ## After the merge
 
 The closed folder protects you while the agents work. Once you merge and start the program yourself, the code runs with your rights, like any other code. This is the moment that matters most, so read the changes. Hades warns you when an agent changed the tests.
 
-Text can also mislead an agent. A file in your project or a page it looks at may hold instructions meant for it. The rules above hold even then, but the code it hands you may be worse.
+Text can also mislead an agent. A file in your project, a page it looks at or a comment on GitHub may hold instructions meant for it. The rules above hold even then, but the code it hands you may be worse.
 
 ## Tell us about a hole
 
