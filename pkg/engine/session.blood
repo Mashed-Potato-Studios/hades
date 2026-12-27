@@ -25,6 +25,9 @@ pub struct Settings {
     pub day_tokens: u64 = 5_000_000
 }
 
+/// How often in a row a tool may fail in exactly the same way before the task waits for a person.
+priv const SAME_FAILURES: u64 = 10
+
 /// How much of each end of a diff a reviewer sees.
 priv const DIFF_HALF: u64 = 100_000
 
@@ -51,6 +54,9 @@ priv struct Session {
     told: u64
     /// How many pictures this session has sent to the model.
     pictures: u64
+    /// The last tool use if it failed, with what came of it, and how often in a row it failed just so.
+    failure: str
+    failures: u64
     /// Set after a provider refuses a picture; none is sent again in this session.
     no_pictures: bool
 }
@@ -290,6 +296,15 @@ priv fn Session.use_tool(mut s: Session, config: Settings, call: ToolCall) -> Di
     }
 }
 
+/// Counts failures that repeat without anything else between them. No limit of turns catches these,
+/// and each one costs the person tokens.
+priv fn Session.is_stuck(mut s: Session, c: ToolCall, output: str, failed: bool) -> bool {
+    let now = if failed { "${c.name}\n${c.input}\n$output" } else { "" }
+    s.failures = if !failed { 0 } else if now == s.failure { s.failures + 1 } else { 1 }
+    s.failure = now
+    s.failures >= SAME_FAILURES
+}
+
 /// Runs the reply's tools in order. Returns `false` once the session is over.
 priv fn Session.use_tools(mut s: Session, config: Settings, calls: Vec<ToolCall>) -> bool needs { sql.Db, Page, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
     let results: Vec<ToolResult> = []
@@ -300,6 +315,10 @@ priv fn Session.use_tools(mut s: Session, config: Settings, calls: Vec<ToolCall>
             .Result { output, failed, picture } => {
                 let safe = without_keys(config, output)
                 if !s.log(.ToolFinished { call_id: c.id.clone(), output: shorten(safe, CLIP_HALF), failed })? { return false }
+                if s.is_stuck(c, output, failed) {
+                    s.stop(config, "The ${s.me.id} tried the same thing $SAME_FAILURES times, and it failed in the same way each time. Say what to do differently, then resume.")?
+                    return false
+                }
                 results.push(ToolResult { call_id: c.id.clone(), output: shorten(safe, SHOWN_HALF), failed, picture })
             }
         }
@@ -502,7 +521,7 @@ pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Se
         }
         let policy = SandboxPolicy { worktree_writable: t.station is .Build, ..policy_of(w, t, config.toolchains) }
         let running = record(device, t, me, .StationStarted(t.station))?
-        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, talk: [], extra: "", summary: "", held: 0, sum_from: SUMMARY_FROM, pictures: 0, no_pictures: false }
+        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, talk: [], extra: "", summary: "", held: 0, sum_from: SUMMARY_FROM, pictures: 0, failure: "", failures: 0, no_pictures: false }
         let problem = try {
             s.run(config, a, on_text)?
             ""
