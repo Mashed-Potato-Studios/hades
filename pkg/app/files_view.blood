@@ -3,6 +3,10 @@ namespace hades.app
 
 priv const TREE_ROW_H: f32 = 24.0
 priv const CODE_ROW_H: f32 = 19.0
+/// The line numbers and the space after them.
+priv const CODE_NO_W: f32 = 50.0
+/// From this width the tree stands beside the file.
+priv const FILES_SPLIT_AT: f32 = 440.0
 
 priv fn list_at(scroll: f32, row_h: f32, view_h: f32, count: u64) -> ui.ListAt {
     if count == 0u64 { return ui.ListAt.none() }
@@ -125,20 +129,24 @@ priv fn draw_tree_row(s: State, r: FilesRow, i: u64, searching: bool, mine_row: 
     }
 }
 
-priv fn draw_code(s: State, h: f32, mut v: ui.View<Msg>) {
+priv fn draw_code(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     if s.files.code.len() == 0u64 {
         let quiet = quiet_ink(mut v)
         v.text_box("blank", "This file is empty.", .Fill, .Hug, quiet)
         return
     }
     let view_h = std.num.max(0.0, h - 62.0)
-    let at = list_at(s.files.scroll_code, CODE_ROW_H, view_h, s.files.code.len())
-    let most = std.num.max(0.0, s.files.code.len().to_f32() * CODE_ROW_H - view_h)
+    let ten = v.measure_text("0000000000", ui.Font.sized(12.0, ui.FACE_MONO))
+    let cols = if ten > 0.0 { std.f32.floor(std.num.max(10.0, w - CODE_NO_W) * 10.0 / ten).to_u64() } else { 80u64 }
+    let (_, count) = code_rows(s.files.code, cols, 0u64, 0u64)
+    let at = list_at(s.files.scroll_code, CODE_ROW_H, view_h, count)
+    let (rows, _) = code_rows(s.files.code, cols, at.first, at.end)
+    let most = std.num.max(0.0, count.to_f32() * CODE_ROW_H - view_h)
     let num_st = v.style(ui.Style { color: .Some(muted().with_alpha(0.7)), font: ui.Font.aligned(11.0, ui.FACE_MONO, ui.TextAlign.Right) })
     v.list("code", ui.Box { w: .Fill, h: .Fill }, at, |mut v| {
         for i in at.first..at.end {
-            let line = s.files.code[i].clone()
-            draw_code_line(line, num_st, mut v)
+            let r = rows[i - at.first]
+            draw_file_row(s.files.code[r.line], r, i, num_st, mut v)
         }
     })
     v.on_input { move e => match e.kind {
@@ -147,14 +155,18 @@ priv fn draw_code(s: State, h: f32, mut v: ui.View<Msg>) {
     } }
 }
 
-priv fn draw_code_line(line: FilesCodeLine, num_st: ui.StyleId, mut v: ui.View<Msg>) {
+/// One row of code. Only the first row of a line has its number.
+priv fn draw_file_row(line: FilesCodeLine, r: FilesCodeRow, i: u64, num_st: ui.StyleId, mut v: ui.View<Msg>) {
     let clip = v.style(ui.Style { clip_children: true })
-    v.row_ix(line.no - 1u64, ui.Box { w: .Fill, h: .Fixed { pt: CODE_ROW_H }, gap: 0.0, align: .Start, style: clip }) { mut v =>
-        v.text_box("no", "${line.no}", .Fixed { pt: 40.0 }, .Hug, num_st)
+    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: CODE_ROW_H }, gap: 0.0, align: .Start, style: clip }) { mut v =>
+        v.text_box("no", if r.start == 0u64 { "${line.no}" } else { "" }, .Fixed { pt: 40.0 }, .Hug, num_st)
         v.text("pad", " ", num_st)
         for j in 0..line.runs.len() {
             let run = line.runs[j]
-            v.text("s$j", line.text[run.start..run.end], ink(mut v, tone_color(run.tone), 12.0, ui.FACE_MONO))
+            let from = std.num.max(run.start, r.start)
+            let to = std.num.min(run.end, r.end)
+            if from >= to { continue }
+            v.text("s$j", line.text[from..to], ink(mut v, tone_color(run.tone), 12.0, ui.FACE_MONO))
         }
     }
 }
@@ -193,9 +205,9 @@ priv fn draw_conflict(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_view_file(s: State, h: f32, mut v: ui.View<Msg>) {
+priv fn draw_view_file(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     match s.files.shown {
-        .Text { .. } => draw_code(s, h, mut v),
+        .Text { .. } => draw_code(s, w, h, mut v),
         .Loading => v.text_box("loading", "Reading the file.", .Fill, .Hug, quiet_ink(mut v)),
         .TooLarge { bytes } => v.text_box("too_large", "This file is too large to show ($bytes bytes).", .Fill, .Hug, quiet_ink(mut v)),
         .Binary { bytes } => v.text_box("binary", "This file is binary ($bytes bytes).", .Fill, .Hug, quiet_ink(mut v)),
@@ -204,8 +216,7 @@ priv fn draw_view_file(s: State, h: f32, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_file_pane(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
-    let narrow = w < 560.0
+priv fn draw_file_pane(s: State, w: f32, h: f32, narrow: bool, mut v: ui.View<Msg>) {
     v.col("file", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
         if s.files.path.is_empty() {
             v.text_box("choose", "Choose a file to read.", .Fill, .Hug, quiet_ink(mut v))
@@ -220,7 +231,7 @@ priv fn draw_file_pane(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
                 v.editor_in("editor", "File text", .Fill, .Fill, ui.Font.sized(12.0, ui.FACE_MONO), d.doc, d.owner)
             }
         } else {
-            draw_view_file(s, h, mut v)
+            draw_view_file(s, w, h, mut v)
         }
     }
 }
@@ -237,19 +248,20 @@ pub fn draw_files_tool(s: State, w: f32, h: f32, mut v: ui.View<Msg>) {
     let pad = tool_pad(mut v)
     if s.files.editing is .Some(_) { v.key(.Char { ch: 115u32 }, ui.Mods { cmd: true }, .Files(.Save)) }
     v.col("files_tool", ui.Box { w: .Fill, h: .Fill, style: pad, gap: 8.0 }) { mut v =>
-        let narrow = w < 560.0
+        let narrow = w < FILES_SPLIT_AT
+        let inner = w - TOOL_PAD_X * 2.0
         if narrow && !s.files.narrow_tree && !s.files.path.is_empty() {
-            draw_file_pane(s, w, h, mut v)
+            draw_file_pane(s, inner, h, true, mut v)
         } else if narrow {
             draw_tree(s, h, mut v)
         } else {
-            let tree_w = if w < 720.0 { 200.0 } else { 240.0 }
+            let tree_w = if w < 560.0 { 160.0 } else if w < 720.0 { 200.0 } else { 240.0 }
             v.row("split", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
                 v.col("tree_col", ui.Box { w: .Fixed { pt: tree_w }, h: .Fill }) { mut v =>
                     draw_tree(s, h, mut v)
                 }
                 v.col("file_col", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    draw_file_pane(s, w - tree_w - 10.0, h, mut v)
+                    draw_file_pane(s, inner - tree_w - 10.0, h, false, mut v)
                 }
             }
         }
