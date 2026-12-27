@@ -1,0 +1,283 @@
+/// Drawing a field with several lines, and turning keys and the pointer into what it should do.
+namespace hades.app
+
+priv const WORDS_PAD: f32 = 8.0
+
+/// How one field is shown. `width` is what it has on screen, `cols` breaks lines as reading code
+/// does, and a field with `fill_h` takes all its parent's height, which is about that much.
+pub struct WordsSpec {
+    pub key: str
+    pub name: str
+    pub width: f32
+    pub rows_max: u64 = 1u64
+    pub fill_h: f32 = 0.0
+    pub cols: u64 = 0u64
+}
+
+priv struct WordsRow { at: u64, span: WordsSpan, stops: Vec<WordsStop> }
+
+/// What the lines that were drawn say, kept for the events that come before the next drawing.
+priv struct WordsSeen {
+    at: WordsAt
+    rows: Vec<WordsRow>
+    rev: u64
+    caret: u64
+    top: u64
+    most: u64
+    dragging: bool
+    composing: bool
+    x: f32
+    y: f32
+}
+
+priv fn words_msg(s: WordsSeen, e_x: f32, e_y: f32, move act: WordsAct) -> ui.Reply<Msg> {
+    .Send(.Words(WordsMsg { at: s.at.clone(), act, top: s.top, x: e_x + s.x, y: e_y + s.y }))
+}
+
+priv fn words_row_index(s: WordsSeen, at: u64) -> Option<u64> {
+    for i in 0..s.rows.len() { if s.rows[i].at == at { return .Some(i) } }
+    .None
+}
+
+/// The place under the pointer. Above or below what was drawn it is the nearest drawn line.
+priv fn words_under(s: WordsSeen, x: f32, y: f32) -> u64 {
+    if s.rows.is_empty() { return 0u64 }
+    let line = std.f32.floor((y - WORDS_PAD) / WORDS_LINE_H) + s.top.to_f32()
+    let want = if line <= 0.0 { 0u64 } else { line.to_u64() }
+    let best = 0u64
+    let gap = std.u64.MAX
+    for i in 0..s.rows.len() {
+        let at = s.rows[i].at
+        let d = if at > want { at - want } else { want - at }
+        if d < gap { gap = d; best = i }
+    }
+    words_hit(s.rows[best].stops, x - WORDS_PAD)
+}
+
+/// The line the caret is on, among the drawn ones.
+priv fn words_caret_row(s: WordsSeen) -> u64 {
+    let found = 0u64
+    for i in 0..s.rows.len() { if s.rows[i].span.start <= s.caret { found = i } }
+    found
+}
+
+/// Where Up, Down, Home and End go: only the drawn lines know that.
+priv fn words_line_move(s: WordsSeen, key: ui.KeyIn) -> Option<u64> {
+    if s.rows.is_empty() { return .None }
+    let i = words_caret_row(s)
+    let row = s.rows[i]
+    match key {
+        .Home => return .Some(row.stops[0].at),
+        .End => return .Some(row.stops[row.stops.len() - 1u64].at),
+        _ => {}
+    }
+    let up = key is .Up
+    let next = if up { if row.at == 0u64 { return .Some(row.span.start) } else { row.at - 1u64 } } else { row.at + 1u64 }
+    let .Some(j) = words_row_index(s, next) else { return .Some(if up { row.span.start } else { row.span.end }) }
+    .Some(words_hit(s.rows[j].stops, words_x(row.stops, s.caret)))
+}
+
+priv fn words_key(s: WordsSeen, key: ui.KeyIn, mods: ui.Mods) -> Option<WordsAct> {
+    // The composing keyboard has these keys while something is being composed.
+    if s.composing { return .None }
+    let plain = !mods.cmd && !mods.ctrl && !mods.opt
+    if key is .Enter { return if plain { .Some(.Enter) } else { .None } }
+    if key is .Space { return if !mods.cmd && !mods.ctrl { .Some(.Text { text: " " }) } else { .None } }
+    // To the start and the end of the whole text: Command with an arrow on a Mac, Ctrl with Home
+    // or End elsewhere. Both arrive here as `cmd`.
+    if mods.cmd && !mods.opt && (key is .Up || key is .Down || key is .Home || key is .End) {
+        return .Some(.Ends { end: key is .Down || key is .End, extend: mods.shift })
+    }
+    if (key is .Up || key is .Down) && !mods.cmd && !mods.ctrl && !mods.opt {
+        return match words_line_move(s, key) {
+            .Some(at) => .Some(.Place { at, rev: s.rev, extend: mods.shift })
+            .None => .None
+        }
+    }
+    match ui.edit_key(key, mods) {
+        .Pass => .None
+        .Move { unit, right, extend } => {
+            if unit is .Line {
+                let .Some(at) = words_line_move(s, if right { ui.KeyIn.End } else { ui.KeyIn.Home }) else { return .None }
+                .Some(.Place { at, rev: s.rev, extend })
+            } else {
+                .Some(.Step { unit, right, extend })
+            }
+        }
+        .Delete { unit, right } => .Some(.Delete { unit, right })
+        .SelectAll => .Some(.SelectAll)
+        .Copy => .Some(.Copy)
+        .Cut => .Some(.Cut)
+        .Paste => .Some(.Paste)
+        .Undo => .Some(.Undo)
+        .Redo => .Some(.Redo)
+    }
+}
+
+priv fn words_reply(s: WordsSeen, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    let (x, y) = (e.rect.x, e.rect.y)
+    match e.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            let at = words_under(s, e.x, e.y)
+            if clicks == 2u32 { words_msg(s, x, y, .Word { at, rev: s.rev }) }
+            else { words_msg(s, x, y, .Press { at, rev: s.rev, extend: e.mods.shift }) }
+        }
+        .Move => {
+            if !s.dragging { return .Pass }
+            words_msg(s, x, y, .Place { at: words_under(s, e.x, e.y), rev: s.rev, extend: true })
+        }
+        // Sent even when the drawing did not see the press yet, so no drag is left over.
+        .Up { .. } => words_msg(s, x, y, .Release)
+        .Cancel => words_msg(s, x, y, .Release)
+        .Wheel { dy, .. } => {
+            if s.most == 0u64 { return .Pass }
+            words_msg(s, x, y, .Scroll { dy, most: s.most })
+        }
+        .Text { text } => words_msg(s, x, y, .Text { text: text.clone() })
+        .Composing { text, .. } => words_msg(s, x, y, .Compose { text: text.clone() })
+        .Key { key, .. } => match words_key(s, key, e.mods) {
+            .Some(act) => words_msg(s, x, y, move act)
+            // Tab, Escape and the window's own shortcuts go on to the window.
+            .None => .Pass
+        }
+        .Focus => words_msg(s, x, y, .Focus { on: true })
+        .Blur => words_msg(s, x, y, .Focus { on: false })
+        _ => .Pass
+    }
+}
+
+/// The first line on show: where the field was scrolled to, moved only as far as the caret asks.
+priv fn words_top(f: WordsField, caret_row: u64, shown: u64, count: u64) -> u64 {
+    let most = if count > shown { count - shown } else { 0u64 }
+    let top = std.num.min(f.top, most)
+    if !f.follow { return top }
+    if caret_row < top { return caret_row }
+    if caret_row >= top + shown { return std.num.min(most, caret_row + 1u64 - shown) }
+    top
+}
+
+/// A thin upright or flat mark `x` from the left of a line, `down` from its top.
+priv fn words_mark(mut v: ui.View<Msg>, key: str, x: f32, down: f32, w: f32, h: f32, color: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(color) })
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: WORDS_LINE_H } }) { mut v =>
+        v.spacer("down", .Fill, .Fixed { pt: down })
+        v.row("along", ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
+            v.spacer("left", .Fixed { pt: std.num.max(0.0, x) }, .Fill)
+            v.rect("mark", ui.Box { w: .Fixed { pt: w }, h: .Fill, style: st })
+        }
+    }
+}
+
+/// One line: the selection behind it, its letters, what is being composed, and the caret.
+priv fn words_draw_row(f: WordsField, mut v: ui.View<Msg>, text_of: str, row: WordsRow, has_caret: bool, wrap: WordsWrap) {
+    let span = row.span
+    let (a, c) = (f.sel.anchor, f.sel.caret)
+    let (from, to) = if a < c { (a, c) } else { (c, a) }
+    let st = v.style(ui.Style { font: wrap.font, color: .Some(text()) })
+    v.stack("line", ui.Box { w: .Fill, h: .Fixed { pt: WORDS_LINE_H } }) { mut v =>
+        if from < to && from <= span.end && to > span.start {
+            let x0 = words_x(row.stops, std.num.max(from, span.start))
+            let past = to > span.end
+            // A selected line break shows as a short tail.
+            let x1 = if past { v.measure_text(expand_tabs(text_of[span.start..span.end].clone()), wrap.font) + 6.0 }
+                else { words_x(row.stops, to) }
+            words_mark(mut v, "picked", x0, 0.0, std.num.max(0.0, x1 - x0), WORDS_LINE_H, text().with_alpha(0.22))
+        }
+        let cut = if has_caret { std.num.min(std.num.max(c, span.start), span.end) } else { span.end }
+        let head = expand_tabs(text_of[span.start..cut].clone())
+        let composing = if has_caret { f.composing.clone() } else { "" }
+        let shown = "$head$composing${expand_tabs(text_of[cut..span.end].clone())}"
+        v.text_box("text", shown, .Fill, .Fixed { pt: WORDS_LINE_H }, st)
+        if has_caret && f.focused {
+            let x = words_x(row.stops, c)
+            let wide = if composing.is_empty() { 0.0 } else { v.measure_text(composing, wrap.font) }
+            if wide > 0.0 { words_mark(mut v, "composed", x, WORDS_LINE_H - 2.0, wide, 1.0, text()) }
+            words_mark(mut v, "caret", x + wide, 2.0, 1.5, WORDS_LINE_H - 4.0, text())
+        }
+    }
+}
+
+priv fn words_rows(f: WordsField, mut v: ui.View<Msg>, text_of: str, spans: Vec<WordsSpan>, wrap: WordsWrap, top: u64, end: u64, caret_row: u64) -> Vec<WordsRow> {
+    let out: Vec<WordsRow> = []
+    // The lines on show, one above and below for dragging, and those next to the caret.
+    let first = if top > 0u64 { top - 1u64 } else { 0u64 }
+    let last = std.num.min(spans.len(), end + 1u64)
+    let near = if caret_row > 0u64 { caret_row - 1u64 } else { 0u64 }
+    for i in near..std.num.min(spans.len(), caret_row + 2u64) {
+        if i < first || i >= last { out.push(WordsRow { at: i, span: spans[i], stops: words_stops(mut v, text_of, spans[i], wrap) }) }
+    }
+    for i in first..last {
+        out.push(WordsRow { at: i, span: spans[i], stops: words_stops(mut v, text_of, spans[i], wrap) })
+    }
+    out
+}
+
+/// The height a field that is not filled takes, for the layout around it.
+pub fn words_box_height(mut v: ui.View<Msg>, text: str, width: f32, rows_max: u64) -> f32 {
+    let wrap = words_wrap(width, 0u64)
+    let count = words_spans(mut v, text, wrap).len()
+    std.num.max(1u64, std.num.min(count, rows_max)).to_f32() * WORDS_LINE_H + WORDS_PAD * 2.0
+}
+
+priv fn words_wrap(width: f32, cols: u64) -> WordsWrap {
+    let font = ui.Font.sized(if cols > 0u64 { 12.0 } else { 13.0 }, if cols > 0u64 { ui.FACE_MONO } else { ui.FACE_REGULAR })
+    WordsWrap { font, cols, width: width - WORDS_PAD * 2.0 - 4.0 }
+}
+
+/// Draws the field. Its control is `spec.key` then "input", so `cmds.focus` reaches it.
+pub fn words_field_view(f: WordsField, at: WordsAt, spec: WordsSpec, mut v: ui.View<Msg>) {
+    let wrap = words_wrap(spec.width, spec.cols)
+    let font = wrap.font
+    let body = f.text()
+    let spans = words_spans(mut v, body, wrap)
+    let count = spans.len()
+    let shown = if spec.fill_h > 0.0 {
+        std.num.max(1u64, std.f32.floor(std.num.max(0.0, spec.fill_h - WORDS_PAD * 2.0) / WORDS_LINE_H).to_u64())
+    } else {
+        std.num.max(1u64, std.num.min(count, spec.rows_max))
+    }
+    let caret_row = words_row_of(spans, f.sel.caret)
+    let top = words_top(f, caret_row, shown, count)
+    let end = std.num.min(count, top + shown)
+    let rows = words_rows(f, mut v, body, spans, wrap, top, end, caret_row)
+    let seen_rows = rows.clone()
+    let box_st = v.style(ui.Style {
+        bg: .Some(side()), border_w: 1.0, border: .Some(if f.focused { muted() } else { edge() }), radius: 7.0, clip_children: true
+    })
+    let h: ui.Sizing = if spec.fill_h > 0.0 { .Fill } else { .Fixed { pt: shown.to_f32() * WORDS_LINE_H + WORDS_PAD * 2.0 } }
+    v.stack(spec.key.clone(), ui.Box { w: .Fill, h, style: box_st }) { mut v =>
+        v.col("lines", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(WORDS_PAD) }) { mut v =>
+            v.decorative()
+            if body.is_empty() && f.composing.is_empty() {
+                v.stack("hint", ui.Box { w: .Fill, h: .Fixed { pt: WORDS_LINE_H } }) { mut v =>
+                    v.text_box("text", spec.name.clone(), .Fill, .Fixed { pt: WORDS_LINE_H }, ink(mut v, muted(), font.size_pt, font.face))
+                    if f.focused { words_mark(mut v, "caret", 0.0, 2.0, 1.5, WORDS_LINE_H - 4.0, text()) }
+                }
+            } else {
+                for row in rows {
+                    if row.at < top || row.at >= end { continue }
+                    v.col_ix(row.at, ui.Box { w: .Fill, h: .Fixed { pt: WORDS_LINE_H } }) { mut v =>
+                        words_draw_row(f, mut v, body, row, row.at == caret_row, wrap)
+                    }
+                }
+            }
+        }
+        let hit = v.style(ui.Style {
+            bg: .Some(side().with_alpha(0.0)), hover_bg: .Some(side().with_alpha(0.0)), pressed_bg: .Some(side().with_alpha(0.0))
+            border_w: 0.0, radius: 7.0, font: ui.Font.sized(0.0, 0u8)
+        })
+        v.button_box("input", spec.name.clone(), .Fill, .Fill, hit, .Words(WordsMsg { at: at.clone(), act: .Focus { on: true }, top }))
+        // A screen reader is told the text, or of a very long one the lines on show.
+        let said = if body.len <= 4_000u64 || count == 0u64 { body.clone() } else { body[spans[top].start..spans[end - 1u64].end].clone() }
+        v.describe(0u8, said)
+        let caret_x = match (seen_rows.find { r => r.at == caret_row }) { .Some(r) => words_x(r.stops, f.sel.caret), .None => 0.0 }
+        let seen = WordsSeen {
+            at: at.clone(), rows: seen_rows.clone(), rev: f.rev(), caret: f.sel.caret, top
+            most: if count > shown { count - shown } else { 0u64 }
+            dragging: f.dragging, composing: !f.composing.is_empty()
+            x: WORDS_PAD + caret_x, y: WORDS_PAD + (std.num.max(caret_row, top) - top).to_f32() * WORDS_LINE_H
+        }
+        v.on_input { move e => words_reply(seen, move e) }
+    }
+}

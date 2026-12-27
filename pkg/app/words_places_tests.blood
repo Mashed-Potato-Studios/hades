@@ -1,0 +1,162 @@
+/// Each field with several lines, in its real screen: a click, typed letters, and then what is
+/// sent or saved.
+namespace hades.app.gallery
+
+priv struct Typed { s: hades.app.State, sent: Vec<hades.app.Command> = [] }
+
+priv fn wp_show(x: Typed, mut v: ui.View<hades.app.Msg>) { hades.app.draw(x.s, mut v) }
+
+priv fn wp_take(mut x: Typed, move m: hades.app.Msg, move cmds: ui.Cmds<hades.app.Msg>) -> ui.Cmds<hades.app.Msg> {
+    if x.s.gate(m) is .Some(go) {
+        for c in hades.app.update(mut x.s, go) { x.sent.push(c.clone()) }
+    }
+    cmds
+}
+
+priv struct Screen { x: Typed, w: ui.Scene<hades.app.Msg>, sh: ui.Window }
+
+priv fn wp_open(s: hades.app.State) -> Screen {
+    let x = Typed { s: s.clone() }
+    let w = ui.Scene.open<hades.app.Msg>(16384, 1360.0, 860.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, wp_show)
+    Screen { x, w, sh }
+}
+
+priv fn wp_send(mut t: Screen, ev: ui.Input) {
+    t.w.input_with(mut t.x, ev, wp_show, wp_take)
+    let _ = t.w.step_with(t.x, mut t.sh, ui.OutlineText {}, wp_show)
+}
+
+/// Clicks the control a screen reader calls `name`. A field also says its text after the name.
+priv fn wp_click(mut t: Screen, name: str) -> bool {
+    for n in t.w.a11y.curr.nodes {
+        if !(n.role is .Button) || !t.w.a11y.speak(n.id).starts_with("$name,") { continue }
+        let .Some(r) = t.w.rect_of(n.id) else { continue }
+        let (x, y) = (r.x + r.w * 0.5, r.y + std.num.min(r.h * 0.5, 17.0))
+        wp_send(mut t, .Move { x, y })
+        wp_send(mut t, .Down { x, y })
+        wp_send(mut t, .Up { x, y })
+        return true
+    }
+    false
+}
+
+priv fn wp_press(mut t: Screen, id: ui.Id) {
+    let r = t.w.rect_of(id) ?? ui.Rect.zero()
+    let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    wp_send(mut t, .Move { x, y })
+    wp_send(mut t, .Down { x, y })
+    wp_send(mut t, .Up { x, y })
+}
+
+priv fn wp_type(mut t: Screen, words: str) {
+    for i in 0..words.len { wp_send(mut t, .Commit { text: words[i..i + 1u64].clone() }) }
+}
+
+priv fn wp_hub(t: Screen) -> Vec<hades.app.HubAsk> {
+    let out: Vec<hades.app.HubAsk> = []
+    for c in t.x.sent {
+        if c is .Hub(ask) { out.push(ask.clone()) }
+    }
+    out
+}
+
+test "an answer on a pull request is typed and sent" {
+    let t = wp_open(scene("pull-answer"))
+    assert wp_click(mut t, "Write an answer")
+    wp_send(mut t, .Key { key: .Down, mods: ui.Mods { cmd: true } })
+    wp_type(mut t, " Zebra")
+    wp_press(mut t, hades.app.at(["main", "pull_page", "forms", "buttons", "answer"]))
+    let asks = wp_hub(t)
+    let said = ""
+    for a in asks { if a is .Reply { text, .. } { said = text.clone() } }
+    assert said.ends_with(" Zebra")
+}
+
+test "words for the team are typed and go with what is sent back" {
+    let s = scene("pull-ticks")
+    let t = wp_open(s)
+    assert wp_click(mut t, "Your words for the team")
+    wp_send(mut t, .Key { key: .Down, mods: ui.Mods { cmd: true } })
+    wp_type(mut t, " Zebra")
+    assert wp_click(mut t, "Send back to the team")
+    let asks = wp_hub(t)
+    let words = ""
+    for a in asks { if a is .Send { text, .. } { words = text.clone() } }
+    assert words.ends_with(" Zebra")
+}
+
+test "the description of a pull request is typed and sent as its body" {
+    let t = wp_open(scene("send"))
+    assert wp_click(mut t, "Description")
+    wp_send(mut t, .Key { key: .Down, mods: ui.Mods { cmd: true } })
+    wp_type(mut t, " Zebra")
+    assert wp_click(mut t, "Open pull request")
+    let asks = wp_hub(t)
+    let body = ""
+    for a in asks { if a is .Open { body: said, .. } { body = said.clone() } }
+    assert body.ends_with(" Zebra")
+}
+
+test "an answer in Update pull request is typed and sent" {
+    let t = wp_open(scene("update-answers"))
+    assert wp_click(mut t, "Answer to ines")
+    wp_send(mut t, .Key { key: .Down, mods: ui.Mods { cmd: true } })
+    wp_type(mut t, " Zebra")
+    assert wp_click(mut t, "Update pull request and answer")
+    let asks = wp_hub(t)
+    let text = ""
+    for a in asks { if a is .Update { answers, .. } { for one in answers { if one.item == "thread:1" { text = one.text.clone() } } } }
+    assert text.ends_with(" Zebra")
+}
+
+priv fn wp_saved(mut s: hades.app.State) -> str {
+    let out = ""
+    for j in hades.app.take_file_jobs(mut s) { if j is .SaveFile { after, .. } { out = after.clone() } }
+    out
+}
+
+test "a file is typed in and saved, and Undo back to the start counts as unchanged" {
+    let s = scene("files-edit")
+    // The gallery's scene already has a change of its own.
+    let .Some(d) = s.files.editing.clone() else { assert false; return }
+    let before = hades.app.FilesState.doc_text(d)
+    s.files.before = before.clone()
+    let t = wp_open(s)
+    assert !t.x.s.files_dirty()
+    assert wp_click(mut t, "File text")
+    wp_send(mut t, .Key { key: .Up, mods: ui.Mods { cmd: true } })
+    wp_type(mut t, "// z\n")
+    assert t.x.s.files_dirty()
+    wp_send(mut t, .Key { key: .Char { ch: 115u32 }, mods: ui.Mods { cmd: true } })
+    let after = wp_saved(mut t.x.s)
+    let want = "// z\n$before"
+    assert after == want
+    for _ in 0..5u64 { wp_send(mut t, .Key { key: .Char { ch: 122u32 }, mods: ui.Mods { cmd: true } }) }
+    assert !t.x.s.files_dirty()
+}
+
+test "a file of 20,000 lines draws and takes a letter in under 16 milliseconds" {
+    let s = scene("files-edit")
+    let parts: Vec<str> = ["    let row$i = table.value(at: $i)\n" for i in 0..20_000u64]
+    let long = std.text.join(parts, "")
+    let field = hades.app.words_new(long)
+    s.files.editing = .Some(hades.app.FilesDoc { field, path: "Sources/Export.swift", gen: 2u64 })
+    let t = wp_open(s)
+    assert wp_click(mut t, "File text")
+    let draw_ns = 1_000_000_000u64
+    let type_ns = 1_000_000_000u64
+    // The best of five, because the computer may be busy with something else during one.
+    for _ in 0..5u64 {
+        let start = std.perf.now_ns()
+        let _ = t.w.step_with(t.x, mut t.sh, ui.OutlineText {}, wp_show)
+        draw_ns = std.num.min(draw_ns, std.perf.now_ns() - start)
+        let typed = std.perf.now_ns()
+        wp_send(mut t, .Commit { text: "z" })
+        type_ns = std.num.min(type_ns, std.perf.now_ns() - typed)
+    }
+    assert draw_ns < 16_000_000u64
+    assert type_ns < 16_000_000u64
+}

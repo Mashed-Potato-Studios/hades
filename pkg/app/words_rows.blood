@@ -1,0 +1,150 @@
+/// Where the lines of a field with several lines break, and where each letter stands on them.
+namespace hades.app
+
+/// One line on screen: the bytes from `start` to `end`. `wraps` means its line of text goes on.
+@derive(Eq, Show, Copy)
+pub struct WordsSpan { pub start: u64, pub end: u64, pub wraps: bool }
+
+/// A place for the caret and how far from the left it stands.
+@derive(Eq, Show, Copy)
+pub struct WordsStop { pub at: u64, pub x: f32 }
+
+/// How a field breaks its lines: after `cols` columns, as the file is read, or at `width` points.
+@derive(Eq, Show, Copy)
+pub struct WordsWrap {
+    pub font: ui.Font
+    pub cols: u64 = 0u64
+    pub width: f32 = 0.0
+}
+
+/// Where the wraps of one line fall, in bytes of the line. Tabs count as the four spaces that
+/// reading shows, so a file wraps the same way in the editor.
+priv fn words_cols_breaks(line: str, cols: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if line.len <= cols && !line.contains("\t") { return out }
+    let shown = expand_tabs(line)
+    let at = 0u64
+    let raw = 0u64
+    let seen = 0u64
+    while at < shown.len {
+        let (_, next) = next_part(shown, at, cols)
+        if next >= shown.len { break }
+        while seen < next && raw < line.len {
+            seen += if line.byte(raw) == '\t' { 4u64 } else { 1u64 }
+            raw += 1u64
+        }
+        out.push(raw)
+        at = next
+    }
+    out
+}
+
+/// The same for a typeface whose letters differ in width: between words, and inside a word only
+/// when it is wider than the field.
+priv fn words_wide_breaks(mut v: ui.View<Msg>, line: str, wrap: WordsWrap) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let limit = std.num.max(8.0, wrap.width)
+    let cur = 0.0f32
+    let i = 0u64
+    while i < line.len {
+        let start = i
+        while i < line.len && line.byte(i) != ' ' { i = std.text.next_grapheme(line, i) }
+        let word = v.measure_text(expand_tabs(line[start..i].clone()), wrap.font)
+        let spaces = i
+        while i < line.len && line.byte(i) == ' ' { i += 1u64 }
+        if cur > 0.0 && cur + word > limit {
+            out.push(start)
+            cur = 0.0
+        }
+        if word > limit {
+            let p = start
+            while p < spaces {
+                let q = std.text.next_grapheme(line, p)
+                let one = v.measure_text(expand_tabs(line[p..q].clone()), wrap.font)
+                if cur > 0.0 && cur + one > limit {
+                    out.push(p)
+                    cur = 0.0
+                }
+                cur += one
+                p = q
+            }
+        } else {
+            cur += word
+        }
+        if i > spaces { cur += v.measure_text(line[spaces..i], wrap.font) }
+    }
+    out
+}
+
+/// Every line on screen of `text`. An empty text, and the end after a last line break, are a line.
+pub fn words_spans(mut v: ui.View<Msg>, text: str, wrap: WordsWrap) -> Vec<WordsSpan> {
+    let out: Vec<WordsSpan> = []
+    let at = 0u64
+    for line in text.split("\n") {
+        let len = if line.ends_with("\r") { line.len - 1u64 } else { line.len }
+        let breaks = if wrap.cols > 0u64 { words_cols_breaks(line[0u64..len], wrap.cols) }
+            else { words_wide_breaks(mut v, line[0u64..len], wrap) }
+        let from = 0u64
+        for b in breaks {
+            if b <= from || b >= len { continue }
+            out.push(WordsSpan { start: at + from, end: at + b, wraps: true })
+            from = b
+        }
+        out.push(WordsSpan { start: at + from, end: at + len, wraps: false })
+        at += line.len + 1u64
+    }
+    out
+}
+
+/// The line on screen that shows the caret.
+pub fn words_row_of(spans: Vec<WordsSpan>, caret: u64) -> u64 {
+    let found = 0u64
+    for i in 0..spans.len() {
+        if spans[i].start <= caret { found = i } else { break }
+    }
+    found
+}
+
+priv fn words_all_ascii(text: str) -> bool {
+    for i in 0..text.len { if text.byte(i) >= 128u8 { return false } }
+    true
+}
+
+/// The places of the caret on one line, from left to right. A wrapped line has none at its very
+/// end, because that place is shown at the start of the next line.
+pub fn words_stops(mut v: ui.View<Msg>, text: str, span: WordsSpan, wrap: WordsWrap) -> Vec<WordsStop> {
+    let row = text[span.start..span.end]
+    let out: Vec<WordsStop> = []
+    // In the typeface for code every plain letter is as wide as the next, so nothing is measured.
+    let each = if wrap.cols > 0u64 && words_all_ascii(row) { v.measure_text("0000000000", wrap.font) / 10.0 } else { 0.0 }
+    let i = 0u64
+    let columns = 0u64
+    while i <= row.len {
+        if i == row.len && span.wraps { break }
+        let x = if each > 0.0 { columns.to_f32() * each }
+            else if i == 0u64 { 0.0 } else { v.measure_text(expand_tabs(row[0u64..i].clone()), wrap.font) }
+        out.push(WordsStop { at: span.start + i, x })
+        if i == row.len { break }
+        columns += if row.byte(i) == '\t' { 4u64 } else { 1u64 }
+        i = std.text.next_grapheme(row, i)
+    }
+    out
+}
+
+/// The place nearest to `x`.
+pub fn words_hit(stops: Vec<WordsStop>, x: f32) -> u64 {
+    let best = 0u64
+    let gap = std.f32.MAX
+    for s in stops {
+        let d = (s.x - x).abs()
+        if d < gap { gap = d; best = s.at }
+    }
+    best
+}
+
+/// How far from the left the caret stands, wherever it is on the line.
+pub fn words_x(stops: Vec<WordsStop>, at: u64) -> f32 {
+    let x = 0.0f32
+    for s in stops { if s.at <= at { x = s.x } }
+    x
+}

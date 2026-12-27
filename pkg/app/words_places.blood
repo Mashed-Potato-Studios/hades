@@ -1,0 +1,102 @@
+/// Which text each field with several lines writes into, and its way to the clipboard.
+namespace hades.app
+
+/// One thing the window has to do with the clipboard.
+@derive(Eq, Show)
+pub struct WordsClip { pub at: WordsAt, pub want: WordsWant }
+
+priv fn words_changes(act: WordsAct) -> bool {
+    match act {
+        .Text { .. } | .Compose { .. } | .Enter | .Delete { .. } | .Cut | .Paste | .Pasted { .. } | .Undo | .Redo => true
+        _ => false
+    }
+}
+
+priv fn words_into(mut slot: Option<FilesDoc>, m: WordsMsg) -> WordsWant {
+    match std.mem.take(mut slot) {
+        .Some(d) => {
+            let doc = d
+            let want = doc.field.apply(m)
+            slot = .Some(doc)
+            want
+        }
+        .None => .Nothing
+    }
+}
+
+/// While something is on its way to GitHub its text stands still, because the answer clears it.
+priv fn words_locked(s: State, at: WordsAt) -> bool {
+    match at {
+        .Pull { repo, number, place } => match s.pull_forms.pending {
+            .Some(p) => p.repo == repo && p.number == number && p.draft_place == place && (p.what == "answer" || p.what == "judge")
+            .None => false
+        }
+        .Back { repo, number } => match s.back.pending { .Some(p) => p.repo == repo && p.number == number, .None => false }
+        .Send => !s.send.show || s.send.busy
+        .Update { .. } => s.update.pending is .Some(_)
+        .Files => false
+    }
+}
+
+priv fn State.words_answer(mut s: State, repo: str, number: u64, place: str, m: WordsMsg) -> WordsWant {
+    s.pull_ensure_draft(repo, number, place)
+    let want: WordsWant = .Nothing
+    for i in 0..s.pull_forms.drafts.len() {
+        if s.pull_forms.drafts[i].repo == repo && s.pull_forms.drafts[i].number == number && s.pull_forms.drafts[i].place == place {
+            want = words_into(mut s.pull_forms.drafts[i].doc, m)
+        }
+    }
+    if words_changes(m.act) { s.pull_clear_note(repo, number, place) }
+    want
+}
+
+priv fn State.words_back(mut s: State, repo: str, number: u64, m: WordsMsg) -> WordsWant {
+    s.back_ensure_words(repo, number)
+    let want: WordsWant = .Nothing
+    for i in 0..s.back.words.len() {
+        if s.back.words[i].repo == repo && s.back.words[i].number == number { want = words_into(mut s.back.words[i].doc, m) }
+    }
+    want
+}
+
+priv fn State.words_description(mut s: State, m: WordsMsg) -> WordsWant {
+    if s.send.body_doc is .None { s.send.body_doc = new_send_doc(s.send.task, s.send.body.clone()) }
+    if words_changes(m.act) { s.send.problem = "" }
+    words_into(mut s.send.body_doc, m)
+}
+
+priv fn State.words_update(mut s: State, item: str, m: WordsMsg) -> WordsWant {
+    let want: WordsWant = .Nothing
+    for i in 0..s.update.form.answers.len() {
+        if s.update.form.answers[i].item == item { want = words_into(mut s.update.form.answers[i].doc, m) }
+    }
+    want
+}
+
+pub fn State.take_words(mut s: State, m: WordsMsg) -> Vec<Command> {
+    if words_changes(m.act) && words_locked(s, m.at) { return [] }
+    let want = match m.at.clone() {
+        .Pull { repo, number, place } => s.words_answer(repo, number, place, m),
+        .Back { repo, number } => s.words_back(repo, number, m),
+        .Send => s.words_description(m),
+        .Update { item } => s.words_update(item, m),
+        .Files => words_into(mut s.files.editing, m)
+    }
+    if !(want is .Nothing) { s.words_clips.push(WordsClip { at: m.at.clone(), want }) }
+    []
+}
+
+/// The field that has the cursor, and where its caret stood.
+pub fn words_focused(s: State) -> Option<(f32, f32)> {
+    let fields: Vec<(f32, f32)> = []
+    for d in s.pull_forms.drafts { words_spot(d.doc, mut fields) }
+    for d in s.back.words { words_spot(d.doc, mut fields) }
+    for a in s.update.form.answers { words_spot(a.doc, mut fields) }
+    words_spot(s.send.body_doc, mut fields)
+    words_spot(s.files.editing, mut fields)
+    if fields.is_empty() { .None } else { .Some(fields[0]) }
+}
+
+priv fn words_spot(slot: Option<FilesDoc>, mut out: Vec<(f32, f32)>) {
+    if slot is .Some(d) && d.field.focused { out.push((d.field.spot_x, d.field.spot_y)) }
+}
