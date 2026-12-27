@@ -68,10 +68,16 @@ priv fn check_coverage(criteria: Vec<str>, steps: Vec<PlanStep>) fails { RuleErr
 }
 
 /// Sends the task back to Build, or pauses it once the round limit is reached.
-priv fn rework(t: Task, reason: str) -> Task {
+priv fn rework(t: Task, reason: str, turned_down: str = "") -> Task {
     let rounds = t.rounds + 1
     let status: Status = if rounds >= MAX_ROUNDS { .Paused } else { .Queued }
-    Task { station: .Build, status, rounds, reviewed_commit: "", merge_commit: "", last_reason: reason.clone(), ..t.clone() }
+    Task { station: .Build, status, rounds, reviewed_commit: "", merge_commit: "", last_reason: reason.clone(), turned_down: turned_down.clone(), ..t.clone() }
+}
+
+/// Whether the person may take the work although the review sent it back: the task stands still, the
+/// tests passed for this very commit, and nobody has worked on it since.
+pub fn may_accept(t: Task) -> bool {
+    t.status is .Paused && t.station is .Build && !t.head.is_empty() && t.turned_down == t.head
 }
 
 priv fn create(e: Event) -> Task fails { RuleError } {
@@ -105,7 +111,9 @@ priv fn put_owner(t: Task, s: Station, owner: Actor) -> Task {
     }
     // Taking over the station being worked on ends the session there.
     let status: Status = if s == t.station && t.status is .Running { .Queued } else { t.status }
-    Task { owners: move owners, status, network_allowed: "", ..t.clone() }
+    // Whoever gets Build may change the files right away, so the commit alone is not the work any more.
+    let turned_down = if s is .Build { "" } else { t.turned_down.clone() }
+    Task { owners: move owners, status, network_allowed: "", turned_down, ..t.clone() }
 }
 
 priv fn change_owner(t: Task, by: Actor, s: Station, owner: Actor) -> Task fails { RuleError } {
@@ -136,10 +144,15 @@ priv fn commit(t: Task, by: Actor, c: str) -> Task fails { RuleError } {
     require(c != t.head, .StaleCommit)?
     let authors = t.authors.clone()
     if !is_author(t, by) { authors.push(by.clone()) }
-    Task { station: .Test, status: .Queued, head: c.clone(), authors: move authors, reviewed_commit: "", merge_commit: "", ..t.clone() }
+    Task { station: .Test, status: .Queued, head: c.clone(), authors: move authors, turned_down: "", reviewed_commit: "", merge_commit: "", ..t.clone() }
 }
 
 priv fn approve(t: Task, by: Actor, s: Station, c: str) -> Task fails { RuleError } {
+    if s is .Review && may_accept(t) {
+        require(by.kind is .Person, .WrongActor)?
+        require(c == t.head, .StaleCommit)?
+        return Task { station: .Merge, status: .WaitingForPerson, rounds: 0, reviewed_commit: c.clone(), turned_down: "", ..t.clone() }
+    }
     require(s == t.station, .WrongStation)?
     match s {
         .Spec => {
@@ -181,7 +194,7 @@ priv fn reject(t: Task, by: Actor, s: Station, reason: str) -> Task fails { Rule
         }
         .Review => {
             require(by.kind is .Person || by == t.owner_of(.Review), .WrongActor)?
-            rework(t, reason)
+            rework(t, reason, t.head)
         }
         .Merge => {
             require(!(by.kind is .Agent), .WrongActor)?
@@ -215,7 +228,7 @@ priv fn step(t: Task, by: Actor, body: Body) -> Task fails { RuleError } {
             require(station == t.station, .WrongStation)?
             require(by == t.owner_of(station), .WrongActor)?
             require(t.status is .Queued, .NotReady)?
-            Task { status: .Running, ..t.clone() }
+            Task { status: .Running, turned_down: "", ..t.clone() }
         }
         .SpecSubmitted { goal, criteria, test_command } => {
             require(t.station is .Spec && !t.is_goal, .WrongStation)?
@@ -334,6 +347,7 @@ priv fn advance_state(t: Task, e: Event) -> Task fails { RuleError } {
             .Cancelled { .. } | .OwnerChanged { .. } | .LocalNetworkChanged(_)
             | .PullMerged { .. } | .PullClosed | .PullWatched { .. } => {}
             .MessageSent(_) => require(e.actor.kind is .Person, .TaskPaused)?
+            .Approved { station, .. } => require(station is .Review && may_accept(t), .TaskPaused)?
             _ => fail .TaskPaused
         }
     }

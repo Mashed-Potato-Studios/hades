@@ -230,3 +230,51 @@ test "random tasks only merge a commit that was tested and that a person approve
     // Guards against a generator that never reaches Merge and so proves nothing.
     assert merges > 20
 }
+
+/// Turned down at Review `MAX_ROUNDS` times, with passing tests each time.
+priv fn to_turned_down() -> Vec<Event> {
+    let es = to_build()
+    for c in ["c1", "c2", "c3"] {
+        es.push(ev(agent("builder"), .Committed(c.clone())))
+        es.push(ev(engine(), .TestFinished { commit: c.clone(), exit_code: 0, output: "" }))
+        es.push(ev(agent("reviewer"), .Rejected { station: .Review, reason: "shorter tests" }))
+    }
+    es
+}
+
+test "the person may accept work whose tests passed, although the review sent it back" {
+    let es = to_turned_down()
+    let t = replay(es)?
+    assert t.status is .Paused && may_accept(t)
+    assert broken(es, ev(agent("reviewer"), .Approved { station: .Review, commit: "c3" })) == .Some(.WrongActor)
+    assert broken(es, ev(engine(), .Approved { station: .Review, commit: "c3" })) == .Some(.WrongActor)
+    assert broken(es, ev(me(), .Approved { station: .Review, commit: "c2" })) == .Some(.StaleCommit)
+    assert broken(es, ev(me(), .Approved { station: .Merge, commit: "c3" })) == .Some(.TaskPaused)
+    es.push(ev(me(), .Approved { station: .Review, commit: "c3" }))
+    let taken = replay(es)?
+    // It is not merged: that is the person's next decision, as always.
+    assert taken.station is .Merge && taken.status is .WaitingForPerson && taken.reviewed_commit == "c3" && !may_accept(taken)
+    es.push(ev(me(), .Approved { station: .Merge, commit: "c3" }))
+    es.push(ev(engine(), .Merged("c3")))
+    assert replay(es)?.status is .Merged
+}
+
+test "work with failed tests, or that somebody went on with, cannot be accepted" {
+    let failed = to_build()
+    for c in ["c1", "c2", "c3"] {
+        failed.push(ev(agent("builder"), .Committed(c.clone())))
+        failed.push(ev(engine(), .TestFinished { commit: c.clone(), exit_code: 1, output: "" }))
+    }
+    assert !may_accept(replay(failed)?)
+    assert broken(failed, ev(me(), .Approved { station: .Review, commit: "c3" })) == .Some(.TaskPaused)
+    let mine = to_turned_down()
+    mine.push(ev(me(), .OwnerChanged { station: .Build, owner: me() }))
+    assert !may_accept(replay(mine)?)
+    // Resumed, begun again and stopped: the worktree may hold half a change now.
+    let es = to_turned_down()
+    es.push(ev(me(), .Resumed("")))
+    es.push(ev(agent("builder"), .StationStarted(.Build)))
+    es.push(ev(me(), .Paused("Stopped by you.")))
+    assert !may_accept(replay(es)?)
+    assert broken(es, ev(me(), .Approved { station: .Review, commit: "c3" })) == .Some(.TaskPaused)
+}
