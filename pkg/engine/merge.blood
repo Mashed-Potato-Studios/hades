@@ -60,6 +60,13 @@ priv fn checkout_of(repo: str, branch: str) -> Option<str> needs { std.sys.Proce
     .None
 }
 
+/// The files git names, one behind a tab on each line, when it refuses to overwrite them. At most three by name.
+priv fn files_in_the_way(said: str) -> str {
+    let files: Vec<str> = [l.trim() for l in said.lines() if l.starts_with("\t")]
+    let shown: Vec<str> = [files[i].clone() for i in 0..std.num.min<u64>(files.len(), 3)]
+    "${std.text.join(shown, ", ")}${if files.len() > 3 { " and ${files.len() - 3} more" } else { "" }}"
+}
+
 /// Moves the base branch forward to `commit`, which must already contain it. Never forces.
 pub fn land(repo: str, base_branch: str, commit: str) -> Landed needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
     let p = repo_place(repo)
@@ -74,11 +81,13 @@ pub fn land(repo: str, base_branch: str, commit: str) -> Landed needs { std.sys.
         .Some(folder) => {
             let git_dir = git_read(GitPlace { git_dir: "$folder/.git", work_tree: "" }, ["rev-parse", "--absolute-git-dir"])?.trim()
             let there = GitPlace { git_dir, work_tree: folder.clone() }
-            if !git_read(there, ["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
-                return .Waiting("$base_branch is checked out in $folder with uncommitted changes. Commit or put them aside, then try again.")
+            // Git moves nothing when a file it has to change holds work of the person. Their other files stay as they are.
+            let r = git_raw(there, with_identity(there, ["merge", "--ff-only", "--no-autostash", "--quiet", commit.clone()])?)?
+            if r.code != 0 {
+                let files = files_in_the_way(r.text)
+                if files.is_empty() { return .Waiting("git could not update $folder: ${r.text.trim()}") }
+                return .Waiting("$base_branch is checked out in $folder, with uncommitted changes in files this task changes too: $files. Commit them or put them aside, then try again.")
             }
-            let r = git_raw(there, with_identity(there, ["merge", "--ff-only", "--quiet", commit.clone()])?)?
-            if r.code != 0 { return .Waiting("git could not update $folder: ${r.text.trim()}") }
         }
     }
     .Done
