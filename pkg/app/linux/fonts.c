@@ -12,6 +12,13 @@ static const char RULES[] =
     "<edit name=\"family\" mode=\"prepend\" binding=\"strong\"><string>Hades Text</string></edit></match>"
     "<match target=\"pattern\"><test name=\"family\" qual=\"first\"><string>monospace</string></test>"
     "<edit name=\"family\" mode=\"prepend\" binding=\"strong\"><string>Hades Mono</string></edit></match>"
+    // The toolkit has one stand-in for letters that a typeface lacks, and asks for it as DejaVu Sans.
+    // Where the large one for Chinese, Japanese and Korean is installed it takes that place, and
+    // answers to the name. It holds the other common signs too.
+    "<match target=\"pattern\"><test name=\"family\" qual=\"first\"><string>DejaVu Sans</string></test>"
+    "<edit name=\"family\" mode=\"prepend\" binding=\"strong\"><string>Noto Sans CJK JP</string></edit></match>"
+    "<match target=\"font\"><test name=\"family\"><string>Noto Sans CJK JP</string></test>"
+    "<edit name=\"family\" mode=\"append\"><string>DejaVu Sans</string></edit></match>"
     "</fontconfig>";
 
 // 1 when the typefaces in `folder` are in use, 0 when nothing was changed.

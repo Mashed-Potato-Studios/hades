@@ -110,7 +110,9 @@ def icons(target):
     fb.save(target)
 
 
-TEXT = "U+20-7E,U+A0-17F,U+192,U+2C6,U+2DA,U+2DC,U+2010-2027,U+2030,U+2032,U+2033,U+2039,U+203A,U+2044,U+20AC,U+2122,U+2190-2193,U+2212,U+2248,U+2260,U+2264,U+2265,U+2713"
+TEXT = "U+20-7E,U+A0-17F,U+192,U+2C6,U+2DA,U+2DC,U+2010-2027,U+2030,U+2032,U+2033,U+2039,U+203A,U+2044,U+20AC,U+2122,U+2190-21FF,U+2212,U+2248,U+2260,U+2264,U+2265,U+2303,U+2304,U+2500-25FF,U+2713,U+2717"
+# Code also has Greek and Cyrillic, so its columns stay straight.
+CODE = TEXT + ",U+370-3FF,U+400-4FF"
 
 
 def add_strike(font):
@@ -141,8 +143,10 @@ def text_face(source, target, axes, family, style, weight, extra=()):
     if axes:
         font = instancer.instantiateVariableFont(font, axes)
     font.save(OUT / "whole.ttf")
-    subprocess.check_call([str(pathlib.Path(sys.executable).parent / "pyftsubset"), str(OUT / "whole.ttf"), f"--unicodes={TEXT}", f"--output-file={target}",
-                           "--no-hinting", "--layout-features=kern,mark,mkmk,ccmp,tnum,calt", *extra])
+    subprocess.check_call([str(pathlib.Path(sys.executable).parent / "pyftsubset"), str(OUT / "whole.ttf"), f"--unicodes={CODE if family == 'Hades Mono' else TEXT}", f"--output-file={target}",
+                           # A letter that is missing shows as a box, never as nothing: a person approves what they read.
+                           # Code joins no signs, so != stays != as on the Mac.
+                           "--no-hinting", "--notdef-outline", "--layout-features=kern,mark,mkmk,ccmp,tnum" + ("" if family == "Hades Mono" else ",calt"), *extra])
     (OUT / "whole.ttf").unlink()
     font = TTFont(target)
     if family == "Hades Text":
