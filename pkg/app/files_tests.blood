@@ -144,6 +144,8 @@ test "closing the project on show asks first, and closing another one does not" 
     let s = fs_typed()
     s.places = Workspaces { open: "/r", list: [place, other] }
     s.files.project = "/r"
+    assert s.gate(.Panel(.ShowProject { repo: "/r" })) is .None
+    let _ = fs_do(mut s, .Files(.AskCancel))
     assert s.gate(.Panel(.CloseProject { repo: "/other" })) is .Some(_)
     // Its tasks still run, so the window asks about them first.
     assert s.gate(.Panel(.CloseProject { repo: "/r" })) is .Some(_)
@@ -206,7 +208,7 @@ test "a file read again while the editor is open is still shown after Stop editi
     fs_list(mut s, "t1", ["a.txt"])
     fs_open(mut s, "a.txt", "one\n")
     let _ = update(mut s, .Files(.StartEdit))
-    s.files_tool_done()
+    s.files_refresh()
     let _ = update(mut s, .Tick)
     assert s.files.shown is .Text { .. } && s.files.code.len() == 1u64
     take_news(mut s, .FileRead { task: "t1", project: "", path: "a.txt", result: .Text { text: "one\n" } })
@@ -403,4 +405,77 @@ test "what was typed in a file stays with its task" {
         .Some(d) => assert FilesState.doc_text(d) == "mine\n",
         .None => assert false,
     }
+}
+
+test "Project inside a task keeps the task open and separates reads, edits and navigation" {
+    let s = fs_state()
+    let _ = update(mut s, .Tick)
+    fs_list(mut s, "t1", ["src/a.txt", "src/b.txt"])
+    fs_open(mut s, "src/a.txt", "task")
+    let _ = update(mut s, .Files(.Search { text: "a.txt" }))
+    let _ = update(mut s, .Files(.Source(.Project)))
+    assert s.open == "t1" && s.files.context == "project:/r" && s.files.query.is_empty()
+    assert take_file_jobs(mut s) == [WorkJob.ListFiles { task: "", project: "/r", state: .None }]
+    take_news(mut s, .FileList { task: "", project: "/r", files: ["src/a.txt", "README.md"], why: "" })
+    let _ = update(mut s, .Files(.Open { path: "src/a.txt" }))
+    assert take_file_jobs(mut s) == [WorkJob.ReadFile { task: "", project: "/r", state: .None, path: "src/a.txt" }]
+    take_news(mut s, .FileRead { task: "", project: "/r", path: "src/a.txt", result: .Text { text: "project" } })
+    take_news(mut s, .FileRead { task: "t1", project: "", path: "src/a.txt", result: .Text { text: "late" } })
+    assert s.files.shown is .Text { text: "project" } && !s.files_can_edit()
+    let _ = update(mut s, .Files(.StartEdit))
+    let _ = update(mut s, .Files(.Save))
+    assert s.files.editing is .None && take_file_jobs(mut s).is_empty()
+    let _ = update(mut s, .Files(.Source(.Task)))
+    assert s.files.shown is .Text { text: "task" } && s.files.query == "a.txt" && s.files_can_edit()
+    let _ = update(mut s, .Files(.Source(.Project)))
+    let _ = update(mut s, .OpenFile { path: "src/b.txt" })
+    assert s.files.task == "t1" && s.files.path == "src/b.txt"
+}
+
+test "an unsaved task file stays until the person confirms the switch to Project" {
+    let s = fs_typed()
+    let _ = fs_do(mut s, .Files(.Source(.Project)))
+    assert s.files.ask == .Some(.Files(.Source(.Project))) && s.files_dirty()
+    let _ = fs_do(mut s, .Files(.AskCancel))
+    assert s.files.task == "t1" && s.files_dirty()
+    take_news(mut s, .TaskChanged { task: fs_task(.Merge, .Merged), added: [] })
+    assert s.files.task == "t1" && s.files_dirty()
+    let _ = fs_do(mut s, .Files(.Source(.Project)))
+    let _ = fs_do(mut s, .Files(.AskDiscard))
+    assert s.files.context == "project:/r" && !s.files_dirty()
+}
+
+test "a goal sees the project and refreshes its open file when a part merges" {
+    let s = fs_state()
+    let goal = hades.core.Task { is_goal: true, ..fs_task(.Spec, .Merged) }
+    let part = hades.core.Task { id: "t1-1", part_of: "t1", ..fs_task(.Merge, .Running) }
+    s.tasks = [goal, part.clone()]
+    let _ = update(mut s, .Tick)
+    assert take_file_jobs(mut s) == [WorkJob.ListFiles { task: "", project: "/r", state: .None }]
+    let _ = update(mut s, .Files(.Open { path: "README.md" }))
+    let _ = take_file_jobs(mut s)
+    let merged = hades.core.Task { status: .Merged, ..part }
+    take_news(mut s, .TaskChanged { task: merged.clone(), added: [] })
+    assert s.open == "t1" && s.files.context == "project:/r"
+    assert take_file_jobs(mut s) == [
+        WorkJob.ListFiles { task: "", project: "/r", state: .None },
+        WorkJob.ReadFile { task: "", project: "/r", state: .None, path: "README.md" },
+    ]
+    take_news(mut s, .TaskChanged { task: merged, added: [] })
+    assert take_file_jobs(mut s).is_empty()
+}
+
+test "merging shows the project tree even with a remembered file and leaves the task read-only" {
+    let s = fs_state()
+    let _ = update(mut s, .Tick)
+    fs_open(mut s, "task.txt", "task")
+    let _ = update(mut s, .Files(.StartEdit))
+    let _ = update(mut s, .Files(.Source(.Project)))
+    let _ = update(mut s, .Files(.Open { path: "README.md" }))
+    let _ = update(mut s, .Files(.Source(.Task)))
+    assert s.files.editing is .Some(_)
+    take_news(mut s, .TaskChanged { task: fs_task(.Merge, .Merged), added: [] })
+    assert s.files.narrow_tree && s.files.path == "README.md" && s.files.context == "project:/r"
+    let _ = update(mut s, .Files(.Source(.Task)))
+    assert s.files.path == "task.txt" && s.files.editing is .None && !s.files_can_edit()
 }

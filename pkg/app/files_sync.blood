@@ -1,17 +1,29 @@
 /// Keeping the Files tool's list, tree, open folders and work in step with the window.
 namespace hades.app
 
-/// The task whose files are shown: none while a pull request is open.
+/// A goal's parts each have a worktree. The goal itself shows their shared project.
 pub fn State.files_shown_task(s: State) -> Option<hades.core.Task> {
     if s.pulls.open is .Some(_) { return .None }
-    s.task()
+    let .Some(t) = s.task() else { return .None }
+    if t.is_goal || s.files.source == .Some(.Project) { return .None }
+    if t.status is .Merged && s.files.source is .None {
+        // A merge can arrive while the person still has unsaved text.
+        if s.files.task != t.id || !s.files_dirty() { return .None }
+    }
+    .Some(t)
+}
+
+/// Task news can arrive before the project's tab is selected.
+fn State.files_repo(s: State) -> str {
+    if s.pulls.open is .None && s.task() is .Some(t) { return t.repo.clone() }
+    s.places.open.clone()
 }
 
 /// The key that tells one task's, or one project's, Files state from another.
 pub fn files_context_key(s: State) -> str {
     match s.files_shown_task() {
         .Some(t) => "task:${t.id}"
-        .None => "project:${s.places.open}"
+        .None => "project:${s.files_repo()}"
     }
 }
 
@@ -55,7 +67,8 @@ pub fn State.files_ensure_context(mut s: State) -> bool {
     let key = files_context_key(s)
     if key == s.files.context { return false }
     let task_id = match s.files_shown_task() { .Some(t) => t.id.clone(), .None => "" }
-    let project = s.places.open.clone()
+    let source = s.files.source
+    let project = if task_id.is_empty() { s.files_repo() } else { s.places.open.clone() }
     let dirs = s.files.open_dirs.clone()
     let focused = s.files.window_focused
     let as_text = s.files.as_text
@@ -78,7 +91,7 @@ pub fn State.files_ensure_context(mut s: State) -> bool {
             let read_wanted = !k.path.is_empty()
             FilesState {
                 path: k.path.clone(), query: k.query.clone(), picked: k.picked, task: task_id,
-                project: project.clone(), context: key.clone(), all: k.all.clone(), changed: k.changed.clone(),
+                project: project.clone(), context: key.clone(), source, all: k.all.clone(), changed: k.changed.clone(),
                 rows: k.rows.clone(), open_dirs: dirs, scroll_tree: k.scroll_tree,
                 scroll_code: k.scroll_code, shown: k.shown.clone(), code: k.code.clone(), page: k.page.clone(), page_at: k.page_at, as_text,
                 editing: k.editing.clone(), before: k.before.clone(), conflict: k.conflict.clone(),
@@ -88,10 +101,13 @@ pub fn State.files_ensure_context(mut s: State) -> bool {
             }
         },
         .None => FilesState {
-            context: key, task: task_id, project, open_dirs: dirs, window_focused: focused, as_text,
+            context: key, task: task_id, project, source, open_dirs: dirs, window_focused: focused, as_text,
             list_wanted: true, marks_wanted: true, kept: rest,
         },
     }
+    // A restored project file must not hide the tree on a narrow task or goal.
+    if s.files.task.is_empty() && !s.open.is_empty() { s.files.narrow_tree = true }
+    if s.files.editing is .Some(_) && !s.files_can_edit() && !s.files_dirty() { s.files_stop_edit() }
     true
 }
 
@@ -157,8 +173,8 @@ pub fn State.files_remember_parents(mut s: State, path: str) {
     s.files.open_dirs = sets
 }
 
-/// Marks what an agent may have changed when a tool step ends.
-pub fn State.files_tool_done(mut s: State) {
+/// Ask for a fresh tree and the current file the next time Files is visible.
+pub fn State.files_refresh(mut s: State) {
     s.files.list_wanted = true
     if !s.files.path.is_empty() { s.files.read_wanted = true }
 }
@@ -187,7 +203,7 @@ pub fn State.files_update_changed(mut s: State) -> bool {
         }
         .None => {
             let out: Vec<str> = []
-            match s.project_entry() {
+            match s.project.entry(s.files.project) {
                 .Some(e) => match e.now {
                     .Some(now) => for f in now.changed {
                         if !f.path.is_empty() && !out.contains(f.path.clone()) { out.push(f.path.clone()) }
@@ -260,6 +276,7 @@ pub fn State.files_can_edit(s: State) -> bool {
 /// The sentence shown when editing is off.
 pub fn State.files_locked_words(s: State) -> str {
     if s.pulls.open is .Some(_) || s.task() is .None { return "Open a task to change files." }
+    if s.files_shown_task() is .None { return "Project files are read-only." }
     if !s.files_can_edit() { return "Files can be changed while the task is at Build." }
     ""
 }
