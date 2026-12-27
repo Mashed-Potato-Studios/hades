@@ -192,12 +192,13 @@ priv fn round_words(t: hades.core.Task) -> str {
 }
 
 /// The event a submission stands for, or why it cannot be accepted.
-priv fn Session.submission(s: Session, config: Settings, input: str) -> Submitted needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { ToolError, std.sys.IoError } {
+priv fn Session.submission(s: Session, config: Settings, input: str, parts: bool) -> Submitted needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { ToolError, std.sys.IoError } {
     try {
         match s.t.station {
-            .Spec => if s.t.is_goal {
-                let parts = parts_submitted(input, config)?
-                Submitted { body: .PartsSubmitted(parts), visual: [] }
+            .Spec => if parts {
+                let list = parts_submitted(input, config)?
+                if s.t.may_split && list.len() < 2 { fail ToolError.Failed("One part is one task. Call `submit` with its spec, or `split` with two parts or more.") }
+                Submitted { body: .PartsSubmitted(list), visual: [] }
             } else { spec_submitted(input)? }
             .Plan => plan_submitted(input)?
             .Review => {
@@ -230,7 +231,7 @@ priv fn Session.submission(s: Session, config: Settings, input: str) -> Submitte
 }
 
 priv fn Session.submit(mut s: Session, config: Settings, call: ToolCall) -> Did needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError } {
-    let sub = try { s.submission(config, without_keys(config, call.input))? } catch {
+    let sub = try { s.submission(config, without_keys(config, call.input), call.name == "split" || (s.t.is_goal && !s.t.may_split))? } catch {
         ToolError.Failed(d) => return .Result { output: d, failed: true }
         _ => ?
     }
@@ -285,7 +286,8 @@ priv fn Session.with_picture(mut s: Session, looked: Looked) -> Did {
 }
 
 priv fn Session.use_tool(mut s: Session, config: Settings, call: ToolCall) -> Did needs { sql.Db, Page, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
-    if call.name == "submit" { return s.submit(config, call)? }
+    let splits = call.name == "split" && s.t.station is .Spec && s.t.may_split
+    if call.name == "submit" || splits { return s.submit(config, call)? }
     if call.name == "run_command" { return s.command(config, call)? }
     if call.name == "look_at_page" {
         let looked = look_page(s.t.id, call)
@@ -336,7 +338,9 @@ priv fn Session.tools(s: Session, config: Settings) -> Vec<ToolSpec> needs { Pag
     if look_tool(s.t.station) is .Some(spec) {
         if Page.has_app(s.t.id) { tools.push(spec) }
     }
-    tools.push(submit_tool(s.t.station, config, s.t.is_goal, answerable_asked(s.t)))
+    let split = s.t.station is .Spec && s.t.may_split
+    tools.push(submit_tool(s.t.station, config, s.t.is_goal && !split, answerable_asked(s.t)))
+    if split { tools.push(split_tool(config)) }
     tools
 }
 
@@ -481,7 +485,7 @@ priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveTex
     s.extra = extra
     s.hear(without_keys(config, opening(s.t, s.extra)))
     let designer_built = s.t.authors.any { x => x.kind is .Agent && hades.core.job_of(x.id) == DESIGNER_ID }
-    let system = "$COMMON\n${role_text(s.t.station, a, designer_built, s.t.is_goal)}\n${without_keys(config, rules_block(s.w, s.t))}\n${a.instructions}".trim()
+    let system = "$COMMON\n${role_text(s.t.station, a, designer_built, s.t.is_goal, s.t.may_split)}\n${without_keys(config, rules_block(s.w, s.t))}\n${a.instructions}".trim()
     // A turn budget is a batch, not the end of the work. Keep starting fresh batches while the
     // agent is still using tokens; only the token limit or a person stops it.
     loop {

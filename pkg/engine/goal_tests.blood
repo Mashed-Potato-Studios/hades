@@ -32,6 +32,14 @@ priv layer GoalModel: Model {
             if n == 1 { return goal_reply("submit", r#"{"parts":[{"title":"Data","brief":"Use one table","builder":"back_end","after":[0]}]}"#) }
             return goal_reply("submit", r#"{"parts":[{"title":"Data","brief":"Use one table","builder":"back_end","after":[]},{"title":"Screen","brief":"Show the table","builder":"builder","after":[0]},{"title":"Check","brief":"Check it","builder":"designer","after":[1]}]}"#)
         }
+        if m.model == "decides" {
+            // The big wish is split, at first into too few parts. The small one gets a spec.
+            let first = match r.turns[0] { .User(text) => text.clone(), _ => "" }
+            if !r.system.contains("call `split`") || !(r.tools.any { t => t.name == "split" }) { return goal_reply("submit", "{}") }
+            if !first.contains("Task: Big") { return goal_reply("submit", r#"{"goal":"g","criteria":["c"],"test_command":"true"}"#) }
+            if n == 0 { return goal_reply("split", r#"{"parts":[{"title":"All","brief":"","builder":"builder","after":[]}]}"#) }
+            return goal_reply("split", r#"{"parts":[{"title":"Data","brief":"One table","builder":"back_end","after":[]},{"title":"Screen","brief":"A form","builder":"builder","after":[]}]}"#)
+        }
         if m.model == "plan_designer" {
             return goal_reply("submit", r#"{"steps":[{"text":"do","files":["b.txt"],"meets":[0]}],"builder":"designer"}"#)
         }
@@ -120,6 +128,30 @@ test "a goal planner can correct a broken list and the session goes on" {
         assert submitted == 1u64 && refused == 2u64
         assert said.contains("plumber") && said.contains("earlier")
         assert hades.core.replay(log)? == done
+    }
+}
+
+test "the planner decides between one task and several parts when the person left it open" {
+    provide { Flow, GoalModel, NoPage } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-goal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        open_store()?
+        let l = make_lab(tmp.path())?
+        let base = head_of(l, "main")?
+        let pat = hades.core.person("pat")
+        let cfg = goal_staff("decides", ["planner", "builder", "back_end", "designer"])
+        for title in ["Big wish", "Small wish"] {
+            let first = append("dev", title, pat, .TaskCreated { title: title.clone(), repo: l.repo.clone(), base_branch: "main", base_commit: base.clone(), local_network: false })?
+            let t = record("dev", hades.core.apply(.None, first)?, pat, .SplitAllowed(true))?
+            let done = run_station("dev", open_workspace(l.data, t)?, t, cfg, { _ => () })?
+            assert done.station is .Spec && done.status is .WaitingForPerson
+            if title == "Big wish" {
+                assert done.is_goal && done.parts.len() == 2 && done.criteria.is_empty()
+                assert load(title)?.any { e => e.body is .ToolFinished { output, failed, .. } && failed && output.contains("One part is one task") }
+            } else { assert !done.is_goal && done.criteria == ["c"] && done.parts.is_empty() }
+        }
+        // Without that choice there is no `split`, and calling it does nothing.
+        assert !role_text(.Spec, goal_agent("planner")).contains("call `split`")
     }
 }
 
