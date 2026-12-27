@@ -1,0 +1,79 @@
+/// Helpers with their own threads against a pretend provider on this computer.
+namespace hades.app
+
+/// Answers a request only when three are waiting at once, and never one that says "stall". Quits when `d` is deleted.
+priv const CW_SERVER: str = r#"
+import http.server, os, sys, threading, time
+d = sys.argv[1]
+together = threading.Barrier(3, timeout=20)
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        if "stall" in body: return time.sleep(20)
+        try: together.wait()
+        except threading.BrokenBarrierError: return self.send_error(400)
+        name = [w for w in ("one", "two", "three") if "thing " + w in body][0]
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(('data: {"choices":[{"index":0,"delta":{"content":"About %s"},"finish_reason":"stop"}]}\n\ndata: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}\n\ndata: [DONE]\n\n' % name).encode())
+class S(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    timeout = 1
+s = S(("127.0.0.1", 0), H)
+with open(d + "/port.tmp", "w") as f: f.write(str(s.server_port))
+os.rename(d + "/port.tmp", d + "/port")
+end = time.time() + 60
+while os.path.exists(d) and time.time() < end: s.handle_request()
+"#
+
+priv const CW_START: str = r#"exec /usr/bin/python3 -I -c 'import subprocess, sys
+q = subprocess.DEVNULL
+subprocess.Popen(sys.argv[1:], start_new_session=True, stdin=q, stdout=q, stderr=q)' "$@""#
+
+priv fn cw_server(dir: str) -> str needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/server.py", CW_SERVER)?
+    let spec = hades.engine.RunSpec { program: "/bin/sh", args: ["-c", CW_START, "sh", "/usr/bin/python3", "-I", "$dir/server.py", dir.clone()], env: ["PATH=/usr/bin:/bin"] }
+    let _ = hades.engine.run_streaming(spec) { _ => true }?
+    let end = std.sys.Clock.now() + LONGEST_WAIT_NS
+    while !std.sys.Fs.exists("$dir/port")? {
+        assert std.sys.Clock.now() < end
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    "http://127.0.0.1:${std.sys.Fs.read_text("$dir/port") ?? ""}"
+}
+
+priv fn cw_job(dir: str, base: str, question: str) -> hades.engine.HelperJob {
+    hades.engine.HelperJob {
+        w: hades.engine.Workspace { task_id: "t", branch: "b", worktree: dir.clone(), private_dir: dir.clone(), git_dir: dir.clone() }
+        policy: hades.engine.SandboxPolicy { worktree: dir.clone(), private_dir: dir.clone(), worktree_writable: false }
+        config: hades.engine.Settings { agents: [] }
+        model: hades.engine.ModelRef { api: .OpenAi, base_url: base.clone(), model: "m", key: "sk-secret-1" }, question: question.clone(), session: "s"
+    }
+}
+
+test "helpers all look at the same time, and come back in the order they were sent" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-crew")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.resolve(tmp.path())?
+        let base = cw_server(dir)?
+        hades.engine.open_store()?
+        let pat = hades.core.person("pat")
+        let t = hades.core.apply(.None, hades.engine.append("dev", "t", pat, .TaskCreated { title: "T", repo: dir.clone(), base_branch: "main", base_commit: "a".repeat(40), local_network: false })?)?
+        let w = new_wires()
+        provide { AppCrew(dir, hades.connect.real_places(), w) } {
+            let all = hades.engine.Crew.send([cw_job(dir, base, "thing ${n}") for n in ["one", "two", "three"]], t)
+            assert [h.report.clone() for h in all] == ["About one", "About two", "About three"]
+            assert all.all { h => !h.failed && h.input == 7 && h.output == 2 }
+            // Stopping the task calls back a helper whose provider never answers.
+            let _ = hades.engine.record("dev", t, pat, .Paused("Wait")) ?? t.clone()
+            let before = std.sys.Clock.now()
+            let stopped = hades.engine.Crew.send([cw_job(dir, base, "stall")], t)
+            assert stopped[0].failed && std.sys.Clock.now() - before < LONGEST_WAIT_NS
+        }
+        // No request stays behind, because it holds what the helper read.
+        drop_wires(move w)
+        assert std.sys.Fs.list("$dir/requests")?.is_empty()
+    }
+}

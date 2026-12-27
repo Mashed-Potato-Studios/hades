@@ -1,0 +1,58 @@
+/// Helpers in the app: every one gets a thread, a key and a request file of its own, so they all look at once.
+namespace hades.app
+
+priv const CREW_LOOK_NS: u64 = 250_000_000
+
+bundle Helping = { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost, charon.crypto.System }
+
+/// One helper's thread. It brings its own connection, because threads cannot share one.
+priv fn helper_thread(dir: str, places: hades.connect.Places, w: Wires, j: hades.engine.HelperJob, stop: std.tasks.CancelSource) -> hades.engine.Helped needs { Helping } {
+    let pass = share_pass_lock(w.pass)
+    defer drop_pass_lock(move pass)
+    let requests = "$dir/requests/helper-${std.sync.next_unique_id()}"
+    // Every helper has a new folder, so an old one would never be used again.
+    defer { std.sys.Fs.remove_tree(requests) ?? () }
+    provide { charon.curl.Curl } {
+        provide { hades.connect.LivePass(places) } {
+            provide { OnePass(pass), hades.engine.Model.Curl(requests) } {
+                hades.engine.help_with(j, { => !stop.is_cancelled() })
+            }
+        }
+    }
+}
+
+/// Until every helper is back. Only this thread reads the log, and it calls them back when the work was stopped.
+priv fn wait_for_crew(back: std.sync.Channel<bool>, count: u64, stop: std.tasks.CancelSource, t: hades.core.Task) needs { sql.Db, std.sys.Clock } {
+    let left = count
+    let next_look: u64 = 0
+    while left > 0 {
+        if back.recv_timeout(CREW_LOOK_NS) is .Ok(_) { left -= 1 }
+        if !hades.engine.still_running(t, mut next_look) { stop.cancel() }
+    }
+}
+
+priv fn send_crew(dir: str, places: hades.connect.Places, w: Wires, jobs: Vec<hades.engine.HelperJob>, t: hades.core.Task) -> Vec<hades.engine.Helped> needs { Helping, sql.Db, std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    let back = std.sync.Channel.unbounded<bool>()
+    let all: Vec<hades.engine.Helped> = []
+    scope {
+        let work: Vec<std.tasks.Task<hades.engine.Helped, std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..jobs.len() {
+            work.push_linear(fork {
+                let h = helper_thread(dir, places, w, jobs[i], stop)
+                let _ = back.try_send(true)
+                h
+            })
+        }
+        wait_for_crew(back, jobs.len(), stop, t)
+        for h in move work { all.push(std.tasks.Task.join_ok<hades.engine.Helped>(move h)) }
+    }
+    std.sync.Channel.release(move back)
+    std.tasks.CancelSource.close(move stop)
+    all
+}
+
+/// Sends all helpers at once.
+pub layer AppCrew(dir: str, places: hades.connect.Places, w: Wires): hades.engine.Crew needs { Helping, sql.Db, std.tasks.Tasks } {
+    fn send(jobs: Vec<hades.engine.HelperJob>, t: hades.core.Task) -> Vec<hades.engine.Helped> { send_crew(dir, places, w, jobs, t) }
+}

@@ -32,9 +32,9 @@ priv const SAME_FAILURES: u64 = 10
 /// How much of each end of a diff a reviewer sees.
 priv const DIFF_HALF: u64 = 100_000
 
-bundle Working = { sql.Db, Model, Page, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System }
+bundle Working = { sql.Db, Model, Page, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System, Crew }
 
-priv struct Session {
+struct Session {
     device: str
     /// Names this session to the provider. It comes from the clock, so it says nothing about the task.
     id: str
@@ -63,7 +63,7 @@ priv struct Session {
 }
 
 /// What using a tool led to. `Over` means the session has ended.
-priv enum Did { Result { output: str, failed: bool, picture: str = "" }, Over }
+enum Did { Result { output: str, failed: bool, picture: str = "" }, Over }
 
 priv fn Settings.secrets(c: Settings) -> Vec<str> {
     let out: Vec<str> = [a.model.key.clone() for a in c.agents]
@@ -77,7 +77,7 @@ pub fn without_keys(config: Settings, text: str) -> str { redact(text, config.se
 priv fn Session.is_live(s: Session) -> bool { s.t.status is .Running && s.t.station == s.station && s.t.owner_of(s.station) == s.me }
 
 /// Records something the agent did. Returns `false` if the session ended meanwhile.
-priv fn Session.log(mut s: Session, body: hades.core.Body) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError } {
+fn Session.log(mut s: Session, body: hades.core.Body) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError } {
     try {
         s.t = record(s.device, s.t, s.me, body)?
         s.t.status is .Running
@@ -285,10 +285,11 @@ priv fn Session.with_picture(mut s: Session, looked: Looked) -> Did {
     .Result { output: looked.output.clone(), failed: false, picture: looked.picture.clone() }
 }
 
-priv fn Session.use_tool(mut s: Session, config: Settings, call: ToolCall) -> Did needs { sql.Db, Page, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
+priv fn Session.use_tool(mut s: Session, config: Settings, a: Agent, call: ToolCall) -> Did needs { sql.Db, Crew, Page, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
     let splits = call.name == "split" && s.t.station is .Spec && s.t.may_split
     if call.name == "submit" || splits { return s.submit(config, call)? }
     if call.name == "run_command" { return s.command(config, call)? }
+    if call.name == "send_helpers" { return s.send_helpers(config, a, call)? }
     if call.name == "look_at_page" {
         let looked = look_page(s.t.id, call)
         return s.with_picture(looked)
@@ -309,11 +310,11 @@ priv fn Session.is_stuck(mut s: Session, c: ToolCall, output: str, failed: bool)
 }
 
 /// Runs the reply's tools in order. Returns `false` once the session is over.
-priv fn Session.use_tools(mut s: Session, config: Settings, calls: Vec<ToolCall>) -> bool needs { sql.Db, Page, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
+priv fn Session.use_tools(mut s: Session, config: Settings, a: Agent, calls: Vec<ToolCall>) -> bool needs { sql.Db, Crew, Page, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
     let results: Vec<ToolResult> = []
     for c in calls {
         if !s.log(.ToolCalled { call_id: c.id.clone(), name: c.name.clone(), input: shorten(without_keys(config, c.input), CLIP_HALF) })? { return false }
-        match s.use_tool(config, c)? {
+        match s.use_tool(config, a, c)? {
             .Over => return false
             .Result { output, failed, picture } => {
                 let safe = without_keys(config, output)
@@ -338,6 +339,7 @@ priv fn Session.tools(s: Session, config: Settings) -> Vec<ToolSpec> needs { Pag
     if look_tool(s.t.station) is .Some(spec) {
         if Page.has_app(s.t.id) { tools.push(spec) }
     }
+    tools.push(helpers_tool())
     let split = s.t.station is .Spec && s.t.may_split
     tools.push(submit_tool(s.t.station, config, s.t.is_goal && !split, answerable_asked(s.t)))
     if split { tools.push(split_tool(config)) }
@@ -462,7 +464,7 @@ priv fn Session.turn(mut s: Session, config: Settings, a: Agent, system: str, on
         }
         .Tools => {
             s.talk.push(Spoken { turn: .Model(r.raw.clone()), plain: plain_calls(r) })
-            s.use_tools(config, r.calls)?
+            s.use_tools(config, a, r.calls)?
         }
         .Done => {
             if !r.text.trim().is_empty() { s.talk.push(Spoken { turn: .Model(r.raw.clone()), plain: plain_calls(r) }) }

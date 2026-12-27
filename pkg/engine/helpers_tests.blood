@@ -1,0 +1,104 @@
+/// Helpers that a scripted agent sends: what they may do, what comes back, and how they end.
+namespace hades.engine
+
+priv fn helper_says(r: Request) -> Reply {
+    let s = seen(r)
+    if s.first.contains("endless") { return Reply { text: "Found ${s.replies} so far", ..call("search", "{\"text\":\"one\"}") } }
+    if s.first.contains("silent") { return say("", .Done) }
+    if s.first.contains("writes") {
+        return if s.replies == 0 { call("edit_file", "{\"path\":\"bad.txt\",\"old\":\"\",\"new\":\"x\"}") } else { say("Tried: ${s.last}", .Done) }
+    }
+    if s.first.contains("runs") {
+        return if s.replies == 0 { call("run_command", "{\"command\":\"touch bad.txt\"}") } else { say("Tried: ${s.last}", .Done) }
+    }
+    if s.first.contains("reads") {
+        return if s.replies == 0 { call("read_file", "{\"path\":\"a.txt\"}") } else { say("Read: ${s.last}", .Done) }
+    }
+    say("Report on ${s.first}, $KEY", .Done)
+}
+
+/// The builder sends two helpers and ends with what came back. A helper's requests are known by their instructions.
+priv layer HelperModel: Model {
+    fn ask(m: ModelRef, r: Request, _text: LiveText -> (), keep: () -> bool) -> Reply fails { ModelError, std.sys.IoError } {
+        if !keep() { fail .Stopped }
+        if r.system.contains("You are a helper") {
+            if seen(r).first.contains("refused") { fail .Rejected { status: 400, detail: "no such model" } }
+            return helper_says(r)
+        }
+        let s = seen(r)
+        if s.replies > 0 { return say(s.last, .Refused) }
+        call("send_helpers", match m.model {
+            "all fail" => "{\"questions\":[\"refused\",\"silent\"]}"
+            "too many" => "{\"questions\":[\"1\",\"2\",\"3\",\"4\",\"5\"]}"
+            _ => "{\"questions\":[\"the first thing\",\"refused\"]}"
+        })
+    }
+}
+
+bundle Sends = { LabHost, std.sys.SystemEnv, sql.sqlite.Memory, HelperModel, NoPage, OneByOne, charon.crypto.System }
+
+priv fn job(r: Rig, question: str) -> HelperJob needs { std.sys.Fs, std.sys.Env } {
+    HelperJob {
+        w: r.w.clone(), policy: SandboxPolicy { worktree: r.w.worktree.clone(), private_dir: r.w.private_dir.clone(), worktree_writable: false }
+        config: staff("any"), model: staff("any").agents[0].model.clone(), question: question.clone(), session: "s-h1"
+    }
+}
+
+test "an agent gets every helper's report in one answer, without keys, and their tokens count" {
+    provide { Sends } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-crew")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let t = run_station("dev", r.w, r.t, staff("any"), { _ => () })?
+        assert t.last_reason.contains("Helper 1, 11 tokens: the first thing") && t.last_reason.contains("Report on the first thing")
+        assert t.last_reason.contains("Helper 2, 0 tokens: refused") && t.last_reason.contains("no such model") && !t.last_reason.contains(KEY)
+        // Two replies of the agent and one of a helper.
+        assert t.tokens == 33
+        for e in load("t1")? { if e.body is .ToolFinished { failed, .. } { assert !failed } }
+    }
+}
+
+test "the step failed when no helper came back with anything, or when too many were asked for" {
+    for model in ["all fail", "too many"] {
+        provide { Sends } {
+            let tmp = std.r#test.TempDir.with_prefix("hades-crew")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let r = make_rig(tmp.path(), "true")?
+            let _ = run_station("dev", r.w, r.t, staff(model), { _ => () })?
+            assert load("t1")?.any { e => e.body is .ToolFinished { failed, .. } && failed }
+        }
+    }
+}
+
+test "a helper reads, but writes nothing and runs nothing" {
+    provide { Sends } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-crew")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        std.sys.write_text("${r.w.worktree}/a.txt", "the words inside, $KEY\n")?
+        let read = help_with(job(r, "reads"), { => true })
+        assert read.report.contains("the words inside") && !read.report.contains(KEY) && !read.failed && read.input == 20
+        for how in ["writes", "runs"] { assert help_with(job(r, how), { => true }).report.contains("can only use read_file and search") }
+        assert !std.sys.Fs.exists("${r.w.worktree}/bad.txt")?
+    }
+}
+
+test "a helper ends with what it has after its last reply, when stopped, and without a report" {
+    provide { Sends } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-crew")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let long = help_with(job(r, "endless"), { => true })
+        assert !long.failed && long.report == "Found ${HELPER_TURNS - 1} so far" && long.output == HELPER_TURNS
+        let stopped = help_with(job(r, "anything"), { => false })
+        assert stopped.failed && stopped.report.contains("It was stopped")
+        assert help_with(job(r, "silent"), { => true }).failed
+    }
+}
+
+priv fn takes(input: str) -> bool { try { let _ = helper_questions(input)?; true } catch { ToolError.Failed(_) => false } }
+
+test "one to four questions with words in them, and nothing else" {
+    assert takes("{\"questions\":[\"a\"]}") && takes("{\"questions\":[\"a\",\"b\",\"c\",\"d\"]}")
+    for bad in ["{\"questions\":[]}", "{\"questions\":[\" \"]}", "{\"questions\":[\"a\",\"b\",\"c\",\"d\",\"e\"]}", "{}", "no", "{\"questions\":[\"${"x".repeat(QUESTION_MAX + 1)}\"]}"] { assert !takes(bad) }
+}
