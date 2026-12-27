@@ -13,6 +13,11 @@ priv const LINE_PART_H: f32 = 30.0
 priv const LINE_PART_PAD: f32 = 8.0
 priv const LINE_CELL_WIDE: f32 = 88.0
 priv const LINE_CELL_NARROW: f32 = 38.0
+/// The red button to what waits for the person. Under this many points a title says nothing.
+priv const LINE_ASK_H: f32 = 24.0
+priv const LINE_ASK_PAD: f32 = 10.0
+priv const LINE_ASK_MAX_W: f32 = 340.0
+priv const LINE_ASK_TITLE_MIN: f32 = 60.0
 
 /// The counts the line keeps, so line_counts runs when the tasks change, not each frame.
 @derive(Eq, Show)
@@ -75,17 +80,16 @@ priv fn line_status_num(st: hades.core.Status) -> u64 {
 
 priv fn line_rev(s: State) -> u64 {
     let h = line_hash_str(0x4c494e45u64, s.places.open)
-    let narrowed = s.places.now() is .Some(_)
-    h = ui.stamp_mix(h, if narrowed { 1u64 } else { 0u64 })
+    let repos = line_repos(s)
+    h = ui.stamp_mix(h, repos.len())
     for t in s.tasks {
-        if narrowed && t.repo != s.places.open { continue }
+        if !repos.is_empty() && !repos.contains(t.repo) { continue }
         h = line_hash_str(h, t.id)
-        h = ui.stamp_mix(h, line_status_num(t.status))
-        h = ui.stamp_mix(h, station_index(t.station))
-        h = ui.stamp_mix(h, if t.is_goal { 1u64 } else { 0u64 })
-        h = line_hash_str(h, t.part_of)
-        h = ui.stamp_mix(h, if t.network_asked.is_empty() { 0u64 } else { 1u64 })
-        h = ui.stamp_mix(h, t.parts.len())
+        // The small numbers go in as one, each in its own digits: this runs for every task, each frame.
+        let small = line_status_num(t.status) + station_index(t.station) * 10u64 + (if t.is_goal { 100u64 } else { 0u64 })
+            + (if t.network_asked.is_empty() { 0u64 } else { 200u64 }) + t.parts.len() * 1000u64
+        h = ui.stamp_mix(h, small)
+        if !t.part_of.is_empty() { h = line_hash_str(h, t.part_of) }
         for p in t.parts {
             h = ui.stamp_mix(h, p.after.len())
             for a in p.after { h = ui.stamp_mix(h, a) }
@@ -101,19 +105,19 @@ priv fn line_rev(s: State) -> u64 {
 pub fn State.line_refresh(mut s: State) {
     let rev = line_rev(s)
     if rev != s.line.rev || s.line.counts.len() != 6u64 {
-        s.line.counts = line_counts(s.shown_tasks())
+        s.line.counts = s.line_counts()
         s.line.rev = rev
     }
 }
 
 pub fn State.line_stations(s: State) -> Vec<StationCount> {
     if s.line.counts.len() == 6u64 { return s.line.counts.clone() }
-    line_counts(s.shown_tasks())
+    s.line_counts()
 }
 
 pub fn State.line_stations_at(s: State, rev: u64) -> Vec<StationCount> {
     if s.line.counts.len() == 6u64 && s.line.rev == rev { return s.line.counts.clone() }
-    line_counts(s.shown_tasks())
+    s.line_counts()
 }
 
 priv fn line_screen_key(s: hades.app.Screen) -> str {
@@ -231,6 +235,7 @@ priv fn draw_line_tip(g: LineGeom, st: hades.core.Station, i: u64, mut v: ui.Vie
 }
 
 priv fn draw_line(s: State, g: LineGeom, mut v: ui.View<Msg>) {
+    let rev = line_rev(s)
     let bar_st = v.style(ui.Style { bg: .Some(ground()) })
     let rule_st = v.style(ui.Style { bg: .Some(edge()) })
     let row_pad = ui.Insets { left: g.pad - LINE_PART_PAD, top: 0.0, right: g.pad - LINE_PART_PAD, bottom: 0.0 }
@@ -239,8 +244,8 @@ priv fn draw_line(s: State, g: LineGeom, mut v: ui.View<Msg>) {
         v.rect("edge", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
         v.row("bar", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center, style: row_st }) { mut v =>
             draw_line_left(s, g, mut v)
-            draw_line_stations(s, g, mut v)
-            draw_line_tokens(s, g, mut v)
+            draw_line_stations(s, g, rev, mut v)
+            draw_line_tokens(s, g, rev, mut v)
         }
     }
 }
@@ -342,8 +347,7 @@ priv fn draw_line_station(s: State, g: LineGeom, st: hades.core.Station, i: u64,
     }
 }
 
-priv fn draw_line_stations(s: State, g: LineGeom, mut v: ui.View<Msg>) {
-    let rev = line_rev(s)
+priv fn draw_line_stations(s: State, g: LineGeom, rev: u64, mut v: ui.View<Msg>) {
     let open: u64 = match s.project.panel {
         .Some(.Station { station }) => station_index(station) + 1u64,
         _ => 0u64,
@@ -365,7 +369,72 @@ priv fn draw_line_stations(s: State, g: LineGeom, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_line_tokens(s: State, g: LineGeom, mut v: ui.View<Msg>) {
+/// The task on show, if one is.
+priv fn line_here(s: State) -> str { if s.screen is .Line && s.pulls.open is .None { s.open.clone() } else { "" } }
+
+/// The task the line leads to when it is pressed, and how many wait. The task on show is left out:
+/// the person is there already. One behind another tab comes first, because nothing else shows it.
+pub fn line_asks(s: State) -> (u64, Option<hades.core.Task>) {
+    let here = line_here(s)
+    let n: u64 = 0
+    let first: Option<hades.core.Task> = .None
+    for c in s.line_stations_at(line_rev(s)) {
+        for id in c.asks {
+            if id == here { continue }
+            let .Some(t) = s.tasks.find { t => t.id == id } else { continue }
+            n += 1
+            let away = t.repo != s.places.open
+            let better = match first { .Some(f) => away && f.repo == s.places.open, .None => true }
+            if better { first = .Some(t.clone()) }
+        }
+    }
+    (n, first)
+}
+
+/// The room between the stations and the tokens: a red button to what waits for the person, if
+/// anything does. It says as much as fits: the task and its project, how many, or only the number.
+priv fn draw_line_rest(s: State, rev: u64, room: f32, mut v: ui.View<Msg>) {
+    let key_rev = ui.stamp_mix(line_hash_str(rev, line_here(s)), room.to_bits().to_u64())
+    if v.begin_memo("line_rest", ui.stamp_mix(key_rev, if s.still { 1u64 } else { 0u64 })) is .Some(gm) {
+        draw_line_ask(s, room, mut v)
+        v.end_memo(move gm)
+    }
+}
+
+priv fn draw_line_ask(s: State, room: f32, mut v: ui.View<Msg>) {
+    let (n, first) = line_asks(s)
+    let .Some(t) = first else {
+        v.spacer("tokens_rest", .Fixed { pt: room }, .Fill)
+        return
+    }
+    let count = if n == 1u64 { "1 needs you" } else { "${n} need you" }
+    let title = cut_title(safe_text(t.title.clone(), 1000u64))
+    let project = safe_text(folder_name(t.repo.clone()), 200u64)
+    let font = ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    let most = std.num.min(room, LINE_ASK_MAX_W) - LINE_ASK_PAD * 2.0
+    let lead = if n == 1u64 { "Needs you: " } else { "$count: " }
+    let tail = if t.repo == s.places.open { "" } else { ", $project" }
+    let title_w = most - v.measure_text(lead.clone(), font) - v.measure_text(tail.clone(), font)
+    let words = if title_w >= LINE_ASK_TITLE_MIN {
+        "$lead${fit_title(mut v, title.clone(), title_w, font)}$tail"
+    } else if v.measure_text(count.clone(), font) <= most { count.clone() } else { "$n" }
+    let w = std.num.min(room, v.measure_text(words.clone(), font) + LINE_ASK_PAD * 2.0)
+    v.spacer("tokens_rest", .Fixed { pt: std.num.max(0.0, room - w) }, .Fill)
+    v.stack("asks", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: LINE_ASK_H } }) { mut v =>
+        let hit = v.style(ui.Style {
+            corners: .Capsule, bg: .Some(blood()), hover_bg: .Some(blood().with_alpha(0.85)), pressed_bg: .Some(blood().with_alpha(0.7))
+            font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), animate: true, fade_enter: !s.still
+        })
+        v.button_box("action", "$count. Open $title, $project", .Fill, .Fill, hit, .OpenTask { id: t.id.clone() })
+        let face = v.style(ui.Style { blocks_input: false, pad: ui.Insets.xy(LINE_ASK_PAD, 0.0) })
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: face }) { mut v =>
+            v.text("words", words.clone(), v.style(ui.Style { color: .Some(text()), font }))
+            v.decorative()
+        }
+    }
+}
+
+priv fn draw_line_tokens(s: State, g: LineGeom, rev: u64, mut v: ui.View<Msg>) {
     let c = s.saved ?? s.settings.config
     let used = s.day_used
     let limit = c.day_tokens
@@ -388,7 +457,7 @@ priv fn draw_line_tokens(s: State, g: LineGeom, mut v: ui.View<Msg>) {
     let msg = if s.project.panel == .Some(.Tokens) { Msg.Project(.ClosePanel) } else { Msg.Project(.ShowPanel(.Tokens)) }
     let words_w = v.measure_text(text.clone(), ui.Font.sized(12.0, ui.FACE_REGULAR))
     let part_w = std.num.min(words_w + LINE_PART_PAD * 2.0, g.side_w + LINE_PART_PAD)
-    v.spacer("tokens_rest", .Fixed { pt: std.num.max(0.0, g.side_w + LINE_PART_PAD - part_w) }, .Fill)
+    draw_line_rest(s, rev, std.num.max(0.0, g.side_w + LINE_PART_PAD - part_w), mut v)
     v.stack("tokens", ui.Box { w: .Fixed { pt: part_w }, h: .Fixed { pt: LINE_PART_H } }) { mut v =>
         let action_id = v.scope_id().child("action")
         let hit = line_part_button_style(mut v, action_id)
