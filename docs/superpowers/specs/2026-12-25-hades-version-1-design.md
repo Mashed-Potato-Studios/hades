@@ -70,8 +70,9 @@ why. It never runs them unprotected without the person knowing.
   sent back a leftover and the second round was merged. Hades now brings its own icons and typefaces, so both screens look
   alike. The desktop's own folder dialog, a typed folder without one, copy and paste, and the message without a password
   store were tried by hand. All 639 tests that reach the window pass there and on the Mac.
-  - Left on Linux: previews, the Browser tool, and emoji. Blood draws only single-colour letters there, so an emoji is an empty
-    space. A single-colour emoji typeface beside the others would fill it.
+  - Letters on Linux (2026-12-26): Blood has one stand-in typeface for what ours lack. Hades gives it Noto Sans CJK where that
+    is installed, so Chinese, Japanese and Korean show. Arabic, Hebrew, Hindi and emoji are boxes, never nothing. Left: one
+    stand-in file of our own, made of the free Noto typefaces and the single-colour emoji, in the Linux package (10 to 15 MB).
   - `sway` without a screen gives Hades a hidden desktop with a clipboard of its own. The automatic tests can use it.
 - (b) **Yes, with two additions.** `bubblewrap` kept a command away from the home folder, the system, the desktop's sockets
   and the network. The network choices need `pasta` from the package `passt`. It cannot forbid a new `.git` folder, and such a

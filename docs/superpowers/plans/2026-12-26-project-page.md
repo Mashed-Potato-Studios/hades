@@ -162,6 +162,6 @@ Done on 2026-12-26. The try with a real pointer in the real window is Task 6.
 
 ### Task 6: By hand (the main session)
 
-- [ ] Real clicks on the Mac and on Omarchy with a real project; pictures of both side by side.
+- [x] Real clicks on the Mac and on Omarchy with a real project; pictures of both side by side. On Omarchy also a whole task from Spec to Merge.
 - [ ] A very large project (more than 50,000 files): the window stays quick, and the look ends in time.
 - [ ] `git commit` in the person's own terminal while Hades looks: never "index.lock".
