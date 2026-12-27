@@ -1,0 +1,273 @@
+/// What is ticked and typed to send a pull request back to the team, kept until it was sent.
+namespace hades.app
+
+pub const BACK_PLACE: str = "@back"
+pub const BACK_CANNOT: str = "Hades cannot add to a pull request from another copy yet."
+pub const BACK_UP_TO_DATE: str = "It is up to date."
+pub const BACK_CHANGED: str = "Something you ticked has changed, so its tick is gone."
+pub const BACK_TOO_MANY: str = "Choose at most 50 things."
+pub const BACK_TOO_LONG: str = "What you typed is too long."
+priv const BACK_MOST: u64 = 50
+priv const BACK_TEXT_MOST: u64 = 60_000
+
+/// A failed check as it was on show.
+@derive(Eq, Show)
+pub struct SentCheck { pub id: str, pub job: u64, pub name: str, pub words: str, pub url: str }
+
+/// One thing that can be ticked, holding exactly what stood on the page.
+@derive(Eq, Show)
+pub struct Tickable { pub item: hades.core.SentItem, pub check: Option<SentCheck> = .None }
+
+@derive(Eq, Show)
+pub struct BackTick { pub repo: str, pub number: u64, pub what: Tickable }
+
+@derive(Eq, Show)
+pub struct BackPending { pub press: str, pub repo: str, pub number: u64, pub bring: bool }
+
+@derive(Eq, Show)
+pub struct BackState {
+    pub ticks: Vec<BackTick> = [],
+    pub words: Vec<PullDraft> = [],
+    /// Pull requests whose fixed place shows sending back and not answering.
+    pub on: Vec<str> = [],
+    pub pending: Option<BackPending> = .None,
+    pub notes: Vec<PullNote> = [],
+}
+
+@derive(Eq, Show)
+pub enum BackMsg {
+    Tick { repo: str, number: u64, id: str }
+    Turn { repo: str, number: u64, on: bool }
+    Words { repo: str, number: u64, text: str }
+    Send { repo: str, number: u64 }
+    BringUp { repo: str, number: u64 }
+}
+
+/// Whether this pull request can be sent back from here.
+@derive(Eq, Show)
+pub enum BackGate {
+    Hidden
+    /// `task` is empty when a new task would be made.
+    Open { task: str }
+    Busy { why: str }
+    Cannot
+}
+
+pub fn back_press(repo: str, to: str, number: u64, task: str, commit: str) -> str {
+    "send_back\n$repo\n$to\n$number\n$task\n$commit"
+}
+
+priv fn back_key(repo: str, number: u64) -> str { "$repo\n$number" }
+
+priv fn place_of(path: str, line: u64) -> str {
+    let path = safe_pull_line(path, 300)
+    if path.is_empty() || line == 0u64 { path } else { "$path:$line" }
+}
+
+/// Replies that go with their thread. A stranger's or a program's has a tick of its own.
+priv fn goes_with_thread(r: hades.github.Said) -> bool { !r.program && (r.member || r.mine) }
+
+priv fn thread_text(s: hades.github.Said) -> str {
+    let out = s.text.clone()
+    for r in s.more {
+        if goes_with_thread(r) && !r.text.trim().is_empty() {
+            out.push("\n\n${safe_pull_line(r.who, 120)} replied:\n${r.text}")
+        }
+    }
+    out
+}
+
+priv fn said_item(s: hades.github.Said, id: str, place: str, text: str) -> Tickable {
+    Tickable { item: hades.core.SentItem { id: id.clone(), who: safe_pull_line(s.who, 120), place: place.clone(), text: text.clone() } }
+}
+
+priv fn check_tick(c: hades.github.Check) -> Tickable {
+    let id = if c.job > 0u64 { "check:${c.job}" } else { "check:${c.id}" }
+    let name = safe_pull_line(c.name, 300)
+    Tickable {
+        item: hades.core.SentItem { id: id.clone(), who: name.clone(), place: "", text: c.words.clone() },
+        check: .Some(SentCheck { id, job: c.job, name, words: c.words.clone(), url: c.url.clone() })
+    }
+}
+
+/// Everything on the page that can be ticked: failed checks, open threads, comments and reviews
+/// with words, and each reply in a thread that the thread's tick leaves out.
+pub fn tickable(page: hades.github.PullPage) -> Vec<Tickable> {
+    let out: Vec<Tickable> = []
+    for c in page.checks { if c.state is .Failed { out.push(check_tick(c)) } }
+    for s in page.said {
+        if !s.id.starts_with("thread:") {
+            if !s.mine && !s.text.trim().is_empty() { out.push(said_item(s, s.id, "", s.text)) }
+            continue
+        }
+        if s.resolved { continue }
+        let place = place_of(s.path, s.line)
+        let others = !s.mine || (s.more.any { r => !r.mine })
+        if others && !s.text.trim().is_empty() { out.push(said_item(s, s.id, place.clone(), thread_text(s))) }
+        for r in s.more {
+            if !r.mine && !goes_with_thread(r) && !r.text.trim().is_empty() {
+                out.push(said_item(r, r.id, place.clone(), r.text))
+            }
+        }
+    }
+    out
+}
+
+pub fn back_words(s: State, repo: str, number: u64) -> str {
+    pull_draft_text(PullForms { drafts: s.back.words.clone() }, repo, number, BACK_PLACE)
+}
+
+pub fn back_ticks(s: State, repo: str, number: u64) -> Vec<Tickable> {
+    [t.what.clone() for t in s.back.ticks if t.repo == repo && t.number == number]
+}
+
+pub fn back_ticked(s: State, repo: str, number: u64, id: str) -> bool {
+    s.back.ticks.any { t => t.repo == repo && t.number == number && t.what.item.id == id }
+}
+
+pub fn back_mode(s: State, repo: str, number: u64) -> bool { s.back.on.contains(back_key(repo, number)) }
+
+pub fn back_note(s: State, repo: str, number: u64) -> str {
+    for n in s.back.notes { if n.repo == repo && n.number == number { return n.text.clone() } }
+    ""
+}
+
+priv fn team_words(t: hades.core.Task) -> str {
+    let at = station_name(t.station)
+    if t.status is .Paused { return "The task is paused at $at." }
+    if t.status is .WaitingForPerson { return "The task waits for you at $at." }
+    "The team is working on it at $at."
+}
+
+/// What the page offers: ticks for a task or a new one, or why there are none.
+pub fn back_gate(s: State, repo: str, page: hades.github.PullPage) -> BackGate {
+    if !(page.end is .Open) || s.hub.repo != repo || s.hub.project is .None { return .Hidden }
+    if find_task(s.tasks, repo, page.line.number) is .Some(t) {
+        let open = t.status is .OnGitHub || (t.station is .Merge && t.status is .WaitingForPerson)
+        return if open { .Open { task: t.id.clone() } } else { .Busy { why: team_words(t) } }
+    }
+    if page.line.outside || !page.may_write || !pull_project_may_write(s, repo) { return .Cannot }
+    .Open { task: "" }
+}
+
+pub fn back_shows_ticks(s: State, repo: str, page: hades.github.PullPage) -> bool {
+    back_gate(s, repo, page) is .Open { .. }
+}
+
+/// Whether the page offers Bring it up to date: a task's own pull request, nothing ticked or typed,
+/// and GitHub says that the base or the branch moved on.
+pub fn back_offers_bring(s: State, repo: str, page: hades.github.PullPage) -> bool {
+    let .Open { task } = back_gate(s, repo, page) else { return false }
+    let number = page.line.number
+    if task.is_empty() || !back_ticks(s, repo, number).is_empty() || !back_words(s, repo, number).trim().is_empty() {
+        return false
+    }
+    let .Some(t) = find_task(s.tasks, repo, number) else { return false }
+    let .Some(p) = t.pull.clone() else { return false }
+    let known = if p.sent.is_empty() { t.base_commit.clone() } else { p.sent.clone() }
+    page.state == "BEHIND" || page.state == "DIRTY" || page.line.head != known
+}
+
+priv fn State.back_set_note(mut s: State, repo: str, number: u64, text: str) {
+    s.back.notes = s.back.notes.filter { n => !(n.repo == repo && n.number == number) }
+    if !text.is_empty() { s.back.notes.push(PullNote { repo: repo.clone(), number, place: BACK_PLACE.clone(), text: text.clone(), ok: false }) }
+}
+
+priv fn State.back_ensure_words(mut s: State, repo: str, number: u64) {
+    if (s.back.words.any { d => d.repo == repo && d.number == number }) { return }
+    s.back.words.push(PullDraft { repo: repo.clone(), number, place: BACK_PLACE.clone(), doc: new_pull_doc(repo, number, BACK_PLACE, "") })
+}
+
+priv fn State.back_turn(mut s: State, repo: str, number: u64, on: bool) {
+    let key = back_key(repo, number)
+    s.back.on = s.back.on.filter { k => k != key }
+    if on {
+        s.back.on.push(key)
+        s.back_ensure_words(repo, number)
+    }
+}
+
+priv fn State.back_page(s: State, repo: str, number: u64) -> Option<hades.github.PullPage> {
+    if !pull_page_matches(s, OpenPull { repo: repo.clone(), number }) { return .None }
+    s.hub.page.clone()
+}
+
+priv fn State.back_toggle(mut s: State, repo: str, number: u64, id: str) {
+    if s.back.pending is .Some(_) { return }
+    s.back_set_note(repo, number, "")
+    if back_ticked(s, repo, number, id) {
+        s.back.ticks = s.back.ticks.filter { t => !(t.repo == repo && t.number == number && t.what.item.id == id) }
+        return
+    }
+    let .Some(page) = s.back_page(repo, number) else { return }
+    if !back_shows_ticks(s, repo, page) { return }
+    for what in tickable(page) {
+        if what.item.id != id { continue }
+        s.back.ticks.push(BackTick { repo: repo.clone(), number, what: what.clone() })
+        s.back_turn(repo, number, true)
+        return
+    }
+}
+
+/// Drops the ticks whose line is gone or says something else now. A tick never moves to newer words.
+pub fn State.back_prune(mut s: State, repo: str, page: hades.github.PullPage) {
+    let number = page.line.number
+    let now = tickable(page)
+    let before = s.back.ticks.len()
+    s.back.ticks = s.back.ticks.filter { t => !(t.repo == repo && t.number == number) || (now.any { w => w == t.what }) }
+    if s.back.ticks.len() != before { s.back_set_note(repo, number, BACK_CHANGED) }
+}
+
+/// The ask for one press, from what is on show. `bring` sends nothing but the request to merge.
+priv fn State.back_press_send(mut s: State, repo: str, number: u64, bring: bool) -> Vec<Command> {
+    if s.back.pending is .Some(_) { return [] }
+    let .Some(page) = s.back_page(repo, number) else { return [] }
+    let to = pull_to(s, repo)
+    let .Open { task } = back_gate(s, repo, page) else { return [] }
+    if to.is_empty() || page.line.head.is_empty() { return [] }
+    if bring && !back_offers_bring(s, repo, page) { return [] }
+    let ticked = back_ticks(s, repo, number)
+    let text = back_words(s, repo, number).trim().clone()
+    if !bring && ticked.is_empty() && text.is_empty() { return [] }
+    if ticked.len() > BACK_MOST { s.back_set_note(repo, number, BACK_TOO_MANY); return [] }
+    if text.len > BACK_TEXT_MOST { s.back_set_note(repo, number, BACK_TOO_LONG); return [] }
+    let items: Vec<hades.core.SentItem> = [t.item.clone() for t in ticked if t.check is .None]
+    let checks: Vec<SentCheck> = []
+    for t in ticked { if t.check is .Some(c) { checks.push(c.clone()) } }
+    let commit = page.line.head.clone()
+    let press = back_press(repo, to, number, task, commit)
+    s.back_set_note(repo, number, "")
+    s.back.pending = .Some(BackPending { press, repo: repo.clone(), number, bring })
+    [.Hub(.Send { repo: repo.clone(), to, number, task, commit, text, items, checks })]
+}
+
+pub fn State.back_msg(mut s: State, msg: BackMsg) -> Vec<Command> {
+    match msg {
+        .Tick { repo, number, id } => { s.back_toggle(repo, number, id); [] }
+        .Turn { repo, number, on } => { s.back_turn(repo, number, on); [] }
+        .Words { repo, number, text } => {
+            s.back.words = s.back.words.filter { d => !(d.repo == repo && d.number == number) }
+            s.back.words.push(PullDraft { repo: repo.clone(), number, place: BACK_PLACE.clone(), text: text.clone(), doc: new_pull_doc(repo, number, BACK_PLACE, text.clone()) })
+            []
+        }
+        .Send { repo, number } => s.back_press_send(repo, number, false),
+        .BringUp { repo, number } => s.back_press_send(repo, number, true),
+    }
+}
+
+/// Takes the hub's answer to this press. Anything sent is forgotten; anything else stays.
+pub fn State.take_back_did(mut s: State, what: str, why: str, press: str) {
+    let .Some(p) = s.back.pending.clone() else { return }
+    if what != "send_back" || p.press != press { return }
+    s.back.pending = .None
+    if !why.is_empty() {
+        s.back_set_note(p.repo, p.number, why)
+        return
+    }
+    if !p.bring {
+        s.back.ticks = s.back.ticks.filter { t => !(t.repo == p.repo && t.number == p.number) }
+        s.back.words = s.back.words.filter { d => !(d.repo == p.repo && d.number == p.number) }
+        s.back_turn(p.repo, p.number, false)
+    }
+    s.send_cmds.push(.Hub(.Refresh))
+}

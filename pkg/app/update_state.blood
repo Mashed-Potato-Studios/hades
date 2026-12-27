@@ -1,0 +1,263 @@
+/// The Update pull request form: what goes to the branch, and the drafted answers. The form holds its
+/// own copy of the answers, since the task forgets them once the branch is updated.
+namespace hades.app
+
+pub const UPDATE_BEHIND: str = "Somebody added to it. Hades brings that in first."
+
+@derive(Eq, Show)
+pub struct UpdateAnswer {
+    pub item: str
+    pub who: str
+    pub place: str
+    /// The first words of what it answers.
+    pub first: str
+    /// What the builder drafted, to tell a typed answer from an untouched one.
+    pub drafted: str
+    pub doc: Option<FilesDoc> = .None
+    /// Why it was not sent.
+    pub why: str = ""
+}
+
+@derive(Eq, Show)
+pub struct UpdateForm {
+    pub task: str = ""
+    pub repo: str = ""
+    pub number: u64 = 0
+    pub commit: str = ""
+    /// The commit that GitHub has from this task: what is new is counted from here.
+    pub since: str = ""
+    pub title: str = ""
+    pub base: str = ""
+    pub branch: str = ""
+    pub answers: Vec<UpdateAnswer> = []
+    pub files: u64 = 0
+    pub commits: u64 = 0
+    pub automation: Vec<str> = []
+    pub ticked: bool = false
+    pub ready: bool = false
+    pub problem: str = ""
+    /// The branch is updated; only answers are left.
+    pub pushed: bool = false
+}
+
+@derive(Eq, Show)
+pub struct UpdatePending { pub press: str, pub task: str, pub answering: bool, pub bring: bool }
+
+@derive(Eq, Show)
+pub struct UpdateState {
+    pub show: bool = false
+    pub form: UpdateForm = UpdateForm {}
+    /// Forms that were closed before everything was sent.
+    pub saved: Vec<UpdateForm> = []
+    pub pending: Option<UpdatePending> = .None
+}
+
+@derive(Eq, Show)
+pub enum UpdateMsg {
+    Open { task: str }
+    Close
+    Tick { on: bool }
+    Draft { item: str, text: str }
+    Submit { answer: bool }
+    Bring
+}
+
+pub fn update_press(repo: str, to: str, number: u64, task: str, commit: str) -> str {
+    "update\n$repo\n$to\n$number\n$task\n$commit"
+}
+
+pub fn answer_text(a: UpdateAnswer) -> str {
+    match a.doc {
+        .Some(doc) => FilesState.doc_text(doc),
+        .None => a.drafted.clone(),
+    }
+}
+
+/// Whether answers of this task wait to be sent again.
+pub fn update_waits(s: State, task: str) -> bool {
+    s.update.saved.any { f => f.task == task && f.pushed && !f.answers.is_empty() }
+}
+
+priv fn first_words(text: str) -> str { safe_pull_line(text, 120) }
+
+priv fn answer_doc(repo: str, number: u64, item: str, text: str) -> Option<FilesDoc> {
+    new_pull_doc(repo, number, "update:$item", text.clone())
+}
+
+/// The drafted answers, keeping what the person had typed over an earlier draft of the same one.
+priv fn form_answers(t: hades.core.Task, p: hades.core.Pull, old: Option<UpdateForm>) -> Vec<UpdateAnswer> {
+    let out: Vec<UpdateAnswer> = []
+    for a in p.answers {
+        let who = ""
+        let place = ""
+        let first = ""
+        for it in p.asked {
+            if it.id != a.item { continue }
+            who = safe_pull_line(it.who, 120)
+            place = safe_pull_line(it.place, 300)
+            first = first_words(it.text)
+        }
+        let text = a.text.clone()
+        if old is .Some(f) {
+            for x in f.answers {
+                if x.item == a.item && answer_text(x) != x.drafted { text = answer_text(x) }
+            }
+        }
+        out.push(UpdateAnswer { item: a.item.clone(), who, place, first, drafted: a.text.clone(), doc: answer_doc(t.repo, p.number, a.item, text) })
+    }
+    out
+}
+
+priv fn State.update_keep(mut s: State) {
+    let f = s.update.form.clone()
+    if f.task.is_empty() { return }
+    s.update.saved = s.update.saved.filter { old => old.task != f.task }
+    s.update.saved.push(f)
+}
+
+priv fn State.update_forget(mut s: State, task: str) {
+    s.update.saved = s.update.saved.filter { old => old.task != task }
+    s.update = UpdateState { saved: s.update.saved.clone() }
+}
+
+priv fn State.update_open(mut s: State, task: str) {
+    let .Some(t) = (s.tasks.find { t => t.id == task }) else { return }
+    let .Some(p) = t.pull.clone() else { return }
+    if s.hub.repo != t.repo || s.hub.project is .None { return }
+    let old: Option<UpdateForm> = if s.update.form.task == t.id { .Some(s.update.form.clone()) }
+        else { s.update.saved.find { f => f.task == t.id } }
+    let at_merge = t.station is .Merge && t.status is .WaitingForPerson
+    if old is .Some(f) {
+        if f.pushed && !f.answers.is_empty() && (!at_merge || f.commit == t.head) {
+            s.update.form = f.clone()
+            s.update.show = true
+            return
+        }
+    }
+    if !at_merge { return }
+    if old is .None || !s.update.form.task.is_empty() && s.update.form.task != t.id { s.update_keep() }
+    let title = match pull_line_for_task(s, t.clone()) { .Some(line) => safe_pull_line(line.title, 300), .None => safe_pull_line(t.title, 300) }
+    let since = if p.sent.is_empty() { t.base_commit.clone() } else { p.sent.clone() }
+    s.update.form = UpdateForm {
+        task: t.id.clone(), repo: t.repo.clone(), number: p.number, commit: t.head.clone(), since: since.clone(),
+        title, base: t.base_branch.clone(), branch: p.branch.clone(), answers: form_answers(t.clone(), p.clone(), old.clone()),
+        ticked: match old { .Some(f) => f.ticked && f.commit == t.head, .None => false }
+    }
+    s.update.show = true
+    s.send_jobs.push(WorkJob.UpdateFacts { task: t.id.clone(), since })
+}
+
+/// Takes the counts the work thread read, if they are still for the form on show.
+pub fn State.take_update_facts(mut s: State, task: str, commit: str, files: u64, commits: u64, automation: Vec<str>, why: str) {
+    if !s.update.show || s.update.form.task != task || s.update.form.pushed { return }
+    if why.is_empty() && commit != s.update.form.commit { return }
+    s.update.form.files = files
+    s.update.form.commits = commits
+    s.update.form.automation = automation.clone()
+    s.update.form.ready = why.is_empty()
+    s.update.form.problem = why.clone()
+}
+
+/// Whether the buttons that send may be pressed.
+pub fn update_can_send(s: State) -> bool {
+    let f = s.update.form
+    if s.update.pending is .Some(_) || pull_to(s, f.repo).is_empty() { return false }
+    f.pushed || (f.ready && (f.automation.is_empty() || f.ticked))
+}
+
+priv fn State.update_submit(mut s: State, answer: bool) -> Vec<Command> {
+    if !s.update.show || !update_can_send(s) { return [] }
+    let f = s.update.form.clone()
+    let .Some(project) = s.hub.project.clone() else { return [] }
+    let to = project.name.clone()
+    let answers: Vec<hades.core.Answer> = []
+    if answer {
+        for a in f.answers {
+            let text = answer_text(a).trim().clone()
+            if !text.is_empty() { answers.push(hades.core.Answer { item: a.item.clone(), text }) }
+        }
+    }
+    if f.pushed && answers.is_empty() { return [] }
+    let press = update_press(f.repo, to, f.number, f.task, f.commit)
+    s.update.pending = .Some(UpdatePending { press, task: f.task.clone(), answering: answer, bring: false })
+    s.update.form.problem = ""
+    s.update.form.answers = [UpdateAnswer { why: "", ..a.clone() } for a in s.update.form.answers]
+    [.Hub(.Update {
+        repo: f.repo.clone(), to, number: f.number, task: f.task.clone(), commit: f.commit.clone(),
+        private: project.private, ticked: f.ticked, answers
+    })]
+}
+
+priv fn State.update_bring(mut s: State) -> Vec<Command> {
+    if !s.update.show || s.update.pending is .Some(_) || s.update.form.problem != UPDATE_BEHIND { return [] }
+    let f = s.update.form.clone()
+    let to = pull_to(s, f.repo)
+    if to.is_empty() { return [] }
+    let press = back_press(f.repo, to, f.number, f.task, "")
+    s.update.pending = .Some(UpdatePending { press, task: f.task.clone(), answering: false, bring: true })
+    [.Hub(.Send { repo: f.repo.clone(), to, number: f.number, task: f.task.clone(), commit: "", text: "", items: [], checks: [] })]
+}
+
+pub fn State.update_msg(mut s: State, msg: UpdateMsg) -> Vec<Command> {
+    match msg {
+        .Open { task } => { s.update_open(task); [] }
+        .Close => {
+            if s.update.pending is .None {
+                s.update_keep()
+                s.update.show = false
+                s.update.form = UpdateForm {}
+            }
+            []
+        }
+        .Tick { on } => {
+            if s.update.pending is .None { s.update.form.ticked = on }
+            []
+        }
+        .Draft { item, text } => {
+            if s.update.pending is .None {
+                let f = s.update.form.clone()
+                s.update.form.answers = [
+                    if a.item == item { UpdateAnswer { doc: answer_doc(f.repo, f.number, item, text.clone()), ..a.clone() } } else { a.clone() }
+                    for a in f.answers
+                ]
+            }
+            []
+        }
+        .Submit { answer } => s.update_submit(answer),
+        .Bring => s.update_bring(),
+    }
+}
+
+/// Marks what one answer came to. A sent one leaves the form.
+priv fn State.update_answered(mut s: State, item: str, why: str) {
+    if why.is_empty() {
+        s.update.form.answers = s.update.form.answers.filter { a => a.item != item }
+    } else {
+        s.update.form.answers = [
+            if a.item == item { UpdateAnswer { why: why.clone(), ..a.clone() } } else { a.clone() }
+            for a in s.update.form.answers
+        ]
+    }
+}
+
+/// Takes the hub's news about this press. Any other press changes nothing.
+pub fn State.take_update_did(mut s: State, what: str, why: str, press: str) {
+    let .Some(p) = s.update.pending.clone() else { return }
+    if what == "update_answer" {
+        if press.starts_with("${p.press}\n") { s.update_answered(press[p.press.len + 1u64..press.len].clone(), why) }
+        return
+    }
+    let mine = (what == "update" && !p.bring) || (what == "send_back" && p.bring)
+    if !mine || press != p.press { return }
+    s.update.pending = .None
+    if !why.is_empty() {
+        s.update.form.problem = why.clone()
+        return
+    }
+    s.send_cmds.push(.Hub(.Refresh))
+    if p.bring { s.update_forget(p.task); return }
+    s.update.form.pushed = true
+    // Emptied fields are not sent, so nothing of them is left to send.
+    s.update.form.answers = s.update.form.answers.filter { a => !answer_text(a).trim().is_empty() }
+    if !p.answering || s.update.form.answers.is_empty() { s.update_forget(p.task) }
+}

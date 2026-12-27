@@ -33,6 +33,8 @@ pub enum WorkJob {
     ReadPictures { files: Vec<str> }
     /// Read the counts, branch and automation files for the Open a pull request form.
     SendFacts { task: str }
+    /// The same for the Update pull request form, counted from what GitHub has already.
+    UpdateFacts { task: str, since: str }
     /// Read the branch, counts, secret-looking files and address of the Put on GitHub form.
     PutOnFacts { repo: str }
     /// Look at the project on show, or read its commits or one patch.
@@ -101,7 +103,7 @@ priv fn Worker.take(mut s: Worker, j: WorkJob) {
         .ToolDone { task } => s.task_moved(task, true)
         .Watch { task } => s.watch = task.clone()
         .Commit { task } => if task.id == s.open_id { s.commit = .Some(task.clone()) }
-        .ListFiles { .. } | .ReadFile { .. } | .SaveFile { .. } | .ReadPictures { .. } | .SendFacts { .. } | .PutOnFacts { .. } => s.files.push(j.clone())
+        .ListFiles { .. } | .ReadFile { .. } | .SaveFile { .. } | .ReadPictures { .. } | .SendFacts { .. } | .UpdateFacts { .. } | .PutOnFacts { .. } => s.files.push(j.clone())
         .Project(ask) => {
             match ask.clone() {
                 .Look { repo, front, .. } => { s.project_repo = repo.clone(); s.project_front = front }
@@ -332,7 +334,7 @@ priv fn run_live(dir: str, w: Wires, mut s: Worker, t: hades.core.Task) needs { 
     let error = ""
     try {
         let place = hades.engine.open_workspace(dir, t)?
-        made = .Some(hades.engine.work_now(place, t.base_branch)?)
+        made = .Some(hades.engine.work_now(place, hades.engine.change_base(t.clone()))?)
     } catch {
         hades.engine.GitError.Failed { command, detail } => { error = "git $command: $detail" }
         std.sys.IoError { kind, path } => { error = "$path: $kind" }
@@ -360,9 +362,10 @@ priv fn run_commit(dir: str, w: Wires, mut s: Worker, t: hades.core.Task) needs 
     let error = ""
     try {
         let place = hades.engine.open_workspace(dir, t)?
-        let all = hades.engine.changes(place, t.base_branch)?
+        let base = hades.engine.change_base(t.clone())
+        let all = hades.engine.changes(place, base.clone())?
         let tests: Vec<str> = [c.path.clone() for c in hades.engine.weakened_tests(all)]
-        let text = hades.engine.diff_text(place, t.base_branch)?
+        let text = hades.engine.diff_text(place, base)?
         made = .Some((cap_patch(text, all.len()), tests))
     } catch {
         hades.engine.GitError.Failed { command, detail } => { error = "git $command: $detail" }
@@ -396,6 +399,20 @@ priv fn run_send_facts(w: Wires, task: str) needs { sql.Db, std.sys.Process, std
     }
 }
 
+priv fn run_update_facts(w: Wires, task: str, since: str) needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let got: std.Result<(str, SendFactsData), str> = match current_task(task.clone()) {
+        .Some(t) => match send_facts_data(hades.core.Task { base_commit: since.clone(), ..t.clone() }) {
+            .Ok(d) => .Ok((t.head.clone(), d)),
+            .Err(why) => .Err(why),
+        },
+        .None => .Err("This task is not here any more."),
+    }
+    match got {
+        .Ok((commit, d)) => tell(w, .UpdateFacts { task: task.clone(), commit, files: d.files, commits: d.commits, automation: d.automation, why: "" }),
+        .Err(why) => tell(w, .UpdateFacts { task: task.clone(), commit: "", files: 0u64, commits: 0u64, automation: [], why }),
+    }
+}
+
 priv fn run_put_on_facts(w: Wires, repo: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     match put_on_facts_data(repo.clone()) {
         .Ok(d) => tell(w, .PutOnFacts {
@@ -425,6 +442,7 @@ pub fn run_work(dir: str, w: Wires) needs { sql.Db, std.sys.Process, std.sys.Clo
                     }
                 }
                 .SendFacts { task } => run_send_facts(w, task),
+                .UpdateFacts { task, since } => run_update_facts(w, task, since),
                 .PutOnFacts { repo } => run_put_on_facts(w, repo),
                 _ => run_file_job(dir, w, mut s, job),
             }

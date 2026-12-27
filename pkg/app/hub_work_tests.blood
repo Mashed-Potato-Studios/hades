@@ -1,0 +1,338 @@
+/// Sending a pull request back and updating it, against a small GitHub on 127.0.0.1 and real repositories.
+namespace hades.app
+
+priv const HW_LOG_URL: str = "https://pipelines.blob.core.windows.net/log/7"
+priv const HW_STRANGER: str = "STRANGER-WORDS-that-nobody-ticked"
+
+/// What today's pretend GitHub says about #43.
+@derive(Eq, Show)
+priv struct HwPage {
+    pub head: str
+    /// "", "no-log", "outside", "refuse-second" or "closed".
+    pub mode: str = ""
+    pub state: str = "CLEAN"
+}
+
+priv fn hw_said(id: str, who: str, text: str, member: bool) -> str {
+    let assoc = if member { "MEMBER" } else { "NONE" }
+    "{\"id\":\"$id\",\"body\":${std.json.encode(text.clone())},\"createdAt\":\"2026-12-26T13:00:00Z\",\"authorAssociation\":\"$assoc\",\"viewerDidAuthor\":false,\"author\":{\"login\":\"$who\",\"__typename\":\"User\"}}"
+}
+
+priv fn hw_page_json(p: HwPage) -> str {
+    let outside = if p.mode == "outside" { "true" } else { "false" }
+    let state = if p.mode == "closed" { "CLOSED" } else { "OPEN" }
+    let thread = "{\"id\":\"T1\",\"isResolved\":false,\"isOutdated\":false,\"path\":\"b.txt\",\"line\":1,\"viewerCanReply\":true,\"viewerCanResolve\":true,\"comments\":{\"nodes\":[${hw_said("r0", "ines", "This loop can run forever.", true)},${hw_said("r1", "maya", "Seen it too.", true)},${hw_said("r2", "eve", HW_STRANGER, false)}]}}"
+    let check = "{\"__typename\":\"CheckRun\",\"id\":\"C7\",\"databaseId\":7,\"name\":\"tests\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"detailsUrl\":\"https://github.com/x\",\"isRequired\":true}"
+    "{\"data\":{\"repository\":{\"pullRequest\":{\"id\":\"PR_43\",\"number\":43,\"title\":\"Add tide charts\",\"url\":\"https://github.com/you/tidepool/pull/43\",\"body\":\"\",\"state\":\"$state\",\"isDraft\":false,\"updatedAt\":\"2026-12-26T13:00:00Z\",\"headRefOid\":\"${p.head}\",\"headRefName\":\"show-tides\",\"baseRefName\":\"main\",\"baseRefOid\":\"b\",\"isCrossRepository\":$outside,\"viewerDidAuthor\":false,\"viewerCanUpdate\":true,\"mergeStateStatus\":\"${p.state}\",\"isMergeQueueEnabled\":false,\"reviewDecision\":\"\",\"mergeCommit\":null,\"author\":{\"login\":\"maya\"},\"comments\":{\"nodes\":[${hw_said("c1", "nadia", "Keep the labels.", true)}]},\"reviews\":{\"nodes\":[]},\"reviewThreads\":{\"nodes\":[$thread]},\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"state\":\"FAILURE\",\"contexts\":{\"totalCount\":1,\"nodes\":[$check]}}}}]}}}}}"
+}
+
+priv layer HwGitHub(page: HwPage, log: std.sync.Channel<str>): http.App needs { std.sys.Clock } {
+    let writes: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_lossy(req.path())
+        let body = std.text.from_utf8_lossy(req.body_bytes())
+        let _ = log.try_send("$path $body")
+        if path.ends_with("/actions/jobs/7/logs") {
+            if page.mode == "no-log" { return http.Response.text(500, "no") }
+            return http.Response.text(302, "").with_header("Location", HW_LOG_URL)
+        }
+        if path == "/log/7" { return http.Response.text(200, "2026-12-26T13:00:00.0000000Z the tide test failed\n") }
+        if path != "/graphql" { return http.Response.empty(404) }
+        let root = std.json.Value.parse(body) ?? .Null
+        let query = match root.get("query") ?? .Null { .Str { value } => value.clone(), _ => "" }
+        if query == hades.github.ONE_QUERY { return hs_json(200, hw_page_json(page)) }
+        if query == hades.github.LIST_QUERY {
+            return hs_json(200, "{\"data\":{\"repository\":{\"id\":\"R_1\",\"nameWithOwner\":\"you/tidepool\",\"isPrivate\":true,\"viewerPermission\":\"WRITE\",\"viewerDefaultMergeMethod\":\"MERGE\",\"mergeCommitAllowed\":true,\"squashMergeAllowed\":true,\"defaultBranchRef\":{\"name\":\"main\"},\"pullRequests\":{\"totalCount\":0,\"nodes\":[]}}}}")
+        }
+        let n = std.sync.Mutex.with(writes, |mut c: u64| -> u64 { c += 1u64; c })
+        if page.mode == "refuse-second" && n == 2u64 {
+            return hs_json(200, "{\"errors\":[{\"type\":\"X\",\"message\":\"Not that one\"}]}")
+        }
+        if body.contains("pullRequestReviewThreadId") { return hs_json(200, "{\"data\":{\"addPullRequestReviewThreadReply\":{\"clientMutationId\":null}}}") }
+        hs_json(200, "{\"data\":{\"addComment\":{\"clientMutationId\":null}}}")
+    }
+}
+
+priv fn hw_part(dir: str, places: hades.connect.Places, w: Wires, remote: HubRemote, page: HwPage, log: std.sync.Channel<str>) -> bool needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost, charon.crypto.System } fails { sql.Error, hades.engine.StoreError } {
+    provide { HwGitHub(page, log), http.Call.Loopback, HsBrowser } {
+        run_hub_with(dir, places, w, remote)?
+    }
+    true
+}
+
+/// What one ask to the hub led to.
+priv struct HwRan {
+    pub dids: Vec<(str, str, str)> = []
+    pub cmds: Vec<Command> = []
+    pub log: Vec<str> = []
+    pub shown: str = ""
+}
+
+/// Runs the hub for one ask, until it has answered the press with `end`.
+priv fn hw_ask(dir: str, port: u16, repo: HsRepo, page: HwPage, ask: HubAsk, end: str) -> HwRan needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost, charon.crypto.System, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, std.r#test.Asserts } {
+    let w = new_wires()
+    let log = std.sync.Channel.unbounded<str>()
+    let hr = HubRemote { url: "file://${repo.bare}", allow_file: true }
+    let out = HwRan {}
+    scope {
+        let hub = fork { hw_part(dir.clone(), hs_places(port), w, hr.clone(), page.clone(), log) ?? false }
+        let _ = w.hub.try_send(ask.clone())
+        let until = std.sys.Clock.now() + 60_000_000_000u64
+        let done = false
+        while !done && std.sys.Clock.now() < until {
+            match w.news.recv_timeout(50_000_000) {
+                .Ok(n) => {
+                    out.shown.push(std.text.show(n.clone()))
+                    if n is .Hub(.Did { what, why, press }) {
+                        done = what == end
+                        out.dids.push((what.clone(), why.clone(), press.clone()))
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        assert done
+        out.cmds = hs_drain_cmds(w)
+        out.log = hs_drain(log)
+        close_hub(w)
+        assert hub.join_ok()
+    }
+    for c in out.cmds { out.shown.push(std.text.show(c.clone())) }
+    for l in out.log { out.shown.push(l.clone()) }
+    std.sync.Channel.release(move log)
+    drop_wires(move w)
+    out
+}
+
+/// A repository whose GitHub has main, the branch `show-tides` with the task's commit, and #43 at it.
+priv fn hw_repo(root: str) -> HsRepo needs { std.r#test.Asserts, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, hades.engine.GitError } {
+    let r = hs_make_repo(root, true)?
+    assert hs_sh("git -C '${r.repo}' push -q 'file://${r.bare}' hades/t1:refs/heads/show-tides hades/t1:refs/pull/43/head")
+    r
+}
+
+priv fn hw_ready(root: str) -> (HsRepo, str) needs { std.r#test.Asserts, sql.Db, sql.sqlite.Sqlite, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.desktop.CredentialHost } fails { std.sys.IoError, hades.engine.GitError, sql.Error } {
+    let r = hw_repo(root)?
+    let dir = "$root/data"
+    std.sys.Fs.make_dir_all(dir.clone())?
+    hs_put_record(28800)
+    hades.engine.open_store()?
+    (r, dir)
+}
+
+priv fn hw_open_pull(r: HsRepo) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    hs_seed_merge(r.repo, r.base, r.head)?
+    let _ = hades.engine.append("dev", "t1", hades.core.person("dev"), .PullOpened { number: 43u64, url: "https://github.com/you/tidepool/pull/43", branch: "show-tides", commit: r.head.clone() })?
+}
+
+priv fn hw_page(r: HsRepo) -> hades.github.PullPage {
+    // The same shape the hub reads; the window makes its ticks from it.
+    let said = hades.github.Said {
+        id: "thread:T1", who: "ines", at: "", text: "This loop can run forever.", member: true, mine: false,
+        program: false, path: "b.txt", line: 1u64, resolved: false, outdated: false, may_reply: true, may_resolve: true, asks: false,
+        more: [
+            hades.github.Said { id: "comment:r1", who: "maya", at: "", text: "Seen it too.", member: true, mine: false, program: false, path: "", line: 0u64, resolved: false, outdated: false, may_reply: false, may_resolve: false, asks: false, more: [] },
+            hades.github.Said { id: "comment:r2", who: "eve", at: "", text: HW_STRANGER, member: false, mine: false, program: false, path: "", line: 0u64, resolved: false, outdated: false, may_reply: false, may_resolve: false, asks: false, more: [] }
+        ]
+    }
+    hades.github.PullPage {
+        id: "PR_43", line: hades.github.PullLine { number: 43u64, title: "Add tide charts", author: "maya", url: "", draft: false, head: r.head.clone(), branch: "show-tides", base: "main", outside: false, checks: .Failed, changes_asked: false, approved: false, comments: 0u64, updated: "" },
+        body: "", mine: false, may_write: true, base_commit: "b", state: "CLEAN", queue: false, end: .Open,
+        checks: [hades.github.Check { id: "C7", job: 7u64, name: "tests", state: .Failed, required: true, words: "FAILURE", url: "https://github.com/x" }],
+        said: [said], cut: false
+    }
+}
+
+/// The ask of a window that ticked the check and the thread, but not the stranger's reply.
+priv fn hw_send_ask(r: HsRepo, task: str) -> HubAsk {
+    let ticks = tickable(hw_page(r))
+    HubAsk.Send {
+        repo: r.repo.clone(), to: "you/tidepool", number: 43u64, task: task.clone(), commit: r.head.clone(), text: "Be careful.",
+        items: [t.item.clone() for t in ticks if t.item.id == "thread:T1"],
+        checks: [SentCheck { id: "check:7", job: 7u64, name: "tests", words: "FAILURE", url: "https://github.com/x" }]
+    }
+}
+
+priv fn hw_bodies(cmds: Vec<Command>) -> Vec<hades.core.Body> {
+    let out: Vec<hades.core.Body> = []
+    for c in cmds { if c is .RecordPull { body, .. } { out.push(body.clone()) } }
+    out
+}
+
+priv fn hw_token_nowhere(ran: HwRan, dir: str, repo: str) -> bool needs { std.sys.Fs } {
+    !ran.shown.contains(HS_TOKEN) && !ran.shown.contains(HS_REFRESH) && !hs_tree_has(dir.clone(), HS_TOKEN) && !hs_tree_has(repo.clone(), HS_TOKEN)
+}
+
+test "what is ticked goes back with its log, and a stranger's unticked reply is in no event" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-back")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (r, dir) = hw_ready(tmp.path())?
+        hw_open_pull(r)?
+        let ran = hw_ask(dir.clone(), 4531, r, HwPage { head: r.head.clone() }, hw_send_ask(r, "t1"), "send_back")
+        assert ran.dids[0].1 == ""
+        let bodies = hw_bodies(ran.cmds)
+        assert bodies.len() == 1u64
+        let .SentBack { text, items } = bodies[0].clone() else { assert false; return }
+        assert text == "Be careful." && [i.id.clone() for i in items] == ["check:7", "thread:T1"]
+        assert items[0].text.contains("the tide test failed") && items[0].text.contains("tests")
+        assert items[1].text.contains("This loop can run forever.") && items[1].text.contains("maya replied:\nSeen it too.")
+        let .Some(now) = hx_task("t1") else { assert false; return }
+        let next = hades.engine.record("dev", now, hades.core.person("dev"), bodies[0].clone())?
+        assert next.station is .Build
+        // Prompts are made from the task and its events, and neither holds the words.
+        assert !std.text.show(next).contains(HW_STRANGER) && !std.text.show(hs_load("t1")).contains(HW_STRANGER)
+        assert hw_token_nowhere(ran, dir, r.repo)
+
+        // A moved head, a moved task and a changed address each send nothing.
+        let moved = hw_ask(dir.clone(), 4531, r, HwPage { head: r.head.clone() }, hw_send_ask(r, "t1"), "send_back")
+        assert moved.dids[0].1.contains("moved on") && hw_bodies(moved.cmds).is_empty()
+    }
+}
+
+test "a head that moved, a log that cannot be read and another address" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-back")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (r, dir) = hw_ready(tmp.path())?
+        hw_open_pull(r)?
+        let newer = hw_ask(dir.clone(), 4532, r, HwPage { head: r.base.clone() }, hw_send_ask(r, "t1"), "send_back")
+        assert newer.dids[0].1 == PULL_SOMEBODY_ADDED && hw_bodies(newer.cmds).is_empty()
+        let blind = hw_ask(dir.clone(), 4532, r, HwPage { head: r.head.clone(), mode: "no-log" }, hw_send_ask(r, "t1"), "send_back")
+        let .SentBack { items, .. } = hw_bodies(blind.cmds)[0].clone() else { assert false; return }
+        assert items[0].text.contains("The log could not be read.")
+        assert hs_sh("git -C '${r.repo}' remote set-url origin https://github.com/you/other")
+        let other = hw_ask(dir.clone(), 4532, r, HwPage { head: r.head.clone() }, hw_send_ask(r, "t1"), "send_back")
+        assert other.dids[0].1 == PULL_ADDRESS_CHANGED && other.log.is_empty() && hw_bodies(other.cmds).is_empty()
+    }
+}
+
+test "somebody else's pull request starts a new task, once, and never from another copy" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-back")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (r, dir) = hw_ready(tmp.path())?
+        let outside = hw_ask(dir.clone(), 4533, r, HwPage { head: r.head.clone(), mode: "outside" }, hw_send_ask(r, ""), "send_back")
+        assert outside.dids[0].1 == BACK_CANNOT && hw_bodies(outside.cmds).is_empty()
+        let ran = hw_ask(dir.clone(), 4533, r, HwPage { head: r.head.clone() }, hw_send_ask(r, ""), "send_back")
+        let bodies = hw_bodies(ran.cmds)
+        assert bodies.len() == 2u64
+        let .PullTaskCreated { title, base_branch, base_commit, branch, number, .. } = bodies[0].clone() else { assert false; return }
+        assert title == "Fix #43: Add tide charts" && base_branch == "main" && base_commit == r.head && branch == "show-tides" && number == 43u64
+        assert bodies[1] == hades.core.Body.MessageSent("Be careful.")
+        // The rules take both, as the desk records them.
+        let made = hades.engine.append("dev", "t9", hades.core.person("dev"), bodies[0].clone())?
+        let t = hades.core.apply(.None, made)?
+        let t = hades.engine.record("dev", t, hades.core.person("dev"), bodies[1].clone())?
+        assert t.notes == ["Be careful."] && t.station is .Spec
+        let again = hw_ask(dir.clone(), 4533, r, HwPage { head: r.head.clone() }, hw_send_ask(r, ""), "send_back")
+        assert again.dids[0].1.contains("already") && hw_bodies(again.cmds).is_empty()
+    }
+}
+
+test "bringing up to date writes nothing when nothing moved, and asks the team to merge when the base did" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-back")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (r, dir) = hw_ready(tmp.path())?
+        hw_open_pull(r)?
+        let ask = HubAsk.Send { repo: r.repo.clone(), to: "you/tidepool", number: 43u64, task: "t1", commit: r.head.clone(), text: "", items: [], checks: [] }
+        let same = hw_ask(dir.clone(), 4534, r, HwPage { head: r.head.clone() }, ask.clone(), "send_back")
+        assert same.dids[0].1 == BACK_UP_TO_DATE && hw_bodies(same.cmds).is_empty()
+        assert hs_sh("git -C '${r.repo}' checkout -q main && echo m > '${r.repo}/m.txt' && git -C '${r.repo}' add m.txt && git -C '${r.repo}' commit -qm more && git -C '${r.repo}' push -q 'file://${r.bare}' main && git -C '${r.repo}' reset -q --hard HEAD~1")
+        let moved = hw_ask(dir.clone(), 4534, r, HwPage { head: r.head.clone(), state: "BEHIND" }, ask.clone(), "send_back")
+        assert moved.dids[0].1 == "" && hw_bodies(moved.cmds) == [hades.core.Body.SentBack { text: "", items: [] }]
+    }
+}
+
+/// The task has a newer approved commit than GitHub, waiting at Merge.
+priv fn hw_fixed(r: HsRepo) -> str needs { std.r#test.Asserts, sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, std.sys.IoError, hades.engine.GitError } {
+    hw_open_pull(r)?
+    assert hs_sh("git -C '${r.repo}' checkout -q hades/t1 && echo c > '${r.repo}/c.txt' && git -C '${r.repo}' add c.txt && git -C '${r.repo}' commit -qm fix && git -C '${r.repo}' checkout -q main")
+    let head = hades.engine.commit_id(hades.engine.repo_place(r.repo.clone()), "refs/heads/hades/t1")?
+    let dev = hades.core.person("dev")
+    let _ = hades.engine.append("dev", "t1", dev, .SentBack { text: "Fix it", items: [
+        hades.core.SentItem { id: "thread:T1", who: "ines", place: "b.txt:1", text: "This loop can run forever." },
+        hades.core.SentItem { id: "comment:c1", who: "nadia", place: "", text: "Keep the labels." }
+    ] })?
+    let _ = hades.engine.append("dev", "t1", hades.core.agent("builder"), .Committed(head.clone()))?
+    let _ = hades.engine.append("dev", "t1", hades.core.engine(), .TestFinished { commit: head.clone(), exit_code: 0, output: "" })?
+    let _ = hades.engine.append("dev", "t1", hades.core.agent("reviewer"), .Approved { station: .Review, commit: head.clone() })?
+    head
+}
+
+priv fn hw_update_ask(r: HsRepo, head: str) -> HubAsk {
+    HubAsk.Update {
+        repo: r.repo.clone(), to: "you/tidepool", number: 43u64, task: "t1", commit: head.clone(), private: true, ticked: false,
+        answers: [hades.core.Answer { item: "thread:T1", text: "It stops now." }, hades.core.Answer { item: "comment:c1", text: "Kept." }]
+    }
+}
+
+priv fn hw_theirs(r: HsRepo, head: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    hs_sh("test \"$(git --git-dir='${r.bare}' rev-parse refs/heads/show-tides)\" = '$head'")
+}
+
+test "updating pushes, records, then answers one by one, and what failed is sent alone" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-update")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (r, dir) = hw_ready(tmp.path())?
+        let head = hw_fixed(r)?
+        let started = std.sys.Clock.now()
+        let ran = hw_ask(dir.clone(), 4535, r, HwPage { head: r.head.clone(), mode: "refuse-second" }, hw_update_ask(r, head), "update")
+        assert std.sys.Clock.now() - started >= 2_000_000_000u64
+        assert hw_theirs(r, head)
+        assert hw_bodies(ran.cmds) == [hades.core.Body.PullUpdated(head.clone())]
+        assert [(d.0.clone(), d.1.is_empty()) for d in ran.dids] == [("update_answer", true), ("update_answer", false), ("update", true)]
+        assert ran.dids[0].2.ends_with("\nthread:T1") && ran.dids[1].2.ends_with("\ncomment:c1")
+        assert hs_count(ran.log, "addPullRequestReviewThreadReply") == 1u64 && hs_count(ran.log, "addComment") == 1u64
+        assert hw_token_nowhere(ran, dir, r.repo)
+
+        // The desk has recorded it. Send again holds only the failed one and never pushes.
+        let .Some(t) = hx_task("t1") else { assert false; return }
+        let _ = hades.engine.record("dev", t, hades.core.person("dev"), .PullUpdated(head.clone()))?
+        assert hs_sh("git --git-dir='${r.bare}' update-ref refs/heads/show-tides ${r.head}")
+        let HubAsk.Update { repo, to, number, task, commit, private, ticked, .. } = hw_update_ask(r, head) else { assert false; return }
+        let left = HubAsk.Update { repo, to, number, task, commit, private, ticked, answers: [hades.core.Answer { item: "comment:c1", text: "Kept." }] }
+        let again = hw_ask(dir.clone(), 4535, r, HwPage { head: head.clone() }, left, "update")
+        assert hw_theirs(r, r.head) && hw_bodies(again.cmds).is_empty()
+        assert hs_count(again.log, "addComment") == 1u64 && hs_count(again.log, "ReviewThreadReply") == 0u64
+    }
+}
+
+test "closed after the push and before the event: the next press finds the commit and goes on" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-update")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (r, dir) = hw_ready(tmp.path())?
+        let head = hw_fixed(r)?
+        assert hs_sh("git -C '${r.repo}' push -q 'file://${r.bare}' $head:refs/heads/show-tides")
+        let ran = hw_ask(dir.clone(), 4536, r, HwPage { head: head.clone() }, hw_update_ask(r, head), "update")
+        assert ran.dids.len() == 3u64 && hw_bodies(ran.cmds) == [hades.core.Body.PullUpdated(head.clone())]
+    }
+}
+
+test "somebody added to the branch, or automation files are unread: nothing is pushed or answered" {
+    provide { HsRig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-update")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (r, dir) = hw_ready(tmp.path())?
+        let head = hw_fixed(r)?
+        assert hs_sh("cd '${r.repo}' && git checkout -q -b other ${r.head} && echo o > o.txt && git add o.txt && git commit -qm theirs && git push -q 'file://${r.bare}' other:refs/heads/show-tides && git checkout -q main")
+        let behind = hw_ask(dir.clone(), 4537, r, HwPage { head: "their" }, hw_update_ask(r, head), "update")
+        assert behind.dids.len() == 1u64 && behind.dids[0].1 == UPDATE_BEHIND
+        assert hw_bodies(behind.cmds).is_empty() && hs_count(behind.log, "addComment") == 0u64 && !hw_theirs(r, head)
+
+        assert hs_sh("cd '${r.repo}' && git checkout -q hades/t1 && echo 'on: pull_request' > .github/workflows/ci.yml && git commit -qam ci && git checkout -q main")
+        let auto = hades.engine.commit_id(hades.engine.repo_place(r.repo.clone()), "refs/heads/hades/t1")?
+        let .Some(t) = hx_task("t1") else { assert false; return }
+        let dev = hades.core.person("dev")
+        let t = hades.engine.record("dev", t, dev, .Rejected { station: .Merge, reason: "more" })?
+        let t = hades.engine.record("dev", t, hades.core.agent("builder"), .Committed(auto.clone()))?
+        let t = hades.engine.record("dev", t, hades.core.engine(), .TestFinished { commit: auto.clone(), exit_code: 0, output: "" })?
+        let _ = hades.engine.record("dev", t, hades.core.agent("reviewer"), .Approved { station: .Review, commit: auto.clone() })?
+        let unread = hw_ask(dir.clone(), 4537, r, HwPage { head: r.head.clone() }, hw_update_ask(r, auto), "update")
+        assert unread.dids[0].1.contains("Read them before you send") && hw_bodies(unread.cmds).is_empty() && !hw_theirs(r, auto)
+    }
+}

@@ -172,11 +172,13 @@ priv fn meta_wrapped_h(mut v: ui.View<Msg>, who: str, when: str, member: bool, w
     lines.to_f32() * line_h
 }
 
-priv fn comment_height(mut v: ui.View<Msg>, item: hades.github.Said, child_w: f32, pad_top: f32, metrics: PullMetrics) -> f32 {
+priv fn comment_height(mut v: ui.View<Msg>, item: hades.github.Said, child_w: f32, pad_top: f32, metrics: PullMetrics, tick: bool = false) -> f32 {
     let who = safe_pull_line(item.who, 120)
     let (day, hm) = pull_time_parts(item.at)
     let when = if day.is_empty() { "" } else { "$day $hm" }
-    let h = pad_top + meta_wrapped_h(mut v, who, when, item.member, child_w, metrics.meta)
+    let head_w = if tick { child_w - TICK_PT - 8.0 } else { child_w }
+    let head = meta_wrapped_h(mut v, who, when, item.member, head_w, metrics.meta)
+    let h = pad_top + if tick { std.num.max(TICK_PT, head) } else { head }
     if !item.path.is_empty() { h += PULL_ROW_GAP + PULL_PLACE_H }
     let text = said_body(item)
     if !text.is_empty() {
@@ -197,7 +199,22 @@ priv fn description_height(mut v: ui.View<Msg>, page: hades.github.PullPage, wid
     h
 }
 
-priv fn row_height(page: hades.github.PullPage, row: PullRow, width: f32, metrics: PullMetrics, mut v: ui.View<Msg>) -> f32 {
+/// What the tick of this row would send, when the row has one. `ids` is everything that can be ticked.
+priv fn row_tick(page: hades.github.PullPage, row: PullRow, ids: Vec<str>) -> Option<str> {
+    let id: str = match row.kind {
+        .Check { check } => {
+            let c = page.checks[check]
+            if c.job > 0u64 { "check:${c.job}" } else { "check:${c.id}" }
+        }
+        .SaidRoot { said } => page.said[said].id.clone(),
+        .SaidReply { said, reply } => page.said[said].more[reply].id.clone(),
+        _ => return .None,
+    }
+    if ids.contains(id.clone()) { .Some(id) } else { .None }
+}
+
+priv fn row_height(page: hades.github.PullPage, row: PullRow, width: f32, metrics: PullMetrics, ids: Vec<str>, mut v: ui.View<Msg>) -> f32 {
+    let tick = row_tick(page, row, ids) is .Some(_)
     match row.kind {
         .Title => {
             let font = ui.Font.sized(PULL_TITLE_PT, FACE_SIGN)
@@ -209,7 +226,7 @@ priv fn row_height(page: hades.github.PullPage, row: PullRow, width: f32, metric
             wrapped_height(mut v, meta_label(page), font, width, metrics.meta, 0.0)
         }
         .State => metrics.body,
-        .Check { .. } => row.pad_top + metrics.body,
+        .Check { .. } => row.pad_top + if tick { std.num.max(TICK_PT, metrics.body) } else { metrics.body },
         .PassedSummary { .. } => row.pad_top + PULL_FOLD_BODY_H,
         .PassedCheck { .. } => row.pad_top + metrics.body,
         .Description => description_height(mut v, page, width, row.pad_top, metrics),
@@ -218,14 +235,14 @@ priv fn row_height(page: hades.github.PullPage, row: PullRow, width: f32, metric
             let is_thread = root.id.starts_with("thread:")
             let last = !is_thread || root.more.len() == 0u64
             let extra = pull_said_actions_h(root, root, is_thread, last, root.resolved)
-            comment_height(mut v, root, width, row.pad_top, metrics) + extra
+            comment_height(mut v, root, width, row.pad_top, metrics, tick) + extra
         }
         .SaidReply { said, reply } => {
             let root = page.said[said]
             let item = root.more[reply]
             let last = reply == root.more.len() - 1u64
             let extra = pull_said_actions_h(root, item, true, last, root.resolved)
-            comment_height(mut v, item, width - PULL_REPLY_INDENT, row.pad_top, metrics) + extra
+            comment_height(mut v, item, width - PULL_REPLY_INDENT, row.pad_top, metrics, tick) + extra
         }
         .Resolved { .. } => row.pad_top + PULL_FOLD_BODY_H,
     }
@@ -272,11 +289,26 @@ priv fn draw_pull_fold(label: str, open: bool, key: str, mut v: ui.View<Msg>) {
     v.on_click(move .TogglePullFold { key: key.clone() })
 }
 
-priv fn draw_comment(item: hades.github.Said, mut v: ui.View<Msg>) {
+/// A row's tick: what it sends, whether it is on, and what a press says.
+@derive(Eq, Show)
+priv struct RowTick { pub id: str, pub on: bool, pub repo: str, pub number: u64 }
+
+priv fn draw_row_tick(t: RowTick, name: str, mut v: ui.View<Msg>) {
+    draw_tick(mut v, name, t.on, Msg.Back(.Tick { repo: t.repo.clone(), number: t.number, id: t.id.clone() }))
+}
+
+priv fn draw_comment(item: hades.github.Said, tick: Option<RowTick>, mut v: ui.View<Msg>) {
     let who = safe_pull_line(item.who, 120)
     let (day, hm) = pull_time_parts(item.at)
     let when = if day.is_empty() { "" } else { "$day $hm" }
-    say_meta(who, when, item.member, mut v)
+    match tick {
+        // Top, not centre: the head keeps the place it has on a row without a tick.
+        .Some(t) => v.row("ticked", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start }) { mut v =>
+            draw_row_tick(t, "Send back: the words of $who", mut v)
+            v.col("said", ui.Box { w: .Fill, h: .Hug }) { mut v => say_meta(who, when, item.member, mut v) }
+        },
+        .None => say_meta(who, when, item.member, mut v),
+    }
     if !item.path.is_empty() {
         v.row("place_row", ui.Box { w: .Hug, h: .Hug }) { mut v => draw_place(item.path.clone(), item.line, mut v) }
     }
@@ -302,7 +334,11 @@ priv fn row_actions_h(page: hades.github.PullPage, row: PullRow) -> f32 {
     }
 }
 
-priv fn draw_pull_row_body(s: State, repo: str, page: hades.github.PullPage, row: PullRow, width: f32, show_actions: bool, mut v: ui.View<Msg>) {
+priv fn draw_pull_row_body(s: State, repo: str, page: hades.github.PullPage, row: PullRow, width: f32, show_actions: bool, ids: Vec<str>, mut v: ui.View<Msg>) {
+    let tick: Option<RowTick> = match row_tick(page, row, ids) {
+        .Some(id) => .Some(RowTick { id: id.clone(), on: back_ticked(s, repo, page.line.number, id), repo: repo.clone(), number: page.line.number }),
+        .None => .None,
+    }
     match row.kind {
         .Title => {
             let title = safe_pull_line(page.line.title, 300)
@@ -324,7 +360,13 @@ priv fn draw_pull_row_body(s: State, repo: str, page: hades.github.PullPage, row
             let label = if suffix.is_empty() { name } else { "$name, $suffix" }
             let color = if c.state is .Failed { bright() } else if c.state is .Waiting { changed() } else { muted() }
             let shown = fit_title(mut v, label, width, ui.Font.sized(13.0, ui.FACE_MEDIUM))
-            v.text_box("name", shown, .Fill, .Hug, ink(mut v, color, 13.0, ui.FACE_MEDIUM))
+            match tick {
+                .Some(t) => v.row("ticked", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    draw_row_tick(t, "Send back: the failed check $shown", mut v)
+                    v.text_box("name", shown, .Fill, .Hug, ink(mut v, color, 13.0, ui.FACE_MEDIUM))
+                },
+                .None => v.text_box("name", shown, .Fill, .Hug, ink(mut v, color, 13.0, ui.FACE_MEDIUM)),
+            }
         }
         .PassedSummary { count } => {
             draw_pull_fold("$count passed", s.pulls.open_folds.contains("passed"), "passed", mut v)
@@ -343,7 +385,7 @@ priv fn draw_pull_row_body(s: State, repo: str, page: hades.github.PullPage, row
         }
         .SaidRoot { said } => {
             let root = page.said[said]
-            draw_comment(root, mut v)
+            draw_comment(root, tick, mut v)
             let is_thread = root.id.starts_with("thread:")
             let last = !is_thread || root.more.len() == 0u64
             if show_actions { draw_said_actions(s, repo, page, root, root, is_thread, last, page.said[said].resolved, mut v) }
@@ -351,7 +393,7 @@ priv fn draw_pull_row_body(s: State, repo: str, page: hades.github.PullPage, row
         .SaidReply { said, reply } => {
             let root = page.said[said]
             let item = root.more[reply]
-            draw_comment(item, mut v)
+            draw_comment(item, tick, mut v)
             let last = reply == root.more.len() - 1u64
             if show_actions { draw_said_actions(s, repo, page, root, item, true, last, root.resolved, mut v) }
         }
@@ -370,7 +412,7 @@ priv fn folds_stamp(open: Vec<str>) -> u64 {
     h
 }
 
-priv fn draw_pull_row(s: State, repo: str, page: hades.github.PullPage, row: PullRow, i: u64, width: f32, base_stamp: u64, show_actions: bool, mut v: ui.View<Msg>) {
+priv fn draw_pull_row(s: State, repo: str, page: hades.github.PullPage, row: PullRow, i: u64, width: f32, base_stamp: u64, show_actions: bool, ids: Vec<str>, mut v: ui.View<Msg>) {
     let clip = v.style(ui.Style { clip_children: true })
     let pad_left = if row.kind is .SaidReply { PULL_REPLY_INDENT } else { 0.0 }
     let pad = ui.Insets { left: pad_left, top: row.pad_top, right: 0.0, bottom: 0.0 }
@@ -378,7 +420,7 @@ priv fn draw_pull_row(s: State, repo: str, page: hades.github.PullPage, row: Pul
         let stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(i))
         let stamp = ui.stamp_mix(stamp, ui.Stamp.stamp(if show_actions { 1u64 } else { 0u64 }))
         if v.begin_memo("row", stamp) is .Some(g) {
-            draw_pull_row_body(s, repo, page, row, width, show_actions, mut v)
+            draw_pull_row_body(s, repo, page, row, width, show_actions, ids, mut v)
             v.end_memo(move g)
         }
     }
@@ -437,7 +479,9 @@ pub fn draw_pull_page(s: State, open: OpenPull, w: f32, h: f32, mut v: ui.View<M
         let cache_box = s.pulls.cache
         let use_box = cache_box != 0u64
         let cache = if use_box { std.hot.box_take<PullMeasure>(cache_box) } else { PullMeasure {} }
-        let folds = folds_stamp(s.pulls.open_folds.clone())
+        let ids: Vec<str> = if back_shows_ticks(s, open.repo, page) { [t.item.id.clone() for t in tickable(page)] } else { [] }
+        // A tick beside a line can make the line taller, so measured heights depend on it too.
+        let folds = ui.stamp_mix(folds_stamp(s.pulls.open_folds.clone()), ui.Stamp.stamp(ids.len()))
         let probe_font = ui.Font.sized(PULL_TITLE_PT, FACE_SIGN)
         let probe_text = "Tide charts for every station"
         let probe = v.measure_text(probe_text, probe_font)
@@ -455,7 +499,7 @@ pub fn draw_pull_page(s: State, open: OpenPull, w: f32, h: f32, mut v: ui.View<M
         if cache.heights.len() > rows.len() { cache.heights.truncate(rows.len()) }
         for i in 0..rows.len() {
             if cache.heights[i] <= 0.0 {
-                cache.heights[i] = row_height(page, rows[i], width, metrics, mut v)
+                cache.heights[i] = row_height(page, rows[i], width, metrics, ids, mut v)
                 cache.measured += 1u64
             }
             rows[i].height = cache.heights[i]
@@ -477,6 +521,9 @@ pub fn draw_pull_page(s: State, open: OpenPull, w: f32, h: f32, mut v: ui.View<M
         let base_stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(std.text.show(s.pull_forms.pending.clone())))
         let base_stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(std.text.show(s.pull_forms.notes.clone())))
         let base_stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(pull_to(s, open.repo.clone())))
+        let ticked = std.text.join([t.item.id.clone() for t in back_ticks(s, open.repo, open.number)], " ")
+        let base_stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(ticked))
+        let base_stamp = ui.stamp_mix(base_stamp, ui.Stamp.stamp(ids.len()))
         let repo = open.repo.clone()
         v.list("rows", ui.Box { w: .Fill, h: .Fill }, at, |mut v| {
             for i in at.first..at.end {
@@ -484,7 +531,7 @@ pub fn draw_pull_page(s: State, open: OpenPull, w: f32, h: f32, mut v: ui.View<M
                 let actions_h = row_actions_h(page, rows[i])
                 let action_top = bottom - PULL_ACTION_H
                 let show_actions = actions_h > 0.0 && action_top >= -0.5 && action_top + PULL_ACTION_H <= room + 0.5
-                draw_pull_row(s, repo.clone(), page, rows[i], i, width, base_stamp, show_actions, mut v)
+                draw_pull_row(s, repo.clone(), page, rows[i], i, width, base_stamp, show_actions, ids.clone(), mut v)
             }
         })
         draw_pull_bottom(s, open, page, width, mut v)
