@@ -19,7 +19,17 @@ You need a 64-bit computer, x64 or ARM, and a desktop with Wayland or X11.
 3. If something is missing, it names the programs and the line that installs them. They are `git`, `bubblewrap`, `passt` and `libsecret`.
 4. Open Hades from your menu, or type `hades`.
 
-Without `bubblewrap` agents cannot run commands. There is no way around that, because it is what keeps them inside their folder.
+Without `bubblewrap` agents cannot run commands. There is no way around that, because it is what keeps them inside their folder. Ubuntu 24.04 and newer do not let it start, so agents cannot run commands there yet.
+
+You need a system from 2024 or newer, such as Fedora 40, Ubuntu 24.04, Debian 13 or Arch.
+
+## New versions
+
+Paste your invite link when Hades first asks for it, or later in Settings, under **About**. Hades then looks for a new version once a day and fetches it. It takes only what we have signed.
+
+When a version is ready, Hades says so below your tasks. **Restart to update** changes over. If agents are working, Hades waits for them first. If the new version does not start, you get the one before back, with your data as it was.
+
+In About you can also look at once, turn the daily look off, or choose nightly versions if your invite has them. If Hades cannot change itself where it is, for example because the folder is not yours to change, **Open my download page** brings you to the file.
 
 ## The first start
 
@@ -97,7 +107,7 @@ It holds the settings, the log of every task and the agents' copies of your proj
 
 1. In Settings, disconnect every service and GitHub. That removes their keys and sign-ins from this computer.
 2. Close Hades.
-3. On a Mac, move Hades from Applications to the Trash. On Linux, run `./install.sh remove`.
+3. On a Mac, move Hades from Applications to the Trash. On Linux, run `./install.sh remove` in the folder you unpacked, or in `~/.local/share/hades-app` in the folder of your version.
 4. Delete the folder named above if you want your settings and logs gone too. Work that you have not merged is in there, so look first.
 
 Branches that begin with `hades/` stay in your projects. Delete them with Git if you do not need them.

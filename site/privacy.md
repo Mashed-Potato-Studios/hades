@@ -14,6 +14,7 @@ Short version: Hades works on your computer. It sends your code to the model ser
 | You put a project or a task on GitHub | GitHub | The commits and the text you saw before you pressed |
 | You look at a pull request | GitHub | A request for its content and for the pictures of the people in it |
 | You copy a project from the internet | The address you gave | What Git sends to fetch it |
+| Hades looks for a new version, once a day if you gave it your invite link | This site | Your invite link, as when you open your page. Nothing about you, your computer or your work |
 | You open a page in the Browser tool | That page | What every browser sends |
 | You allow a command to use the internet | Wherever the command goes | Whatever the command sends |
 
