@@ -1,0 +1,48 @@
+#!/bin/sh
+# Makes a fresh Ubuntu 24.04 ready to build Hades: linux-ready.sh FOLDER
+# As administrator in a container, or on GitHub's own computers through sudo. Everything fetched is compared with its SHA-256.
+# Afterwards: . FOLDER/env
+set -eu
+[ $# = 1 ] || { echo "use: $0 FOLDER" >&2; exit 64; }
+mkdir -p "$1"
+to=$(cd "$1" && pwd -P)
+blood=0.0.21
+wgpu=v29.0.1.1
+case "$(uname -m)" in
+    x86_64) blood_file=blood-$blood-linux-x86_64.tar.gz; wgpu_file=wgpu-linux-x86_64-release.zip
+        wgpu_sha=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a; blood_sha=d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c ;;
+    aarch64) blood_file=blood-$blood-linux-arm64.tar.gz; wgpu_file=wgpu-linux-aarch64-release.zip
+        wgpu_sha=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a; blood_sha=6b64e1616218c160e4d42788cf559bff881f454b457e60e7df96f60ffa298870 ;;
+    *) echo "no build for $(uname -m)" >&2; exit 1 ;;
+esac
+
+as_root=
+[ "$(id -u)" = 0 ] || as_root=sudo
+$as_root apt-get update -q
+$as_root env DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends ca-certificates curl unzip git openssl clang lld pkg-config \
+    libc6-dev libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libharfbuzz-dev libfontconfig-dev \
+    libfreetype-dev libdbus-1-dev libssl-dev wayland-protocols bubblewrap passt libsecret-tools python3
+
+fetch() {
+    curl -fsSL --proto '=https' --retry 3 --max-time 600 -o "$to/$2" "$1"
+    echo "$3  $to/$2" | sha256sum -c -
+}
+fetch "https://github.com/anomalyco/blood/releases/download/v$blood/$blood_file" "$blood_file" "$blood_sha"
+fetch "https://github.com/gfx-rs/wgpu-native/releases/download/$wgpu/$wgpu_file" "$wgpu_file" "$wgpu_sha"
+tools="$HOME/.blood/toolchains/v$blood"
+mkdir -p "$tools" "$HOME/.blood/bin"
+tar -xzf "$to/$blood_file" -C "$tools"
+[ -x "$tools/blood" ] || { echo "Blood's archive looks different than expected" >&2; exit 1; }
+ln -sfn "toolchains/v$blood" "$HOME/.blood/default"
+ln -sfn ../default/blood "$HOME/.blood/bin/blood"
+mkdir -p "$to/wgpu"
+unzip -qo "$to/$wgpu_file" -d "$to/wgpu"
+# With only the archive there, the drawing library goes into the program.
+rm -f "$to/wgpu/lib/libwgpu_native.so"
+
+# Blood issue 229: its Linux window file needs inline assembly, which Blood switches off.
+printf '#!/bin/bash\na=(); for x in "$@"; do [ "$x" = -fno-gnu-inline-asm ] || a+=("$x"); done; exec clang "${a[@]}"\n' > "$to/cc"
+chmod 755 "$to/cc"
+cat > "$to/env" <<END
+export PATH="\$HOME/.blood/bin:\$PATH" BLOOD_CC="$to/cc" CPATH="$to/wgpu/include" LIBRARY_PATH="$to/wgpu/lib"
+END

@@ -1,0 +1,59 @@
+# Builds and tests Hades for Linux. The release program starts it and fetches what it made.
+# It has no secrets and may only read, and everything it uses is fixed by its SHA.
+name: Linux
+run-name: Linux ${{ inputs.version }} ${{ inputs.ticket }}
+on:
+  workflow_dispatch:
+    inputs:
+      commit: { description: "The commit to build, on main", required: true, type: string }
+      version: { description: "The version, such as 0.1.4", required: true, type: string }
+      day: { description: "The day, as 2026-12-27", required: true, type: string }
+      ticket: { description: "Letters by which the release program finds this run", required: false, type: string }
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { system: linux-x64, computer: ubuntu-24.04 }
+          - { system: linux-arm64, computer: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.computer }}
+    timeout-minutes: 30
+    env:
+      COMMIT: ${{ inputs.commit }}
+      VERSION: ${{ inputs.version }}
+      DAY: ${{ inputs.day }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: main, fetch-depth: 0, persist-credentials: false }
+      - name: Only a commit on main
+        run: |
+          printf '%s' "$COMMIT" | grep -Eqx '[0-9a-f]{40}'
+          git merge-base --is-ancestor "$COMMIT" HEAD
+          git checkout -q --detach "$COMMIT"
+      - name: What the build needs
+        run: |
+          sh scripts/linux-ready.sh "$RUNNER_TEMP/tools"
+          # Ubuntu lets no program make a sandbox of its own unless this is off. The tests make many.
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Check and test
+        run: |
+          . "$RUNNER_TEMP/tools/env"
+          git config --global user.email build@example.com
+          git config --global user.name build
+          blood pkg fetch
+          blood check
+          blood test pkg charon --all-reaching --timeout 60
+          sh pkg/release/linux/install_tests.sh
+      - name: Build and pack
+        run: |
+          . "$RUNNER_TEMP/tools/env"
+          sh scripts/build-linux.sh "$VERSION" "$COMMIT" "$DAY" "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.system }}
+          path: ${{ runner.temp }}/out/*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
