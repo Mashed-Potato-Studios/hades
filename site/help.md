@@ -4,7 +4,7 @@
 
 You need a Mac with an Apple chip and macOS 15 or newer.
 
-1. Open your invite and download Hades for Mac.
+1. Open the [download page](/download/) and download Hades for Mac.
 2. Open the file and drag Hades into Applications.
 3. Open Hades. macOS asks once whether you want to open an app from the internet.
 
@@ -14,7 +14,7 @@ Git comes with Apple's command line tools. If your Mac has none, macOS offers to
 
 You need a 64-bit computer, x64 or ARM, and a desktop with Wayland or X11.
 
-1. Open your invite and download Hades for your kind of computer.
+1. Open the [download page](/download/) and download Hades for your kind of computer.
 2. Unpack the file and run `./install.sh` in its folder. It needs no administrator.
 3. If something is missing, it names the programs and the line that installs them. They are `git`, `bubblewrap`, `passt` and `libsecret`.
 4. Open Hades from your menu, or type `hades`.
@@ -25,7 +25,7 @@ You need a system from 2024 or newer, such as Fedora 40, Ubuntu 24.04, Debian 13
 
 ## New versions
 
-Paste your invite link when Hades first asks for it, or later in Settings, under **About**. Hades then looks for a new version once a day and fetches it. It takes only what we have signed.
+Hades checks for signed preview updates once a day. If your installed version still asks for a link and you have never had one, install the current version from the [download page](/download/).
 
 When a version is ready, Hades says so below your tasks. **Restart to update** changes over. If agents are working, Hades waits for them first. If the new version does not start, you get the one before back, with your data as it was.
 

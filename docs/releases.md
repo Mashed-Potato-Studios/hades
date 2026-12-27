@@ -30,3 +30,5 @@ By hand, without GitHub: `release mac VERSION`, on Linux `scripts/linux-ready.sh
 ## Invites
 
 `release invite "Name"` prints a link, once. `--nightly` adds nightly versions. `release uninvite "Name"` takes it away. Each sends the site again.
+
+The latest preview is public on `/download/` and in the signed feed at `/updates/newest.json`. Existing invite links still serve older clients and can offer nightly builds. The invite request form and its Resend handler are kept in source for reuse and are excluded from the public site.

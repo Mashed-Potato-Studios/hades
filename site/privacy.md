@@ -14,7 +14,7 @@ Short version: Hades works on your computer. It sends your code to the model ser
 | You put a project or a task on GitHub | GitHub | The commits and the text you saw before you pressed |
 | You look at a pull request | GitHub | A request for its content and for the pictures of the people in it |
 | You copy a project from the internet | The address you gave | What Git sends to fetch it |
-| Hades looks for a new version, once a day if you gave it your invite link | This site | Your invite link, as when you open your page. Nothing about you, your computer or your work |
+| Hades checks for preview updates once a day | This site | A request for the version list. Older versions and invited nightly builds may also send your invite link. |
 | You open a page in the Browser tool | That page | What every browser sends |
 | You allow a command to use the internet | Wherever the command goes | Whatever the command sends |
 
@@ -34,12 +34,10 @@ Settings, the log of every task and the agents' copies of your projects are in H
 
 This site sets no cookies and counts nobody. It loads nothing from other companies.
 
-If you ask for an invite, your email address and what you wrote go through Resend, a company that delivers email, to our inbox. We use them only to answer you. Resend's rules are in [its privacy policy](https://resend.com/legal/privacy-policy).
-
 This site is hosted by Vercel. Like every host, Vercel sees the internet address you come from, the page you ask for and what your browser says about itself. Its rules are in [Vercel's privacy notice](https://vercel.com/legal/privacy-policy).
 
 ## Your invite
 
-The link we send you holds a secret. We keep a list with that secret, the name we gave the invite and the date. We do not record who opens it or how often. Ask us, and we take the invite away and delete the line.
+You need no invite to use Hades. If we gave you an invite link, it holds a secret. We keep a list with that secret, the name we gave the invite and the date. We do not record who opens it or how often. Ask us, and we take the invite away and delete the line.
 
 If you write to us, we have your email and use it only to answer.

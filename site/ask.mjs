@@ -1,5 +1,7 @@
 const CONTACT = "__CONTACT__";
 const RESEND_URL = "https://api.resend.com/emails";
+const TEST_SENDER = "Hades <onboarding@resend.dev>";
+const CONFIRMATION_TEXT = "We received your request for an invite to Hades. We review requests individually and will email you if we can offer you a place in the preview.\n\nThanks,\nThe Hades team";
 const MAX_BODY_BYTES = 8000;
 const MAX_EMAIL_CHARS = 254;
 const MAX_TEXT_CHARS = 1000;
@@ -39,6 +41,26 @@ function mailText(email, text) {
 async function sha256Hex(bytes) {
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function sendMail(key, idempotencyKey, payload, kind) {
+  try {
+    const response = await fetch(RESEND_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${key}`,
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8000),
+    });
+    console.log(kind, response.status);
+    return response.ok;
+  } catch {
+    console.log(kind, "unavailable");
+    return false;
+  }
 }
 
 async function readBody(request) {
@@ -135,30 +157,28 @@ export async function POST(request) {
     return answer(303, "/ask/failed/");
   }
 
-  const hash = await sha256Hex(body);
-  const payload = {
-    from: "Hades <onboarding@resend.dev>",
+  const sender = process.env.RESEND_FROM?.trim();
+  const from = sender || TEST_SENDER;
+  const requestId = await sha256Hex(body);
+  const notified = await sendMail(key, `ask/${requestId}`, {
+    from,
     to: CONTACT,
     reply_to: email,
     subject: `An invite to Hades: ${email}`,
     text: mailText(email, text),
-  };
+  }, "invite request");
+  if (!notified) return answer(303, "/ask/failed/");
 
-  try {
-    const response = await fetch(RESEND_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${key}`,
-        "Content-Type": "application/json",
-        "Idempotency-Key": `ask/${hash}`,
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(8000),
-    });
-    console.log(response.status);
-    const ok = response.status >= 200 && response.status < 300;
-    return ok ? answer(303, "/ask/sent/") : answer(303, "/ask/failed/");
-  } catch {
-    return answer(303, "/ask/failed/");
+  if (sender) {
+    // A changed form message should not send another confirmation to the same address.
+    const receiptId = await sha256Hex(new TextEncoder().encode(email));
+    await sendMail(key, `ask-receipt/${receiptId}`, {
+      from,
+      to: email,
+      reply_to: CONTACT,
+      subject: "We received your Hades invite request",
+      text: CONFIRMATION_TEXT,
+    }, "invite receipt");
   }
+  return answer(303, "/ask/sent/");
 }

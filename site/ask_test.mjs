@@ -10,6 +10,7 @@ globalThis.fetch = async () => {
 
 const CONTACT = "inbox@example.test";
 const KEY = "re_test_secret_key";
+const SENDER = "Hades <invites@example.test>";
 const source = readFileSync(new URL("./ask.mjs", import.meta.url), "utf8");
 const code = source.replaceAll("__CONTACT__", CONTACT);
 const { POST } = await import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
@@ -41,11 +42,17 @@ async function withSite(options, work) {
   const calls = [];
   const logs = [];
   const previousKey = process.env.RESEND_API_KEY;
+  const previousSender = process.env.RESEND_FROM;
   const previousLog = console.log;
   if (options.key === undefined) {
     delete process.env.RESEND_API_KEY;
   } else {
     process.env.RESEND_API_KEY = options.key;
+  }
+  if (options.sender === undefined) {
+    delete process.env.RESEND_FROM;
+  } else {
+    process.env.RESEND_FROM = options.sender;
   }
   globalThis.fetch = async (url, init) => {
     calls.push({ url: String(url), init });
@@ -66,6 +73,11 @@ async function withSite(options, work) {
       delete process.env.RESEND_API_KEY;
     } else {
       process.env.RESEND_API_KEY = previousKey;
+    }
+    if (previousSender === undefined) {
+      delete process.env.RESEND_FROM;
+    } else {
+      process.env.RESEND_FROM = previousSender;
     }
   }
 }
@@ -111,12 +123,64 @@ test("a valid request sends the right message through Resend", async () => {
     assert.ok(payload.text.includes("ada@example.com"));
     assert.ok(payload.text.includes("Build a tide table\nwith care"));
     assert.equal("html" in payload, false);
-    assert.deepEqual(logs, [[200]]);
+    assert.deepEqual(logs, [["invite request", 200]]);
     const logged = JSON.stringify(logs);
     assert.ok(!logged.includes("ada@example.com"));
     assert.ok(!logged.includes("tide table"));
     assert.ok(!logged.includes(KEY));
     assert.ok(!logged.includes(CONTACT));
+  });
+});
+
+test("a verified sender sends a separate receipt to the requester after notifying the team", async () => {
+  await withSite({ key: KEY, sender: SENDER }, async ({ calls, logs }) => {
+    const email = "ada@example.com";
+    const first = await POST(formRequest({ email, text: "Private project details" }));
+    const second = await POST(formRequest({ email, text: "Updated project details" }));
+    assert.equal(first.headers.get("location"), "/ask/sent/");
+    assert.equal(second.headers.get("location"), "/ask/sent/");
+    assert.equal(calls.length, 4);
+    const notification = JSON.parse(calls[0].init.body);
+    const receipt = JSON.parse(calls[1].init.body);
+    assert.equal(notification.from, SENDER);
+    assert.equal(notification.to, CONTACT);
+    assert.equal(notification.reply_to, email);
+    assert.equal(receipt.from, SENDER);
+    assert.equal(receipt.to, email);
+    assert.equal(receipt.reply_to, CONTACT);
+    assert.equal(receipt.subject, "We received your Hades invite request");
+    assert.match(receipt.text, /review requests individually/);
+    assert.doesNotMatch(receipt.text, /Private project details/);
+    assert.equal(calls[1].init.headers["Idempotency-Key"], `ask-receipt/${sha256(email)}`);
+    assert.equal(calls[1].init.headers["Idempotency-Key"], calls[3].init.headers["Idempotency-Key"]);
+    assert.equal(calls[1].init.body, calls[3].init.body);
+    assert.notEqual(calls[0].init.headers["Idempotency-Key"], calls[2].init.headers["Idempotency-Key"]);
+    assert.deepEqual(logs.slice(0, 2), [["invite request", 200], ["invite receipt", 200]]);
+  });
+});
+
+test("a receipt failure leaves the submitted request intact and a failed request sends no receipt", async () => {
+  await withSite({
+    key: KEY,
+    sender: SENDER,
+    fetchImpl: async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      return new Response(null, { status: payload.to === CONTACT ? 200 : 429 });
+    },
+  }, async ({ calls, logs }) => {
+    const response = await POST(formRequest({ email: "ada@example.com" }));
+    assert.equal(response.headers.get("location"), "/ask/sent/");
+    assert.equal(calls.length, 2);
+    assert.deepEqual(logs, [["invite request", 200], ["invite receipt", 429]]);
+  });
+  await withSite({
+    key: KEY,
+    sender: SENDER,
+    fetchImpl: async () => new Response(null, { status: 500 }),
+  }, async ({ calls }) => {
+    const response = await POST(formRequest({ email: "ada@example.com" }));
+    assert.equal(response.headers.get("location"), "/ask/failed/");
+    assert.equal(calls.length, 1);
   });
 });
 
@@ -237,7 +301,7 @@ test("bodies over 8,000 bytes are refused and reading stops at the limit", async
 });
 
 test("a filled website trap answers sent and sends nothing", async () => {
-  await withSite({ key: KEY }, async ({ calls, logs }) => {
+  await withSite({ key: KEY, sender: SENDER }, async ({ calls, logs }) => {
     const response = await POST(formRequest({
       email: "not-an-email",
       text: "spam",
@@ -344,7 +408,7 @@ test("Resend 2xx answers sent, and anything else answers failed", async () => {
       assert.equal(response.headers.get("location"), "/ask/sent/");
       assert.equal(response.headers.get("cache-control"), "no-store");
       assert.equal(calls.length, 1);
-      assert.deepEqual(logs, [[status]]);
+      assert.deepEqual(logs, [["invite request", status]]);
       assert.equal(JSON.stringify(logs).includes("ada@example.com"), false);
     });
   }
@@ -358,7 +422,7 @@ test("Resend 2xx answers sent, and anything else answers failed", async () => {
       assert.equal(response.headers.get("location"), "/ask/failed/");
       assert.equal(response.headers.get("cache-control"), "no-store");
       assert.equal(calls.length, 1);
-      assert.deepEqual(logs, [[status]]);
+      assert.deepEqual(logs, [["invite request", status]]);
       assert.equal(JSON.stringify(logs).includes("ada@example.com"), false);
     });
   }
@@ -373,7 +437,7 @@ test("Resend 2xx answers sent, and anything else answers failed", async () => {
     assert.equal(response.headers.get("location"), "/ask/failed/");
     assert.equal(response.headers.get("cache-control"), "no-store");
     assert.equal(calls.length, 1);
-    assert.deepEqual(logs, []);
+    assert.deepEqual(logs, [["invite request", "unavailable"]]);
   });
 });
 
@@ -414,7 +478,7 @@ test("the Resend call has an 8 second timeout and a timeout answers failed", asy
       assert.equal(response.status, 303);
       assert.equal(response.headers.get("location"), "/ask/failed/");
       assert.equal(response.headers.get("cache-control"), "no-store");
-      assert.deepEqual(logs, []);
+      assert.deepEqual(logs, [["invite request", "unavailable"]]);
     });
   } finally {
     AbortSignal.timeout = originalTimeout;

@@ -2,7 +2,7 @@
 
 Hades lets AI agents run commands on your computer. This page says what holds them back, and what does not.
 
-**Nobody outside our team has checked this protection yet.** Until that is done, Hades is only for people we invite. Do not use it for a project whose loss or leak you could not live with.
+**Nobody outside our team has checked this protection yet.** Hades is in preview. Do not use it for a project whose loss or leak you could not live with.
 
 ## What an agent cannot do
 

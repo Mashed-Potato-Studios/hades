@@ -20,8 +20,9 @@ priv fn sent_bytes(path: str, bytes: [u8]) -> Sent needs { charon.crypto.System 
 
 priv fn downloads_of(k: Kept) -> Vec<hades.site.Download> {
     // The page offers the disk image on a Mac; the archive beside it is for Hades itself.
+    let folder = if k.channel == "preview" { "/downloads/${k.version}" } else { "/f/${k.folder}" }
     k.files.filter { f => f.name.ends_with(".dmg") || f.system != "mac-arm64" }
-        .map { f => hades.site.Download { system: f.system.clone(), path: "f/${k.folder}/${f.name}", size: f.size } }
+        .map { f => hades.site.Download { system: f.system.clone(), path: "$folder/${f.name}", size: f.size } }
 }
 
 /// What the site says: the texts of the repository with the kept versions and the invited people.
@@ -43,9 +44,14 @@ priv fn site_with(base: hades.site.SiteInput, versions: Vec<Kept>, invites: Vec<
     }
 }
 
-/// `newest.json`, for whoever takes nightlies also `nightly.json`, and their signatures, in every invite's folder.
+/// Public previews and the existing update feeds for invite links.
 priv fn news_files(d: Desk, versions: Vec<Kept>, invites: Vec<Invited>) -> Vec<hades.site.SiteFile> needs { Keychain, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } fails { ReleaseError } {
     let out: Vec<hades.site.SiteFile> = []
+    if newest_of(versions, "preview", d.now, true) is .Some(n) {
+        let (text, signature) = signed_newest(n, d.key, d.keys, d.folder, d.tools)?
+        out.push(hades.site.SiteFile { path: "updates/newest.json", bytes: std.bytes.of_str(text) })
+        out.push(hades.site.SiteFile { path: "updates/newest.json.sig", bytes: signature })
+    }
     for (channel, name) in [("preview", "newest.json"), ("nightly", "nightly.json")] {
         let people = invites.filter { i => channel == "preview" || i.channel == channel }
         if people.is_empty() { continue }
@@ -68,23 +74,30 @@ pub fn lay_out(d: Desk, versions: Vec<Kept>, invites: Vec<Invited>) -> Vec<Sent>
     let news = news_files(d, versions, invites)?
     let sent: Vec<Sent> = []
     for f in files {
+        if f.path == "download/index.html" { sent.push(sent_bytes("/download/", f.bytes)) }
         if f.path.starts_with("i/") { sent.push(sent_bytes("/${f.path[0..f.path.len() - 10]}", f.bytes)) }
     }
     for f in news { sent.push(sent_bytes("/${f.path}", f.bytes)) }
     try {
         hades.site.write_files(out, files)?
         hades.site.write_files(out, news)?
-        // Without anybody invited no large file has a way to it, so none is sent.
-        for k in if invites.is_empty() { [] } else { versions.clone() } {
-            std.sys.Fs.make_dir_all("$out/f/${k.folder}")?
-            for f in k.files {
-                let path = "f/${k.folder}/${f.name}"
-                std.sys.Fs.link_os(std.path.OsPath.from_str("${d.folder}/files/${k.folder}/${f.name}"), std.path.OsPath.from_str("$out/$path"))?
-                sent.push(Sent { path: "/$path", size: f.size, sha256: f.sha256.clone() })
-            }
+        if newest_kept(versions, "preview") is .Some(preview) {
+            link_release_files(d.folder, out, preview, "downloads/${preview.version}", mut sent)?
+        }
+        if !invites.is_empty() {
+            for k in versions { link_release_files(d.folder, out, k, "f/${k.folder}", mut sent)? }
         }
     } catch { std.sys.IoError { path, .. } => fail site_refused("${hide(path, invites, versions)} cannot be read or written.") }
     sent
+}
+
+priv fn link_release_files(folder: str, out: str, k: Kept, target: str, mut sent: Vec<Sent>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$out/$target")?
+    for f in k.files {
+        let path = "$target/${f.name}"
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$folder/files/${k.folder}/${f.name}"), std.path.OsPath.from_str("$out/$path"))?
+        sent.push(Sent { path: "/$path", size: f.size, sha256: f.sha256.clone() })
+    }
 }
 
 /// The pages of the site with these versions and people.

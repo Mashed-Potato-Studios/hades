@@ -5,6 +5,8 @@ namespace hades.app
 priv const FIRST_LOOK_NS: u64 = 30_000_000_000
 priv const NEXT_LOOK_NS: u64 = 86_400_000_000_000
 priv const UPGRADE_WAIT_NS: u64 = 1_000_000_000
+/// Where previews are for everyone. The same address as `home` in `site/settings.json`.
+priv const HADES_SITE: str = "https://hades-mps.vercel.app"
 
 /// Who has to have signed the app inside an update for a Mac.
 priv const MAC_SIGNED_BY: str = "=anchor apple generic and certificate leaf[subject.OU] = \"M5TS6LV89H\" and identifier \"studio.mashedpotato.hades\""
@@ -13,7 +15,7 @@ priv const MAC_SIGNED_BY: str = "=anchor apple generic and certificate leaf[subj
 priv enum NoUpgrade { Why { why: str } }
 
 /// What a look needs to know. Tests give a site, keys and programs of their own.
-priv struct Looker { dir: str, version: str, system: str, unit: Option<str>, keys: Vec<hades.update.PublicKey>, curl: str, checks_mac: bool }
+priv struct Looker { site: str, dir: str, version: str, system: str, unit: Option<str>, keys: Vec<hades.update.PublicKey>, curl: str, checks_mac: bool }
 
 /// Ends when `upgrades` closes.
 pub fn run_upgrades(dir: str, w: Wires) needs { charon.client.Browser, ui.desktop.CredentialHost, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } {
@@ -27,7 +29,7 @@ pub fn run_upgrades(dir: str, w: Wires) needs { charon.client.Browser, ui.deskto
     let home = std.sys.Env.var("HOME") ?? ""
     let unit = match try std.sys.Process.self_path() { .Ok(path) => installed_unit(path, home), .Err(_) => Option<str>.None }
     let arm = std.os.target() is .MacOs || machine_name() == "aarch64"
-    let l = Looker { dir: dir.clone(), version: VERSION, system: hades.update.system_name(std.os.target(), arm), unit, keys: hades.update.update_keys(), curl: "/usr/bin/curl", checks_mac: std.os.target() is .MacOs }
+    let l = Looker { site: HADES_SITE, dir: dir.clone(), version: VERSION, system: hades.update.system_name(std.os.target(), arm), unit, keys: hades.update.update_keys(), curl: "/usr/bin/curl", checks_mac: std.os.target() is .MacOs }
     let link = kept_link()
     tell_upgrade(w, .Link { there: !link.is_empty(), why: "" })
     let next = std.sys.Clock.now() + FIRST_LOOK_NS
@@ -47,12 +49,12 @@ pub fn run_upgrades(dir: str, w: Wires) needs { charon.client.Browser, ui.deskto
                     tell_upgrade(w, .Link { there: !link.is_empty(), why: if gone { "" } else { "The link could not be removed from this computer's key storage." } })
                 }
                 .Look => { look_once(l, w, link); next = std.sys.Clock.now() + NEXT_LOOK_NS }
-                .OpenPage => if !link.is_empty() { let _ = try charon.client.Browser.open(link) }
+                .OpenPage => { let _ = try charon.client.Browser.open(if upgrade_config(dir).channel == "nightly" && !link.is_empty() { link.clone() } else { "$HADES_SITE/download/" }) }
             }
         }
         if std.sys.Clock.now() < next { continue }
         next = std.sys.Clock.now() + NEXT_LOOK_NS
-        if !link.is_empty() && upgrade_config(dir).look_for_versions { look_once(l, w, link) }
+        if upgrade_config(dir).look_for_versions { look_once(l, w, link) }
     }
 }
 
@@ -68,9 +70,9 @@ priv fn kept_link() -> str needs { ui.desktop.CredentialHost } {
     match try ui.desktop.CredentialHost.get(HADES_KEYS, UPDATE_LINK_ENTRY) { .Ok(bytes) => std.text.from_utf8_lossy(bytes.view_of()), .Err(_) => "" }
 }
 
-/// Opens the person's page once and keeps the link when it answers. Gives why not.
+/// Asks for the nightly versions behind the link once and keeps the link when they are there. Gives why not.
 priv fn try_link(l: Looker, w: Wires, link: str) -> str needs { ui.desktop.CredentialHost, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } {
-    match try newest_at(l, link, "preview") {
+    match try newest_at(l, link, "nightly") {
         .Err(.Why { why }) => why,
         .Ok(n) => {
             if (try ui.desktop.CredentialHost.set(HADES_KEYS, UPDATE_LINK_ENTRY, link)) is .Err(_) { return "The link works, but this computer's key storage did not take it. Unlock the key storage and try again." }
@@ -86,7 +88,6 @@ priv fn seconds_of(made: str) -> u64 {
 
 /// One look, from the question to a version that lies ready. Every end is told to the window.
 priv fn look_once(l: Looker, w: Wires, link: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } {
-    if link.is_empty() { tell_upgrade(w, .Stage(.Rest)); return }
     tell_upgrade(w, .Stage(.Looking))
     match try find_upgrade(l, w, link, upgrade_config(l.dir).channel) {
         .Ok(stage) => tell_upgrade(w, .Stage(stage)),
@@ -94,9 +95,18 @@ priv fn look_once(l: Looker, w: Wires, link: str) needs { std.sys.Process, std.s
     }
 }
 
-/// Reads the channel's newest file from the person's page. Fails with a sentence.
-priv fn newest_at(l: Looker, link: str, channel: str) -> hades.update.Newest needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } fails { NoUpgrade } {
+/// Where a channel's newest file lies: the site, and the folder on it. Previews are public. Nightly versions are
+/// in the folder of the person's invite.
+priv fn feed_of(l: Looker, link: str, channel: str) -> (str, str) fails { NoUpgrade } {
+    if channel != "nightly" { return (l.site.clone(), "updates") }
+    if link.is_empty() { fail NoUpgrade.Why("Nightly versions need an invite link. Paste yours below, or choose Previews.") }
     let (home, secret) = link_parts(link) ?? { fail NoUpgrade.Why("This is not an invite link.") }
+    (home, "i/$secret")
+}
+
+/// Reads the channel's newest file. Fails with a sentence.
+priv fn newest_at(l: Looker, link: str, channel: str) -> hades.update.Newest needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } fails { NoUpgrade } {
+    let (home, place) = feed_of(l, link, channel)?
     let name = if channel == "nightly" { "nightly.json" } else { "newest.json" }
     let folder = "${l.dir}/updates"
     make_updates(folder)?
@@ -104,8 +114,8 @@ priv fn newest_at(l: Looker, link: str, channel: str) -> hades.update.Newest nee
     for part in [name, "$name.sig"] {
         let to = "$folder/look"
         let _ = try std.sys.Fs.remove(to)
-        let status = web_file(l, "$home/i/$secret/$part", to, hades.update.MAX_TEXT_BYTES, 30, { _ => true })?
-        if status == 404 { fail NoUpgrade.Why(if channel == "nightly" { "Your invite has no nightly versions. Choose Preview, or ask for an invite with nightlies." } else { "Your invite link no longer works. Ask the person who invited you for a new one." }) }
+        let status = web_file(l, "$home/$place/$part", to, hades.update.MAX_TEXT_BYTES, 30, { _ => true })?
+        if status == 404 { fail NoUpgrade.Why(if channel == "nightly" { "Your invite link has no nightly versions, or it has ended. Choose Previews, or ask for a new link." } else { "The download page has no list of versions right now. Hades tries again tomorrow." }) }
         if status != 200 { fail NoUpgrade.Why("The download page answered with an error ($status). Hades tries again tomorrow.") }
         let bytes = std.sys.Fs.read(to) ?? { fail NoUpgrade.Why("The answer could not be read from your data folder.") }
         texts.push(move bytes)
@@ -128,12 +138,12 @@ priv fn find_upgrade(l: Looker, w: Wires, link: str, channel: str) -> UpgradeSta
     match hades.update.offer(l.version, l.system, channel, n) {
         .Nothing => .Rest
         .NoFile => .Rest
-        .TooOld { version } => .ByHand { version, why: "Version $version is ready, but this Hades is too old to change over by itself. Install it once from your download page." }
+        .TooOld { version } => .ByHand { version, why: "Version $version is ready, but this Hades is too old to change over by itself. Install it once from the download page." }
         .Update { file, version, news } => {
             if std.text.split(update_note(l.dir, "refused"), "\n").contains(version.clone()) { return .Rest }
             let ready = "$folder/ready-$version"
             if !ready_unit(l, ready) {
-                let (home, _) = link_parts(link) ?? { fail NoUpgrade.Why("This is not an invite link.") }
+                let (home, _) = feed_of(l, link, channel)?
                 fetch_version(l, w, home, file, version, ready)?
             }
             drop_others(folder, version)
@@ -141,7 +151,7 @@ priv fn find_upgrade(l: Looker, w: Wires, link: str, channel: str) -> UpgradeSta
                 .Some(unit) => if can_change(unit) { return .Ready { version, news } }
                 .None => {}
             }
-            .ByHand { version, why: "Version $version is ready. Hades cannot change itself where it is, so install it from your download page." }
+            .ByHand { version, why: "Version $version is ready. Hades cannot change itself where it is, so install it from the download page." }
         }
     }
 }
