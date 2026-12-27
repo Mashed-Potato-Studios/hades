@@ -1,6 +1,6 @@
 # Permissions, and a better engine for agents
 
-Status: draft, waits for the user's yes. Asked for on 2026-12-27: "developers prefer to set the level of permissions so that certain tasks are allowed", and an engine built with the best of what others learned.
+Status: approved on 2026-12-27, with "Work alone" merging on the person's computer without asking. Asked for on 2026-12-27: "developers prefer to set the level of permissions so that certain tasks are allowed", and an engine built with the best of what others learned.
 
 ## What was read
 

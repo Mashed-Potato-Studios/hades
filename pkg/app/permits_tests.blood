@@ -1,0 +1,194 @@
+/// Permissions in the window and at the desk: what a press sends, and what reaches the tasks' logs.
+namespace hades.app
+
+priv const PT_ALONE: hades.core.Permits = hades.core.Permits { spec: true, network: .All, merge: true }
+
+priv fn pt_state(p: hades.core.Permits) -> State {
+    State {
+        tasks: [a_task("t1")], open: "t1", places: Workspaces { open: "/r", list: [Workspace { repo: "/r", permits: p.clone() }, Workspace { repo: "/other" }] },
+        ..a_state()
+    }
+}
+
+priv fn pt_ev(by: hades.core.Actor, body: hades.core.Body) -> hades.core.Event {
+    hades.core.Event { event_id: "d:1", task_id: "t1", actor: by.clone(), at_ms: 0, version: 1, body: body.clone() }
+}
+
+test "each level has its own permissions, and anything else is the person's own choice" {
+    let p = hades.core.Permits { commands: ["make deps"], own: true }
+    for l in LEVELS {
+        let at = permits_at(l, p)
+        assert level_of(at) == l && at.commands == p.commands && at.own
+    }
+    assert level_of(hades.core.Permits {}) is .Ask && level_of(hades.core.Permits { merge: true }) is .Own
+}
+
+test "a new task takes its project's level, and another one is for that task only" {
+    let s = pt_state(hades.core.Permits { spec: true, network: .Installs })
+    s.new_task = TaskDraft { repo: "/r", title: "Tides" }
+    assert draft_permits(s) == s.places.permits_of("/r") && !draft_permits(s).own
+    let _ = update(mut s, .Permits(.Draft { level: .Alone }))
+    let sent = update(mut s, .CreateTask)
+    assert sent == [.Create { repo: "/r", title: "Tides", branch: "main", local_network: false, permits: hades.core.Permits { own: true, ..PT_ALONE.clone() } }]
+    // Choosing the project's level again follows the project again.
+    let _ = update(mut s, .Permits(.Draft { level: .BeforeMerging }))
+    assert !draft_permits(s).own
+    let _ = update(mut s, .Permits(.Draft { level: .Ask }))
+    take_news(mut s, .Created { task: "t2" })
+    assert s.new_task.level is .None
+    // A folder that is no known project allows nothing.
+    s.new_task.repo = "/somewhere"
+    assert draft_permits(s) == hades.core.Permits {}
+}
+
+test "the panel sends the whole choice for the project or for the task" {
+    let s = pt_state(hades.core.Permits {})
+    assert update(mut s, .Permits(.Set { permits: PT_ALONE })).is_empty()
+    let _ = update(mut s, .Permits(.Open { task: "" }))
+    assert s.permits.show && update(mut s, .Permits(.Set { permits: PT_ALONE })) == [.SetPermits { repo: "/r", permits: PT_ALONE }]
+    let _ = update(mut s, .Permits(.Close))
+    assert !s.permits.show
+    let _ = update(mut s, .Permits(.Open { task: "t1" }))
+    assert update(mut s, .Permits(.Set { permits: PT_ALONE })) == [.SetTaskPermits { task: "t1", permits: PT_ALONE }]
+}
+
+test "a command is remembered once, and the oldest goes when the list is full" {
+    let p = with_command(with_command(hades.core.Permits {}, "a"), "a")
+    assert p.commands == ["a"]
+    for i in 0..hades.core.MAX_COMMANDS { p = with_command(p, "c$i") }
+    assert p.commands.len() == hades.core.MAX_COMMANDS && !p.commands.contains("a") && p.commands.contains("c99")
+}
+
+test "always allow is sent only for a question that waits, and never for words from outside" {
+    let s = pt_state(hades.core.Permits {})
+    assert update(mut s, .Permits(.AlwaysAllow)).is_empty()
+    s.tasks[0].network_asked = "make deps"
+    s.tasks[0].status = .WaitingForPerson
+    assert update(mut s, .Permits(.AlwaysAllow)) == [.AlwaysAllow { task: "t1", command: "make deps" }]
+    s.tasks[0].outside = true
+    assert update(mut s, .Permits(.AlwaysAllow)).is_empty()
+}
+
+test "the merge says why Hades asks although it may merge alone" {
+    let s = pt_state(PT_ALONE)
+    let t = hades.core.Task { station: .Merge, status: .WaitingForPerson, head: "c1", reviewed_commit: "c1", permits: PT_ALONE, ..a_task("t1") }
+    assert why_asks(s, t).is_empty()
+    take_news(mut s, .Diff { task: "t1", head: "c1", text: "", tests: ["a_test.txt"], guarded: [".envrc", "b", "c"] })
+    assert why_asks(s, t).contains("a_test.txt, .envrc, b and 1 more")
+    assert why_asks(s, hades.core.Task { permits: hades.core.Permits {}, ..t.clone() }).is_empty()
+    assert why_asks(s, hades.core.Task { outside: true, ..t.clone() }).contains("outside your team")
+}
+
+test "the log says that Hades answered, not the person" {
+    let spec = pt_ev(hades.core.engine(), .Approved { station: .Spec, commit: "" })
+    let net = pt_ev(hades.core.engine(), .NetworkApproved("npm ci"))
+    let mine = pt_ev(hades.core.person("me"), .Approved { station: .Spec, commit: "" })
+    let old = history_line(spec)
+    let said = session_lines([spec, net, mine])
+    assert said[0].text == "started building, as you allowed" && said[0].who == "Hades"
+    assert said[1].text.contains("as you set before, for: npm ci") && !said[2].text.contains("as you allowed")
+    assert old.contains("Hades: started building, as you allowed")
+}
+
+test "permissions are saved with the project, and an older file allows nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-permits")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let p = hades.core.Permits { spec: true, network: .Installs, commands: ["make deps"] }
+        save_workspaces(tmp.path(), pt_state(p).places)?
+        assert load_workspaces(tmp.path())?.0.permits_of("/r") == p
+        std.sys.write_text("${tmp.path()}/workspaces.json", r#"{"open":"/r","list":[{"repo":"/r"}]}"#)?
+        assert load_workspaces(tmp.path())?.0.permits_of("/r") == hades.core.Permits {}
+    }
+}
+
+test "at the desk a project's change reaches its open tasks, except one with a choice of its own" {
+    provide { DgRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-permits")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        hades.engine.open_store()?
+        let repo = dg_make_repo(tmp.path())?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let w = new_wires()
+        defer drop_wires(move w)
+        let d = new_desk(dir, default_config("dev"))
+        d.try_act(w, .Create { repo: repo.clone(), title: "Follows", branch: "main", local_network: false })?
+        let follows = d.open.clone()
+        std.sys.Clock.sleep(std.time.millis(2))
+        d.try_act(w, .Create { repo: repo.clone(), title: "Own", branch: "main", local_network: false, permits: hades.core.Permits { spec: true, own: true } })?
+        let own = d.open.clone()
+        d.look(w)?
+        let real = dg_task(follows)?.repo
+        d.try_act(w, .SetPermits { repo: real.clone(), permits: hades.core.Permits { commands: ["make deps"], ..PT_ALONE.clone() } })?
+        d.look(w)?
+        assert dg_task(follows)?.permits.merge && dg_task(follows)?.permits.commands == ["make deps"]
+        assert !dg_task(own)?.permits.merge && dg_task(own)?.permits.spec && dg_task(own)?.permits.commands == ["make deps"]
+        assert d.places.permits_of(real) == load_workspaces(dir)?.0.permits_of(real) && d.places.permits_of(real).merge
+        // Less holds for the open task too, and the log says that a person set it.
+        d.try_act(w, .SetPermits { repo: real.clone(), permits: hades.core.Permits {} })?
+        d.look(w)?
+        assert dg_task(follows)?.permits == hades.core.Permits {}
+        assert hades.engine.load(follows)?.filter { e => e.body is .PermissionsSet(_) }.all { e => e.actor == hades.core.person("dev") }
+        // The task's own panel: what the project has means following it again.
+        d.try_act(w, .SetTaskPermits { task: own.clone(), permits: hades.core.Permits { own: true } })?
+        assert !dg_task(own)?.permits.own
+    }
+}
+
+test "always allow answers the question and remembers the command, unless it was answered already" {
+    provide { DgRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-permits")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        hades.engine.open_store()?
+        let repo = dg_make_repo(tmp.path())?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let w = new_wires()
+        defer drop_wires(move w)
+        let d = new_desk(dir, default_config("dev"))
+        d.try_act(w, .Create { repo: repo.clone(), title: "Asks", branch: "main", local_network: false })?
+        let id = d.open.clone()
+        let t = hades.engine.record("dev", dg_task(id)?, hades.core.agent("planner"), .StationStarted(.Spec))?
+        let _ = hades.engine.record("dev", t, hades.core.agent("planner"), .NetworkRequested("make deps"))?
+        d.look(w)?
+        d.try_act(w, .AlwaysAllow { task: id.clone(), command: "make other" })?
+        assert d.places.permits_of(t.repo).commands.is_empty()
+        d.try_act(w, .AlwaysAllow { task: id.clone(), command: "make deps" })?
+        let now = dg_task(id)?
+        assert now.network_allowed == "make deps" && now.permits.commands == ["make deps"]
+        assert d.places.permits_of(t.repo).commands == ["make deps"]
+    }
+}
+
+test "a goal that works alone gives its parts the same, and a project that allows less holds for later parts" {
+    provide { DgRig, DgModel, hades.engine.NoPage } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-permits")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        hades.engine.open_store()?
+        let repo = dg_make_repo(tmp.path())?
+        let dir = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(dir)?
+        let w = new_wires()
+        defer drop_wires(move w)
+        let d = new_desk(dir, default_config("dev"))
+        let cfg = dg_settings()
+        d.look(w)?
+        d.try_act(w, .CreateGoal { repo: repo.clone(), title: "Files", branch: "main", local_network: false, permits: PT_ALONE })?
+        let id = d.open.clone()
+        let goal = dg_task(id)?
+        d.try_act(w, .SetPermits { repo: goal.repo.clone(), permits: PT_ALONE })?
+        let done = hades.engine.drive("dev", hades.engine.open_workspace(dir, goal)?, dg_task(id)?, cfg, { _ => () })?.task
+        assert done.status is .Merged
+        d.look(w)?
+        d.look(w)?
+        let first = dg_task(hades.core.part_id(id, 0))?
+        assert first.permits == PT_ALONE
+        let merged = hades.engine.drive("dev", hades.engine.open_workspace(dir, first)?, first, cfg, { _ => () })?.task
+        assert merged.status is .Merged
+        d.try_act(w, .SetPermits { repo: goal.repo.clone(), permits: hades.core.Permits {} })?
+        d.look(w)?
+        d.look(w)?
+        assert dg_task(hades.core.part_id(id, 1))?.permits == hades.core.Permits {}
+    }
+}

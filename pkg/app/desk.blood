@@ -155,7 +155,7 @@ fn Desk.tell_open(d: Desk, w: Wires) {
 }
 
 /// Creates a task or a goal, opens it, and puts its planner on the floor.
-priv fn Desk.create(mut d: Desk, w: Wires, repo: str, title: str, branch: str, local_network: bool, is_goal: bool) needs { Desking } fails { sql.Error, std.sys.IoError, hades.engine.GitError, hades.core.RuleError } {
+priv fn Desk.create(mut d: Desk, w: Wires, repo: str, title: str, branch: str, local_network: bool, is_goal: bool, permits: hades.core.Permits) needs { Desking } fails { sql.Error, std.sys.IoError, hades.engine.GitError, hades.engine.StoreError, hades.core.RuleError } {
     let real = hades.engine.find_repo(repo)?
     let place = hades.engine.repo_place(real)
     if !hades.engine.git_asks(place, ["rev-parse", "--verify", "--quiet", "HEAD"])? {
@@ -177,35 +177,18 @@ priv fn Desk.create(mut d: Desk, w: Wires, repo: str, title: str, branch: str, l
         .TaskCreated { title: title.clone(), repo: real.clone(), base_branch: branch.clone(), base_commit: base, local_network }
     }
     let made = hades.engine.append(d.config.device, id, d.me(), body)?
+    let t = desk_permit(d, hades.core.apply(.None, made)?, permits)?
     d.open = id.clone()
     d.shown = ""
     d.tell_open(w)
     tell(w, .Created { task: id.clone() })
-    go_on(w, hades.core.apply(.None, made)?)
+    go_on(w, t)
     d.visit(w, real, branch, id)?
-}
-
-/// The first line of a follow-up, short enough for a task title.
-priv fn follow_title(text: str) -> str {
-    let a = std.text.replace(text, "\r\n", " ")
-    let b = std.text.replace(a, "\n", " ")
-    let c = std.text.replace(b, "\r", " ")
-    let s = std.text.trim(c)
-    let at: u64 = 0
-    let n: u64 = 0
-    while at < s.len && n < 72 {
-        at = std.text.next_grapheme(s, at)
-        n += 1
-    }
-    if at >= s.len { return s }
-    let out = s[0..at].clone()
-    out.push("…")
-    out
 }
 
 /// Starts a new task from a merged task's branch, keeping the link to it. A finished goal starts
 /// from the newest commit of its base branch, since its parts merged after it was made.
-priv fn Desk.follow_up(mut d: Desk, w: Wires, t: hades.core.Task, text: str) needs { Desking } fails { sql.Error, std.sys.IoError, hades.core.RuleError, hades.engine.GitError } {
+priv fn Desk.follow_up(mut d: Desk, w: Wires, t: hades.core.Task, text: str) needs { Desking } fails { sql.Error, std.sys.IoError, hades.core.RuleError, hades.engine.GitError, hades.engine.StoreError } {
     let title = follow_title(text)
     if title.is_empty() { return }
     let id = "t${std.sys.Clock.wall().ns / 1_000_000}"
@@ -222,11 +205,12 @@ priv fn Desk.follow_up(mut d: Desk, w: Wires, t: hades.core.Task, text: str) nee
         title: title.clone(), repo: t.repo.clone(), base_branch: t.base_branch.clone()
         base_commit: base, local_network: t.local_network, parent: t.id.clone()
     })?
+    let next = desk_permit(d, hades.core.apply(.None, made)?, d.places.permits_of(t.repo))?
     d.open = id.clone()
     d.shown = ""
     d.tell_open(w)
     tell(w, .Created { task: id.clone() })
-    go_on(w, hades.core.apply(.None, made)?)
+    go_on(w, next)
     d.visit(w, t.repo, t.base_branch, id)?
 }
 
@@ -316,6 +300,14 @@ priv fn Desk.adopt(mut d: Desk, w: Wires, c: Config) needs { Desking } fails { s
 /// Makes a project the one on show, and remembers its last task.
 fn Desk.visit(mut d: Desk, w: Wires, repo: str, branch: str, task: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     d.remember(d.places.visit(repo, branch, task))?
+    tell(w, .Places { places: d.places.clone() })
+}
+
+/// Changes a project's permissions. The open tasks come first, so a choice that allows less holds
+/// even if it cannot be saved.
+priv fn Desk.set_permits(mut d: Desk, w: Wires, repo: str, permits: hades.core.Permits) needs { Desking } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, std.sys.IoError } {
+    desk_permit_tasks(d, w, repo, permits)?
+    d.remember(d.places.keep_permits(repo, permits))?
     tell(w, .Places { places: d.places.clone() })
 }
 
@@ -484,7 +476,7 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
             let repo = [t.repo.clone() for t in d.tasks if t.id == task]
             if repo.len() > 0 { d.visit(w, repo[0], "", task)? }
         }
-        .Create { repo, title, branch, local_network } => d.create(w, repo, title, branch, local_network, false)?
+        .Create { repo, title, branch, local_network, permits } => d.create(w, repo, title, branch, local_network, false, permits)?
         .Approve { task, station, commit } => d.decide(w, task, .Approved { station, commit: commit.clone() })?
         .Reject { task, station, reason } => d.decide(w, task, .Rejected { station, reason: reason.clone() })?
         .Say { task, text, picked } => {
@@ -524,6 +516,17 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
         // The waiting session sees the answer in the log, so the line needs no new job.
         .AllowNetwork { task, command } => d.note(task, .NetworkApproved(command.clone()))?
         .RefuseNetwork { task, command } => d.note(task, .NetworkRefused { command: command.clone(), reason: "The person said no." })?
+        .AlwaysAllow { task, command } => {
+            // The answer comes first. A question that was answered meanwhile leaves nothing remembered.
+            d.note(task, .NetworkApproved(command.clone()))?
+            let t = d.find(task)?
+            if !t.outside { d.set_permits(w, t.repo, with_command(d.places.permits_of(t.repo), command))? }
+        }
+        .SetPermits { repo, permits } => d.set_permits(w, repo, hades.core.Permits { own: false, ..permits.clone() })?
+        .SetTaskPermits { task, permits } => {
+            let t = d.find(task)?
+            desk_permit_open(d, w, t, permits_for_task(d.places.permits_of(t.repo), permits))?
+        }
         .SetLocalNetwork { task, allowed } => d.note(task, .LocalNetworkChanged(allowed))?
         .SetVisual { task, pages } => d.note(task, .VisualSet { pages: pages.clone() })?
         .TryAgain { task } => go_on(w, d.find(task)?)
@@ -572,7 +575,7 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
             let watch = if task == d.open { task.clone() } else { "" }
             tell_work(w, .Watch { task: watch })
         }
-        .CreateGoal { repo, title, branch, local_network } => d.create(w, repo, title, branch, local_network, true)?
+        .CreateGoal { repo, title, branch, local_network, permits } => d.create(w, repo, title, branch, local_network, true, permits)?
         .SubmitParts { task, parts } => desk_submit_parts(d, task, parts)?
         .ApproveSpecs { specs } => desk_approve_specs(d, w, specs)?
         .RecordPull { task, person, body, why } => d.record_pull(w, task, person, body, why)?

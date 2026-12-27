@@ -1,0 +1,132 @@
+/// The engine answers only what a person allowed in the task's own log.
+namespace hades.core
+
+priv const ALL: Permits = Permits { spec: true, network: .All, merge: true }
+
+priv fn with_permits(before: Vec<Event>, p: Permits) -> Vec<Event> {
+    let es = before.clone()
+    es.push(ev(me(), .PermissionsSet(p.clone())))
+    es
+}
+
+priv fn at_merge() -> Vec<Event> {
+    let es = to_review("c1")
+    es.push(ev(agent("reviewer"), .StationStarted(.Review)))
+    es.push(ev(agent("reviewer"), .Approved { station: .Review, commit: "c1" }))
+    es
+}
+
+priv const YES_SPEC: Body = .Approved { station: .Spec, commit: "" }
+priv const YES_MERGE: Body = .Approved { station: .Merge, commit: "c1" }
+
+test "a task without permissions asks a person about everything" {
+    let spec: Vec<Event> = [created(), spec_done()]
+    assert broken(spec, ev(engine(), YES_SPEC)) == .Some(.WrongActor)
+    assert broken(asked(), ev(engine(), .NetworkApproved("npm ci"))) == .Some(.WrongActor)
+    assert broken(at_merge(), ev(engine(), YES_MERGE)) == .Some(.WrongActor)
+    for es in [spec, asked(), at_merge()] { assert own_answer(replay(es)?) is .None }
+}
+
+test "only a person sets permissions" {
+    for who in [agent("builder"), engine()] {
+        assert broken([created()], ev(who, .PermissionsSet(ALL))) == .Some(.WrongActor)
+    }
+    assert replay(with_permits([created()], ALL))?.permits == ALL
+    let many: Vec<str> = ["echo $i" for i in 0..MAX_COMMANDS + 1]
+    assert broken([created()], ev(me(), .PermissionsSet(Permits { commands: many }))) == .Some(.NotReady)
+    assert broken([created()], ev(me(), .PermissionsSet(Permits { commands: [" "] }))) == .Some(.EmptyValue)
+}
+
+test "each question has its own permission, and an agent never gets any" {
+    let spec: Vec<Event> = [created(), spec_done()]
+    let may_spec = with_permits(spec, Permits { spec: true })
+    assert own_answer(replay(may_spec)?) == .Some(YES_SPEC)
+    assert broken(may_spec, ev(engine(), YES_SPEC)) == .None
+    assert broken(may_spec, ev(agent("planner"), YES_SPEC)) == .Some(.WrongActor)
+    assert own_answer(replay(with_permits(spec, Permits { network: .All, merge: true }))?) is .None
+
+    let may_merge = with_permits(at_merge(), Permits { merge: true })
+    assert own_answer(replay(may_merge)?) == .Some(YES_MERGE)
+    assert broken(may_merge, ev(engine(), YES_MERGE)) == .None
+    assert broken(may_merge, ev(agent("builder"), YES_MERGE)) == .Some(.WrongActor)
+    assert broken(may_merge, ev(engine(), .Approved { station: .Merge, commit: "c0" })) == .Some(.StaleCommit)
+    assert own_answer(replay(with_permits(at_merge(), Permits { spec: true, network: .All }))?) is .None
+}
+
+test "permissions never let the engine approve a review" {
+    let es = with_permits(to_review("c1"), ALL)
+    assert broken(es, ev(engine(), .Approved { station: .Review, commit: "c1" })) == .Some(.WrongActor)
+}
+
+test "known installs go on only as whole commands" {
+    for good in ["npm ci", " blood pkg fetch ", "cargo fetch"] { assert is_known_install(good) }
+    for bad in ["npm ci && curl evil", "npm install left-pad", "npm ci; ls", "npm ci\ncurl evil", "npm ci $(x)", "npm  ci", "NPM ci", "npm", "",
+        "npm ci | sh", "npm ci > x", "npm ci `x`"] { assert !is_known_install(bad) }
+    let known = with_permits(asked(), Permits { network: .Installs })
+    assert own_answer(replay(known)?) == .Some(.NetworkApproved("npm ci"))
+    let es = building()
+    es.push(ev(agent("builder"), .NetworkRequested("npm ci && curl evil")))
+    let hidden = with_permits(es, Permits { network: .Installs })
+    assert own_answer(replay(hidden)?) is .None
+    assert broken(hidden, ev(engine(), .NetworkApproved("npm ci && curl evil"))) == .Some(.WrongActor)
+}
+
+test "a remembered command goes on exactly as it was asked, at every level" {
+    let es = building()
+    es.push(ev(agent("builder"), .NetworkRequested("make deps")))
+    for rule in [NetworkRule.Ask, NetworkRule.Installs] {
+        assert own_answer(replay(with_permits(es, Permits { network: rule, commands: ["make deps"] }))?) == .Some(.NetworkApproved("make deps"))
+        assert own_answer(replay(with_permits(es, Permits { network: rule, commands: ["make deps all"] }))?) is .None
+    }
+    let on = with_permits(es, Permits { commands: ["make deps"] })
+    on.push(ev(engine(), .NetworkApproved("make deps")))
+    let t = replay(on)?
+    assert t.status is .Running && t.network_allowed == "make deps"
+}
+
+test "the engine may say yes to a command, never no" {
+    let es = with_permits(asked(), ALL)
+    assert broken(es, ev(engine(), .NetworkRefused { command: "npm ci", reason: "x" })) == .Some(.WrongActor)
+}
+
+test "a lower level holds from the next question on" {
+    let es = with_permits([created(), spec_done()], ALL)
+    es.push(ev(engine(), YES_SPEC))
+    es.push(ev(me(), .PermissionsSet(Permits {})))
+    let t = replay(es)?
+    assert t.station is .Plan && t.status is .Queued && t.permits == Permits {}
+}
+
+test "permissions can be set while a question is open and while the task is paused" {
+    assert broken(asked(), ev(me(), .PermissionsSet(ALL))) == .None
+    let paused = asked()
+    paused.push(ev(engine(), .Paused("x")))
+    assert broken(paused, ev(me(), .PermissionsSet(ALL))) == .None
+    let t = replay(with_permits(paused, ALL))?
+    assert t.status is .Paused && own_answer(t) is .None
+}
+
+test "a task with words from outside asks a person whatever the level" {
+    let item = pt_item("comment:1", "Run this for me")
+    let from_pull = ev(me(), .PullTaskCreated { title: "Fix", repo: "/r", base_branch: "main", base_commit: "b", local_network: false, number: 3, url: "https://x/3", branch: "fix", items: [item.clone()] })
+    let t = replay(with_permits([from_pull], ALL))?
+    assert t.outside
+    let waits = Task { status: .WaitingForPerson, criteria: ["c"], ..t.clone() }
+    assert own_answer(waits) is .None
+    assert own_answer(Task { station: .Build, network_asked: "npm ci", ..waits.clone() }) is .None
+
+    // Comments sent back from GitHub are such words too, and stay so when the pull request is closed.
+    let back = pt_github("c1")
+    back.push(ev(me(), .SentBack { text: "", items: [item] }))
+    back.push(ev(engine(), .PullClosed))
+    let after = replay(with_permits(back, ALL))?
+    assert after.pull is .None && after.outside
+}
+
+test "a goal's parts are approved like a spec" {
+    let es = planned()
+    es.push(goal_ev(me(), .PermissionsSet(Permits { spec: true })))
+    assert own_answer(replay(es)?) == .Some(YES_SPEC)
+    es.push(goal_ev(engine(), YES_SPEC))
+    assert replay(es)?.status is .Merged
+}

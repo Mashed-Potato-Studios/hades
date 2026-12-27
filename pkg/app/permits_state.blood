@@ -1,0 +1,104 @@
+/// Choosing what Hades may do without a question: for a project, for one task, and for a new task.
+namespace hades.app
+
+@derive(Eq, Show)
+pub enum PermitsMsg {
+    /// Opens the panel for this task, or for the open project when `task` is empty.
+    Open { task: str }
+    Close
+    /// What the person chose in the panel, whole.
+    Set { permits: hades.core.Permits }
+    /// The level of the task that is being written.
+    Draft { level: Level }
+    /// Allows the command that waits, now and every time in this project.
+    AlwaysAllow
+}
+
+/// The open panel. `task` is empty when it is about the project.
+@derive(Eq, Show)
+pub struct PermitsState { pub show: bool = false, pub repo: str = "", pub task: str = "" }
+
+/// What a project allows. A project Hades does not know allows nothing.
+pub fn Workspaces.permits_of(ws: Workspaces, repo: str) -> hades.core.Permits {
+    for w in ws.list { if w.repo == repo { return w.permits.clone() } }
+    hades.core.Permits {}
+}
+
+pub fn Workspaces.keep_permits(ws: Workspaces, repo: str, permits: hades.core.Permits) -> Workspaces {
+    let list: Vec<Workspace> = []
+    for w in ws.list {
+        list.push(if w.repo == repo { Workspace { permits: permits.clone(), ..w.clone() } } else { w.clone() })
+    }
+    Workspaces { list: move list, ..ws.clone() }
+}
+
+/// What a person chose for one task. The commands stay the project's, and a task that chose what its
+/// project has follows the project again.
+pub fn permits_for_task(project: hades.core.Permits, chosen: hades.core.Permits) -> hades.core.Permits {
+    let same = chosen.spec == project.spec && chosen.network == project.network && chosen.merge == project.merge
+    hades.core.Permits { own: !same, commands: project.commands.clone(), ..chosen.clone() }
+}
+
+/// What a task has after its project changed. One with a choice of its own keeps it.
+pub fn permits_after(task: hades.core.Permits, project: hades.core.Permits) -> hades.core.Permits {
+    if task.own { hades.core.Permits { commands: project.commands.clone(), ..task.clone() } } else { project.clone() }
+}
+
+/// The project's permissions with one more command that may always use the internet. The oldest one
+/// goes when the list is full.
+pub fn with_command(p: hades.core.Permits, command: str) -> hades.core.Permits {
+    if p.commands.contains(command) { return p.clone() }
+    let commands = p.commands.clone()
+    if commands.len() >= hades.core.MAX_COMMANDS { commands = without(commands, 0) }
+    commands.push(command.clone())
+    hades.core.Permits { commands: move commands, ..p.clone() }
+}
+
+/// What the task that is being written would be allowed.
+pub fn draft_permits(s: State) -> hades.core.Permits {
+    let project = s.places.permits_of(s.new_task.repo.trim())
+    match s.new_task.level {
+        .Some(l) => permits_for_task(project, permits_at(l, project))
+        .None => project
+    }
+}
+
+/// Why Hades asks although the person allowed this, or empty.
+pub fn why_asks(s: State, t: hades.core.Task) -> str {
+    if !(t.status is .WaitingForPerson) || level_of(t.permits) is .Ask { return "" }
+    if t.outside { return "This task holds words from people outside your team, so Hades asks whatever you allowed." }
+    if !(t.station is .Merge) || !t.permits.merge || s.diff_head != t.head { return "" }
+    let files = s.changed_tests.clone()
+    for f in s.guarded { if !files.contains(f) { files.push(f.clone()) } }
+    if files.is_empty() { return "" }
+    let shown: Vec<str> = [files[i].clone() for i in 0..std.num.min<u64>(files.len(), 3)]
+    let more = if files.len() > 3 { " and ${files.len() - 3} more" } else { "" }
+    "Hades asks because this change touches existing tests or files that run by themselves: ${std.text.join(shown, ", ")}$more."
+}
+
+pub fn State.permits_msg(mut s: State, m: PermitsMsg) -> Vec<Command> {
+    match m {
+        .Open { task } => {
+            let repo = if task.is_empty() { s.places.open.clone() } else {
+                match (s.tasks.find { t => t.id == task }) { .Some(t) => t.repo.clone(), .None => "" }
+            }
+            if !repo.is_empty() { s.permits = PermitsState { show: true, repo, task: task.clone() } }
+        }
+        .Close => s.permits = PermitsState {}
+        .Set { permits } => {
+            if !s.permits.show { return [] }
+            if s.permits.task.is_empty() { return [.SetPermits { repo: s.permits.repo.clone(), permits: permits.clone() }] }
+            return [.SetTaskPermits { task: s.permits.task.clone(), permits: permits.clone() }]
+        }
+        .Draft { level } => {
+            let project = level_of(s.places.permits_of(s.new_task.repo.trim()))
+            s.new_task.level = if level == project { .None } else { .Some(level) }
+        }
+        .AlwaysAllow => {
+            let .Some(t) = s.task() else { return [] }
+            if t.outside || t.network_asked.is_empty() { return [] }
+            return [.AlwaysAllow { task: t.id.clone(), command: t.network_asked.clone() }]
+        }
+    }
+    []
+}

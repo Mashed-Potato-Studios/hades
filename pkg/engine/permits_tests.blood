@@ -1,0 +1,121 @@
+/// The engine goes on alone where a person allowed it, and nowhere else.
+namespace hades.engine
+
+priv const ALONE: hades.core.Permits = hades.core.Permits { spec: true, network: .All, merge: true }
+
+/// A new task in a lab, with what the person allowed for it.
+priv fn allowed_rig(root: str, p: hades.core.Permits) -> Rig needs { std.r#test.Asserts, sql.Db, sql.sqlite.Sqlite, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, GitError, sql.Error, StoreError, hades.core.RuleError } {
+    open_store()?
+    let l = make_lab(root)?
+    let pat = hades.core.person("pat")
+    let created = append("dev", "t1", pat, .TaskCreated { title: "Add ok", repo: l.repo.clone(), base_branch: "main", base_commit: head_of(l, "main")?, local_network: false })?
+    let t = record("dev", hades.core.apply(.None, created)?, pat, .PermissionsSet(p.clone()))?
+    Rig { w: open_workspace(l.data, t)?, lab: l, t }
+}
+
+priv fn answers_by_engine() -> u64 needs { sql.Db } fails { sql.Error, StoreError } {
+    load("t1")?.filter { e => e.actor.kind is .Engine && e.body is .Approved { .. } | .NetworkApproved(_) }.len()
+}
+
+test "a task that works alone goes from its title into the base branch, and says who answered" {
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-alone")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = allowed_rig(tmp.path(), ALONE)?
+        let t = drive("dev", r.w, r.t, staff("worker"), { _ => () })?.task
+        assert t.status is .Merged && head_of(r.lab, "main")? == t.head && answers_by_engine()? == 2
+        assert !(load("t1")?.any { e => e.actor.kind is .Person && e.body is .Approved { .. } })
+        assert hades.core.replay(load("t1")?)? == t
+    }
+}
+
+test "ask before merging builds alone and stops at the merge" {
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-alone")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = allowed_rig(tmp.path(), hades.core.Permits { spec: true, network: .Installs })?
+        let before = head_of(r.lab, "main")?
+        let t = drive("dev", r.w, r.t, staff("worker"), { _ => () })?.task
+        assert t.station is .Merge && t.status is .WaitingForPerson && answers_by_engine()? == 1
+        assert head_of(r.lab, "main")? == before
+        // Raised while the question waits, the next look answers it.
+        let raised = record("dev", t, hades.core.person("pat"), .PermissionsSet(ALONE))?
+        assert drive("dev", r.w, raised, staff("worker"), { _ => () })?.task.status is .Merged
+    }
+}
+
+/// Whether a change made by `script` waits for a person at the merge, with everything allowed.
+priv fn waits_at_merge(script: str) -> bool needs { std.r#test.Asserts, LabHost, std.sys.Env, Model, Page } fails { std.sys.IoError, GitError, sql.Error, StoreError, hades.core.RuleError } {
+    provide { sql.sqlite.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-alone")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let on = record("dev", r.t, hades.core.person("pat"), .PermissionsSet(ALONE))?
+        Lab { repo: r.w.worktree.clone(), ..r.lab.clone() }.run(script)?
+        let before = head_of(r.lab, "main")?
+        let t = drive("dev", r.w, test_and_review(r, build(r, on, "b.txt", "b\n")?)?, staff("worker"), { _ => () })?.task
+        t.station is .Merge && t.status is .WaitingForPerson && head_of(r.lab, "main")? == before
+    }
+}
+
+test "a merge that touches existing tests or files that run by themselves waits for a person" {
+    provide { LabHost, std.sys.SystemEnv, Model.Scripted, NoPage } {
+        for script in [
+            "echo changed > a_test.txt",
+            "rm a_test.txt",
+            "mkdir -p .github/workflows; echo 'on: push' > .github/workflows/ci.yml",
+            "mkdir -p web; printf '{\"scripts\":{\"postinstall\":\"node x.js\"}}' > web/package.json",
+        ] { assert waits_at_merge(script)? }
+        assert !waits_at_merge("echo new > c_test.txt")?
+    }
+}
+
+test "a plain change to package.json merges alone" {
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-alone")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let on = record("dev", r.t, hades.core.person("pat"), .PermissionsSet(ALONE))?
+        let built = build(r, on, "package.json", "{\"name\":\"tides\",\"dependencies\":{\"left-pad\":\"1.0.0\"}}\n")?
+        assert drive("dev", r.w, test_and_review(r, built)?, staff("worker"), { _ => () })?.task.status is .Merged
+    }
+}
+
+test "files that run by themselves are known in any folder and any case" {
+    for p in [".github/workflows/ci.yml", "web/.husky/pre-commit", ".GitHub/actions/a.yml", ".envrc", "sub/AGENTS.md", "lib/binding.gyp"] { assert runs_by_itself(p) }
+    for p in ["src/main.rs", "github/readme.md", "docs/ci.md", ".gitignore", "package.json", "claude/md.txt"] { assert !runs_by_itself(p) }
+}
+
+test "an install step in package.json is found, also when its name is spelled with an escape" {
+    for line in ["+  \"postinstall\": \"x\"", "-\"prepare\" : \"husky\",", "+ \"postinst\\u0061ll\": \"x\"", "+\"preinstall\"", "+ \"dependencies\": \"x\""] { assert touches_install_step(line) }
+    for line in ["+  \"react\": \"19.0.0\"", "   \"postinstall\": \"x\"", "+++ b/install\"", "+  \"dependencies\": {"] { assert !touches_install_step(line) }
+}
+
+test "a command goes online without a question only where it was allowed" {
+    provide { LabHost, std.sys.SystemEnv, Model.Scripted, NoPage } {
+        for p in [
+            ALONE,
+            hades.core.Permits { commands: ["echo ran"] },
+        ] {
+            provide { sql.sqlite.Memory } {
+                let tmp = std.r#test.TempDir.with_prefix("hades-alone")?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let r = make_rig(tmp.path(), "true")?
+                let on = record("dev", r.t, hades.core.person("pat"), .PermissionsSet(p.clone()))?
+                let t = run_station("dev", r.w, on, staff("online"), { _ => () })?
+                assert t.last_reason.contains("Exit code 0\nran") && answers_by_engine()? == 1
+            }
+        }
+    }
+}
+
+test "a command that holds a key is refused at every level" {
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-alone")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let on = record("dev", r.t, hades.core.person("pat"), .PermissionsSet(ALONE))?
+        let _ = run_station("dev", r.w, on, staff("sends", Limits { tokens: 30 }), { _ => () })?
+        assert !(load("t1")?.any { e => e.body is .NetworkRequested(_) | .NetworkUsed(_) })
+    }
+}

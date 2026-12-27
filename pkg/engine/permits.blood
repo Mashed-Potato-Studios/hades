@@ -1,0 +1,83 @@
+/// The engine's own answers, as far as a person allowed them, and the merges it never decides alone.
+namespace hades.engine
+
+/// Folders whose files a tool or a server runs, or takes orders from, without anybody asking.
+priv const RUNNING_FOLDERS: [str; 14] = [
+    ".github", ".gitlab", ".circleci", ".buildkite", ".husky", ".githooks", ".git-hooks", ".lefthook",
+    ".claude", ".cursor", ".vscode", ".devcontainer", ".yarn", ".cargo",
+]
+
+/// The same for single files, in small letters.
+priv const RUNNING_FILES: [str; 28] = [
+    ".gitlab-ci.yml", ".travis.yml", "jenkinsfile", "azure-pipelines.yml", "bitbucket-pipelines.yml",
+    ".pre-commit-config.yaml", "lefthook.yml", "lefthook.yaml", ".lefthook.yml", ".lefthook.yaml",
+    ".envrc", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", ".gitmodules", ".gitattributes", ".gitconfig",
+    "binding.gyp", "setup.py", "build.rs", "agents.md", "claude.md", ".cursorrules", ".mcp.json",
+    "install.sh", "preinstall.sh", "postinstall.sh",
+]
+
+/// Names of the steps a package manager runs while it installs.
+priv const INSTALL_STEPS: [str; 4] = ["install\"", "prepare\"", "prepublish\"", "\"dependencies\":\""]
+
+/// Whether a changed file runs by itself, or steers something that does.
+// ponytail: a fixed list of names. A build tool that names its own script, as `Cargo.toml` can, is
+// left to the reviewer; add its file here if that turns out to be too little.
+pub fn runs_by_itself(path: str) -> bool {
+    let parts = std.text.lower(path).split("/")
+    if parts.is_empty() { return false }
+    let name = parts[parts.len() - 1].clone()
+    for f in RUNNING_FILES { if name == f { return true } }
+    for i in 0..parts.len() - 1 {
+        for d in RUNNING_FOLDERS { if parts[i] == d { return true } }
+    }
+    false
+}
+
+/// Whether a patch of a `package.json` touches a step that runs during an install. A backslash
+/// could spell such a name another way, so it counts too.
+priv fn touches_install_step(patch: str) -> bool {
+    for line in patch.lines() {
+        if !(line.starts_with("+") || line.starts_with("-")) || line.starts_with("+++") || line.starts_with("---") { continue }
+        if line.contains("\\") { return true }
+        let tight = std.text.replace(std.text.replace(std.text.lower(line), " ", ""), "\t", "")
+        for step in INSTALL_STEPS { if tight.contains(step) { return true } }
+    }
+    false
+}
+
+/// Files of the change that a person looks at before a merge, whatever the task's permissions are.
+pub fn guarded_files(w: Workspace, base: str, all: Vec<Change>) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, GitError } {
+    let out: Vec<str> = []
+    for c in all {
+        if runs_by_itself(c.path) { out.push(c.path.clone()); continue }
+        let lower = std.text.lower(c.path)
+        if lower != "package.json" && !lower.ends_with("/package.json") { continue }
+        let patch = git_read(w.place(), ["diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--text", "--unified=0", "${base_rev(base)}...HEAD", "--", ":(literal,top)${c.path}"])?
+        if touches_install_step(patch) { out.push(c.path.clone()) }
+    }
+    out
+}
+
+/// Whether a person has to look at the merge. When Git cannot say what changed, one has to.
+priv fn merge_needs_person(w: Workspace, t: hades.core.Task) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    try {
+        if mismatch(w, t.head)? is .Some(_) { return true }
+        let base = change_base(t)
+        let all = changes(w, base)?
+        !weakened_tests(all).is_empty() || !guarded_files(w, base, all)?.is_empty()
+    } catch {
+        GitError.Failed { .. } => true
+        std.sys.IoError { .. } => true
+    }
+}
+
+/// Gives the answer a person allowed to the question that waits. The task stays as it is when a
+/// person has to answer, or was faster.
+priv fn answer_as_allowed(device: str, w: Workspace, t: hades.core.Task) -> hades.core.Task needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let .Some(body) = hades.core.own_answer(t) else { return t.clone() }
+    if t.station is .Merge && t.network_asked.is_empty() && merge_needs_person(w, t) { return t.clone() }
+    match record_quiet(device, t, hades.core.engine(), body) {
+        .Some(next) => next
+        .None => catch_up(t) ?? t.clone()
+    }
+}
