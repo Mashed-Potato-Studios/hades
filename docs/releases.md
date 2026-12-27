@@ -25,7 +25,7 @@ By hand, without GitHub: `release mac VERSION`, on Linux `scripts/linux-ready.sh
 
 ## Every night
 
-`release nights on` makes a nightly at 03:00 from `main`, `release nights off` stops that. A nightly from an unchanged `main` is not made. `release status` says what the last one did and what needs a person.
+`release nights on` makes a nightly at 03:00 from `main`, `release nights off` stops that. A nightly from an unchanged `main` is not made. While the screen is locked macOS hides the login for Apple's check, so the Mac has to be unlocked at that time, or nothing goes online. `release status` says what the last one did and what needs a person.
 
 ## Invites
 
