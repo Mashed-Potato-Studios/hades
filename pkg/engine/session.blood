@@ -39,7 +39,14 @@ priv struct Session {
     station: hades.core.Station
     policy: SandboxPolicy
     t: hades.core.Task
-    turns: Vec<Turn>
+    talk: Vec<Spoken>
+    /// What a review shows below the task.
+    extra: str
+    /// What the older part of the conversation came to, once it was summed up.
+    summary: str
+    /// How many tokens the model held after its last reply, and from how many on the older part is summed up.
+    held: u64
+    sum_from: u64
     /// How many of the task's notes the agent has been given.
     told: u64
     /// How many pictures this session has sent to the model.
@@ -297,7 +304,9 @@ priv fn Session.use_tools(mut s: Session, config: Settings, calls: Vec<ToolCall>
             }
         }
     }
-    s.turns.push(.Results { results: move results, note: s.news() })
+    let note = s.news()
+    let plain = plain_results(results, note)
+    s.talk.push(Spoken { turn: .Results { results: move results, note }, plain })
     true
 }
 
@@ -313,8 +322,8 @@ priv fn Session.tools(s: Session, config: Settings) -> Vec<ToolSpec> needs { Pag
 
 /// Whether the conversation holds any picture.
 priv fn Session.has_pictures(s: Session) -> bool {
-    for t in s.turns {
-        match t {
+    for x in s.talk {
+        match x.turn {
             .Results { results, .. } => { for r in results { if !r.picture.is_empty() { return true } } }
             _ => {}
         }
@@ -324,26 +333,27 @@ priv fn Session.has_pictures(s: Session) -> bool {
 
 /// Removes every picture and tells the model in the text of the turn that held one.
 priv fn Session.drop_pictures(mut s: Session, note: str) {
-    let kept: Vec<Turn> = []
-    for t in move std.mem.take(mut s.turns) {
-        match t {
+    let kept: Vec<Spoken> = []
+    for x in move std.mem.take(mut s.talk) {
+        let plain = x.plain.clone()
+        match x.turn.clone() {
             .Results { results, note: old } => {
                 let had = results.any { r => !r.picture.is_empty() }
                 let clean: Vec<ToolResult> = [ToolResult { call_id: r.call_id.clone(), output: r.output.clone(), failed: r.failed, picture: "" } for r in results]
                 let merged = if had && !old.is_empty() { "${old}\n$note" } else if had { note.clone() } else { old }
-                kept.push(.Results { results: move clean, note: merged })
+                kept.push(Spoken { turn: .Results { results: move clean, note: merged }, plain })
             }
-            other => kept.push(other)
+            other => kept.push(Spoken { turn: other, plain })
         }
     }
-    s.turns = move kept
+    s.talk = move kept
 }
 
 /// Asks once. A client refusal of a picture is tried once more without any, then never again.
 priv fn Session.ask(mut s: Session, a: Agent, tools: Vec<ToolSpec>, system: str, on_text: LiveText -> ()) -> Reply needs { Model, sql.Db, std.sys.Clock } fails { ModelError, std.sys.IoError } {
     let next_look: u64 = 0
     let now = s.t.clone()
-    let first = Request { system: system.clone(), tools: tools.clone(), turns: s.turns.clone(), session: s.id.clone() }
+    let first = Request { system: system.clone(), tools: tools.clone(), turns: [x.turn.clone() for x in s.talk], session: s.id.clone() }
     try {
         Model.ask(a.model, first, on_text, { => still_running(now, mut next_look) })?
     } catch {
@@ -355,8 +365,54 @@ priv fn Session.ask(mut s: Session, a: Agent, tools: Vec<ToolSpec>, system: str,
             s.drop_pictures(NO_PICTURES_NOTE)
             let next_retry: u64 = 0
             let again = s.t.clone()
-            let second = Request { system: system.clone(), tools: tools.clone(), turns: s.turns.clone(), session: s.id.clone() }
+            let second = Request { system: system.clone(), tools: tools.clone(), turns: [x.turn.clone() for x in s.talk], session: s.id.clone() }
             Model.ask(a.model, second, on_text, { => still_running(again, mut next_retry) })?
+        }
+        _ => ?
+    }
+}
+
+/// Adds something the agent is told.
+priv fn Session.hear(mut s: Session, words: str) { s.talk.push(Spoken { turn: .User(words.clone()), plain: words.clone() }) }
+
+/// Turns the older part of the conversation into a summary by the same model. Returns `false` and
+/// changes nothing if there is no older part or no summary came.
+priv fn Session.sum_up(mut s: Session, config: Settings, a: Agent) -> bool needs { Model, sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError, ModelError, std.sys.IoError } {
+    let from = newest_from(s.talk)
+    if from == 0 { return false }
+    let next_look: u64 = 0
+    let now = s.t.clone()
+    let r = try {
+        Model.ask(a.model, Request { system: SUMMARY_SYSTEM.clone(), tools: [], turns: [.User(older_part(s.summary, s.talk, from))], session: s.id.clone() }, { _ => () }, { => still_running(now, mut next_look) })?
+    } catch {
+        ModelError.Rejected { .. } => return false
+        _ => ?
+    }
+    if !s.log(.TokensUsed { input: r.input_tokens, output: r.output_tokens })? { fail ModelError.Stopped }
+    if !(r.stop is .Done) || r.text.trim().is_empty() { return false }
+    s.summary = without_keys(config, r.text.trim())
+    // The task's own words come from the log again, with every message from a person in full.
+    s.told = s.t.notes.len()
+    let first = opening_after(without_keys(config, opening(s.t, s.extra)), s.summary)
+    let kept: Vec<Spoken> = [Spoken { turn: .User(first.clone()), plain: first }]
+    for i in from..s.talk.len() { kept.push(Spoken { turn: s.talk[i].turn.clone(), plain: s.talk[i].plain.clone() }) }
+    s.talk = move kept
+    s.held = 0
+    true
+}
+
+/// Asks for the next reply. Sums up first when the conversation is long, and also when the model
+/// says that it cannot hold all of it.
+priv fn Session.reply(mut s: Session, config: Settings, a: Agent, tools: Vec<ToolSpec>, system: str, on_text: LiveText -> ()) -> Reply needs { Model, sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError, ModelError, std.sys.IoError } {
+    if s.held >= s.sum_from { s.sum_from = if s.sum_up(config, a)? { SUMMARY_FROM } else { s.held + SUMMARY_AGAIN } }
+    try { s.ask(a, tools, system, on_text)? } catch {
+        ModelError.Rejected { status, detail } => {
+            if !too_long(.Rejected { status, detail: detail.clone() }) || !s.sum_up(config, a)? { fail ModelError.Rejected { status, detail } }
+            s.ask(a, tools, system, on_text)?
+        }
+        ModelError.Unavailable(detail) => {
+            if !too_long(.Unavailable(detail.clone())) || !s.sum_up(config, a)? { fail ModelError.Unavailable(detail) }
+            s.ask(a, tools, system, on_text)?
         }
         _ => ?
     }
@@ -365,7 +421,8 @@ priv fn Session.ask(mut s: Session, a: Agent, tools: Vec<ToolSpec>, system: str,
 /// One request and what follows from it. Returns `false` once the session is over.
 priv fn Session.turn(mut s: Session, config: Settings, a: Agent, system: str, on_text: LiveText -> ()) -> bool needs { Working } fails { sql.Error, StoreError, hades.core.RuleError, ModelError, std.sys.IoError, SandboxError } {
     let tools = s.tools(config)
-    let r = s.ask(a, tools, system, on_text)?
+    let r = s.reply(config, a, tools, system, on_text)?
+    s.held = r.held
     if !s.log(.TokensUsed { input: r.input_tokens, output: r.output_tokens })? { return false }
     if !r.text.trim().is_empty() && !s.log(.MessageSent(without_keys(config, r.text)))? { return false }
     match r.stop {
@@ -375,17 +432,18 @@ priv fn Session.turn(mut s: Session, config: Settings, a: Agent, system: str, on
         }
         // Its last tool call may be incomplete, so the whole reply is dropped.
         .CutOff => {
-            s.turns.push(.User("Your last reply was too long and was dropped. Do less in one reply.\n${s.news()}".trim()))
+            let words = "Your last reply was too long and was dropped. Do less in one reply.\n${s.news()}".trim()
+            s.hear(words)
             true
         }
         .Tools => {
-            s.turns.push(.Model(r.raw.clone()))
+            s.talk.push(Spoken { turn: .Model(r.raw.clone()), plain: plain_calls(r) })
             s.use_tools(config, r.calls)?
         }
         .Done => {
-            if !r.text.trim().is_empty() { s.turns.push(.Model(r.raw.clone())) }
+            if !r.text.trim().is_empty() { s.talk.push(Spoken { turn: .Model(r.raw.clone()), plain: plain_calls(r) }) }
             let news = s.news()
-            s.turns.push(.User(if news.is_empty() { "Go on, or call `submit` if you are done." } else { news }))
+            s.hear(if news.is_empty() { "Go on, or call `submit` if you are done." } else { news })
             true
         }
     }
@@ -400,9 +458,10 @@ priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveTex
         let tests: Vec<str> = ["- ${c.path} (${c.kind})" for c in weakened_tests(all)]
         "${listed("Existing tests this change edits or deletes:", tests)}${listed("Every changed file:", files)}\n\nThe change:\n${shorten(without_keys(config, diff_text(s.w, base)?), DIFF_HALF)}${round_words(s.t)}"
     } else { "" }
-    s.turns.push(.User(without_keys(config, opening(s.t, extra))))
+    s.extra = extra
+    s.hear(without_keys(config, opening(s.t, s.extra)))
     let designer_built = s.t.authors.any { x => x.kind is .Agent && x.id == DESIGNER_ID }
-    let system = "$COMMON\n${role_text(s.t.station, a, designer_built, s.t.is_goal)}\n${a.instructions}".trim()
+    let system = "$COMMON\n${role_text(s.t.station, a, designer_built, s.t.is_goal)}\n${without_keys(config, rules_block(s.w, s.t))}\n${a.instructions}".trim()
     // A turn budget is a batch, not the end of the work. Keep starting fresh batches while the
     // agent is still using tokens; only the token limit or a person stops it.
     loop {
@@ -443,7 +502,7 @@ pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Se
         }
         let policy = SandboxPolicy { worktree_writable: t.station is .Build, ..policy_of(w, t, config.toolchains) }
         let running = record(device, t, me, .StationStarted(t.station))?
-        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, turns: [], pictures: 0, no_pictures: false }
+        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, talk: [], extra: "", summary: "", held: 0, sum_from: SUMMARY_FROM, pictures: 0, no_pictures: false }
         let problem = try {
             s.run(config, a, on_text)?
             ""

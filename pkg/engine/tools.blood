@@ -23,7 +23,11 @@ priv struct ReadArgs { path: str, first_line: u64 = 1, line_count: u64 = 1000 }
 priv struct SearchArgs { text: str }
 
 @derive(std.Json)
-priv struct EditArgs { path: str, old: str, new: str }
+priv struct Swap { old: str, new: str }
+
+/// One change stands in `old` and `new`, several stand in `changes`.
+@derive(std.Json)
+priv struct EditArgs { path: str, old: Option<str> = .None, new: Option<str> = .None, changes: Vec<Swap> = [] }
 
 @derive(std.Json)
 pub struct CommandArgs { pub command: str, pub network: bool = false }
@@ -45,8 +49,8 @@ priv fn worktree_tools(can_edit: bool) -> Vec<ToolSpec> {
     ]
     if can_edit {
         out.push(ToolSpec {
-            name: "edit_file", description: "Replaces `old` with `new` in a file. `old` must appear exactly once. To create a file, leave `old` empty."
-            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}"#
+            name: "edit_file", description: "Changes a file. Each change replaces `old` with `new`, in order, and each `old` must appear exactly once. Give all changes to one file together: either all are made or none. To create a file, give one change with an empty `old`."
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"changes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"]}}},"required":["path","changes"]}"#
         })
     }
     out
@@ -111,21 +115,39 @@ priv fn search(p: SandboxPolicy, a: SearchArgs) -> str needs { std.sys.Process, 
     if found.is_empty() { "Nothing found." } else { found }
 }
 
+/// The text after every change, or why one of them does not fit.
+priv fn swapped(path: str, before: str, changes: Vec<Swap>) -> str fails { ToolError } {
+    let text = before.clone()
+    let n: u64 = 0
+    for c in changes {
+        n += 1
+        let which = if changes.len() == 1 { "`old`" } else { "`old` of change $n" }
+        if c.old.is_empty() { fail .Failed("$which is empty, and `$path` already exists. Give the text to replace.") }
+        let parts = text.split(c.old)
+        if parts.len() != 2 { fail .Failed("$which appears ${parts.len() - 1} times in `$path`. It must appear exactly once. Nothing was changed.") }
+        text = "${parts[0]}${c.new}${parts[1]}"
+    }
+    text
+}
+
 priv fn edit_file(w: Workspace, p: SandboxPolicy, a: EditArgs) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { ToolError, std.sys.IoError, SandboxError } {
     let path = inside(w, a.path)?
-    if a.old.is_empty() {
+    let changes = a.changes.clone()
+    if changes.is_empty() {
+        if a.old is .Some(old) { if a.new is .Some(new) { changes.push(Swap { old: old.clone(), new: new.clone() }) } }
+        if changes.is_empty() { fail .Failed("The input does not match the tool's schema.") }
+    }
+    if changes.len() == 1 && changes[0].old.is_empty() {
         if std.sys.Fs.exists("${w.worktree}/$path")? { fail .Failed("`$path` already exists. Give the text to replace.") }
-        let _ = file_job(p, "mkdir -p \"$$(dirname \"./$$1\")\" && cat > \"./$$1\"", [path.clone()], a.new)?.text()?
+        let _ = file_job(p, "mkdir -p \"$$(dirname \"./$$1\")\" && cat > \"./$$1\"", [path.clone()], changes[0].new)?.text()?
         return "Created `$path`."
     }
     let got = file_job(p, "cat \"./$$1\"", [path.clone()])?
     if got.end is .Stopped { fail .Failed("`$path` is too large.") }
     if got.end != .Exited(0) { fail .Failed("`$path` could not be read.") }
     let text = try { got.bytes.to_str()? } catch { std.Malformed { .. } => fail ToolError.Failed("`$path` is not a text file.") }
-    let parts = text.split(a.old)
-    if parts.len() != 2 { fail .Failed("`old` appears ${parts.len() - 1} times in `$path`. It must appear exactly once.") }
-    let _ = file_job(p, "cat > \"./$$1\"", [path.clone()], "${parts[0]}${a.new}${parts[1]}")?.text()?
-    "Changed `$path`."
+    let _ = file_job(p, "cat > \"./$$1\"", [path.clone()], swapped(path, text, changes)?)?.text()?
+    "Changed `$path`${if changes.len() == 1 { "" } else { " in ${changes.len()} places" }}."
 }
 
 /// Runs one of the file tools.

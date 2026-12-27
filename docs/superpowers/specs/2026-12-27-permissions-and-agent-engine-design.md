@@ -59,8 +59,8 @@ With a question about the internet, a third answer: **Always allow in this proje
 
 In this order, each measured by turns and tokens per station:
 
-1. **Project rules.** `AGENTS.md` at the root of the worktree, or `CLAUDE.md` when there is none, at most 32 KB, given to every agent. They come from the base commit, so a task cannot rewrite its own rules. They are the project's wishes and cannot change a permission, a station or the sandbox. Today agents do not get them.
-2. **Long conversations.** When a conversation nears what the model can hold, the older part becomes a summary: the goal, what is decided, files read and changed, what is left. The newest part stays as it is. Today the provider refuses and the task pauses. The log keeps everything.
+1. **Project rules.** `AGENTS.md` at the root of the worktree, or `CLAUDE.md` when there is none, at most 32 KB, given to every agent. They come from the base commit, so a task cannot rewrite its own rules. They are the project's wishes and cannot change a permission, a station or the sandbox. For a task made from a pull request the base commit is the other person's own, so the rules come from the branch it goes into.
+2. **Long conversations.** When a conversation nears what the model can hold, the older part becomes a summary: the goal, what is decided, files read and changed, what is left. The newest part stays as it is. This happens from 150,000 tokens on, and at once when a smaller model says that it is full. The log keeps everything.
 3. **Fewer turns.** Several changes to a file in one `edit_file`, and a prompt that asks for reads together.
 4. **Code Mode: not now.** Its gain comes from many tools and long chains of calls. Hades gives an agent five or six tools, and `run_command` already runs a script in the sandbox. Their script engine is written in Rust and would be a foreign part inside a Blood app. It becomes worth it when Hades lets agents use outside tools; the catalog with `search` is then the part to take first.
 

@@ -1,0 +1,112 @@
+/// Long conversations: when the older part becomes a summary, and what stays.
+namespace hades.engine
+
+priv fn spoke(plain: str, size: u64 = 10) -> Spoken { Spoken { turn: .Model("m".repeat(size)), plain: plain.clone() } }
+
+priv fn answered(plain: str, size: u64 = 10) -> Spoken {
+    Spoken { turn: .Results { results: [ToolResult { call_id: "c", output: "r".repeat(size), failed: false }], note: "" }, plain: plain.clone() }
+}
+
+priv fn told_first() -> Spoken { Spoken { turn: .User("Task"), plain: "Task" } }
+
+/// Searches over and over, and says that it is full, or how much it holds, by the script's name.
+priv fn searching(r: Request, held: u64) -> Reply { Reply { held, ..call("search", "{\"text\":\"one\"}") } }
+
+priv fn first_words(r: Request) -> str {
+    if r.turns.is_empty() { return "" }
+    match r.turns[0] { .User(text) => text.clone(), _ => "" }
+}
+
+layer Model.Forgetful: Model {
+    fn ask(m: ModelRef, r: Request, on_text: LiveText -> (), _keep_going: () -> bool) -> Reply fails { ModelError, std.sys.IoError } {
+        if r.tools.is_empty() {
+            if m.model == "mute" { return say("", .Done) }
+            if m.model == "stuck" { fail .Rejected { status: 400, detail: "no" } }
+            let whole = first_words(r)
+            let again = whole.contains("The earlier summary:") && whole.contains("SUMMARY one")
+            return say(if again { "SUMMARY two" } else if whole.contains("Agent used search") { "SUMMARY one $KEY" } else { "SUMMARY of nothing" }, .Done)
+        }
+        on_text(.Text("x"))
+        let first = first_words(r)
+        // The conversation must still be one that a provider accepts.
+        if r.turns.len() > 1 { if !(r.turns[1] is .Model(_)) { return say("A result without its reply", .Refused) } }
+        if first.contains("SUMMARY two") || (m.model != "twice" && first.contains("SUMMARY one") && r.turns.len() > 5) { return say("Went on: $first", .Refused) }
+        if m.model == "full" || m.model == "stuck" || m.model == "twice" {
+            if r.turns.len() > 9 { fail .Rejected { status: 400, detail: "prompt is too long: 210000 tokens > 200000 maximum" } }
+            return searching(r, 0)
+        }
+        if m.model == "other" { fail .Rejected { status: 400, detail: "bad schema" } }
+        // Holds more and more. Gives up in the end if no summary was made.
+        if r.turns.len() > 30 { return say("Never summed up", .Refused) }
+        searching(r, r.turns.len() * 20_000)
+    }
+}
+
+bundle Forgets = { LabHost, std.sys.SystemEnv, sql.sqlite.Memory, Model.Forgetful, NoPage, charon.crypto.System }
+
+/// How a session with this model ends, with one message from a person during the work.
+priv fn ends(model: str) -> hades.core.Task needs { std.r#test.Asserts, sql.sqlite.Sqlite, Working } fails { std.sys.IoError, GitError, sql.Error, StoreError, hades.core.RuleError } {
+    let tmp = std.r#test.TempDir.with_prefix("hades-long")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let r = make_rig(tmp.path(), "true")?
+    let nothing = load("t1")?[0].clone()
+    let sent = false
+    run_station("dev", r.w, r.t, staff(model), { _ =>
+        if !sent {
+            sent = true
+            let _ = append("dev", "t1", hades.core.person("pat"), .MessageSent("Keep the old name")) ?? nothing.clone()
+        }
+    })?
+}
+
+test "the newest part starts at a reply and leaves the first message out" {
+    assert newest_from([]) == 0 && newest_from([told_first(), spoke("a"), answered("b")]) == 0
+    // All of it is small: only the oldest reply is summed up.
+    assert newest_from([told_first(), spoke("a"), answered("b"), spoke("c"), answered("d"), spoke("e"), answered("f")]) == 3
+    // One large result ends the newest part, and the reply that asked for it goes too.
+    assert newest_from([told_first(), spoke("a"), answered("b"), spoke("c"), answered("d", NEWEST_BYTES), spoke("e"), answered("f")]) == 5
+    // The newest reply and its results stay, however large they are.
+    assert newest_from([told_first(), spoke("a"), answered("b"), spoke("c"), answered("d", NEWEST_BYTES * 3)]) == 3
+}
+
+test "each provider's words for a full model are known, and other refusals are not taken for it" {
+    let full: Vec<str> = [
+        "prompt is too long: 210000 tokens > 200000 maximum", "input length and `max_tokens` exceed context limit: 190000 + 32000 > 200000"
+        "This model's maximum context length is 128000 tokens.", "Your input exceeds the context window of this model. (context_length_exceeded)"
+    ]
+    for d in full {
+        assert too_long(.Rejected { status: 400, detail: d.clone() }) && too_long(.Unavailable(d.clone()))
+    }
+    assert !too_long(.Rejected { status: 401, detail: "invalid key" }) && !too_long(.LimitReached("context window")) && !too_long(.Stopped)
+}
+
+test "a full model gets a summary and the newest part, and goes on" {
+    provide { Forgets } {
+        let t = ends("full")?
+        assert t.last_reason.contains("Went on: Task: Try it") && t.last_reason.contains("SUMMARY one")
+        assert t.last_reason.contains("Keep the old name") && !t.last_reason.contains(KEY)
+        // The log still holds every step.
+        let calls: u64 = 0
+        for e in load("t1")? { if e.body is .ToolCalled { .. } { calls += 1 } }
+        assert calls >= 5
+    }
+}
+
+test "a second summary brings the first one up to date" {
+    provide { Forgets } { assert ends("twice")?.last_reason.contains("SUMMARY two") }
+}
+
+test "a long conversation is summed up before the model is full" {
+    provide { Forgets } { assert ends("grows")?.last_reason.contains("SUMMARY one") }
+}
+
+test "without a summary a long conversation goes on, and a refusal keeps its own words" {
+    provide { Forgets } { assert ends("mute")?.last_reason == "The model declined to go on: Never summed up" }
+    provide { Forgets } { assert ends("stuck")?.last_reason.contains("prompt is too long") }
+    provide { Forgets } { assert ends("other")?.last_reason == "The model provider refused: bad schema" }
+}
+
+test "a request without tools holds no empty list for a provider that refuses one" {
+    let r = Request { system: "s", tools: [], turns: [.User("hi")] }
+    assert !openai_body(ModelRef { api: .OpenAi, base_url: "https://x/v1", model: "m", key: "" }, r).contains("tools")
+}
