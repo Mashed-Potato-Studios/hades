@@ -1,0 +1,90 @@
+/// The commands about versions on the site, invited people and keys.
+namespace hades.release
+
+/// Runs one command and gives what it has to say.
+pub fn desk_command(d: Desk, args: Vec<str>) -> str needs { Keychain, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, charon.crypto.System } fails { ReleaseError } {
+    match args[0] {
+        "add" => add_command(d, args[1], args[2], args[3])?,
+        "invite" => invite_command(d, args[1], if args.len() == 3 { "nightly" } else { "preview" })?,
+        "uninvite" => uninvite_command(d, args[1])?,
+        "invites" => std.text.join(invite_lines(read_invites(d.folder)?), "\n"),
+        "upload" => {
+            publish(d, read_kept(d.folder)?, read_invites(d.folder)?)?
+            "The site is online and everything arrived as it was sent."
+        }
+        "keys" => keys_command(d, args)?,
+        "install" => install_command(d)?,
+        _ => site_command(args[1..].to_vec())?,
+    }
+}
+
+/// Keeps a built version. It goes online with the next upload.
+priv fn add_command(d: Desk, version: str, commit: str, from: str) -> str needs { std.sys.Fs, std.sys.Random, charon.crypto.System } fails { ReleaseError } {
+    let news = read_own("${d.root}/site/new/$version.md")? ?? {
+        fail .Refused { why: "site/new/$version.md is missing. Write what is new in $version first; people see it before they change over." }
+    }
+    let k = keep_version(d.folder, from, version, commit, d.today, news_lines(news))?
+    let names = k.files.map { f => f.name.clone() }
+    "Version $version is kept: ${std.text.join(names, ", ")}. \"release upload\" puts it online."
+}
+
+priv fn invite_command(d: Desk, name: str, channel: str) -> str needs { Keychain, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, charon.crypto.System } fails { ReleaseError } {
+    let before = read_invites(d.folder)?
+    let (all, one) = with_invite(before, name, channel, d.today)?
+    // Written first: a link that is online has to be in the list, whatever happens in between.
+    write_invites(d.folder, all)?
+    match try publish(d, read_kept(d.folder)?, all) {
+        .Ok(_) => "Send this link to ${one.name}, and to nobody else. It is shown once.\n${public_home(d.root)?}/i/${one.secret}/",
+        .Err(e) => {
+            write_invites(d.folder, before)?
+            fail e
+        }
+    }
+}
+
+priv fn uninvite_command(d: Desk, name: str) -> str needs { Keychain, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, charon.crypto.System } fails { ReleaseError } {
+    let rest = without_invite(read_invites(d.folder)?, name)?
+    write_invites(d.folder, rest)?
+    match try publish(d, read_kept(d.folder)?, rest) {
+        .Ok(_) => "The link of ${name.trim()} no longer works. The Hades they have goes on working and gets no new versions.",
+        .Err(e) => fail .Refused { why: "${name.trim()} is off the list, but their link still works, because the site could not be sent. Run \"release upload\". ${error_text(e)}" },
+    }
+}
+
+/// Uploads, and lets go of versions that are too old to stay.
+pub fn publish(d: Desk, versions: Vec<Kept>, invites: Vec<Invited>) needs { Keychain, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, charon.crypto.System } fails { ReleaseError } {
+    let stay = still_kept(versions, d.today)
+    upload(d, stay, invites)?
+    if stay.len() == versions.len() { return }
+    write_kept(d.folder, stay)?
+    for k in versions {
+        if !(stay.any { s => s.folder == k.folder }) { ma_remove_quiet("${d.folder}/files/${k.folder}") }
+    }
+}
+
+priv fn keys_command(d: Desk, args: Vec<str>) -> str needs { Keychain, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } fails { ReleaseError } {
+    if args[1] == "spare" { return file_public(args[2], true, d.folder, d.tools)? }
+    if args[1] == "make" { make_key()? }
+    if args[1] == "try" {
+        let sample = hades.update.Newest { channel: "preview", version: OLDEST_FROM, commit: "", made: d.now.clone(), from: OLDEST_FROM, news: [], files: [] }
+        let _ = signed_newest(sample, d.key, d.keys, d.folder, d.tools)?
+        return "The key signs, and Hades believes it."
+    }
+    login_public()?
+}
+
+/// The name macOS knows the release program by. The Keychain lets a newer build with this name and the same
+/// certificate use the update key without asking again.
+priv const PROGRAM_IDENTIFIER: str = "studio.mashedpotato.hades-release"
+
+/// Builds the release program from this checkout, signs it and puts it into the release folder.
+priv fn install_command(d: Desk) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    if !signer_ok(d.settings.signer) { fail .Refused { why: "settings.json in the release folder names no certificate to sign with. Add \"signer\", its 40 hexadecimal digits." } }
+    let logs = "${d.folder}/logs"
+    let program = "${d.folder}/release"
+    let new = "$program.new"
+    let _ = run_step("build the release program", d.tools.blood, ["build", "hades.release.main", "--release", "-o", new.clone()], d.root, logs)?
+    let _ = run_step(SIGN_STEP, d.tools.codesign, ["--force", "--options", "runtime", "--timestamp", "--identifier", PROGRAM_IDENTIFIER, "--sign", d.settings.signer.clone(), new.clone()], d.root, logs)?
+    try { std.sys.Fs.rename(new, program)? } catch { e => fail ma_io_why("put the release program in its place", e) }
+    "The release program is at $program."
+}

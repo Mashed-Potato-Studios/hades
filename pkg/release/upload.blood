@@ -1,0 +1,233 @@
+/// The website with everybody's invite in it: laid out in the release folder, sent to Vercel, and looked at afterwards.
+namespace hades.release
+
+/// One file that has to arrive exactly as it was sent. `path` is its address on the site.
+@derive(Eq)
+pub struct Sent { pub path: str, pub size: u64, pub sha256: str }
+
+/// Sending to Vercel is tried this often. Nothing else is tried again.
+priv const TRIES: u64 = 3
+
+/// Vercel's program is a script for `node`, which it looks for in `PATH`.
+priv const NODE_PATH: str = "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+
+/// Everything a release needs to know, so that each step takes one value.
+pub struct Desk { pub root: str, pub folder: str, pub settings: ReleaseSettings, pub tools: Tools, pub key: KeyPlace, pub keys: Vec<hades.update.PublicKey>, pub today: str, pub now: str }
+
+priv fn sent_bytes(path: str, bytes: [u8]) -> Sent needs { charon.crypto.System } {
+    Sent { path: path.clone(), size: bytes.len(), sha256: std.enc.hex_32(charon.crypto.sha256(bytes)) }
+}
+
+priv fn downloads_of(k: Kept) -> Vec<hades.site.Download> {
+    // The page offers the disk image on a Mac; the archive beside it is for Hades itself.
+    k.files.filter { f => f.name.ends_with(".dmg") || f.system != "mac-arm64" }
+        .map { f => hades.site.Download { system: f.system.clone(), path: "f/${k.folder}/${f.name}", size: f.size } }
+}
+
+/// What the site says: the texts of the repository with the kept versions and the invited people.
+priv fn site_with(base: hades.site.SiteInput, versions: Vec<Kept>, invites: Vec<Invited>) -> hades.site.SiteInput fails { ReleaseError } {
+    let preview = newest_kept(versions, "preview") ?? {
+        if invites.is_empty() { return base.clone() }
+        fail .Refused { why: "There is no version to download yet, so nobody can be invited. Add one with \"release add\" first." }
+    }
+    let nightly = newest_kept(versions, "nightly").filter { k => k.channel == "nightly" }
+    hades.site.SiteInput {
+        version: preview.version.clone(),
+        date: preview.made.clone(),
+        downloads: downloads_of(preview),
+        nightly: if nightly is .Some(k) { .Some((k.version.clone(), k.made.clone())) } else { .None },
+        nightly_downloads: if nightly is .Some(k) { downloads_of(k) } else { [] },
+        nightly_news: if nightly is .Some(k) { k.news.clone() } else { [] },
+        invites: invites.map { i => hades.site.Invite { secret: i.secret.clone(), name: i.name.clone(), channel: i.channel.clone() } },
+        ..base.clone()
+    }
+}
+
+/// `newest.json`, for whoever takes nightlies also `nightly.json`, and their signatures, in every invite's folder.
+priv fn news_files(d: Desk, versions: Vec<Kept>, invites: Vec<Invited>) -> Vec<hades.site.SiteFile> needs { Keychain, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } fails { ReleaseError } {
+    let out: Vec<hades.site.SiteFile> = []
+    for (channel, name) in [("preview", "newest.json"), ("nightly", "nightly.json")] {
+        let people = invites.filter { i => channel == "preview" || i.channel == channel }
+        if people.is_empty() { continue }
+        let n = newest_of(versions, channel, d.now) ?? continue
+        let (text, signature) = signed_newest(n, d.key, d.keys, d.folder, d.tools)?
+        for i in people {
+            out.push(hades.site.SiteFile { path: "i/${i.secret}/$name", bytes: std.bytes.of_str(text) })
+            out.push(hades.site.SiteFile { path: "i/${i.secret}/$name.sig", bytes: signature.clone() })
+        }
+    }
+    out
+}
+
+/// Lays the whole site out in FOLDER/site and says which files have to arrive as they are.
+pub fn lay_out(d: Desk, versions: Vec<Kept>, invites: Vec<Invited>) -> Vec<Sent> needs { Keychain, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } fails { ReleaseError } {
+    let out = "${d.folder}/site"
+    ma_remove_quiet(out)
+    try { std.sys.Fs.create_dir_mode(out, 0o700)? } catch { e => fail ma_io_why("make the site's folder", e) }
+    let files = site_pages(d, versions, invites)?
+    let news = news_files(d, versions, invites)?
+    let sent: Vec<Sent> = []
+    for f in files {
+        if f.path.starts_with("i/") { sent.push(sent_bytes("/${f.path[0..f.path.len() - 10]}", f.bytes)) }
+    }
+    for f in news { sent.push(sent_bytes("/${f.path}", f.bytes)) }
+    try {
+        hades.site.write_files(out, files)?
+        hades.site.write_files(out, news)?
+        // Without anybody invited no large file has a way to it, so none is sent.
+        for k in if invites.is_empty() { [] } else { versions.clone() } {
+            std.sys.Fs.make_dir_all("$out/f/${k.folder}")?
+            for f in k.files {
+                let path = "f/${k.folder}/${f.name}"
+                std.sys.Fs.link_os(std.path.OsPath.from_str("${d.folder}/files/${k.folder}/${f.name}"), std.path.OsPath.from_str("$out/$path"))?
+                sent.push(Sent { path: "/$path", size: f.size, sha256: f.sha256.clone() })
+            }
+        }
+    } catch { std.sys.IoError { path, .. } => fail site_refused("${hide(path, invites, versions)} cannot be read or written.") }
+    sent
+}
+
+/// The pages of the site with these versions and people.
+priv fn site_pages(d: Desk, versions: Vec<Kept>, invites: Vec<Invited>) -> Vec<hades.site.SiteFile> needs { std.sys.Fs } fails { ReleaseError } {
+    let warnings: Vec<str> = []
+    let base = try { hades.site.read_site(d.root, .Some("${d.folder}/pictures"), false, mut warnings)? } catch {
+        std.sys.IoError { path, .. } => fail site_refused("$path cannot be read or written."),
+        std.Malformed { at } => fail site_refused("a text file is not valid UTF-8 (at byte $at)."),
+        std.json.Bad { .. } => fail site_refused("site/settings.json is not valid JSON."),
+        hades.site.SiteError.NoContact => fail site_refused("the contact address is empty or not an email address."),
+        hades.site.SiteError.BadInput { what } => fail site_refused("its input is wrong: $what."),
+    }
+    let input = site_with(base, versions, invites)?
+    match try hades.site.site_files(input) {
+        .Ok(files) => files,
+        .Err(.NoContact) => fail site_refused("the contact address is empty or not an email address."),
+        .Err(.BadInput { what }) => fail site_refused("its input is wrong: $what."),
+    }
+}
+
+/// `text` without the parts of addresses that nobody may learn from a log or a message.
+pub fn hide(text: str, invites: Vec<Invited>, versions: Vec<Kept>) -> str {
+    let out = text.clone()
+    for i in invites { out = std.text.replace(out, i.secret, "…") }
+    for k in versions { out = std.text.replace(out, k.folder, "…") }
+    out
+}
+
+/// Runs Vercel's program and gives what it printed. Its log and its errors never hold a secret.
+priv fn vercel(d: Desk, step: str, args: Vec<str>, invites: Vec<Invited>, versions: Vec<Kept>) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    let logs = "${d.folder}/logs"
+    let env: Vec<str> = [NODE_PATH, "VERCEL_ORG_ID=${d.settings.vercel_team}", "VERCEL_PROJECT_ID=${d.settings.vercel_project}"]
+    let all = args.clone()
+    for a in ["--scope", d.settings.vercel_team.clone(), "--no-color", "--non-interactive"] { all.push(a.clone()) }
+    let ran = try run_step_env(step, d.tools.vercel, all, d.folder, logs, env)
+    let log = "$logs/${log_name(step)}.log"
+    if read_own(log)? is .Some(text) { write_own(log, hide(text, invites, versions))? }
+    match ran {
+        .Ok(text) => text,
+        .Err(e) => fail match e {
+            .Failed { step, program, code, tail } => ReleaseError.Failed { step, program, code, tail: hide(tail, invites, versions) }
+            .Stopped { step, program, why, tail } => ReleaseError.Stopped { step, program, why, tail: hide(tail, invites, versions) }
+            .Refused { why } => ReleaseError.Refused { why }
+        }
+    }
+}
+
+/// The deployment the public address shows now, `dpl_…`.
+priv fn deployment_id(text: str) -> Option<str> {
+    let at = std.text.find_sub_in(text, 0, text.len(), "\"dpl_") ?? return .None
+    let end = std.text.find_byte_in(text, at + 1, text.len(), 34)
+    .Some(text[at + 1..end].clone())
+}
+
+/// The address of the deployment just made: the last word that ends in `.vercel.app`.
+priv fn deployment_address(text: str) -> Option<str> {
+    let found: Option<str> = .None
+    for word in std.text.split(std.text.replace(text, "\n", " "), " ") {
+        let w = word.trim()
+        if w.starts_with("https://") && w.ends_with(".vercel.app") { found = .Some(w.clone()) }
+    }
+    found
+}
+
+@derive(std.Json)
+priv struct Home { home: str = "" }
+
+/// The site's public address without a slash, from `site/settings.json`.
+priv fn public_home(root: str) -> str needs { std.sys.Fs } fails { ReleaseError } {
+    let text = read_own("$root/site/settings.json")? ?? { fail .Refused { why: "site/settings.json is missing in the checkout." } }
+    match try std.json.decode<Home>(text) {
+        .Ok(h) => if h.home.starts_with("https://") { h.home } else { fail .Refused { why: "site/settings.json has no home address that starts with https://." } },
+        .Err(_) => fail .Refused { why: "site/settings.json is not valid JSON." },
+    }
+}
+
+/// Opens one address and gives its status and what came. The address goes in on standard input, because the list of
+/// running programs shows arguments to everyone.
+priv fn open_address(d: Desk, address: str) -> (str, str, u64) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } fails { ReleaseError } {
+    let body = "${d.folder}/arrived"
+    defer ma_remove_file(body)
+    ma_remove_file(body)
+    let out = std.bytes.Bytes.new()
+    let spec = hades.engine.RunSpec {
+        program: d.tools.curl.clone(), args: ["-q", "-K", "-"], cwd: d.folder.clone(), env: step_env([]), drop_stderr: true, timeout_ns: STEP_TIME_LIMIT_NS,
+        stdin: "url = \"$address\"\noutput = \"$body\"\nwrite-out = \"%{http_code}\"\nsilent\nproto = \"=https\"\nmax-time = 300\nretry = 2\n",
+    }
+    let end = try { hades.engine.run_streaming(spec) { b =>
+        out.push_bytes(b)
+        true
+    }? } catch { e => fail ma_io_why("start curl", e) }
+    if end != .Exited(0) { return ("nothing", "", 0) }
+    let there = try { std.sys.Fs.exists(body)? } catch { e => fail ma_io_why("look at what arrived", e) }
+    let size = if there { try { std.sys.Fs.stat(body)?.len } catch { e => fail ma_io_why("look at what arrived", e) } } else { 0 }
+    (std.text.from_utf8_lossy(out.view_of()), if there { mi_file_sha256(body)? } else { "" }, size)
+}
+
+/// Compares what the public address gives with what was sent. An address nobody was given has to lead nowhere.
+priv fn look(d: Desk, home: str, sent: Vec<Sent>) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, charon.crypto.System } fails { ReleaseError } {
+    for s in sent {
+        let (status, sha256, size) = open_address(d, "$home${s.path}")?
+        if status != "200" { return "one of its files answered $status" }
+        if sha256 != s.sha256 || size != s.size { return "one of its files arrived changed" }
+    }
+    let (status, _, _) = open_address(d, "$home/i/${new_secret()?}/")?
+    if status != "404" { return "an address nobody was given answered $status, not 404" }
+    ""
+}
+
+/// Sends the site with these versions and people, and looks at it. When it did not arrive whole, the site from before
+/// is put back.
+pub fn upload(d: Desk, versions: Vec<Kept>, invites: Vec<Invited>) needs { Keychain, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, charon.crypto.System } fails { ReleaseError } {
+    if d.settings.vercel_team.is_empty() || d.settings.vercel_project.is_empty() {
+        fail .Refused { why: "settings.json in the release folder does not name the team and the project at Vercel. Add \"vercel_team\" and \"vercel_project\"." }
+    }
+    let home = public_home(d.root)?
+    let sent = lay_out(d, versions, invites)?
+    // Besides the copy at Vercel no second folder full of invites stays.
+    defer ma_remove_quiet("${d.folder}/site")
+    let before = deployment_id(vercel(d, "find the site from before", ["inspect", home[8..].clone(), "--format", "json"], invites, versions)?) ?? {
+        fail .Refused { why: "Vercel did not say which site is online now, so there would be nothing to go back to. Run \"vercel login\" and try again." }
+    }
+    let made = send(d, invites, versions)?
+    let _ = vercel(d, "put the site online", ["promote", made, "--yes"], invites, versions)?
+    let wrong = match try look(d, home, sent) {
+        .Ok(words) => words,
+        .Err(e) => error_text(e),
+    }
+    if wrong.is_empty() { return }
+    match try vercel(d, "put the site back", ["rollback", before, "--yes"], invites, versions) {
+        .Ok(_) => fail .Refused { why: "The site did not arrive as it was sent: ${hide(wrong, invites, versions)}. The one from before is back online." },
+        .Err(e) => fail .Refused { why: "The site did not arrive as it was sent: ${hide(wrong, invites, versions)}. Putting the one from before back failed too. Do it now on Vercel's website. ${error_text(e)}" },
+    }
+}
+
+/// Sends the folder, three times at most, without showing it to anybody yet.
+priv fn send(d: Desk, invites: Vec<Invited>, versions: Vec<Kept>) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    let tries = 0u64
+    loop {
+        tries += 1
+        match try vercel(d, "send the site", ["deploy", "--prod", "--skip-domain", "--yes", "--cwd", "${d.folder}/site"], invites, versions) {
+            .Ok(text) => return deployment_address(text) ?? { fail .Refused { why: "Vercel took the site but did not say where it is. Nothing changed online." } },
+            .Err(e) => if tries >= TRIES { fail e },
+        }
+    }
+}

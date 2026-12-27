@@ -1,0 +1,112 @@
+/// `newest.json`: what it says for each channel, and its signature.
+namespace hades.release
+
+/// The key in the login Keychain. Each call answers how many bytes it wrote, -2 when there is no key, and -3 when
+/// one is to be made and is there already.
+pub shareable extern service Keychain {
+    fn make() -> i32 = "hades_signer_make"
+    fn public_half(mut out: [u8]) -> i32 = "hades_signer_public"
+    fn sign(data: [u8], mut out: [u8]) -> i32 = "hades_signer_sign"
+}
+
+/// Where the private half is: in the Keychain, or for the spare in a file on its stick.
+@derive(Eq, Show)
+pub enum KeyPlace { Login, File { path: str } }
+
+/// Longer than anything a key of 3,072 bits gives.
+priv const KEY_ROOM: u64 = 1024
+
+/// The number in a public key as PKCS #1 writes it with 2,048 bits or more and the exponent 65,537.
+pub fn modulus_of(key: [u8]) -> Option<Vec<u8>> {
+    if key.len() < 14 + 256 || key[0] != 0x30 || key[1] != 0x82 || key[4] != 0x02 || key[5] != 0x82 || key[8] != 0 { return .None }
+    let high = key[6].to_u64()
+    let low = key[7].to_u64()
+    let end = 8 + high * 256 + low
+    if end + 5 != key.len() || end < 9 { return .None }
+    if key[end..].to_vec() != [0x02u8, 0x03, 0x01, 0x00, 0x01] { return .None }
+    .Some(key[9..end].to_vec())
+}
+
+priv fn keychain_error(answer: i32) -> ReleaseError {
+    .Refused {
+        why: if answer == -2 {
+            "There is no update key in the Keychain. Make it with \"release keys make\"."
+        } else { "macOS did not let the release program use the update key. Unlock the Keychain, answer its window, and run this again." }
+    }
+}
+
+/// Makes the key in the login Keychain. It refuses when there is one: a second would leave everybody behind.
+pub fn make_key() needs { Keychain } fails { ReleaseError } {
+    let answer = Keychain.make()
+    if answer == -3 { fail .Refused { why: "There already is an update key in the Keychain. Hades believes that one, so it stays." } }
+    if answer != 0 { fail keychain_error(answer) }
+}
+
+/// The public half of the key in the Keychain, in hexadecimal digits for `pkg/update/keys.blood`.
+pub fn login_public() -> str needs { Keychain } fails { ReleaseError } {
+    let out: [u8; 1024] = [0u8; 1024]
+    let answer = Keychain.public_half(mut out)
+    if answer <= 0 { fail keychain_error(answer) }
+    let n = modulus_of(out[0..answer.to_u64()]) ?? { fail .Refused { why: "The key in the Keychain has an unknown form. Remove it only if no Hades was ever signed with it." } }
+    std.enc.hex_str(n)
+}
+
+/// The public half of a key in a PEM file, in hexadecimal digits. `public` when the file holds only that half.
+pub fn file_public(path: str, public: bool, folder: str, t: Tools) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    let out = "$folder/public.der"
+    defer ma_remove_file(out)
+    let args: Vec<str> = ["rsa", "-in", path.clone(), "-RSAPublicKey_out", "-outform", "DER", "-out", out.clone()]
+    if public { args.push("-pubin") }
+    let _ = run_step("read public key", t.openssl, args, folder, "$folder/logs")?
+    let bytes = try { std.sys.Fs.read(out)? } catch { e => fail ma_io_why("read the public key", e) }
+    let n = modulus_of(bytes.view_of()) ?? { fail .Refused { why: "$path is not an RSA key of 2,048 bits or more." } }
+    std.enc.hex_str(n)
+}
+
+priv fn ma_remove_file(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn sign_bytes(place: KeyPlace, text: str, folder: str, t: Tools) -> Vec<u8> needs { Keychain, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ReleaseError } {
+    match place {
+        .Login => {
+            let out: [u8; 1024] = [0u8; 1024]
+            let answer = Keychain.sign(text, mut out)
+            if answer <= 0 { fail keychain_error(answer) }
+            out[0..answer.to_u64()].to_vec()
+        }
+        .File { path } => {
+            let data = "$folder/to-sign"
+            let out = "$folder/to-sign.sig"
+            defer ma_remove_file(data)
+            defer ma_remove_file(out)
+            write_own(data, text)?
+            let _ = run_step("sign newest.json", t.openssl, ["dgst", "-sha256", "-sign", path.clone(), "-out", out.clone(), data.clone()], folder, "$folder/logs")?
+            try { std.sys.Fs.read(out)? } catch { e => fail ma_io_why("read the signature", e) }
+        }
+    }
+}
+
+/// What people on `channel` are told: the newest version, and its update file for each system. A disk image is for
+/// the page only. `now` says when it was signed, so that an old copy can be told from a new one.
+pub fn newest_of(versions: Vec<Kept>, channel: str, now: str) -> Option<hades.update.Newest> {
+    let k = newest_kept(versions, channel) ?? return .None
+    let files: Vec<hades.update.NewFile> = []
+    for f in k.files {
+        if f.name.ends_with(".tar.gz") {
+            files.push(hades.update.NewFile { system: f.system.clone(), path: "/f/${k.folder}/${f.name}", size: f.size, sha256: f.sha256.clone() })
+        }
+    }
+    .Some(hades.update.Newest { channel: channel.clone(), version: k.version.clone(), commit: k.commit.clone(), made: now.clone(), from: OLDEST_FROM, news: k.news.clone(), files })
+}
+
+/// The text and its signature. Both are read back the way Hades reads them, with the keys Hades holds, and nothing
+/// leaves this function that Hades would refuse.
+pub fn signed_newest(n: hades.update.Newest, place: KeyPlace, keys: Vec<hades.update.PublicKey>, folder: str, t: Tools) -> (str, Vec<u8>) needs { Keychain, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } fails { ReleaseError } {
+    let text = std.json.encode(n)
+    let signature = sign_bytes(place, text, folder, t)?
+    match try hades.update.open_newest(text, signature.view_of(), keys) {
+        .Ok(_) => (text, signature),
+        .Err(e) => fail .Refused { why: "Hades would refuse this newest.json, so nothing was sent. ${hades.update.error_text(e)}" },
+    }
+}

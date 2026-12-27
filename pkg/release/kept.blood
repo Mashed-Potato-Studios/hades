@@ -1,0 +1,154 @@
+/// The versions that stay on the site: their facts in `kept.json` and their files in `files/`, both in the release folder.
+namespace hades.release
+
+/// One file of a kept version.
+@derive(Eq, Show, std.Json)
+pub struct KeptFile { pub system: str, pub name: str, pub size: u64, pub sha256: str }
+
+/// One version on the site. `folder` is the part of its address nobody can guess. `made` is its day.
+@derive(Eq, Show, std.Json)
+pub struct Kept {
+    pub version: str
+    pub channel: str
+    pub commit: str
+    pub made: str
+    pub folder: str
+    pub news: Vec<str>
+    pub files: Vec<KeptFile>
+}
+
+@derive(std.Json)
+priv struct KeptList { format: u64 = 1, versions: Vec<Kept> = [] }
+
+/// The oldest version that can change over to a new one.
+pub const OLDEST_FROM: str = "0.1.0"
+
+/// How much stays on the site for a slow updater.
+priv const KEPT_NIGHTLIES: u64 = 7
+priv const KEPT_PREVIEW_DAYS: i64 = 90
+
+/// Which channel a version belongs to: a nightly says so in its name.
+pub fn channel_of(version: str) -> str { if version.contains("-nightly.") { "nightly" } else { "preview" } }
+
+/// Reads `kept.json`. No file means no version yet.
+pub fn read_kept(folder: str) -> Vec<Kept> needs { std.sys.Fs } fails { ReleaseError } {
+    let path = "$folder/kept.json"
+    let text = read_own(path)? ?? return []
+    match try std.json.decode<KeptList>(text) {
+        .Ok(list) => list.versions,
+        .Err(_) => fail .Refused { why: "$path cannot be read. Put back an older copy of it before you go on." },
+    }
+}
+
+/// Writes `kept.json` beside the old one and puts it in its place.
+pub fn write_kept(folder: str, versions: Vec<Kept>) needs { std.sys.Fs } fails { ReleaseError } {
+    write_own("$folder/kept.json", std.json.encode_pretty(KeptList { versions: versions.clone() }))?
+}
+
+/// The text of a file in the release folder, or nothing when it is not there.
+priv fn read_own(path: str) -> Option<str> needs { std.sys.Fs } fails { ReleaseError } {
+    try {
+        if !(std.sys.Fs.exists(path)?) { return .None }
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { path: seen, .. } => fail .Refused { why: "Could not read $seen. Check that you may read the release folder." }
+        std.Malformed { .. } => fail .Refused { why: "$path is not text. Put back an older copy of it before you go on." }
+    }
+}
+
+/// Writes a file that only this person may read: it may hold invites.
+priv fn write_own(path: str, text: str) needs { std.sys.Fs } fails { ReleaseError } {
+    try {
+        let f = std.sys.AtomicFile.create(path, 0o600)?
+        let failed: Option<std.sys.IoError> = try { std.sys.AtomicFile.write_all(f, text)?; .None } catch { e => .Some(e) }
+        match failed {
+            .Some(e) => {
+                std.sys.AtomicFile.abort(f)
+                fail e
+            }
+            .None => std.sys.AtomicFile.commit(f)?,
+        }
+    } catch { e => fail ma_io_why("write", e) }
+}
+
+/// The file names one version can have, with the system each is for.
+priv fn file_names(version: str) -> Vec<(str, str)> {
+    [
+        ("mac-arm64", "Hades-$version.dmg"),
+        ("mac-arm64", "Hades-$version-mac-arm64.tar.gz"),
+        ("linux-x64", "hades-$version-linux-x64.tar.gz"),
+        ("linux-arm64", "hades-$version-linux-arm64.tar.gz"),
+    ]
+}
+
+/// The lines of a news file that say what is new, without marks: the points above the first other paragraph.
+pub fn news_lines(markdown: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in std.text.split(markdown, "\n") {
+        let line = raw.trim()
+        if line.starts_with("- ") {
+            if out.len() < hades.update.MAX_NEWS_LINES { out.push(std.text.replace(line[2..].clone(), "**", "")) }
+        } else if !line.is_empty() && !out.is_empty() { break }
+    }
+    out
+}
+
+/// Copies the files of one built version from `from` into the release folder and remembers it. A version that is
+/// kept already is refused, because people may have it.
+pub fn keep_version(folder: str, from: str, version: str, commit: str, made: str, news: Vec<str>) -> Kept needs { std.sys.Fs, std.sys.Random, charon.crypto.System } fails { ReleaseError } {
+    if !valid_version(version) { fail .Refused { why: "\"$version\" is not a semantic version, such as 0.1.0." } }
+    if commit.trim().is_empty() { fail .Refused { why: "Say the commit that version $version was built from." } }
+    let versions = read_kept(folder)?
+    if (versions.any { k => k.version == version }) {
+        fail .Refused { why: "Version $version is already there, and people may have it. Give the new one a higher number." }
+    }
+    let secret = new_secret()?
+    let place = "$folder/files/$secret"
+    try { std.sys.Fs.make_dir_all(place)? } catch { e => fail ma_io_why("make a folder", e) }
+    errdefer ma_remove_quiet(place)
+    let files: Vec<KeptFile> = []
+    for (system, name) in file_names(version) {
+        let path = "$from/$name"
+        let there = try { std.sys.Fs.exists(path)? } catch { e => fail ma_io_why("look for a file", e) }
+        if !there { continue }
+        let to = "$place/$name"
+        let size = try { std.sys.Fs.copy_file(path, to)? } catch { e => fail ma_io_why("copy a file", e) }
+        if size == 0 || size > hades.update.MAX_FILE_BYTES { fail .Refused { why: "$path is empty or larger than 200 MB. Build it again." } }
+        files.push(KeptFile { system: system.clone(), name: name.clone(), size, sha256: mi_file_sha256(to)? })
+    }
+    if !(files.any { f => f.name.ends_with(".tar.gz") }) { fail .Refused { why: "$from holds no update file for version $version. Build it first." } }
+    let one = Kept { version: version.clone(), channel: channel_of(version), commit: commit.clone(), made: made.clone(), folder: secret, news: news.clone(), files }
+    let all = versions.clone()
+    all.push(one.clone())
+    write_kept(folder, all)?
+    one
+}
+
+/// Whether `a` is a newer version than `b`.
+priv fn kept_newer(a: Kept, b: Kept) -> bool { hades.update.is_newer(a.version, b.version) }
+
+/// The newest version somebody on `channel` should have. Whoever takes nightlies also gets a preview that is newer.
+pub fn newest_kept(versions: Vec<Kept>, channel: str) -> Option<Kept> {
+    let best: Option<Kept> = .None
+    for k in versions {
+        if channel == "preview" && k.channel != "preview" { continue }
+        let better = match best {
+            .Some(b) => kept_newer(k, b),
+            .None => true,
+        }
+        if better { best = .Some(k.clone()) }
+    }
+    best
+}
+
+/// What stays: the newest seven nightlies, the previews of the last ninety days, and always the newest preview.
+pub fn still_kept(versions: Vec<Kept>, today: str) -> Vec<Kept> {
+    let newest = newest_kept(versions, "preview")
+    let day = std.time.parse_date(today) ?? return versions.clone()
+    let oldest = std.time.format_date(std.time.add_days(day, -KEPT_PREVIEW_DAYS))
+    versions.filter { k =>
+        if k.channel == "nightly" {
+            versions.count { o => o.channel == "nightly" && kept_newer(o, k) } < KEPT_NIGHTLIES
+        } else { k.made >= oldest || newest == .Some(k.clone()) }
+    }
+}
