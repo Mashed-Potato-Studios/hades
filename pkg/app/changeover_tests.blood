@@ -1,0 +1,126 @@
+/// The change from one version to the next with small scripts in place of Hades, on both kinds of system.
+namespace hades.app
+
+priv const CO_QUICK: Patience = Patience { close_ns: 2_000_000_000, start_ns: 1_500_000_000 }
+/// The version before says that it ran, and with which data.
+priv const CO_OLD: str = "#!/bin/sh\ncp \"$$1/hades.db\" \"$$1/old-ran\"\n"
+priv const CO_GOOD: str = "#!/bin/sh\necho new > \"$$1/hades.db\"\nprintf 0.1.4 > \"$$1/updates/started\"\n"
+priv const CO_DIES: str = "#!/bin/sh\necho broken > \"$$1/hades.db\"\nexit 1\n"
+priv const CO_HANGS: str = "#!/bin/sh\necho broken > \"$$1/hades.db\"\nexec sleep 20\n"
+
+priv fn co_script(path: str, text: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent_folder(path))?
+    let spec = hades.engine.RunSpec { program: "/bin/sh", args: ["-c", "/bin/cat > \"$$0\"; /bin/chmod 755 \"$$0\"", path.clone()], stdin: text.clone(), timeout_ns: 10_000_000_000 }
+    let _ = hades.engine.run_streaming(spec, { _ => true })?
+}
+
+/// An installed version, a fetched one and data, under `root`.
+priv fn co_place(root: str, mac: bool, new: str) -> Change needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let data = "$root/data"
+    let ready = "$data/updates/ready-0.1.4"
+    std.sys.Fs.make_dir_all(ready)?
+    std.sys.write_text("$data/hades.db", "before")?
+    let unit = fetched_unit(ready, mac)
+    if !new.is_empty() { co_script(program_in(unit, true), new)? }
+    if mac {
+        co_script("$root/Applications/Hades.app/Contents/MacOS/Hades", CO_OLD)?
+        return Change { old: "$root/Applications/Hades.app", new: unit, data, version: "0.1.4" }
+    }
+    co_script("$root/.local/share/hades-app/0.1.3/hades", CO_OLD)?
+    std.sys.Fs.make_dir_all("$root/.local/bin")?
+    std.sys.Fs.make_dir_all("$root/.local/share/hades-app/0.1.2")?
+    std.sys.Fs.symlink("$root/.local/share/hades-app/0.1.3/hades", "$root/.local/bin/hades")?
+    Change { old: "$root/.local/bin/hades", new: unit, data, version: "0.1.4" }
+}
+
+priv fn co_text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+/// Waits until the version before has run again.
+priv fn co_old_ran(c: Change) -> str needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0..100u64 {
+        let text = co_text("${c.data}/old-ran")
+        if !text.is_empty() { return text }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    ""
+}
+
+priv fn co_try(mac: bool, new: str, check: |Change, bool| -> ()) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("hades-change")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let c = co_place(std.path.resolve(tmp.path())?, mac, new)?
+    let went = change_over(c, CO_QUICK)
+    check(c, went)
+}
+
+test "a new version that starts stays, on both kinds of system" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
+        for mac in [true, false] {
+            co_try(mac, CO_GOOD, { c, went =>
+                assert went
+                assert co_text(program_in(c.old, false)) == CO_GOOD
+                assert co_text("${c.data}/hades.db").trim() == "new"
+                assert co_text("${c.data}/updates/before-0.1.4/hades.db") == "before"
+                assert update_note(c.data, "told").is_empty() && update_note(c.data, "refused").is_empty()
+                let all = "${parent_folder(parent_folder(c.old))}/share/hades-app"
+                assert mac || (!(std.sys.Fs.exists("$all/0.1.2") ?? true) && (std.sys.Fs.exists("$all/0.1.3") ?? false))
+                assert co_text("${parent_folder(c.old)}/.Hades-0.1.4.app/Contents/MacOS/Hades").is_empty()
+            })?
+        }
+    }
+}
+
+test "a new version that dies or hangs gives way to the one before, with the data as it was" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
+        for mac in [true, false] {
+            for new in [CO_DIES, CO_HANGS] {
+                co_try(mac, new, { c, went =>
+                    assert !went
+                    assert co_text(program_in(c.old, false)) == CO_OLD
+                    assert co_old_ran(c) == "before"
+                    assert co_text("${c.data}/hades.db") == "before"
+                    assert update_note(c.data, "told").contains("did not start")
+                    assert update_note(c.data, "refused").trim() == "0.1.4"
+                })?
+            }
+        }
+    }
+}
+
+test "a fetched version that is gone changes nothing and starts the one before" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
+        for mac in [true, false] {
+            co_try(mac, "", { c, went =>
+                assert !went
+                assert co_text(program_in(c.old, false)) == CO_OLD
+                assert co_old_ran(c) == "before"
+                assert update_note(c.data, "told").contains("could not be put in place")
+            })?
+        }
+    }
+}
+
+test "a data folder that stays in use changes nothing" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-change")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = co_place(std.path.resolve(tmp.path())?, false, CO_GOOD)?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${c.data}/lock"), .ReadWriteCreate, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        assert !change_over(c, Patience { close_ns: 300_000_000 })
+        assert co_text(program_in(c.old, false)) == CO_OLD
+        assert std.sys.Fs.exists(program_in(c.new, true))?
+        assert co_text("${c.data}/old-ran").is_empty()
+    }
+}
+
+test "what a change replaces comes from where the program runs, and the command line carries it" {
+    assert installed_unit("/Applications/Hades.app/Contents/MacOS/Hades", "/Users/a") == .Some("/Applications/Hades.app")
+    assert installed_unit("/private/var/folders/x/AppTranslocation/1/d/Hades.app/Contents/MacOS/Hades", "/Users/a") is .None
+    assert installed_unit("/home/a/.local/share/hades-app/0.1.3/hades", "/home/a") == .Some("/home/a/.local/bin/hades")
+    assert installed_unit("/home/a/code/hades", "/home/a") is .None
+    let c = Change { old: "/a b", new: "/c", data: "/d", version: "0.1.4" }
+    assert change_asked(change_args(c)) == .Some(c.clone())
+    assert change_asked(["/some/folder"]) is .None
+}

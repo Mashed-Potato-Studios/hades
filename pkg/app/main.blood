@@ -8,7 +8,7 @@ bundle Shells = { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.F
 
 bundle System = { Computer, hades.app.WebLook, sql.Db, std.sys.Net, std.sys.Poll, std.sys.Random, charon.crypto.System }
 
-priv enum Part { Desk { config: hades.app.Config }, Line, Errands, Services, Work, Preview, Hub, Starts }
+priv enum Part { Desk { config: hades.app.Config }, Line, Errands, Services, Work, Preview, Hub, Starts, Upgrades }
 
 priv fn run_part(part: Part, dir: str, w: hades.app.Wires) needs { System } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError, ui.desktop.CredentialError } {
     match part {
@@ -54,6 +54,7 @@ priv fn run_part(part: Part, dir: str, w: hades.app.Wires) needs { System } fail
             }
         }
         .Starts => hades.app.run_starts(dir, w)
+        .Upgrades => { provide { charon.client.SystemBrowser } { hades.app.run_upgrades(dir, w) } }
     }
 }
 
@@ -232,7 +233,7 @@ priv fn open_outside(mut s: hades.app.State) needs { ui.desktop.Host } {
     try { ui.desktop.open_url(s.browser.address)? } catch { e => s.problem = "The browser did not open: $e" }
 }
 
-priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, avatars: hades.app.Avatars, fonts_dir: str) -> (bool, str) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, hades.app.FolderDialog, hades.app.TitleBar, hades.app.WebPane, Shells, charon.client.Clipboard, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, avatars: hades.app.Avatars, fonts_dir: str) -> (bool, str, str) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, hades.app.FolderDialog, hades.app.TitleBar, hades.app.WebPane, Shells, charon.client.Clipboard, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let still = s.still
     let account = a.wires
     let server = hades.app.server_of(s.settings.config)
@@ -245,6 +246,7 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
     let picker = hades.app.new_folder_picker()
     let composing = false
     let look_at: u64 = 0
+    let told_start = false
     while r.next(
         mut s,
         { s, mut sh =>
@@ -374,6 +376,7 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
                     cmds.focus(hades.app.starting_address_id(s.clone()))
                 }
                 if s.take_quit() && s.ask_to_quit_keys() { cmds.quit() }
+                w.shift.shut(s.upgrade.wanted)
             }
             for j in hades.app.take_file_jobs(mut s) { let _ = w.work.try_send(j.clone()) }
             for j in hades.app.take_preview_jobs(mut s) { let _ = w.preview.try_send(j.clone()) }
@@ -385,6 +388,16 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
             look_at = now + NEWS_MS * 1_000_000
             if take_outside(mut s, w, account) { r.invalidate(ui.app.MAIN) }
             if s.take_key_quit() || s.start_over.reopen { break }
+            // The change-over waits for this before it lets go of the version before.
+            if !told_start && s.ready && s.upgrade.released {
+                hades.app.say_started(s.terminal.root, hades.app.VERSION)
+                told_start = true
+            }
+            if s.upgrade.wanted && !w.shift.any_busy() {
+                if s.close_to_upgrade() { break }
+                w.shift.shut(s.upgrade.wanted)
+                r.invalidate(ui.app.MAIN)
+            }
         }
         let chosen = hades.app.server_of(s.saved ?? s.settings.config)
         if s.saved is .Some(_) && chosen != server {
@@ -421,8 +434,9 @@ priv fn open_window(move s: hades.app.State, w: hades.app.Wires, a: Account, ava
     if !s.start_over.reopen { for c in hades.app.flush_layout(mut s) { let _ = w.commands.try_send(c.clone()) } }
     let again = s.start_over.reopen
     let told = hades.app.fresh_late_words(s.start_over.late.clone())
+    let version = if s.upgrade.wanted && !s.start_over.reopen && s.upgrade.stage is .Ready { version, .. } { version.clone() } else { "" }
     r.close()
-    (again, told)
+    (again, told, version)
 }
 
 /// A window with nothing behind it, for a start that failed. Otherwise the person would see nothing at all.
@@ -466,8 +480,9 @@ pub fn prepare_dir(dir: str, usual: Option<str>) -> (str, str) needs { std.sys.F
     (real, usual_real)
 }
 
-/// Opens everything saved and runs until the window closes. Returns whether to begin again.
-priv fn run_app(dir: str, test_folder: bool, opening: str, kept: bool, notes: std.sync.Channel<str>) -> bool needs { Computer, hades.app.WebLook, hades.accounts.Machine, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, hades.app.TitleBar, hades.app.WebPane, hades.app.FolderDialog, hades.app.Typefaces, Shells, charon.crypto.System } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
+/// Opens everything saved and runs until the window closes. Returns whether to begin again, and the version to
+/// change over to, or empty.
+priv fn run_app(dir: str, test_folder: bool, opening: str, kept: bool, notes: std.sync.Channel<str>) -> (bool, str) needs { Computer, hades.app.WebLook, hades.accounts.Machine, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, hades.app.TitleBar, hades.app.WebPane, hades.app.FolderDialog, hades.app.Typefaces, Shells, charon.crypto.System } fails { std.sys.IoError, hades.app.BadConfig, sql.Error } {
     let lock = hades.app.open_home(dir)?
     defer std.sys.Fs.close_quiet(move lock)
     hades.app.reset_requests(dir)?
@@ -485,8 +500,9 @@ priv fn run_app(dir: str, test_folder: bool, opening: str, kept: bool, notes: st
         let avatars = hades.app.new_avatars()
         let again = false
         let said = ""
+        let version = ""
         // One list, because the compiler refuses this function when it holds one more fork of its own.
-        let parts: Vec<Part> = [.Errands, .Services, .Work, .Preview, .Hub, .Starts]
+        let parts: Vec<Part> = [.Errands, .Services, .Work, .Preview, .Hub, .Starts, .Upgrades]
         for _ in 0..hades.core.MAX_AT_ONCE { parts.push(.Line) }
         scope {
             let avatar = fork { avatars.work() }
@@ -497,12 +513,14 @@ priv fn run_app(dir: str, test_folder: bool, opening: str, kept: bool, notes: st
             let account = fork { keep_account(a, hades.app.server_of(config)) }
             let home = std.sys.Env.var("HOME") ?? ""
             provide { charon.client.SystemClipboard(std.sys.Env.var("WAYLAND_DISPLAY") is .Some(display) && !display.is_empty()) } {
-                let end = open_window(hades.app.State { screen: .Splash, problem: opening.clone(), settings: hades.app.draft_of(config), still, keys_file_there, test_folder, terminal: hades.app.TerminalState { root: dir.clone() }, starting: hades.app.Starting { home }, start_over: hades.app.StartOver { fresh_kept: kept } }, w, a, avatars, fonts_dir)
+                let end = open_window(hades.app.State { screen: .Splash, problem: opening.clone(), settings: hades.app.draft_of(config), still, keys_file_there, test_folder, terminal: hades.app.TerminalState { root: dir.clone() }, starting: hades.app.Starting { home }, start_over: hades.app.StartOver { fresh_kept: kept }, upgrade: hades.app.Upgrade { released: !hades.app.COMMIT.is_empty() } }, w, a, avatars, fonts_dir)
                 again = end.0
                 said = end.1
+                version = end.2
             }
             let _ = w.start_stop.try_send(true)
             w.starts.close()
+            w.upgrades.close()
             avatars.requests.close()
             hades.app.close_services(w)
             hades.app.close_hub(w)
@@ -525,7 +543,7 @@ priv fn run_app(dir: str, test_folder: bool, opening: str, kept: bool, notes: st
         std.sync.Channel.release(move servers)
         hades.app.drop_wires(move w)
         if again && !said.is_empty() { let _ = notes.try_send(said.clone()) }
-        again
+        (again, version)
     }
 }
 
@@ -537,6 +555,7 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out(line) ?? ()
             return 0
         }
+        if hades.app.change_asked(args) is .Some(change) { return if hades.app.change_over(change, hades.app.Patience {}) { 0 } else { 1 } }
         let usual = hades.app.data_dir()
         let dir = if args.len() > 0 { args[0].clone() } else {
             match usual.clone() {
@@ -561,6 +580,15 @@ pub fn main() -> u8 {
                 return 1
             }
         }
+        // Only Linux can lack this. Without it no signature and no sign-in could be trusted.
+        if !charon.crypto.ready() {
+            let why = "Hades needs OpenSSL 3 or 4. Install it with your system's packages, then open Hades again."
+            std.sys.Stdio.eprintln("Hades could not start: $why")
+            let fonts_dir = hades.app.font_dir(real)
+            let _ = hades.app.use_typefaces(fonts_dir)
+            show_stopped(why, "", fonts_dir, false)
+            return 1
+        }
         let tail = hades.app.shelf_tail(real.clone(), usual_real)
         let test_folder = !tail.is_empty()
         provide { hades.app.TailedKeys(tail) } {
@@ -573,7 +601,8 @@ pub fn main() -> u8 {
                     let (carried, was_kept) = hades.app.carry_out_fresh_locked(real)?
                     if !carried.is_empty() { told = carried }
                     if was_kept { kept = true }
-                    let again = run_app(real, test_folder, told, kept, notes)?
+                    let (again, version) = run_app(real, test_folder, told, kept, notes)?
+                    if !version.is_empty() { hades.app.begin_change(real, version) }
                     told = ""
                     kept = false
                     if !again {

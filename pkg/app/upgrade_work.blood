@@ -1,0 +1,246 @@
+/// Looking for a new version of Hades, fetching it and checking it, on a thread of its own.
+namespace hades.app
+
+/// The first look waits until the start is over. The next is a day later.
+priv const FIRST_LOOK_NS: u64 = 30_000_000_000
+priv const NEXT_LOOK_NS: u64 = 86_400_000_000_000
+priv const UPGRADE_WAIT_NS: u64 = 1_000_000_000
+
+/// Who has to have signed the app inside an update for a Mac.
+priv const MAC_SIGNED_BY: str = "=anchor apple generic and certificate leaf[subject.OU] = \"M5TS6LV89H\" and identifier \"studio.mashedpotato.hades\""
+
+/// Why there is no new version, as a sentence for the person.
+priv enum NoUpgrade { Why { why: str } }
+
+/// What a look needs to know. Tests give a site, keys and programs of their own.
+priv struct Looker { dir: str, version: str, system: str, unit: Option<str>, keys: Vec<hades.update.PublicKey>, curl: str, checks_mac: bool }
+
+/// Ends when `upgrades` closes.
+pub fn run_upgrades(dir: str, w: Wires) needs { charon.client.Browser, ui.desktop.CredentialHost, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } {
+    let told = update_note(dir, "told")
+    if !told.is_empty() {
+        let _ = try std.sys.Fs.remove("$dir/updates/told")
+        tell_upgrade(w, .Told { words: told })
+    }
+    // A build by hand has no place in the order of versions.
+    if COMMIT.is_empty() { return }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let unit = match try std.sys.Process.self_path() { .Ok(path) => installed_unit(path, home), .Err(_) => Option<str>.None }
+    let arm = std.os.target() is .MacOs || machine_name() == "aarch64"
+    let l = Looker { dir: dir.clone(), version: VERSION, system: hades.update.system_name(std.os.target(), arm), unit, keys: hades.update.update_keys(), curl: "/usr/bin/curl", checks_mac: std.os.target() is .MacOs }
+    let link = kept_link()
+    tell_upgrade(w, .Link { there: !link.is_empty(), why: "" })
+    let next = std.sys.Clock.now() + FIRST_LOOK_NS
+    loop {
+        match w.upgrades.recv_timeout(UPGRADE_WAIT_NS) {
+            .Err(.Closed) => return,
+            .Err(.Timeout) => if w.upgrades.is_closed() { return }
+            .Ok(ask) => match ask {
+                .UseLink { link: typed } => {
+                    let why = try_link(l, w, typed.text.trim())
+                    if why.is_empty() { link = typed.text.trim().clone(); next = std.sys.Clock.now() }
+                    tell_upgrade(w, .Link { there: !link.is_empty(), why })
+                }
+                .DropLink => {
+                    let gone = match try ui.desktop.CredentialHost.delete(HADES_KEYS, UPDATE_LINK_ENTRY) { .Ok(_) => true, .Err(e) => e is .NotFound }
+                    if gone { link = "" }
+                    tell_upgrade(w, .Link { there: !link.is_empty(), why: if gone { "" } else { "The link could not be removed from this computer's key storage." } })
+                }
+                .Look => { look_once(l, w, link); next = std.sys.Clock.now() + NEXT_LOOK_NS }
+                .OpenPage => if !link.is_empty() { let _ = try charon.client.Browser.open(link) }
+            }
+        }
+        if std.sys.Clock.now() < next { continue }
+        next = std.sys.Clock.now() + NEXT_LOOK_NS
+        if !link.is_empty() && upgrade_config(dir).look_for_versions { look_once(l, w, link) }
+    }
+}
+
+priv fn tell_upgrade(w: Wires, n: UpgradeNews) { let _ = w.news.try_send(.Upgrade(n.clone())) }
+
+/// The settings as last saved. A file that cannot be read means the usual choice.
+priv fn upgrade_config(dir: str) -> Config needs { std.sys.Fs, std.sys.Clock } { try { load_config(dir)? } catch { _ => default_config("device") } }
+
+/// `uname -m`, such as aarch64.
+priv fn machine_name() -> str needs { std.sys.Process, std.sys.Clock } { line_from("/usr/bin/uname", ["-m"]) }
+
+priv fn kept_link() -> str needs { ui.desktop.CredentialHost } {
+    match try ui.desktop.CredentialHost.get(HADES_KEYS, UPDATE_LINK_ENTRY) { .Ok(bytes) => std.text.from_utf8_lossy(bytes.view_of()), .Err(_) => "" }
+}
+
+/// Opens the person's page once and keeps the link when it answers. Gives why not.
+priv fn try_link(l: Looker, w: Wires, link: str) -> str needs { ui.desktop.CredentialHost, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } {
+    match try newest_at(l, link, "preview") {
+        .Err(.Why { why }) => why,
+        .Ok(n) => {
+            if (try ui.desktop.CredentialHost.set(HADES_KEYS, UPDATE_LINK_ENTRY, link)) is .Err(_) { return "The link works, but this computer's key storage did not take it. Unlock the key storage and try again." }
+            tell_upgrade(w, .Looked { at_s: now_s(), made_s: seconds_of(n.made) })
+            ""
+        }
+    }
+}
+
+priv fn seconds_of(made: str) -> u64 {
+    match try std.time.parse_rfc3339(made) { .Ok(t) => if t.ns > 0 { (t.ns / 1_000_000_000).to_u64() } else { 0 }, .Err(_) => 0 }
+}
+
+/// One look, from the question to a version that lies ready. Every end is told to the window.
+priv fn look_once(l: Looker, w: Wires, link: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } {
+    if link.is_empty() { tell_upgrade(w, .Stage(.Rest)); return }
+    tell_upgrade(w, .Stage(.Looking))
+    match try find_upgrade(l, w, link, upgrade_config(l.dir).channel) {
+        .Ok(stage) => tell_upgrade(w, .Stage(stage)),
+        .Err(.Why { why }) => tell_upgrade(w, .Stage(.Failed { why })),
+    }
+}
+
+/// Reads the channel's newest file from the person's page. Fails with a sentence.
+priv fn newest_at(l: Looker, link: str, channel: str) -> hades.update.Newest needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } fails { NoUpgrade } {
+    let (home, secret) = link_parts(link) ?? { fail NoUpgrade.Why("This is not an invite link.") }
+    let name = if channel == "nightly" { "nightly.json" } else { "newest.json" }
+    let folder = "${l.dir}/updates"
+    make_updates(folder)?
+    let texts: Vec<Vec<u8>> = []
+    for part in [name, "$name.sig"] {
+        let to = "$folder/look"
+        let _ = try std.sys.Fs.remove(to)
+        let status = web_file(l, "$home/i/$secret/$part", to, hades.update.MAX_TEXT_BYTES, 30, { _ => true })?
+        if status == 404 { fail NoUpgrade.Why(if channel == "nightly" { "Your invite has no nightly versions. Choose Preview, or ask for an invite with nightlies." } else { "Your invite link no longer works. Ask the person who invited you for a new one." }) }
+        if status != 200 { fail NoUpgrade.Why("The download page answered with an error ($status). Hades tries again tomorrow.") }
+        let bytes = std.sys.Fs.read(to) ?? { fail NoUpgrade.Why("The answer could not be read from your data folder.") }
+        texts.push(move bytes)
+        let _ = try std.sys.Fs.remove(to)
+    }
+    match try hades.update.open_newest(texts[0].view_of(), texts[1].view_of(), l.keys) {
+        .Ok(n) => n,
+        .Err(e) => fail NoUpgrade.Why(hades.update.error_text(e)),
+    }
+}
+
+priv fn make_updates(folder: str) needs { std.sys.Fs } fails { NoUpgrade } {
+    if (try std.sys.Fs.make_dir_all(folder)) is .Err(_) { fail NoUpgrade.Why("Hades cannot write to its data folder. Check that the disk has free space.") }
+}
+
+priv fn find_upgrade(l: Looker, w: Wires, link: str, channel: str) -> UpgradeStage needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } fails { NoUpgrade } {
+    let n = newest_at(l, link, channel)?
+    tell_upgrade(w, .Looked { at_s: now_s(), made_s: seconds_of(n.made) })
+    let folder = "${l.dir}/updates"
+    match hades.update.offer(l.version, l.system, channel, n) {
+        .Nothing => .Rest
+        .NoFile => .Rest
+        .TooOld { version } => .ByHand { version, why: "Version $version is ready, but this Hades is too old to change over by itself. Install it once from your download page." }
+        .Update { file, version, news } => {
+            if std.text.split(update_note(l.dir, "refused"), "\n").contains(version.clone()) { return .Rest }
+            let ready = "$folder/ready-$version"
+            if !ready_unit(l, ready) {
+                let (home, _) = link_parts(link) ?? { fail NoUpgrade.Why("This is not an invite link.") }
+                fetch_version(l, w, home, file, version, ready)?
+            }
+            drop_others(folder, version)
+            match l.unit {
+                .Some(unit) => if can_change(unit) { return .Ready { version, news } }
+                .None => {}
+            }
+            .ByHand { version, why: "Version $version is ready. Hades cannot change itself where it is, so install it from your download page." }
+        }
+    }
+}
+
+/// The fetched app or folder inside `ready`.
+pub fn fetched_unit(ready: str, mac: bool) -> str { if mac { "$ready/Hades.app" } else { "$ready/hades" } }
+
+/// Whether a version fetched earlier still lies there whole.
+priv fn ready_unit(l: Looker, ready: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let unit = fetched_unit(ready, l.checks_mac)
+    (std.sys.Fs.exists(program_in(unit, true)) ?? false) && (!l.checks_mac || mac_signed(unit))
+}
+
+/// Takes what an older look left. Only the version that is ready now stays.
+priv fn drop_others(folder: str, version: str) needs { std.sys.Fs } {
+    let there = std.sys.Fs.list(folder) ?? return
+    for e in there {
+        let other = (e.name.starts_with("ready-") && e.name != "ready-$version") || (e.name.ends_with(".part") && e.name != "$version.part")
+        if other { let _ = try std.sys.Fs.remove_tree("$folder/${e.name}") }
+    }
+}
+
+/// Fetches the file, compares it, unpacks it beside, and gives it its name only when everything is right.
+priv fn fetch_version(l: Looker, w: Wires, home: str, file: hades.update.NewFile, version: str, ready: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } fails { NoUpgrade } {
+    let part = "${l.dir}/updates/$version.part"
+    let shown: u64 = 0
+    let path = if file.path.starts_with("/") { file.path.clone() } else { "/${file.path}" }
+    if file_len(part) != file.size {
+        let status = web_file(l, "$home$path", part, file.size, 1800, { done =>
+            if done != shown {
+                shown = done
+                tell_upgrade(w, .Stage(.Fetching { version: version.clone(), done, size: file.size }))
+            }
+            // Closing Hades does not wait for the rest. The next look goes on where this one ended.
+            !w.upgrades.is_closed()
+        })?
+        if status != 200 && status != 206 { fail NoUpgrade.Why("Version $version could not be fetched ($status). Hades tries again tomorrow.") }
+    }
+    let bytes = std.sys.Fs.read(part) ?? { fail NoUpgrade.Why("Version $version could not be read after fetching it.") }
+    if bytes.len() != file.size || std.enc.hex_32(charon.crypto.sha256(bytes.view_of())) != file.sha256 {
+        let _ = try std.sys.Fs.remove(part)
+        fail NoUpgrade.Why("Version $version arrived damaged and was thrown away. Look again to fetch it once more.")
+    }
+    let beside = "$ready.new"
+    let _ = try std.sys.Fs.remove_tree(beside)
+    make_updates(beside)?
+    // Its size and SHA-256 are the signed ones, so this is the archive that the release program made.
+    if !ran_well("/usr/bin/tar", ["-xzf", part.clone(), "-C", beside.clone()]) { fail NoUpgrade.Why("Version $version could not be unpacked. Check that the disk has free space.") }
+    if !ready_unit(l, beside) {
+        let _ = try std.sys.Fs.remove_tree(beside)
+        fail NoUpgrade.Why("Version $version is not signed the way Hades is, so it was thrown away.")
+    }
+    let _ = try std.sys.Fs.remove_tree(ready)
+    if (try std.sys.Fs.rename(beside, ready)) is .Err(_) { fail NoUpgrade.Why("Version $version could not be put into the data folder.") }
+    let _ = try std.sys.Fs.remove(part)
+}
+
+/// Whether macOS finds the app whole, signed by us, and checked by Apple.
+priv fn mac_signed(app: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    ran_well("/usr/bin/codesign", ["--verify", "--strict", "--deep", "-R", MAC_SIGNED_BY, app.clone()]) && ran_well("/usr/sbin/spctl", ["-a", "-t", "exec", app.clone()])
+}
+
+priv fn ran_well(program: str, args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let env: Vec<str> = ["HOME=${std.sys.Env.var("HOME") ?? "/var/empty"}", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C"]
+    let spec = hades.engine.RunSpec { program: program.clone(), args: args.clone(), env, timeout_ns: 300_000_000_000 }
+    match try hades.engine.run_streaming(spec, { _ => true }) { .Ok(end) => end == .Exited(0), .Err(_) => false }
+}
+
+priv fn file_len(path: str) -> u64 needs { std.sys.Fs } { match try std.sys.Fs.stat(path) { .Ok(st) => st.len, .Err(_) => 0 } }
+
+/// Fetches one file with the system's curl and gives the status. Nothing but the address is sent. It goes in on
+/// standard input, because the list of running programs shows arguments to everyone. No other site is followed.
+priv fn web_file(l: Looker, address: str, to: str, most: u64, seconds: u64, each: |u64| -> bool) -> u64 needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { NoUpgrade } {
+    let proto = if address.starts_with("https://") { "=https" } else { "=http" }
+    let lines: Vec<str> = ["url = \"$address\"", "output = \"${curl_text(to)}\"", "write-out = \"%{http_code}\"", "silent", "proto = \"$proto\"", "max-redirs = 0", "fail", "continue-at = \"-\"", "connect-timeout = 20", "max-time = $seconds", "max-filesize = $most", ""]
+    let out = std.bytes.Bytes.new()
+    let from = file_len(to)
+    let large = false
+    let stopped = false
+    let spec = hades.engine.RunSpec { program: l.curl.clone(), args: ["-q", "-K", "-"], env: ["LC_ALL=C"], stdin: std.text.join(lines, "\n"), drop_stderr: true, timeout_ns: (seconds + 30) * 1_000_000_000 }
+    let end = try { hades.engine.run_streaming(spec) { b =>
+        out.push_bytes(b)
+        let done = file_len(to)
+        large = done > most
+        stopped = !each(done)
+        !large && !stopped
+    }? } catch { _ => fail NoUpgrade.Why("The system's curl did not start, so Hades cannot look for new versions.") }
+    if large { fail NoUpgrade.Why("The download page sent more than it said. Nothing was kept.") }
+    if stopped { fail NoUpgrade.Why("Hades is closing.") }
+    let status = std.text.parse_u64(std.text.from_utf8_lossy(out.view_of()).trim()) ?? 0
+    match end {
+        .Exited { code: 0 } => status,
+        // The page answered, only not with the file.
+        .Exited { code: 22 } => { if from > 0 { let _ = try std.sys.Fs.remove(to) }; status }
+        // The page cannot go on with the part that was here, so the next try begins again.
+        .Exited { code: 33 } => { let _ = try std.sys.Fs.remove(to); fail NoUpgrade.Why("The download page could not go on where Hades stopped. Look again to fetch the version from the start.") }
+        _ => fail NoUpgrade.Why("The download page did not answer. Check your connection. Hades tries again tomorrow."),
+    }
+}
+
+/// A path between quotes in curl's own file.
+priv fn curl_text(path: str) -> str { std.text.replace(std.text.replace(path, "\\", "\\\\"), "\"", "\\\"") }

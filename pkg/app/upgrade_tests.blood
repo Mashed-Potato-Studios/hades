@@ -1,0 +1,117 @@
+/// The invite link, what the window says about new versions, and when it closes to change over.
+namespace hades.app
+
+priv const UP_LINK: str = "https://hades.example/i/abcdefghijklmnopqrstuvwxyz234567"
+
+priv fn up_state(stage: UpgradeStage, link: LinkThere) -> State { State { upgrade: Upgrade { released: true, link, stage: stage.clone() }, ..a_state() } }
+
+test "only a whole invite link is taken apart" {
+    assert link_parts("  $UP_LINK/ ") == .Some(("https://hades.example", "abcdefghijklmnopqrstuvwxyz234567"))
+    assert link_parts("http://127.0.0.1:8000/i/abcdefghijklmnopqrstuvwxyz234567") == .Some(("http://127.0.0.1:8000", "abcdefghijklmnopqrstuvwxyz234567"))
+    let bad: Vec<str> = ["", "https://hades.example/", "http://hades.example/i/abcdefghijklmnopqrstuvwxyz234567", "https:///i/abcdefghijklmnopqrstuvwxyz234567", "https://hades.example/i/short", "https://a@b.example/i/abcdefghijklmnopqrstuvwxyz234567", "https://hades.example/i/abcdefghijklmnopqrstuvwxyz23456\"", "https://hades.example/x/i/abcdefghijklmnopqrstuvwxyz234567"]
+    for b in bad { assert link_parts(b) is .None }
+}
+
+test "the link is asked for once, is tried before it is kept, and leaves the field after it" {
+    let s = up_state(.Rest, .No)
+    let c = past_sign_in()
+    assert asks_for_link(s, c)
+    assert !asks_for_link(s, Config { skip_link: true, ..c.clone() })
+    assert !asks_for_link(up_state(.Rest, .Unknown), c)
+    assert !asks_for_link(State { upgrade: Upgrade { link: .No }, ..a_state() }, c)
+    let _ = s.upgrade_msg(.DraftLink { link: Secret { text: "hello" } })
+    assert s.upgrade_msg(.UseLink).is_empty()
+    assert s.upgrade.link_why.contains("not an invite link")
+    let _ = s.upgrade_msg(.DraftLink { link: Secret { text: UP_LINK } })
+    assert s.upgrade.link_why.is_empty()
+    assert s.upgrade_msg(.UseLink) == [Command.Upgrade(.UseLink { link: Secret { text: UP_LINK } })]
+    assert s.upgrade_msg(.UseLink).is_empty()
+    s.take_upgrade_news(.Link { there: false, why: "No." })
+    assert s.upgrade.typed.text == UP_LINK && s.upgrade.link_why == "No." && !s.upgrade.trying
+    s.take_upgrade_news(.Link { there: true, why: "" })
+    assert s.upgrade.typed.text.is_empty() && s.upgrade.link is .Yes
+}
+
+test "setup asks for the link first, and Later goes on to the model" {
+    let s = State { screen: .Setup, saved: .Some(past_sign_in()), ..up_state(.Rest, .No) }
+    assert says(s, at(["setup", "New versions", "heading"])).contains("Paste your invite link")
+    assert press(s, at(["setup", "New versions", "buttons", "use"])) == [Msg.Upgrade(.UseLink)]
+    assert press(s, at(["setup", "New versions", "buttons", "later"])) == [Msg.SkipStep]
+    let by_hand = State { screen: .Setup, saved: .Some(past_sign_in()), ..a_state() }
+    assert says(by_hand, at(["setup", "New versions", "heading"])) == ""
+}
+
+test "the words say how long ago, and a quiet site is said after two weeks" {
+    assert looked_words(0, 100).contains("not looked")
+    assert looked_words(1000, 1010).contains("just now")
+    assert looked_words(1000, 1000 + 600).contains("10 minutes")
+    assert looked_words(1000, 1000 + 3 * 3600).contains("3 hours")
+    assert looked_words(1000, 1000 + 5 * 86_400).contains("5 days")
+    assert quiet_words(1000, 1000 + 13 * 86_400) == ""
+    assert quiet_words(1000, 1000 + 15 * 86_400).contains("15 days")
+    assert stage_words(.Fetching { version: "0.1.4", done: 5, size: 10 }).contains("50%")
+}
+
+test "a ready version shows one card that restarts, waits for the agents, and can be put off" {
+    let card = at(["tasks", "new_version"])
+    assert says(up_state(.Looking, .Yes), card.child("words")) == ""
+    let s = up_state(.Ready { version: "0.1.4", news: ["Faster."] }, .Yes)
+    assert says(s, card.child("words")).contains("Version 0.1.4 is ready")
+    assert press(s, card.child("buttons").child("restart")) == [Msg.Upgrade(.Restart)]
+    assert press(s, card.child("buttons").child("news")) == [Msg.Upgrade(.ShowNews)]
+    let _ = s.upgrade_msg(.ShowNews)
+    assert says(s, card.child("new_0")).contains("Faster.")
+    let _ = s.upgrade_msg(.Restart)
+    assert s.upgrade.wanted
+    assert press(s, card.child("buttons").child("not_now")) == [Msg.Upgrade(.NotNow)]
+    let _ = s.upgrade_msg(.NotNow)
+    assert !s.upgrade.wanted
+    // Looking again does not take the ready version away.
+    s.take_upgrade_news(.Stage(.Looking))
+    assert s.upgrade.stage is .Ready { .. }
+}
+
+test "nothing restarts before a version is ready" {
+    let s = up_state(.Rest, .Yes)
+    let _ = s.upgrade_msg(.Restart)
+    assert !s.upgrade.wanted
+}
+
+test "closing to change over asks about a running terminal, and Keep keeps this version" {
+    let s = up_state(.Ready { version: "0.1.4", news: [] }, .Yes)
+    s.upgrade.wanted = true
+    assert s.close_to_upgrade()
+    let kept = up_state(.Ready { version: "0.1.4", news: [] }, .Yes)
+    kept.upgrade.wanted = true
+    kept.upgrade.asking = true
+    kept.terminal.ask = .Quit
+    assert !kept.close_to_upgrade() && kept.upgrade.wanted
+    kept.terminal.ask = .None
+    kept.terminal.quit_now = true
+    assert !kept.close_to_upgrade() && kept.upgrade.wanted
+    kept.terminal.quit_now = false
+    assert !kept.close_to_upgrade() && !kept.upgrade.wanted
+}
+
+/// Activates a control that may lie below what the window shows.
+priv fn up_tap(s: State, id: ui.Id) -> Vec<Msg> {
+    let x = Shown { s: s.clone() }
+    let w = ui.Scene.open<Msg>(4096, 1360.0, 2400.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, show)
+    w.input_with(mut x, .Activate { id }, show, catch_msg)
+    x.sent.clone()
+}
+
+test "About shows the link field, then the look, the switch and the channels" {
+    let base = State { screen: .Settings, saved: .Some(past_sign_in()), settings: draft_of(past_sign_in()), ..up_state(.Rest, .No) }
+    let part = at(["main", "settings", "form", "about", "body", "versions"])
+    assert up_tap(base, part.child("use_row").child("use")) == [Msg.Upgrade(.UseLink)]
+    let s = State { screen: .Settings, saved: .Some(past_sign_in()), settings: draft_of(past_sign_in()), ..up_state(.Rest, .Yes) }
+    assert says(s, part.child("stage")).contains("newest version")
+    assert up_tap(s, part.child("buttons").child("look")) == [Msg.Upgrade(.Look)]
+    assert up_tap(s, part.child("buttons").child("drop")) == [Msg.Upgrade(.DropLink)]
+    assert up_tap(s, part.child("channel").child("nightly")) == [Msg.Upgrade(.PickChannel { channel: "nightly" })]
+    let by_hand = State { screen: .Settings, saved: .Some(past_sign_in()), settings: draft_of(past_sign_in()), ..a_state() }
+    assert says(by_hand, part.child("by_hand")).contains("does not look")
+}

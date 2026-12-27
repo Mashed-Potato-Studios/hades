@@ -1,0 +1,195 @@
+/// A new version of Hades, as the window knows it: the invite link, what is being fetched, and when to change over.
+/// No system access. "Update" alone means a pull request's new commits elsewhere in this program.
+namespace hades.app
+
+@derive(Eq, Show)
+pub enum UpgradeStage {
+    /// Nothing newer is known.
+    Rest
+    Looking
+    Fetching { version: str, done: u64, size: u64 }
+    /// It lies checked in the data folder.
+    Ready { version: str, news: Vec<str> }
+    /// It is there, but Hades cannot put it in place itself. `why` is a sentence.
+    ByHand { version: str, why: str }
+    Failed { why: str }
+}
+
+/// Whether the person's invite link is in the key storage.
+@derive(Copy, Eq, Show)
+pub enum LinkThere { Unknown, Yes, No }
+
+@derive(Eq, Show)
+pub struct Upgrade {
+    /// This Hades was built by the release program. One built by hand never looks for a new version.
+    pub released: bool = false
+    pub link: LinkThere = .Unknown
+    pub stage: UpgradeStage = .Rest
+    /// When Hades last looked and got an answer, and when that answer was made, in seconds. 0 is never.
+    pub looked_s: u64 = 0
+    pub made_s: u64 = 0
+    /// The link as typed, until it works.
+    pub typed: Secret = Secret {}
+    pub trying: bool = false
+    pub link_why: str = ""
+    /// The card shows what is new.
+    pub news_open: bool = false
+    /// The person pressed Restart: nothing new starts, and Hades changes over when begun work is done.
+    pub wanted: bool = false
+    /// The person is asked about unsaved text or a running terminal first.
+    pub asking: bool = false
+}
+
+@derive(Eq, Show)
+pub enum UpgradeMsg {
+    DraftLink { link: Secret }
+    UseLink
+    DropLink
+    Look
+    /// Changes over now, or as soon as the agents are done.
+    Restart
+    NotNow
+    /// Shows About, where the news is.
+    ShowNews
+    OpenPage
+    PickChannel { channel: str }
+    LookBySelf { on: bool }
+}
+
+/// To the thread that looks.
+@derive(Eq, Show)
+pub enum UpgradeAsk { UseLink { link: Secret }, DropLink, Look, OpenPage }
+
+@derive(Eq, Show)
+pub enum UpgradeNews {
+    Link { there: bool, why: str }
+    Stage(UpgradeStage)
+    Looked { at_s: u64, made_s: u64 }
+    /// What happened at the last change-over, said once.
+    Told { words: str }
+}
+
+/// The newest file is older than this when something keeps new versions from arriving.
+priv const QUIET_DAYS: u64 = 14
+
+/// Takes a link apart into the site and the person's secret. Plain http only reaches this computer.
+pub fn link_parts(text: str) -> Option<(str, str)> {
+    let whole = text.trim()
+    let local = whole.starts_with("http://127.0.0.1:") || whole.starts_with("http://localhost:")
+    if !local && !whole.starts_with("https://") { return .None }
+    let at = whole.find("/i/") ?? return .None
+    let home = whole[0..at].clone()
+    let secret = whole[at + 3..].clone()
+    if secret.ends_with("/") { secret = secret[0..secret.len() - 1].clone() }
+    if secret.len() != 32 || !link_letters(secret, false) { return .None }
+    let from: u64 = if local { 7 } else { 8 }
+    if home.len() <= from || !link_letters(home[from..].clone(), true) { return .None }
+    .Some((home, secret))
+}
+
+/// Lowercase letters and digits, and in a site's name also dots, dashes and one port's colon.
+priv fn link_letters(text: str, site: bool) -> bool {
+    let bytes: [u8] = text
+    for b in bytes {
+        let plain = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !plain && !(site && (b == '.' || b == '-' || b == ':')) { return false }
+    }
+    true
+}
+
+/// Whether setup should ask for the link. A person who left it for later is asked in About.
+pub fn asks_for_link(s: State, c: Config) -> bool { s.upgrade.released && s.upgrade.link is .No && !c.skip_link }
+
+/// "today at 14:02" is more than a person needs: how long ago is enough.
+pub fn looked_words(looked_s: u64, now_s: u64) -> str {
+    if looked_s == 0 { return "Hades has not looked for a new version yet." }
+    let minutes = if now_s > looked_s { (now_s - looked_s) / 60 } else { 0 }
+    if minutes < 2 { return "Hades looked for a new version just now." }
+    if minutes < 120 { return "Hades looked for a new version $minutes minutes ago." }
+    let hours = minutes / 60
+    if hours < 48 { "Hades looked for a new version $hours hours ago." } else { "Hades looked for a new version ${hours / 24} days ago." }
+}
+
+/// Said when the site has been quiet for long. An old answer can hide a new version.
+pub fn quiet_words(made_s: u64, now_s: u64) -> str {
+    if made_s == 0 || now_s < made_s || now_s - made_s < QUIET_DAYS * 86_400 { return "" }
+    "The site last changed ${(now_s - made_s) / 86_400} days ago. If you expected a new version, open your download page."
+}
+
+/// What About says about the stage.
+pub fn stage_words(stage: UpgradeStage) -> str {
+    match stage {
+        .Rest => "You have the newest version."
+        .Looking => "Looking for a new version."
+        .Fetching { version, done, size } => {
+            let percent = if size == 0 { 0u64 } else { done * 100 / size }
+            "Fetching version $version, $percent%."
+        }
+        .Ready { version, .. } => "Version $version is ready."
+        .ByHand { why, .. } => why.clone()
+        .Failed { why } => why.clone()
+    }
+}
+
+/// What the button that changes over says.
+pub fn restart_words(s: State) -> str {
+    if s.upgrade.wanted { "Waits for the agents" } else if s.agent_working() { "Update after this work" } else { "Restart to update" }
+}
+
+/// Applies a message about new versions. `main.blood` holds back new work and closes the window.
+pub fn State.upgrade_msg(mut s: State, m: UpgradeMsg) -> Vec<Command> {
+    match m {
+        .DraftLink { link } => { s.upgrade.typed = link.clone(); s.upgrade.link_why = "" }
+        .UseLink => {
+            if s.upgrade.trying { return [] }
+            if link_parts(s.upgrade.typed.text) is .None {
+                s.upgrade.link_why = "This is not an invite link. Copy the whole line from your page. It starts with https:// and has /i/ in it."
+                return []
+            }
+            s.upgrade.trying = true
+            s.upgrade.link_why = ""
+            return [.Upgrade(.UseLink { link: s.upgrade.typed.clone() })]
+        }
+        .DropLink => { s.upgrade.stage = .Rest; return [.Upgrade(.DropLink)] }
+        .Look => { s.upgrade.stage = .Looking; return [.Upgrade(.Look)] }
+        .Restart => if s.upgrade.stage is .Ready { .. } { s.upgrade.wanted = true }
+        .NotNow => s.upgrade.wanted = false
+        .ShowNews => s.upgrade.news_open = !s.upgrade.news_open
+        .OpenPage => return [.Upgrade(.OpenPage)]
+        .PickChannel { channel } => s.settings.config.channel = channel.clone()
+        .LookBySelf { on } => s.settings.config.look_for_versions = on
+    }
+    []
+}
+
+pub fn State.take_upgrade_news(mut s: State, n: UpgradeNews) {
+    match n {
+        .Link { there, why } => {
+            s.upgrade.link = if there { .Yes } else { .No }
+            s.upgrade.link_why = why.clone()
+            s.upgrade.trying = false
+            if there { s.upgrade.typed = Secret {} }
+        }
+        .Stage(stage) => {
+            // A version that is ready stays ready while Hades looks for a newer one.
+            if s.upgrade.stage is .Ready { .. } && stage is .Looking { return }
+            s.upgrade.stage = stage.clone()
+        }
+        .Looked { at_s, made_s } => { s.upgrade.looked_s = at_s; s.upgrade.made_s = made_s }
+        .Told { words } => s.notice = words.clone()
+    }
+}
+
+/// Whether the window can close now to change over. It asks what closing always asks, and a person who keeps
+/// something keeps this version too. A window that closes while `wanted` is set changes over.
+pub fn State.close_to_upgrade(mut s: State) -> bool {
+    if !s.upgrade.asking {
+        s.upgrade.asking = true
+        return s.gate(.Quit) is .Some(_) && s.ask_to_quit() && s.ask_to_quit_keys()
+    }
+    if s.files.ask is .None && s.files.go is .None && s.terminal.ask is .None && !s.terminal.quit_now && !s.key_shelf.ask_quit && !s.key_shelf.waiting_sign_out {
+        s.upgrade.asking = false
+        s.upgrade.wanted = false
+    }
+    false
+}

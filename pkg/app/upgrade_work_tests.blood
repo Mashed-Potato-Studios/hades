@@ -1,0 +1,103 @@
+/// Looking for a new version and fetching it, with a folder in place of the site and a key made for the test.
+namespace hades.app
+
+priv const UW_SECRET: str = "abcdefghijklmnopqrstuvwxyz234567"
+/// Reads curl's own file from standard input and answers from the folder `site` beside the program.
+priv const UW_CURL: str = "#!/bin/sh\ncfg=$$(cat)\nurl=$$(printf '%s\\n' \"$$cfg\" | sed -n 's|^url = \"http://[^/]*\\(.*\\)\"$$|\\1|p')\nout=$$(printf '%s\\n' \"$$cfg\" | sed -n 's|^output = \"\\(.*\\)\"$$|\\1|p')\necho \"$$url\" >> \"$${0%/*}/asked\"\nif [ -f \"$${0%/*}/site$$url\" ]; then cp \"$${0%/*}/site$$url\" \"$$out\"; printf 200; else printf 404; exit 22; fi\n"
+
+priv fn uw_shell(root: str, script: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let spec = hades.engine.RunSpec { program: "/bin/sh", args: ["-ec", script.clone()], cwd: root.clone(), env: ["PATH=/usr/bin:/bin"], timeout_ns: 30_000_000_000 }
+    if hades.engine.run_streaming(spec, { _ => true })? != .Exited(0) { fail std.sys.IoError { kind: .Invalid, path: script.clone() } }
+}
+
+/// A site with version 0.1.4 for one person, signed with a new key, and an installed 0.1.3.
+priv fn uw_place(root: str) -> Looker needs { std.sys.Process, std.sys.Clock, std.sys.Fs, charon.crypto.System } fails { std.sys.IoError } {
+    uw_shell(root, "mkdir -p site/i/$UW_SECRET site/f/x made/hades data .local/bin .local/share/hades-app/0.1.3; printf '#!/bin/sh\n' > made/hades/hades; chmod 755 made/hades/hades; tar -czf site/f/x/hades.tar.gz -C made hades; openssl genrsa -out key.pem 2048 2>/dev/null; openssl rsa -in key.pem -noout -modulus 2>/dev/null | sed 's/^Modulus=//' | tr A-F a-f > modulus")?
+    std.sys.write_text("$root/curl", UW_CURL)?
+    uw_shell(root, "chmod 755 curl")?
+    uw_newest(root, "newest.json", "preview", "0.1.4")?
+    let hex = std.sys.Fs.read_text("$root/modulus") ?? ""
+    let n: Vec<u8> = std.enc.hex_decode_vec(hex.trim()) ?? []
+    Looker { dir: "$root/data", version: "0.1.3", system: "linux-x64", unit: .Some("$root/.local/bin/hades"), keys: [hades.update.PublicKey { n }], curl: "$root/curl", checks_mac: false }
+}
+
+priv fn uw_newest(root: str, name: str, channel: str, version: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, charon.crypto.System } fails { std.sys.IoError } {
+    let file = std.sys.Fs.read("$root/site/f/x/hades.tar.gz")?
+    let sha = std.enc.hex_32(charon.crypto.sha256(file.view_of()))
+    let n = hades.update.Newest { channel: channel.clone(), version: version.clone(), commit: "abc", made: "2026-12-26T10:00:00Z", from: "0.1.0", news: ["Faster."], files: [hades.update.NewFile { system: "linux-x64", path: "/f/x/hades.tar.gz", size: file.len(), sha256: sha }] }
+    std.sys.write_text("$root/site/i/$UW_SECRET/$name", std.json.encode(n))?
+    uw_shell(root, "openssl dgst -sha256 -sign key.pem -out site/i/$UW_SECRET/$name.sig site/i/$UW_SECRET/$name")?
+}
+
+priv fn uw_link() -> str { "http://127.0.0.1:1/i/$UW_SECRET" }
+
+/// Every stage told, in order.
+priv fn uw_look(l: Looker) -> Vec<UpgradeStage> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System } {
+    let w = new_wires()
+    look_once(l, w, uw_link())
+    let told: Vec<UpgradeStage> = []
+    loop { match w.news.recv_timeout(1_000_000) { .Ok(.Upgrade(.Stage(stage))) => told.push(stage), .Ok(_) => {}, .Err(_) => break } }
+    drop_wires(move w)
+    told
+}
+
+priv fn uw_last(told: Vec<UpgradeStage>) -> UpgradeStage { if told.is_empty() { .Rest } else { told[told.len() - 1].clone() } }
+
+priv fn uw_failed(stage: UpgradeStage) -> str { match stage { .Failed { why } => why.clone(), _ => "" } }
+
+test "a look fetches a newer version once, keeps it, and forgets older ones" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test, charon.crypto.System } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-look")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let l = uw_place(root)?
+        std.sys.Fs.make_dir_all("$root/data/updates/ready-0.1.2/hades")?
+        let first = uw_look(l)
+        assert first[0] is .Looking
+        assert uw_last(first) == .Ready { version: "0.1.4", news: ["Faster."] }
+        assert std.sys.Fs.exists("$root/data/updates/ready-0.1.4/hades/hades")?
+        assert !std.sys.Fs.exists("$root/data/updates/ready-0.1.2")?
+        assert !std.sys.Fs.exists("$root/data/updates/0.1.4.part")?
+        assert uw_last(uw_look(l)) is .Ready { .. }
+        let asked = std.sys.Fs.read_text("$root/asked")?
+        assert std.text.split(asked, "\n").filter({ a => a.starts_with("/f/") }).len() == 1
+        // A version that did not start is not offered again, and the same version is nothing new.
+        std.sys.write_text("$root/data/updates/refused", "0.1.4\n")?
+        assert uw_last(uw_look(l)) is .Rest
+        assert uw_last(uw_look(Looker { version: "0.1.4", ..l.clone() })) is .Rest
+    }
+}
+
+test "a changed file, a wrong signature and a closed invite each say why" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test, charon.crypto.System } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-look")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let l = uw_place(root)?
+        uw_shell(root, "cp site/f/x/hades.tar.gz whole; tail -c 100 whole | tr 'a-z' 'b-za' > end; head -c $$(($$(wc -c < whole) - 100)) whole > site/f/x/hades.tar.gz; cat end >> site/f/x/hades.tar.gz")?
+        assert uw_failed(uw_last(uw_look(l))).contains("damaged")
+        assert !std.sys.Fs.exists("$root/data/updates/ready-0.1.4")?
+        uw_shell(root, "cp whole site/f/x/hades.tar.gz; echo ' ' >> site/i/$UW_SECRET/newest.json")?
+        assert uw_failed(uw_last(uw_look(l))).contains("signature")
+        uw_shell(root, "rm site/i/$UW_SECRET/newest.json")?
+        assert uw_failed(uw_last(uw_look(l))).contains("no longer works")
+        assert uw_failed(uw_last(uw_look(Looker { curl: "$root/nothing", ..l.clone() }))).contains("curl")
+    }
+}
+
+test "nightly versions need an invite for them, and a Hades out of place says so" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Test, charon.crypto.System } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-look")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let l = uw_place(root)?
+        let none = match try newest_at(l, uw_link(), "nightly") { .Err(.Why { why }) => why, .Ok(_) => "" }
+        uw_newest(root, "nightly.json", "nightly", "0.1.5-nightly.20261226")?
+        let w = new_wires()
+        assert none.contains("no nightly versions")
+        assert (find_upgrade(l, w, uw_link(), "nightly") ?? UpgradeStage.Rest) is .Ready { .. }
+        let away = find_upgrade(Looker { unit: .None, ..l.clone() }, w, uw_link(), "preview") ?? UpgradeStage.Rest
+        assert away is .ByHand { .. }
+        drop_wires(move w)
+    }
+}

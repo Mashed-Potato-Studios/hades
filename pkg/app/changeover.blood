@@ -1,0 +1,239 @@
+/// Putting a new version in the place of the old one, and back when it does not start. The new version's own program
+/// does this as `hades --change-over OLD NEW DATA VERSION`, after the old one has closed.
+namespace hades.app
+
+/// `old` is what is replaced: `Hades.app` on a Mac, on Linux the link `~/.local/bin/hades`. `new` is the fetched
+/// `Hades.app`, or the fetched folder with the program `hades` in it.
+@derive(Eq, Show)
+pub struct Change { pub old: str, pub new: str, pub data: str, pub version: str }
+
+/// How long the old one may take to close, and the new one to show its window.
+pub struct Patience { pub close_ns: u64 = 60_000_000_000, pub start_ns: u64 = 30_000_000_000 }
+
+priv const CHANGE_FLAG: str = "--change-over"
+priv const CHANGE_STEP_MS: i64 = 100
+/// What is copied before a new version may touch it. The two files beside the database belong to it.
+priv const KEPT_DATA: [str; 5] = ["hades.db", "hades.db-wal", "hades.db-shm", "settings.json", "workspaces.json"]
+
+/// Starts a program that lives on when this one ends, in a group of its own, and writes its number to a file.
+priv const START_APART: str = "f=$$0; if command -v setsid >/dev/null 2>&1; then setsid \"$$@\" </dev/null >/dev/null 2>&1 & else set -m; \"$$@\" </dev/null >/dev/null 2>&1 & fi; echo $$! > \"$$f\""
+
+pub fn change_args(c: Change) -> Vec<str> { [CHANGE_FLAG.clone(), c.old.clone(), c.new.clone(), c.data.clone(), c.version.clone()] }
+
+/// The change the command line asks for.
+pub fn change_asked(args: Vec<str>) -> Option<Change> {
+    if args.len() != 5 || args[0] != CHANGE_FLAG { return .None }
+    .Some(Change { old: args[1].clone(), new: args[2].clone(), data: args[3].clone(), version: args[4].clone() })
+}
+
+priv fn is_app(unit: str) -> bool { unit.ends_with(".app") }
+
+/// The program inside an app, a fetched folder, or the link itself.
+pub fn program_in(unit: str, folder: bool) -> str { if is_app(unit) { "$unit/Contents/MacOS/Hades" } else if folder { "$unit/hades" } else { unit.clone() } }
+
+/// What a change replaces, from the path of the running program, or none when Hades was not installed the usual way.
+/// macOS runs a freshly downloaded app from a moved read-only place until it has been dragged to Applications.
+pub fn installed_unit(program: str, home: str) -> Option<str> {
+    let inside = "/Contents/MacOS/Hades"
+    if program.ends_with(inside) && !program.contains("/AppTranslocation/") {
+        let unit = program[0..program.len() - inside.len()].clone()
+        return if is_app(unit) { .Some(unit) } else { .None }
+    }
+    if !home.is_empty() && program.starts_with("$home/.local/share/hades-app/") && program.ends_with("/hades") { return .Some("$home/.local/bin/hades") }
+    .None
+}
+
+/// Whether files can be made beside what a change replaces.
+pub fn can_change(unit: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let try_dir = "${parent_folder(unit)}/.hades-try-${std.sys.Process.pid()}"
+    try {
+        std.sys.Fs.create_dir(try_dir)?
+        std.sys.Fs.remove_tree(try_dir)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Starts `program` apart from this one and gives its process number.
+pub fn start_apart(program: str, args: Vec<str>, folder: str) -> Option<u64> needs { std.sys.Process, std.sys.Fs } {
+    let file = "$folder/pid"
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", START_APART, file.clone(), program.clone()] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    try {
+        let _ = std.sys.Process.run_status(cmd)?
+        .Some(std.text.parse_u64(std.sys.Fs.read_text(file)?.trim())?)
+    } catch { _ => .None }
+}
+
+priv fn alive(pid: u64) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid, 0)) is .Ok(_) }
+
+priv fn stop_program(pid: u64) needs { std.sys.Process, std.sys.Clock } {
+    for signal in [15i32, 9i32] {
+        let _ = try std.sys.Process.kill(pid, signal)
+        for _ in 0..50u64 {
+            if !alive(pid) { return }
+            std.sys.Clock.sleep(std.time.millis(CHANGE_STEP_MS))
+        }
+    }
+}
+
+/// Waits until no Hades uses the data folder.
+priv fn wait_closed(data: str, ns: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let end = std.sys.Clock.now() + ns
+    loop {
+        let free = try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$data/lock"), .ReadWriteCreate, 0o600)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if free { return true }
+        if std.sys.Clock.now() >= end { return false }
+        std.sys.Clock.sleep(std.time.millis(CHANGE_STEP_MS))
+    }
+}
+
+/// Copies the person's data aside, for the way back. Copies of earlier changes go.
+priv fn keep_data(c: Change) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = "${c.data}/updates"
+    for e in std.sys.Fs.list(folder)? { if e.name.starts_with("before-") { std.sys.Fs.remove_tree("$folder/${e.name}")? } }
+    let to = "$folder/before-${c.version}"
+    std.sys.Fs.create_dir_mode(to, 0o700)?
+    for name in KEPT_DATA {
+        if std.sys.Fs.exists("${c.data}/$name")? { let _ = std.sys.Fs.copy_file("${c.data}/$name", "$to/$name")? }
+    }
+}
+
+/// Puts the person's data back as it was before the change.
+priv fn put_data_back(c: Change) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = "${c.data}/updates/before-${c.version}"
+    for name in KEPT_DATA {
+        if std.sys.Fs.exists("$from/$name")? { let _ = std.sys.Fs.copy_file("$from/$name", "${c.data}/$name")? }
+        else if std.sys.Fs.exists("${c.data}/$name")? { std.sys.Fs.remove("${c.data}/$name")? }
+    }
+}
+
+/// Moves a folder, or copies it when it lies on another disk.
+priv fn bring(from: str, to: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(to)? { std.sys.Fs.remove_tree(to)? }
+    if (try std.sys.Fs.rename(from, to)) is .Ok(_) { return }
+    let spec = hades.engine.RunSpec { program: "/bin/cp", args: ["-R", from.clone(), to.clone()], timeout_ns: 120_000_000_000 }
+    if hades.engine.run_streaming(spec, { _ => true })? != .Exited(0) { fail std.sys.IoError { kind: .Invalid, path: to.clone() } }
+}
+
+/// Points the link at `target` in one step.
+priv fn point_link(link: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let beside = "$link.new"
+    let _ = try std.sys.Fs.remove(beside)
+    std.sys.Fs.symlink(target, beside)?
+    std.sys.Fs.rename(beside, link)?
+}
+
+/// Puts the new version in place and gives what the way back needs: where the old app went, or where the link led.
+/// Both apps change names in one step of the system, so there is a whole Hades at every moment.
+priv fn put_in_place(c: Change) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    if is_app(c.old) {
+        let beside = "${parent_folder(c.old)}/.Hades-${c.version}.app"
+        bring(c.new, beside)?
+        std.sys.Fs.exchange(beside, c.old)?
+        return beside
+    }
+    let before = std.sys.Fs.read_link(c.old)?
+    let folder = "${parent_folder(parent_folder(before))}/${c.version}"
+    bring(c.new, folder)?
+    point_link(c.old, "$folder/hades")?
+    before
+}
+
+priv fn put_back(c: Change, way: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_app(c.old) {
+        std.sys.Fs.exchange(way, c.old)?
+        std.sys.Fs.remove_tree(way)?
+    } else { point_link(c.old, way)? }
+}
+
+/// Written by a version whose window has been drawn and whose data is open.
+pub fn say_started(data: str, version: str) needs { std.sys.Fs } {
+    let folder = "$data/updates"
+    let _ = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text("$folder/started", version)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// One small file of the updates folder, or empty.
+pub fn update_note(data: str, name: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text("$data/updates/$name")? } catch { _ => "" } }
+
+priv fn write_note(data: str, name: str, words: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.write_text("$data/updates/$name", words)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn wait_started(c: Change, pid: u64, ns: u64) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let end = std.sys.Clock.now() + ns
+    loop {
+        if update_note(c.data, "started").trim() == c.version { return true }
+        if !alive(pid) || std.sys.Clock.now() >= end { return false }
+        std.sys.Clock.sleep(std.time.millis(CHANGE_STEP_MS))
+    }
+}
+
+/// Starts the old version again and leaves words for it to say.
+priv fn start_old(c: Change, words: str) needs { std.sys.Process, std.sys.Fs } {
+    write_note(c.data, "told", words)
+    let _ = start_apart(program_in(c.old, false), [c.data.clone()], "${c.data}/updates")
+}
+
+/// On Linux the version before stays beside the new one until the next change. Older ones go.
+priv fn drop_older(c: Change, way: str) needs { std.sys.Fs } {
+    let before = parent_folder(way)
+    let all = parent_folder(before)
+    if !all.ends_with("/hades-app") { return }
+    let there = std.sys.Fs.list(all) ?? return
+    for e in there { if e.name != c.version && "$all/${e.name}" != before { let _ = try std.sys.Fs.remove_tree("$all/${e.name}") } }
+}
+
+/// The whole change. Returns whether the new version runs.
+pub fn change_over(c: Change, p: Patience) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    // Without the data folder to itself nothing is changed. The version stays ready for the next try.
+    if !wait_closed(c.data, p.close_ns) { return false }
+    if (try keep_data(c)) is .Err(_) {
+        start_old(c, "Version ${c.version} was not put in place, because your data could not be copied first. Check that the disk has free space.")
+        return false
+    }
+    let way = match try put_in_place(c) {
+        .Ok(way) => way,
+        .Err(_) => {
+            start_old(c, "Version ${c.version} could not be put in place. You still have the one before. Your download page has the new one.")
+            return false
+        }
+    }
+    let _ = try std.sys.Fs.remove("${c.data}/updates/started")
+    let pid = start_apart(program_in(c.old, false), [c.data.clone()], "${c.data}/updates")
+    if pid is .Some(n) && wait_started(c, n, p.start_ns) {
+        if is_app(c.old) { let _ = try std.sys.Fs.remove_tree(way) } else { drop_older(c, way) }
+        return true
+    }
+    if pid is .Some(n) { stop_program(n) }
+    let _ = wait_closed(c.data, p.close_ns)
+    let back = try { put_back(c, way)?; put_data_back(c)?; true } catch { std.sys.IoError { .. } => false }
+    write_note(c.data, "refused", "${update_note(c.data, "refused")}${c.version}\n")
+    start_old(c, if back { "Version ${c.version} did not start, so you have the one before again, with your data as it was." } else { "Version ${c.version} did not start, and not everything could be put back. Install Hades again from your download page." })
+    false
+}
+
+/// Starts the change after the window has closed and the data folder is free. When even that fails, this version
+/// starts again.
+pub fn begin_change(data: str, version: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let own = match try std.sys.Process.self_path() { .Ok(path) => path, .Err(_) => return }
+    let folder = "$data/updates"
+    if installed_unit(own, std.sys.Env.var("HOME") ?? "") is .Some(old) {
+        let new = fetched_unit("$folder/ready-$version", is_app(old))
+        let c = Change { old, new: new.clone(), data: data.clone(), version: version.clone() }
+        if start_apart(program_in(new, true), change_args(c), folder) is .Some(_) { return }
+    }
+    write_note(data, "told", "Version $version could not be put in place. Your download page has it.")
+    let _ = start_apart(own, [data.clone()], folder)
+}
