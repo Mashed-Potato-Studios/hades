@@ -7,16 +7,19 @@ priv const MAX_PHOTO_SIDE: u64 = 2_048
 priv const AVATAR_PIXELS: u64 = MAX_PHOTO_SIDE * MAX_PHOTO_SIDE
 /// 0.16 of 255 is 41, the grey the old picture decoder flattened transparency onto.
 priv const AVATAR_GREY: u32 = 0x0029_2929
-priv const GITHUB_AVATARS: str = "https://avatars.githubusercontent.com/u/"
+priv const GITHUB_AVATARS: str = "https://avatars.githubusercontent.com/"
 
+/// The address Hades asks for a picture, or empty. "u/" holds people and organizations, "in/" programs.
 priv fn avatar_address(source: str) -> str {
     if !source.starts_with(GITHUB_AVATARS) { return "" }
-    let rest = source[GITHUB_AVATARS.len()..]
+    let path = source[GITHUB_AVATARS.len()..]
+    let kind = if path.starts_with("u/") { "u/" } else if path.starts_with("in/") { "in/" } else { return "" }
+    let rest = path[kind.len()..]
     let id = rest[0..(rest.find("?") ?? rest.len())]
     if id.is_empty() || id.len() > 20 { return "" }
     let digits: [u8] = id
     for n in digits { if n < '0' || n > '9' { return "" } }
-    "$GITHUB_AVATARS$id?s=$AVATAR_SIZE"
+    "$GITHUB_AVATARS$kind$id?s=$AVATAR_SIZE"
 }
 
 /// Turns a picture into 96 by 96 straight RGBA, or `.None` when it is not one Hades will show.
@@ -91,6 +94,14 @@ pub fn Avatars.work(a: Avatars) needs { std.sys.Process, std.sys.Clock } {
     }
 }
 
+/// The person whose picture was asked for at exactly this address and is not here yet.
+priv fn photo_place(s: State, address: str) -> Option<u64> {
+    for i in 0..s.photos.len() {
+        if s.photos[i].address == address && s.photos[i].image.is_none() { return .Some(i) }
+    }
+    .None
+}
+
 pub fn Avatars.refresh(a: Avatars, mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost } {
     let source = s.auth.user().map { move u => u.picture } ?? ""
     let changed = s.avatar_source != source
@@ -98,15 +109,25 @@ pub fn Avatars.refresh(a: Avatars, mut r: ui.app.Runner<ui.app.Main, Msg>, mut s
         s.avatar_source = source.clone()
         if !source.is_empty() { let _ = a.requests.try_send(source.clone()) }
     }
+    for address in photos_wanted(s) {
+        s.photos.push(PersonPhoto { address: address.clone() })
+        let _ = a.requests.try_send(address.clone())
+    }
     let ready = a.results.try_recv().ok()
     let matching = ready is .Some(p) && p.source == source
-    if !changed && !matching { return }
+    let person: Option<u64> = match ready { .Some(p) => photo_place(s, p.source), .None => .None }
+    if !changed && !matching && person is .None { return }
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
     if move r.take_slot(ix) is .Some(w) {
-        if !s.avatar.is_none() { w.sh.release_image(s.avatar) }
-        s.avatar = match ready {
-            .Some(p) if matching => w.sh.upload_image(cut_round(p.rgba, AVATAR_SIZE), AVATAR_SIZE, AVATAR_SIZE)
-            _ => ui.ImageId.none()
+        if ready is .Some(p) && person is .Some(i) {
+            s.photos[i].image = w.sh.upload_image(cut_round(p.rgba, AVATAR_SIZE), AVATAR_SIZE, AVATAR_SIZE)
+        }
+        if changed || matching {
+            if !s.avatar.is_none() { w.sh.release_image(s.avatar) }
+            s.avatar = match ready {
+                .Some(p) if matching => w.sh.upload_image(cut_round(p.rgba, AVATAR_SIZE), AVATAR_SIZE, AVATAR_SIZE)
+                _ => ui.ImageId.none()
+            }
         }
         w.session.invalidate()
         r.restore_slot(ix, move w)

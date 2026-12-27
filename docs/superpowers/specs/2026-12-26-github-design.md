@@ -40,7 +40,7 @@
 
 - **The list.** Open pull requests of the project on show are a group of their own below the tasks: five, then **Show all**. One line with the title, one with the number and the most urgent of: a failed check, changes asked for, waits for checks, comments, approved, draft. A pull request of a task is not in this group; its task shows it.
 - **The page** takes the middle: title, number, author, branch it goes into, checks, conversation. The Change tool shows its files, from Git and not from the website, so it looks like every other change. Comments on a line are shown with file and line; pressing one shows that place. Resolved ones are folded.
-- Everything from GitHub is text from outside: cut, cleaned, shown without pictures, and links only open in the browser after a press.
+- Everything from GitHub is text from outside: cut, cleaned, shown without pictures that somebody put into it, and links only open in the browser after a press. A person's round picture is the exception: Hades builds its address itself from the number GitHub gives, asks only avatars.githubusercontent.com, and never sends the key there.
 - **News** comes once a minute while the window is in front, every five minutes otherwise, at once after an own action and with **Refresh**. GitHub's own words about waiting are obeyed. Without a connection the last state stays with its time, "Seen at 14:02".
 
 ## 5. Sending
