@@ -167,7 +167,7 @@ test "the file list notes new, deleted and renamed files" {
     assert says(s, dv_id(["diff"]).index(0).child("note")).starts_with("new")
 }
 
-test "a wheel over the rows scrolls down and sideways" {
+test "a wheel over the rows scrolls down" {
     let lines: Vec<str> = []
     for i in 0..60u64 { lines.push("line $i ${std.text.repeat("z", 120u64)}") }
     let s = dv_in_tool(dv_state(.Test, dv_file_diff("a.txt", lines), ""), .Change)
@@ -180,9 +180,6 @@ test "a wheel over the rows scrolls down and sideways" {
     w.input_with(mut x, .Wheel { x: r.x + r.w * 0.5, y: r.y + 20.0, dy: 80.0 }, dv_show, dv_take)
     let _ = w.step_with(x, mut sh, ui.OutlineText {}, dv_show)
     assert x.s.change.rows_scroll > 0.0
-    w.input_with(mut x, .Wheel { x: r.x + r.w * 0.5, y: r.y + 20.0, dx: 72.0, dy: 0.0 }, dv_show, dv_take)
-    let _ = w.step_with(x, mut sh, ui.OutlineText {}, dv_show)
-    assert x.s.change.scroll_x > 0.0
     let got = x.sent.any { m => m is .Change(.Scroll { .. }) }
     assert got
 }
@@ -242,31 +239,64 @@ test "a hunk colours each file by its ending and keeps removed and added lexers 
     assert !line.runs.is_empty() && line.runs[0].tone is .Plain
 }
 
-test "long lines scroll sideways together while line numbers stay and a tab is four spaces" {
-    let long = "let veryLongName = \"${std.text.repeat("x", 120u64)}\""
-    let s = dv_in_tool(dv_state(.Test, dv_file_diff("a.swift", ["\t$long"]), ""), .Change)
-    let row = s.change.rows[2]
-    assert row.text.starts_with("    let veryLongName")
-    let before = dv_scene(s, 1360.0, 860.0)
-    let line_id = dv_id(["diff"]).index(2)
-    assert says(s, line_id.child("num")).starts_with("1")
-    assert says(s, line_id.child("text").child("text")).starts_with("    ")
-    assert !says(s, line_id.child("text").child("text")).contains("let")
-    assert says(s, line_id.child("text").child("run_1")).starts_with("let")
-    let _ = update(mut s, .Change(.Scroll { dx: 72.0, dy: 0.0, view_h: 600.0 }))
-    assert s.change.scroll_x > 0.0
-    let _ = update(mut s, .Change(.Scroll { dx: 72.0, dy: 0.0, view_h: 600.0 }))
-    let after = dv_scene(s, 1360.0, 860.0)
-    assert says(s, line_id.child("num")).starts_with("1")
-    let shown_after = says(s, line_id.child("text").child("text"))
-    assert !shown_after.is_empty() && !shown_after.starts_with("    ")
-    let _ = before
-    let _ = after
+test "a long line shows its end below, under one number and sign, and a tab is four spaces" {
+    let words = std.text.join(["word$i" for i in 0..60u64], " ")
+    let s = dv_in_tool(dv_state(.Test, dv_file_diff("a.txt", ["\t$words", "last"]), ""), .Change)
+    let w = dv_scene(s, 1360.0, 860.0)
+    let row = dv_id(["diff"]).index(2)
+    assert says(s, row.child("num")).starts_with("1") && says(s, row.child("sign")).starts_with("+")
+    assert says(s, row.child("text").index(0).child("text")).starts_with("    word0")
+    let list = dv_rect(w, dv_id(["diff"]))
+    let tall = dv_rect(w, row)
+    let parts = (tall.h / DIFF_LINE_H).to_u64()
+    assert parts > 2u64 && (tall.h - parts.to_f32() * DIFF_LINE_H).abs() < 0.05
+    let all = ""
+    for i in 0..parts {
+        let id = row.child("text").index(i)
+        let part = dv_rect(w, id)
+        let words_at = dv_rect(w, id.child("text"))
+        std.test.assert_eq("row $i", part.y - tall.y, 2.0 + i.to_f32() * DIFF_LINE_H)
+        assert words_at.x + words_at.w <= list.x + list.w + 0.5
+        all.push(says(s, id.child("text")))
+    }
+    for i in 0..60u64 { assert all.contains("word$i") }
+    assert (dv_rect(w, dv_id(["diff"]).index(3)).y - (tall.y + tall.h)).abs() < 0.05
+}
+
+test "wheel, jump and a new width keep their place between wrapped lines, and one enormous line stays cheap" {
+    let lines: Vec<str> = ["$i ${std.text.repeat("word ", 100u64)}" for i in 0..50u64]
+    let two = "${dv_file_diff("a.txt", lines)}${dv_file_diff("b.txt", ["end"])}"
+    let s = dv_in_tool(dv_state(.Test, two, ""), .Change)
+    let tall = wrapped_offsets(s.change, 40u64)
+    let all = tall[tall.len() - 1u64]
+    assert all > s.change.offsets[s.change.offsets.len() - 1u64] * 5.0
+    let _ = update(mut s, .Change(.Scroll { dy: 100.0, view_h: 200.0, cols: 40 }))
+    assert (same_place(s.change.offsets, tall, s.change.rows_scroll) - 100.0).abs() < 0.1
+    let _ = update(mut s, .Change(.Scroll { dy: 1_000_000.0, view_h: 200.0, cols: 40 }))
+    assert (same_place(s.change.offsets, tall, s.change.rows_scroll) - (all - 200.0)).abs() < 0.5
+    let _ = update(mut s, .Change(.Jump { file: 1 }))
+    let head = s.change.entries[1].row
+    for cols in [20u64, 40u64, 100u64, 1000u64] {
+        let there = wrapped_offsets(s.change, cols)
+        assert (same_place(s.change.offsets, there, s.change.rows_scroll) - there[head]).abs() < 0.1
+    }
+    let huge = dv_in_tool(dv_state(.Test, dv_file_diff("a.txt", ["start ${std.text.repeat("ab;", 100_000u64)} finish"]), ""), .Change)
+    let first = dv_scene(huge, 1360.0, 860.0)
+    let nodes: u64 = 0
+    for i in 0..first.slab.v.decl.len() { if first.slab.v.decl.kind[i] is .Text { nodes += 1u64 } }
+    assert nodes < 400u64
+    let _ = update(mut huge, .Change(.Scroll { dy: 10_000_000.0, view_h: 300.0, cols: 40 }))
+    let end = dv_scene(huge, 1360.0, 860.0)
+    let line = dv_id(["diff"]).index(2).child("text")
+    let last = 0u64
+    for i in 0..10_000u64 { if end.rect_of(line.index(i)) is .Some(_) { last = i } }
+    assert last > 1_000u64 && says(huge, line.index(last).child("text")).contains("finish")
 }
 
 priv fn sample_diff() -> str {
     "diff --git a/a.txt b/a.txt\nindex 123..456 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@ note\n--- old\n+new\n same\n"
 }
+
 test "the diff shows file heads, counts, line numbers, signs and colours without raw headers" {
     let s = dv_in_tool(State { tasks: [a_task("t1")], open: "t1", diff: sample_diff(), ..a_state() }, .Change)
     let ground = dv_id(["diff"])
@@ -402,7 +432,7 @@ test "the change's real text builds fast and a scroll frame stays under budget" 
     let frame_ns: u64 = 1_000_000_000
     for _ in 0..3u64 {
         let frame_start = std.perf.now_ns()
-        let _ = update(mut scrolled, .Change(.Scroll { dx: 0.0, dy: 40.0, view_h: 700.0 }))
+        let _ = update(mut scrolled, .Change(.Scroll { dy: 40.0, view_h: 700.0, cols: 60 }))
         let _ = w.step_with(scrolled, mut sh, ui.OutlineText {}, draw)
         frame_ns = std.num.min(frame_ns, std.perf.now_ns() - frame_start)
     }

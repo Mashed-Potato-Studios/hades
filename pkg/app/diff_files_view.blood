@@ -1,15 +1,15 @@
 /// The change's rows, folds, scroll and file list, worked out in update and drawn with View.list.
 namespace hades.app
 
-/// Fixed row heights and one code column's advance in points.
+/// Row heights in points. A line too long for the tool takes several times its height.
 pub const DIFF_FILE_H: f32 = 32.0
 pub const DIFF_HUNK_H: f32 = 22.0
 pub const DIFF_LINE_H: f32 = 19.0
-pub const CODE_COL_W: f32 = 7.2
 priv const FILE_ROW_H: f32 = 26.0
 priv const TOOL_PAD_H: f32 = 30.0
 priv const CHANGE_GAP: f32 = 10.0
-priv const TOOL_INNER_WIDE: u64 = 1_000_000u64
+/// The line number and the sign before the code.
+priv const DIFF_NO_W: f32 = 52.0
 
 /// What messages from the Change tool do to its state.
 @derive(Copy, Eq, Show)
@@ -18,8 +18,9 @@ pub enum ChangeMsg {
     Fold { file: u64 }
     /// Scrolls the rows so the file at `file` is at the top.
     Jump { file: u64 }
-    /// Moves the rows by `dy` points and sideways by `dx` points; `view_h` is the list's height.
-    Scroll { dx: f32, dy: f32, view_h: f32 }
+    /// Moves the rows by `dy` points; `view_h` is the list's height and `cols` how many columns of
+    /// code it shows.
+    Scroll { dy: f32, view_h: f32, cols: u64 }
 }
 
 @derive(Copy, Eq, Show)
@@ -85,8 +86,9 @@ pub struct ChangeState {
     /// Files whose fold the person changed. A file is folded when it is in this list and is text,
     /// or is not in this list and is not text.
     pub folded: Vec<str> = []
+    /// How far down, counted as if no line were wrapped, so it holds at every width.
     pub rows_scroll: f32 = 0.0
-    pub scroll_x: f32 = 0.0
+    /// The bytes of the longest line.
     pub max_x: u64 = 0
     pub view_h: f32 = 0.0
     /// The last `WatchWork` task sent, or empty.
@@ -118,8 +120,7 @@ priv fn file_rows(fi: u64, f: DiffFile, is_folded: bool, note: str, mut max_x: u
                     got
                 }
             }
-            let chars = expanded.char_count()
-            if chars > max_x { max_x = chars }
+            if expanded.len > max_x { max_x = expanded.len }
             let num = if l.kind is .Removed {
                 if l.old_no > 0u64 { "${l.old_no}" } else { "" }
             } else if l.new_no > 0u64 { "${l.new_no}" } else { "" }
@@ -168,7 +169,7 @@ pub fn ChangeState.rebuilt(st: ChangeState, text: str, live: bool) -> ChangeStat
     let out = build_change(text, live, st.folded)
     ChangeState {
         source: st.source.clone(), watching: st.watching.clone(), rows_scroll: st.rows_scroll,
-        scroll_x: st.scroll_x, view_h: st.view_h, ..out
+        view_h: st.view_h, ..out
     }
 }
 
@@ -233,7 +234,7 @@ pub fn State.sync_change(mut s: State) {
                     let out = build_change("", false, s.change.folded.clone())
                     s.change = ChangeState {
                         source: s.change.source.clone(), watching: s.change.watching.clone(),
-                        rows_scroll: s.change.rows_scroll, scroll_x: s.change.scroll_x,
+                        rows_scroll: s.change.rows_scroll,
                         view_h: s.change.view_h, ..out
                     }
                 }
@@ -282,18 +283,41 @@ pub fn State.apply_change(mut s: State, m: ChangeMsg) {
             let row = s.change.entries[file].row
             if row < s.change.offsets.len() { s.change.rows_scroll = s.change.offsets[row] }
         }
-        .Scroll { dx, dy, view_h } => {
-            let total = if s.change.offsets.len() > 0u64 { s.change.offsets[s.change.offsets.len() - 1u64] } else { 0.0 }
+        .Scroll { dy, view_h, cols } => {
+            let offsets = wrapped_offsets(s.change, cols)
+            let total = if offsets.len() > 0u64 { offsets[offsets.len() - 1u64] } else { 0.0 }
             let vh = if view_h.is_finite() && view_h > 0.0 { view_h } else { 0.0 }
             if vh > 0.0 { s.change.view_h = vh }
             let max_y = clamp_f32(total - vh, 0.0, total)
-            let y0 = clamp_f32(s.change.rows_scroll, 0.0, max_y)
-            s.change.rows_scroll = clamp_f32(y0 + (if dy.is_finite() { dy } else { 0.0 }), 0.0, max_y)
-            let max_px = s.change.max_x.to_f32() * CODE_COL_W
-            let x0 = clamp_f32(s.change.scroll_x, 0.0, max_px)
-            s.change.scroll_x = clamp_f32(x0 + (if dx.is_finite() { dx } else { 0.0 }), 0.0, max_px)
+            let y0 = clamp_f32(same_place(s.change.offsets, offsets, s.change.rows_scroll), 0.0, max_y)
+            let y = clamp_f32(y0 + (if dy.is_finite() { dy } else { 0.0 }), 0.0, max_y)
+            s.change.rows_scroll = same_place(offsets, s.change.offsets, y)
         }
     }
+}
+
+/// Where each row starts when lines break after `cols` columns of code.
+pub fn wrapped_offsets(st: ChangeState, cols: u64) -> Vec<f32> {
+    if st.max_x <= cols { return st.offsets.clone() }
+    let out: Vec<f32> = [0.0]
+    let y: f32 = 0.0
+    for r in st.rows {
+        y += if r.kind is .Line { r.height * parts_in(r.text, cols).to_f32() } else { r.height }
+        out.push(y)
+    }
+    out
+}
+
+/// The place `y` of one layout in another layout of the same rows.
+// ponytail: f32, so inside a single line of thousands of rows far down a huge change small wheel
+// steps are rounded. Keep the row and the points inside it apart if that is ever felt.
+priv fn same_place(from: Vec<f32>, to: Vec<f32>, y: f32) -> f32 {
+    if from.len() < 2u64 || from.len() != to.len() { return y }
+    let (at, _) = list_window(from, y, 0.0, 0.0)
+    let i = at.first
+    let tall = from[i + 1u64] - from[i]
+    let share = if tall > 0.0 { -at.top / tall } else { 0.0 }
+    to[i] + share * (to[i + 1u64] - to[i])
 }
 
 /// The rows visible in `room` points from `scroll_y`, and the clamped scroll offset. `view_h` is the list's
@@ -372,25 +396,48 @@ priv fn draw_hunk_row(row: DiffRow, ix: u64, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_code_runs(row: DiffRow, skip: u64, mut v: ui.View<Msg>) {
-    let lead = char_byte(row.text, skip)
-    v.row("text", ui.Box { w: .Fixed { pt: TOOL_INNER_WIDE.to_f32() }, h: .Hug, gap: 0.0, align: .Start }) { mut v =>
-        let shown = 0u64
-        for ri in 0..row.runs.len() {
-            let run = row.runs[ri]
-            if run.end <= lead { continue }
-            let from = if run.start < lead { lead } else { run.start }
-            if from >= run.end { continue }
-            let piece: view str = row.text[from..run.end]
-            let st = ink(mut v, tone_color(run.tone), 12.0, ui.FACE_MONO)
-            let key = if shown == 0u64 { "text" } else { "run_$shown" }
-            v.text_box(key, piece, .Hug, .Hug, st)
-            shown += 1u64
+/// The coloured runs of `row` between two bytes of its text.
+priv fn draw_code_runs(row: DiffRow, start: u64, end: u64, mut v: ui.View<Msg>) {
+    let shown = 0u64
+    for run in row.runs {
+        let from = std.num.max(run.start, start)
+        let to = std.num.min(run.end, end)
+        if from >= to { continue }
+        let piece: view str = row.text[from..to]
+        let st = ink(mut v, tone_color(run.tone), 12.0, ui.FACE_MONO)
+        let key = if shown == 0u64 { "text" } else { "run_$shown" }
+        v.text_box(key, piece, .Hug, .Hug, st)
+        shown += 1u64
+    }
+}
+
+/// A long line as several rows. `top` is where the line starts in the list. Only the parts in sight
+/// are drawn, so one enormous line stays cheap.
+priv fn draw_code_parts(row: DiffRow, seen: SeenRows, top: f32, mut v: ui.View<Msg>) {
+    let before = std.f32.floor(clamp_f32(-top / DIFF_LINE_H, 0.0, 1_000_000.0)).to_u64()
+    let until = std.f32.floor(clamp_f32((seen.room - top) / DIFF_LINE_H, 0.0, 1_000_000.0)).to_u64() + 1u64
+    v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        v.rect("before", ui.Box { w: .Fill, h: .Fixed { pt: before.to_f32() * DIFF_LINE_H } })
+        let at = 0u64
+        let n = 0u64
+        while at < row.text.len && n <= until {
+            let (stop, next) = next_part(row.text, at, seen.cols)
+            if n >= before {
+                v.row_ix(n, ui.Box { w: .Fill, h: .Fixed { pt: DIFF_LINE_H }, gap: 0.0, align: .Start }) { mut v =>
+                    draw_code_runs(row, at, stop, mut v)
+                }
+            }
+            n += 1u64
+            at = next
         }
     }
 }
 
-priv fn draw_code_row(row: DiffRow, ix: u64, skip: u64, mut v: ui.View<Msg>) {
+/// What the list shows: its height in points and the columns of code beside the numbers.
+@derive(Copy)
+priv struct SeenRows { room: f32, cols: u64 }
+
+priv fn draw_code_row(row: DiffRow, ix: u64, seen: SeenRows, top: f32, tall: f32, mut v: ui.View<Msg>) {
     let bg_st = match row.line {
         .Added => v.style(ui.Style { bg: .Some(tint(added(), 0.10)), pad: ui.Insets.xy(0.0, 2.0) })
         .Removed => v.style(ui.Style { bg: .Some(tint(removed(), 0.10)), pad: ui.Insets.xy(0.0, 2.0) })
@@ -400,36 +447,41 @@ priv fn draw_code_row(row: DiffRow, ix: u64, skip: u64, mut v: ui.View<Msg>) {
     let sign_color = match row.line { .Added => added(), .Removed => removed(), _ => muted() }
     let num_st = v.style(ui.Style { color: .Some(muted().with_alpha(0.7)), font: ui.Font.aligned(12.0, ui.FACE_MONO, ui.TextAlign.Right) })
     let sign_st = ink(mut v, sign_color, 12.0, ui.FACE_MONO)
-    v.row_ix(ix, ui.Box { w: .Fill, h: .Fixed { pt: row.height }, gap: 0.0, align: .Start, style: bg_st }) { mut v =>
+    v.row_ix(ix, ui.Box { w: .Fill, h: .Fixed { pt: tall }, gap: 0.0, align: .Start, style: bg_st }) { mut v =>
         v.text_box("num", row.num, .Fixed { pt: 40.0 }, .Hug, num_st)
         v.text_box("sign", sign, .Fixed { pt: 12.0 }, .Hug, sign_st)
-        draw_code_runs(row, skip, mut v)
+        if tall > row.height { draw_code_parts(row, seen, top, mut v) } else {
+            v.row("text", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start }) { mut v =>
+                draw_code_runs(row, 0u64, row.text.len, mut v)
+            }
+        }
     }
 }
 
-priv fn draw_diff_row(s: State, ix: u64, skip: u64, mut v: ui.View<Msg>) {
+priv fn draw_diff_row(s: State, ix: u64, seen: SeenRows, top: f32, tall: f32, mut v: ui.View<Msg>) {
     let row = s.change.rows[ix]
     match row.kind {
         .File => draw_file_head_row(s, row, ix, mut v)
         .Hunk => draw_hunk_row(row, ix, mut v)
-        .Line => draw_code_row(row, ix, skip, mut v)
+        .Line => draw_code_row(row, ix, seen, top, tall, mut v)
     }
 }
 
-priv fn draw_rows_list(s: State, list_h: f32, mut v: ui.View<Msg>) {
+priv fn draw_rows_list(s: State, w: f32, list_h: f32, mut v: ui.View<Msg>) {
+    let ten = v.measure_text("0000000000", ui.Font.sized(12.0, ui.FACE_MONO))
+    let code_w = w - TOOL_PAD_X * 2.0 - DIFF_NO_W
+    let cols = if ten > 0.0 { std.f32.floor(std.num.max(10.0, code_w) * 10.0 / ten).to_u64() } else { 80u64 }
+    let offsets = wrapped_offsets(s.change, cols)
     // The seen height is old once the window or the tool changes size. `list_h` is never too small.
     let vh = if s.change.view_h > 0.0 { std.num.min(s.change.view_h, list_h) } else { list_h }
-    let (at, _y) = list_window(s.change.offsets, s.change.rows_scroll, vh, list_h)
-    let skip = (s.change.scroll_x / CODE_COL_W).to_u64()
+    let (at, y) = list_window(offsets, same_place(s.change.offsets, offsets, s.change.rows_scroll), vh, list_h)
+    let seen = SeenRows { room: list_h, cols }
     v.list("diff", ui.Box { w: .Fill, h: .Fill }, at, |mut v| {
-        for i in at.first..at.end { draw_diff_row(s, i, skip, mut v) }
+        for i in at.first..at.end { draw_diff_row(s, i, seen, offsets[i] - y, offsets[i + 1u64] - offsets[i], mut v) }
     })
     v.on_input { move e =>
         match e.kind {
-            .Wheel { dx, dy, .. } => {
-                let shift = e.mods.shift && dx == 0.0
-                .Send(.Change(.Scroll { dx: if shift { dy } else { dx }, dy: if shift { 0.0 } else { dy }, view_h: e.rect.h }))
-            }
+            .Wheel { dy, .. } => .Send(.Change(.Scroll { dy, view_h: e.rect.h, cols })),
             _ => .Pass,
         }
     }
@@ -470,7 +522,6 @@ priv fn draw_file_index(entries: Vec<FileEntry>, files_h: f32, mut v: ui.View<Ms
 
 /// Draws the change's live note, file list, rows and empty message in the Change tool.
 pub fn draw_change_body(s: State, live: bool, empty: bool, message: str, w: f32, h: f32, mut v: ui.View<Msg>) {
-    let _ = w
     let entries = s.change.entries
     let inner_h = std.num.max(0.0, h - TOOL_PAD_H)
     let live_h = if live { 18.0 } else { 0.0 }
@@ -489,6 +540,6 @@ pub fn draw_change_body(s: State, live: bool, empty: bool, message: str, w: f32,
             v.text_box("empty", message, .Fill, .Hug, quiet)
         }
     } else {
-        draw_rows_list(s, list_h, mut v)
+        draw_rows_list(s, w, list_h, mut v)
     }
 }
