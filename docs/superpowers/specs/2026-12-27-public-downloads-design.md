@@ -51,7 +51,7 @@ Not done: a last full run of `pkg/app` after that fix, looking at the new screen
 5. Read the whole change once more: `git diff main...blood-orca-coding-agent`.
 6. Make it version 0.1.9: `VERSION` in `pkg/app/version.blood`, a new `site/new/0.1.9.md`, and the test in `pkg/site/read_tests.blood` that names 0.1.8.
 7. Merge into `main` and push, when the owner says so.
-8. Build Linux x64 and ARM with `scripts/build-linux.sh VERSION COMMIT DAY OUT` in Ubuntu 24.04, from the same commit the Mac will use. The desktop is x64. How the ARM file of 0.1.8 was built is not written down here; `scripts/linux-ready.sh` knows ARM, but the build has to run on an ARM system or a container of one.
+8. Build Linux x64 and ARM with `scripts/build-linux.sh VERSION COMMIT DAY OUT` in Ubuntu 24.04, from the same commit the Mac will use. The desktop is x64. ARM is built on the same desktop in an emulated container (`podman run --arch arm64 docker.io/arm64v8/ubuntu:24.04`), which took about 20 minutes for 0.1.8.
 
 ### Only on the Mac
 
