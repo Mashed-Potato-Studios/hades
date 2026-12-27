@@ -1,15 +1,19 @@
 # Privacy
 
-Short version: Hades works on your computer. It sends your code to the model service you choose, and not to us.
+Short version: Hades works on your computer. It sends your code to the model service you choose, and to GitHub if you connect it. Nothing goes to us.
 
 ## What the app sends
 
 | When | To | What |
 | --- | --- | --- |
-| An agent works | The service of its model | The task, the agent's instructions, what it read in your project and what its commands answered. For some models also pictures of your app |
+| An agent works | The service of its model | The task, the agent's instructions, what it read in your project, what its commands answered, and the comments and failed checks you sent back. For some models also pictures of your app |
 | You connect a service or look at its models | That service | Your key or sign-in for that service, and nothing about your project |
 | You press Check model | That service | One short request that costs a few tokens |
 | You sign in with ChatGPT | OpenAI | The sign-in, and a random name for this installation |
+| You connect GitHub | GitHub | The sign-in. While Hades is open it then asks for news of your project's pull requests, every one to five minutes |
+| You put a project or a task on GitHub | GitHub | The commits and the text you saw before you pressed |
+| You look at a pull request | GitHub | A request for its content and for the pictures of the people in it |
+| You copy a project from the internet | The address you gave | What Git sends to fetch it |
 | You open a page in the Browser tool | That page | What every browser sends |
 | You allow a command to use the internet | Wherever the command goes | Whatever the command sends |
 
@@ -19,11 +23,11 @@ Hades has no counting, no advertising and no reports that send themselves.
 
 ## Accounts and teams
 
-You can use Hades without an account. If you sign in to a server that your team runs, that server knows your name, your email address, your picture and which teams you are in. Whoever runs it can read that. Pictures from GitHub are fetched from GitHub.
+You can use Hades without an account. If you sign in to a server that your team runs, that server knows your name, your email address, your picture and which teams you are in. Whoever runs it can read that. If your picture comes from GitHub, Hades fetches it there.
 
 ## What stays on your computer
 
-Settings, the log of every task and the agents' copies of your projects are in Hades' folder. Keys are in your computer's own key storage. [Help](/help/) says where, and how to remove it all.
+Settings, the log of every task and the agents' copies of your projects are in Hades' folder. Keys and sign-ins are in your computer's own key storage. [Help](/help/) says where, and how to remove it all.
 
 ## This website
 

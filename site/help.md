@@ -23,9 +23,9 @@ Without `bubblewrap` agents cannot run commands. There is no way around that, be
 
 ## The first start
 
-1. **Say who you are.** A name and a colour are enough. An account is optional.
+1. **Sign in to Hades, or skip it.** An account is optional.
 2. **Connect a model.** Agents need one to work. See below.
-3. **Open a project.** Choose a folder that uses Git. Agents work in a copy of their own, so your files stay as they are until you merge.
+3. **Add a project.** Create a new one, open a folder, or copy one from the internet. If the folder does not use Git yet, Hades can start it for you. Agents work in a copy of their own, so your files stay as they are until you merge.
 4. **Create a task.** Say what should be done, as you would to a colleague. An agent then writes the spec, which also names the command that tests your project. Check that command before you approve, because Hades tests the work with it.
 
 Hades does not run Git hooks. If your project relies on checks in hooks, put them in the test command too.
@@ -44,11 +44,28 @@ A Claude Pro or Max plan does not work here, because Anthropic does not allow it
 
 Agents use far more text than a chat does. Start with a small task and look at the cost at your service. In Settings you can limit the tokens for one task and for a whole day. When the day's limit is reached, nothing new starts, but work that has begun is finished.
 
+## GitHub
+
+You do not need GitHub. With it, a finished task can become a pull request instead of a merge on your computer.
+
+1. In Settings press **Connect GitHub**, then **Copy code and open GitHub**. Enter the code there.
+2. On GitHub choose the projects Hades may use. **Choose projects on GitHub** brings you back to that choice.
+3. When a task reaches Merge, press **Open a pull request**. You see the title, the text, the branch and the number of files before anything is sent.
+4. The pull request then shows its checks and comments in Hades. Tick what should be fixed and press **Send back to the team**.
+5. When the work is ready again, press **Update pull request**. When GitHub allows it, merge from the same page.
+
+A project that is not on GitHub yet can go there with **Put on GitHub**. It is private unless you change that.
+
+**Keep fixing by itself** is a switch on a task's pull request, off at first. With it on, failed checks and comments by members of the project go back to the team without a press, up to three times. You still send the result.
+
+To end it, press **Disconnect** in Settings. Hades then opens GitHub's page, where you can take the permission away as well.
+
 ## What you decide
 
 - **Spec.** An agent writes down what finished means. You approve it, change it or send it back.
 - **Network.** When an agent needs the internet for a command, you see the exact command and allow it once, or refuse.
 - **Merge.** You see every changed line and the test result. Nothing reaches your branch before you press Merge.
+- **GitHub.** Sending, answering, approving and merging there each wait for your press.
 
 You can also send a message while an agent works, or press **Take over** and do a step yourself.
 
@@ -75,11 +92,11 @@ You can also send a message while an agent works, or press **Take over** and do 
 | Mac | `~/Library/Application Support/Hades` |
 | Linux | `~/.local/share/hades` |
 
-It holds the settings, the log of every task and the agents' copies of your projects. Your keys are not in it. They are in your computer's own key storage, under the name `hades`.
+It holds the settings, the log of every task and the agents' copies of your projects. Your keys are not in it. They are in your computer's own key storage, under the name `hades`, together with your sign-ins.
 
 ## Remove Hades
 
-1. In Settings, disconnect every service. That removes its key from this computer.
+1. In Settings, disconnect every service and GitHub. That removes their keys and sign-ins from this computer.
 2. Close Hades.
 3. On a Mac, move Hades from Applications to the Trash. On Linux, run `./install.sh remove`.
 4. Delete the folder named above if you want your settings and logs gone too. Work that you have not merged is in there, so look first.
