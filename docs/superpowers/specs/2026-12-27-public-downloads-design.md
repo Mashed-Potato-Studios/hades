@@ -1,6 +1,15 @@
 # Public downloads: design and what is left
 
-Written on 2026-12-27 to continue on the Linux desktop. The code is on the branch `blood-orca-coding-agent`. It is not in `main`, and nothing from it is online.
+**Done on 2026-12-27: Hades 0.1.9 is online, built from `aa97ba8`, and everything is in `main`.** Steps 1 to 13 below are done. Still to check by hand: step 14 (a fresh install without a link on a Mac and on Linux) and step 15 (an installed 0.1.8 is offered 0.1.9).
+
+What the release showed:
+
+- Vercel says a site is online a moment before the public address shows it. The release program now allows 30 seconds for that.
+- On Linux two tests of `pkg/release` fail, `release mac builds the given version` and `a nightly builds on both systems`. They need macOS and failed there before this work too.
+- Two drawing tests with a time limit fail on Linux while the computer is busy, and pass when it is not.
+- Do not run two `blood test` commands at once in one checkout on Linux. One of them can be refused.
+
+The rest is the plan as it was written.
 
 ## Decided
 
