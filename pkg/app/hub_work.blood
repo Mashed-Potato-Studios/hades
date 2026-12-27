@@ -5,6 +5,11 @@ namespace hades.app
 priv const MOVED_ON: str = "The task has moved on. Look at it again before you send it."
 /// What one item of `SentBack` may hold, in bytes. The rules in `hades.core` refuse more.
 priv const ITEM_MOST: u64 = 60_000
+/// What one press may hold in all, in bytes, so that a model can still read it.
+priv const ALL_MOST: u64 = 200_000
+/// What a log keeps at least, however much else is ticked.
+priv const LOG_LEAST: u64 = 2_000
+priv const TOO_MUCH: str = "This is too much at once. Choose fewer things."
 
 /// The end of `text` that fits in `most` bytes, never cut inside a character.
 priv fn end_that_fits(text: str, most: u64) -> str {
@@ -19,16 +24,30 @@ priv fn start_that_fits(text: str, most: u64) -> str {
     text[0u64..std.text.floor_char_boundary(text, most)].clone()
 }
 
+/// The bytes of every ticked comment and the person's own words.
+priv fn words_size(ask: BackAsk) -> u64 {
+    let n = ask.text.len
+    for it in ask.items { n += std.num.min(it.text.len, ITEM_MOST) }
+    n
+}
+
+/// The room of each log beside the comments: they share what is left.
+priv fn log_room(words: u64, checks: u64) -> u64 {
+    if checks == 0u64 { return 0u64 }
+    let left = if words < ALL_MOST { ALL_MOST - words } else { 0u64 }
+    std.num.min(ITEM_MOST, std.num.max(LOG_LEAST, left / checks))
+}
+
 /// A failed check as the team reads it. The log is cut first, from its beginning.
-priv fn check_item(c: SentCheck, log: str) -> hades.core.SentItem {
+priv fn check_item(c: SentCheck, log: str, most: u64 = ITEM_MOST) -> hades.core.SentItem {
     let text = if c.job > 0u64 {
         let head = "The check \"${c.name}\" failed (${c.words}). The end of its log:\n"
-        let room = if head.len < ITEM_MOST { ITEM_MOST - head.len } else { 0u64 }
+        let room = if head.len < most { most - head.len } else { 0u64 }
         "$head${end_that_fits(log, room)}"
     } else {
         "The check \"${c.name}\" failed.\n${c.words}\n${c.url}"
     }
-    hades.core.SentItem { id: c.id.clone(), who: c.name.clone(), place: "", text: start_that_fits(text, ITEM_MOST) }
+    hades.core.SentItem { id: c.id.clone(), who: c.name.clone(), place: "", text: start_that_fits(text, most) }
 }
 
 priv fn may_go_back(t: hades.core.Task, repo: str, number: u64) -> bool {
@@ -111,6 +130,8 @@ priv fn send_back(
         .Ok(t) => t,
         .Err(why) => { back_failed(w, ask, why); return }
     }
+    let words = words_size(ask)
+    if words > ALL_MOST { back_failed(w, ask, TOO_MUCH.clone()); return }
     let bring = ask.text.is_empty() && ask.items.is_empty() && ask.checks.is_empty()
     if bring && task is .None { back_failed(w, ask, MOVED_ON.clone()); return }
     let .Some(rg) = hub_origin_checked(w, ask.repo, to, "send_back", ask.press) else { return }
@@ -154,7 +175,7 @@ priv fn send_back(
     let items: Vec<hades.core.SentItem> = []
     for c in ask.checks {
         let log = if c.job > 0u64 { hades.github.GitHub.log_end(g.clone(), rg.name.clone(), c.job) } else { "" }
-        items.push(check_item(c, log))
+        items.push(check_item(c, log, log_room(words, ask.checks.len())))
     }
     for it in ask.items { items.push(hades.core.SentItem { text: start_that_fits(it.text, ITEM_MOST), ..it.clone() }) }
     match task {
