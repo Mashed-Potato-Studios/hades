@@ -242,7 +242,7 @@ test "two tasks run at once, one fails, and the other goes on" {
     }
 }
 
-test "two tasks of one teammate go one after the other" {
+test "tasks for the same teammate run at the same time, each with an agent of its own" {
     provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -250,25 +250,25 @@ test "two tasks of one teammate go one after the other" {
         defer std.sync.Channel.release(move events)
         let go = std.sync.Channel.unbounded<str>()
         defer std.sync.Channel.release(move go)
-        let (repo, dir, base) = lt_setup(tmp.path(), "place", 2u64, 5_000_000u64)?
-        let _ = lt_add(repo, base, "one", "One", "")?
-        let _ = lt_add(repo, base, "two", "Two", "")?
+        // No limit. In a task of its own each planner waits for a sign to go on.
+        let (repo, dir, base) = lt_setup(tmp.path(), "hold", 0u64, 0u64)?
+        for i in 0..8u64 { let _ = lt_add(repo, base, "w$i", "Wish $i", "")? }
         let w = new_wires()
         scope {
             let desk = fork { desk_part(dir, w) ?? false }
             let jobs: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
             for _ in 0..hades.core.MAX_AT_ONCE { jobs.push_linear(fork { lt_worker(dir, w, events, go) ?? false }) }
             jobs.push_linear(fork { lt_errands(dir, w, events, go) ?? false })
-            assert lt_wait("one", .Spec, .WaitingForPerson, 8_000u64)
-            assert lt_wait("two", .Spec, .WaitingForPerson, 8_000u64)
-            let lines = lt_drain(events)
-            let active = 0i64
-            let most = 0i64
-            for line in lines {
-                if line.starts_with("start:") { active += 1i64 } else if line.starts_with("end:") { active -= 1i64 }
-                if active > most { most = active }
+            let agents: Vec<str> = []
+            for i in 0..8u64 {
+                assert lt_wait("w$i", .Spec, .Running, 8_000u64)
+                let who = lt_task("w$i").owner_of(.Spec).id
+                assert hades.core.job_of(who) == "planner" && !agents.contains(who.clone())
+                agents.push(who)
             }
-            assert most == 1i64 && lines.len() == 4u64
+            assert agents.contains("planner") && agents.contains("planner-8")
+            for _ in 0..8u64 { let _ = go.try_send("go") }
+            for i in 0..8u64 { assert lt_wait("w$i", .Spec, .WaitingForPerson, 8_000u64) }
             let _ = w.commands.try_send(.Quit)
             assert desk.join_ok()
             for j in move jobs { assert std.tasks.Task.join_ok<bool>(move j) }

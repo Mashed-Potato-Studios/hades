@@ -1,0 +1,71 @@
+/// Other agents with the same job: who may join, and that nobody checks work of their own.
+namespace hades.core
+
+priv fn joins(s: Station, id: str) -> Event { ev(engine(), .OwnerChanged { station: s, owner: agent(id) }) }
+
+test "an agent's ID holds its job and its number" {
+    assert job_and_number("builder") == ("builder", 1) && job_and_number("back_end-12") == ("back_end", 12)
+    for odd in ["builder-1", "builder-02", "builder-x", "-2", "a-b-2", ""] { assert job_and_number(odd) == (odd.clone(), 1) }
+    assert worker_id("builder", 1) == "builder" && worker_id("builder", 3) == "builder-3"
+}
+
+test "the engine brings in an agent with the same job, and that agent does the work" {
+    let es = to_build()
+    es.push(joins(.Build, "builder-2"))
+    assert replay(es)?.owner_of(.Build) == agent("builder-2")
+    assert broken(es, ev(agent("builder"), .StationStarted(.Build))) == .Some(.WrongActor)
+    es.push(ev(agent("builder-2"), .StationStarted(.Build)))
+    // Not while someone works, not another job, and not a station the task is not at.
+    assert broken(es, joins(.Build, "builder-3")) == .Some(.WrongActor)
+    assert broken(to_build(), joins(.Build, "back_end-2")) == .Some(.WrongActor)
+    assert broken(to_build(), joins(.Build, "builder")) == .Some(.WrongActor)
+    assert broken(to_build(), joins(.Review, "reviewer-2")) == .Some(.WrongStation)
+    let mine = to_build()
+    mine.push(ev(me(), .OwnerChanged { station: .Build, owner: me() }))
+    assert broken(mine, joins(.Build, "builder-2")) == .Some(.WrongActor)
+}
+
+test "whoever writes the spec also plans, and may still name a builder" {
+    let es: Vec<Event> = [created(), joins(.Spec, "planner-2")]
+    assert replay(es)?.owner_of(.Plan) == agent("planner-2")
+    es.push(ev(agent("planner-2"), .SpecSubmitted { goal: "A flag", criteria: ["parses"], test_command: "make test" }))
+    es.push(ev(me(), .Approved { station: .Spec, commit: "" }))
+    es.push(ev(agent("planner-2"), .PlanSubmitted { steps: [PlanStep { text: "do it", files: ["a.c"], meets: [0] }] }))
+    es.push(ev(agent("planner-2"), .OwnerChanged { station: .Build, owner: agent("back_end") }))
+    assert replay(es)?.owner_of(.Build) == agent("back_end")
+}
+
+test "nobody who wrote a part of the change may join to review it" {
+    let es = to_build()
+    es.push(ev(me(), .OwnerChanged { station: .Review, owner: agent("builder-2") }))
+    es.push(ev(agent("builder"), .Committed("c1")))
+    es.push(ev(engine(), .TestFinished { commit: "c1", exit_code: 0, output: "" }))
+    assert broken(es, joins(.Review, "builder")) == .Some(.WrongActor)
+    assert broken(es, joins(.Review, "builder-3")) == .None
+    // At Build the agent who will review is left out.
+    let early = to_build()
+    early.push(ev(me(), .OwnerChanged { station: .Review, owner: agent("builder-2") }))
+    assert broken(early, joins(.Build, "builder-2")) == .Some(.WrongActor)
+}
+
+test "another reviewer and another designer can each give their own approval" {
+    let es = team_designer_named()
+    es.push(joins(.Review, "reviewer-2"))
+    es.push(ev(agent("reviewer-2"), .Approved { station: .Review, commit: "c1" }))
+    assert replay(es)?.owner_of(.Review) == agent("designer")
+    assert broken(es, joins(.Review, "reviewer-3")) == .Some(.WrongActor)
+    es.push(joins(.Review, "designer-2"))
+    let t = replay(es)?
+    assert t.station is .Review && t.owner_of(.Review) == agent("designer-2")
+    es.push(ev(agent("designer-2"), .Approved { station: .Review, commit: "c1" }))
+    assert replay(es)?.station is .Merge
+}
+
+test "work of any designer needs no other designer" {
+    let es = team_visual()
+    es.push(ev(me(), .OwnerChanged { station: .Build, owner: agent("designer") }))
+    es.push(joins(.Build, "designer-2"))
+    es.push(ev(agent("designer-2"), .Committed("c1")))
+    es.push(ev(engine(), .TestFinished { commit: "c1", exit_code: 0, output: "" }))
+    assert broken(es, ev(engine(), .DesignerNamed { designer: agent("designer") })) == .Some(.SelfApproval)
+}

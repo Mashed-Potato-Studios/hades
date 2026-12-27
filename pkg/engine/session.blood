@@ -8,7 +8,8 @@ pub struct Agent { pub id: str, pub model: ModelRef, pub instructions: str = "" 
 pub struct Limits {
     pub turns: u64 = 60
     /// Per task, since it started or was resumed. Rereading a cached conversation is not counted.
-    pub tokens: u64 = 1_000_000
+    /// 0 is no limit.
+    pub tokens: u64 = 0
     pub command_ns: u64 = COMMAND_TIMEOUT_NS
 }
 
@@ -21,8 +22,8 @@ pub struct Settings {
     /// The folder for pictures of the app. Empty means that none are taken.
     pub pictures: str = ""
     /// The most tokens the whole team may use in a day. At the limit nothing new starts; work
-    /// that has begun is finished.
-    pub day_tokens: u64 = 5_000_000
+    /// that has begun is finished. 0 is no limit.
+    pub day_tokens: u64 = 0
 }
 
 /// How often in a row a tool may fail in exactly the same way before the task waits for a person.
@@ -479,18 +480,18 @@ priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveTex
     } else { "" }
     s.extra = extra
     s.hear(without_keys(config, opening(s.t, s.extra)))
-    let designer_built = s.t.authors.any { x => x.kind is .Agent && x.id == DESIGNER_ID }
+    let designer_built = s.t.authors.any { x => x.kind is .Agent && hades.core.job_of(x.id) == DESIGNER_ID }
     let system = "$COMMON\n${role_text(s.t.station, a, designer_built, s.t.is_goal)}\n${without_keys(config, rules_block(s.w, s.t))}\n${a.instructions}".trim()
     // A turn budget is a batch, not the end of the work. Keep starting fresh batches while the
     // agent is still using tokens; only the token limit or a person stops it.
     loop {
         let before = s.t.tokens
         for _ in 0..config.limits.turns {
-            if s.t.tokens >= config.limits.tokens { return s.stop(config, "This task reached its limit of ${config.limits.tokens} tokens. Resume to allow as many again.")? }
+            if config.limits.tokens > 0 && s.t.tokens >= config.limits.tokens { return s.stop(config, "This task reached its limit of ${config.limits.tokens} tokens. Resume to allow as many again.")? }
             if !s.turn(config, a, system, on_text)? { return }
         }
         if s.t.tokens == before {
-            s.stop(config, "The ${a.id} stopped making progress after ${config.limits.turns} turns without using any tokens.")?
+            s.stop(config, "The ${s.me.id} stopped making progress after ${config.limits.turns} turns without using any tokens.")?
             return
         }
     }
@@ -514,9 +515,11 @@ pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Se
     let t = catch_up(known)?
     let me = t.owner_of(t.station)
     if !(t.status is .Queued) || !(me.kind is .Agent) { return t }
-    let found = config.agents.find { a => a.id == me.id }
+    // An agent that joined has the model and the instructions of the teammate with that job.
+    let job = hades.core.job_of(me.id)
+    let found = config.agents.find { a => a.id == job }
     if found is .Some(a) {
-        if used_today()? >= config.day_tokens {
+        if config.day_tokens > 0 && used_today()? >= config.day_tokens {
             if !has_begun(t)? { return settle(device, t, .Paused(day_limit_words(config.day_tokens)))? }
         }
         let policy = SandboxPolicy { worktree_writable: t.station is .Build, ..policy_of(w, t, config.toolchains) }
@@ -540,7 +543,7 @@ pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Se
         if !problem.is_empty() { s.stop(config, problem)? }
         return s.t.clone()
     }
-    settle(device, t, .Paused("No model is set up for the ${me.id}."))?
+    settle(device, t, .Paused("No model is set up for the $job."))?
 }
 
 /// Moves a task as far as it can go without a person. Call it after every event from a person,
@@ -549,8 +552,9 @@ pub fn drive(device: str, w: Workspace, known: hades.core.Task, config: Settings
     drive_holding(device, w, known, config, on_text, { _ => true })?
 }
 
-/// Drives a task while asking `hold` for the claim of each station. When the claim is not free,
-/// `hold` gives back what the task held and answers false, and drive returns with `needs` set.
+/// Drives a task while asking `hold` for the claim of each station. When the claim is not free, `hold`
+/// gives back what the task held and answers false. Another agent is then tried for an agent's work;
+/// a merge has to wait, and drive returns with `needs` set.
 pub fn drive_holding(
     device: str, w: Workspace, known: hades.core.Task, config: Settings, on_text: LiveText -> (),
     hold: Option<hades.core.Claim> -> bool,
@@ -562,7 +566,12 @@ pub fn drive_holding(
         let active = (t.status is .Queued) || ((t.status is .WaitingForPerson) && (t.station is .Merge))
         if active {
             let want = hades.core.claim_of(t)
-            if !hold(want) { return Advanced { task: t.clone(), needs: want } }
+            if want is .Some(.Mate { .. }) {
+                match with_free_agent(device, t, hold) {
+                    .Some(next) => t = next
+                    .None => return Advanced { task: t.clone(), needs: want }
+                }
+            } else if !hold(want) { return Advanced { task: t.clone(), needs: want } }
         } else { let _ = hold(.None) }
         t = ensure_designer(device, t, config)
         let round = proof_round(t)
