@@ -203,8 +203,19 @@ pub fn attach_real(mut shells: TerminalShells, key: str, folder: str, move sessi
     shells.runs.push_linear(ShellRun { key: key.clone(), folder: folder.clone(), io: ShellIo.Real(move session) })
 }
 
-/// The program `SHELL` names when it is an absolute path to an existing file, else `/bin/sh`.
+/// The program `SHELL` names when it is an absolute path to an existing file, else `/bin/sh`
+/// (or `cmd.exe` on Windows).
 pub fn shell_program(shell_env: Option<str>) -> str needs { std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let fallback = "C:\\Windows\\System32\\cmd.exe";
+        let .Some(raw) = shell_env else { return fallback.clone() }
+        if raw.is_empty() || !std.path.is_abs(raw) { return fallback.clone() }
+        let ok = try {
+            let st = std.sys.Fs.stat(raw)?
+            st.kind is std.sys.FileKind.File
+        } catch { std.sys.IoError { .. } => false }
+        if ok { raw.clone() } else { fallback.clone() }
+    }
     let .Some(raw) = shell_env else { return "/bin/sh" }
     if raw.is_empty() || !raw.starts_with("/") { return "/bin/sh" }
     let ok = try {
@@ -214,8 +225,10 @@ pub fn shell_program(shell_env: Option<str>) -> str needs { std.sys.Fs } {
     if ok { raw.clone() } else { "/bin/sh" }
 }
 
-/// A login shell.
-pub fn shell_args() -> Vec<str> { ["-l"] }
+/// A login shell, except cmd.exe on Windows which has no login option.
+pub fn shell_args() -> Vec<str> {
+    if std.os.target() is .Windows { [] } else { ["-l"] }
+}
 
 pub fn folder_exists(folder: str) -> bool needs { std.sys.Fs } {
     if folder.is_empty() { return false }
@@ -227,7 +240,8 @@ pub fn folder_exists(folder: str) -> bool needs { std.sys.Fs } {
 
 /// Starts the shell for the entry `key`, chosen from `SHELL`.
 pub fn start_shell(mut shells: TerminalShells, mut s: State, key: str) needs { std.sys.Env, std.sys.Fs, pty.PtySys, std.os.Libc } {
-    let program = shell_program(std.sys.Env.var("SHELL"))
+    let shell = if std.os.target() is .Windows { std.sys.Env.var("COMSPEC") } else { std.sys.Env.var("SHELL") }
+    let program = shell_program(shell)
     let args = shell_args()
     start_shell_as(mut shells, mut s, key, program, move args)
 }
@@ -285,6 +299,10 @@ pub fn declare_shells(shells: TerminalShells, mut sh: ui.app.Shell<ui.app.Main, 
         if r.io.fd() is .Some(fd) { sh.fd(fd, .Terminal(.Wake)) }
     }
     if shells.wake_at > 0u64 { sh.at("terminal_more", shells.wake_at, .Terminal(.Wake)) }
+    // Windows has no POSIX descriptor wake for ConPTY output pipes; read them on a short timer.
+    if std.os.target() is .Windows && shells.runs.len() > 0u64 {
+        sh.every("terminal_poll", std.time.millis(50), .Terminal(.Wake))
+    }
 }
 
 pub fn drop_shells(move shells: TerminalShells) needs { pty.PtySys, std.os.Libc } {
