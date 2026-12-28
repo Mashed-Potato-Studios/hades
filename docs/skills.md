@@ -61,8 +61,7 @@ description: Prepare release notes, version bumps and GitHub releases
 
 ### HTTP skill catalogs
 
-A project can list HTTP catalogs in `.hades/skills.json` or `.opencode/skills.json` (and globally in
-`~/.config/hades/skills.json` or `~/.config/opencode/skills.json`):
+A project can list HTTP catalogs in `.hades/skills.json` or `.opencode/skills.json`:
 
 ```json
 {"catalogs":["https://skills.example.com/catalog"]}
