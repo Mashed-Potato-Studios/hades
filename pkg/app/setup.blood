@@ -3,18 +3,15 @@ namespace hades.app
 
 /// How long the splash stays at least, in tenths of a second, so that it does not flash.
 priv const SPLASH_TICKS: u64 = 8
-/// How long it waits for the key storage to say who is signed in.
-priv const WHO_TICKS: u64 = 50
 
-/// Signing in is offered from the first start, even before provider keys or a server are set up.
-/// Without them the sign-in screen says what is missing and lets the person work without an account,
-/// instead of silently skipping the first step of onboarding.
+/// Signing in with GitHub is offered from the first start. A build without a GitHub app number still lets
+/// the person work without an account.
 pub fn can_sign_in(_s: State) -> bool { true }
 
 /// The first step that is neither done nor left for later.
 pub fn next_step(s: State) -> Option<Step> {
     let .Some(c) = s.saved else { return .None }
-    if !c.skip_sign_in && s.auth.user() is .None && can_sign_in(s) { return .Some(.SignIn) }
+    if !c.skip_sign_in && s.hub.login.is_empty() && can_sign_in(s) { return .Some(.SignIn) }
     if !c.skip_model && !has_model(c, s.keys) { return .Some(.Model) }
     if !c.skip_project && (s.places.list.is_empty() || s.start_over.fresh_kept) { return .Some(.Project) }
     .None
@@ -28,39 +25,20 @@ priv fn State.reopen(mut s: State) -> Vec<Command> {
     [.Open { task: place.task.clone() }]
 }
 
-/// Saves the account's name, once, when no name is saved yet. A name that is refused or empty is left out.
+/// Saves the GitHub login as the person's name, once, when no name is saved yet.
 pub fn State.offer_name(mut s: State) -> Vec<Command> {
-    let .Some(user) = s.auth.user() else { s.account_named = .None; return [] }
+    if s.hub.login.is_empty() { s.github_named = .None; return [] }
     let .Some(c) = s.saved else { return [] }
-    if !c.name.is_empty() { s.account_named = .None; return [] }
-    if s.account_named is .Some(id) {
-        if id == user.id { return [] }
+    if !c.name.is_empty() { s.github_named = .None; return [] }
+    if s.github_named is .Some(id) {
+        if id == s.hub.login { return [] }
     }
-    s.account_named = .Some(user.id.clone())
-    let name = charon.core.one_line(user.name, NAME_MAX)
+    s.github_named = .Some(s.hub.login.clone())
+    let name = charon.core.one_line(s.hub.login, NAME_MAX)
     let ok = try { check_name(name)?; true } catch { BadConfig.Field(_) => false }
     if !ok { return [] }
     if s.settings.config.name.is_empty() { s.settings.config.name = name.clone() }
     [.SetYou { name, color: c.color }]
-}
-
-/// Says in a notice what the sign-in screen or the open menu would have said.
-priv fn State.say_trouble(mut s: State) {
-    let .Some(t) = s.auth.shown.trouble else { return }
-    if s.screen is .Setup | .Splash || s.auth.menu_open { return }
-    // For someone who works without an account, a server that does not answer is no news.
-    if t is .NoServer && s.auth.user() is .None { return }
-    s.notice = account_words().say(t)
-}
-
-/// Takes what the account thread has to tell. The same trouble is said once, not every time the thread looks.
-/// Returns whether there was anything.
-pub fn State.take_auth(mut s: State, w: charon.client.Wires) -> bool {
-    let before = s.auth.shown.trouble.clone()
-    if !s.auth.take_news(w) { return false }
-    s.window.stirred = true
-    if s.auth.shown.trouble != before { s.say_trouble() }
-    true
 }
 
 /// Leaves the splash or a finished setup for what comes next. Called ten times a second.
@@ -68,12 +46,9 @@ pub fn State.go_on(mut s: State) -> Vec<Command> {
     if s.again is .Some(_) { return [] }
     if s.screen is .Splash {
         s.ticks += 1
-        let who_known = s.auth.ready || s.ticks >= WHO_TICKS
-        if !s.ready || !who_known || s.ticks < SPLASH_TICKS { return [] }
+        if !s.ready || s.ticks < SPLASH_TICKS { return [] }
         if next_step(s) is .Some(_) { s.screen = .Setup; return [] }
         s.screen = .Line
-        // It may have arrived during the splash.
-        s.say_trouble()
         return s.reopen()
     }
     if !(s.screen is .Setup) || setup_step(s) is .Some(_) { return [] }
@@ -81,8 +56,6 @@ pub fn State.go_on(mut s: State) -> Vec<Command> {
     let .Some(c) = s.saved else { return [] }
     let can_start = s.tasks.is_empty() && !s.places.list.is_empty() && has_model(c, s.keys)
     s.screen = if can_start { .NewTask } else { .Line }
-    // Said with the sign-in itself, whose screen was gone at once.
-    if s.auth.shown.trouble is .Some(.NotKept) { s.say_trouble() }
     if can_start { [] } else { s.reopen() }
 }
 

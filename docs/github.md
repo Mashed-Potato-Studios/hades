@@ -1,6 +1,6 @@
 # Registering Hades at GitHub
 
-Hades connects to GitHub as a GitHub App. Whoever publishes Hades registers that app once. People who use Hades never do this; they only press **Connect GitHub**.
+Hades connects to GitHub as a GitHub App. Whoever publishes Hades registers that app once. People who use Hades never do this; they sign in with GitHub or press **Connect GitHub**.
 
 It takes a few minutes in the browser. Nothing in it is secret: Hades needs only two public values from it, the **Client ID** and the app's short name. **Do not make a client secret or a private key.** Hades uses neither, and GitHub shows them only to be kept safe.
 

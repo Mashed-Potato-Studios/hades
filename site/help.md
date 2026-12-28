@@ -74,7 +74,7 @@ To end it, press **Disconnect** in Settings. Hades then opens GitHub's page, whe
 - **Spec.** An agent writes down what finished means. You approve it, change it or send it back.
 - **Network.** When an agent needs the internet for a command, you see the exact command and allow it once, or refuse.
 - **Merge.** You see every changed line and the test result. Nothing reaches your branch before you press Merge.
-- **GitHub.** Sending, answering, approving and merging there each wait for your press.
+- **GitHub.** Signing in, sending, answering, approving and merging there each wait for your press.
 
 You can also send a message while an agent works, or press **Take over** and do a step yourself.
 

@@ -22,9 +22,11 @@ Requests to a model say that they come from Hades. What a service keeps, and whe
 
 Hades has no counting, no advertising and no reports that send themselves.
 
-## Accounts and teams
+## Accounts and GitHub
 
-You can use Hades without an account. If you sign in to a server that your team runs, that server knows your name, your email address, your picture and which teams you are in. Whoever runs it can read that. If your picture comes from GitHub, Hades fetches it there.
+You can use Hades without an account. Hades' sign-in uses GitHub directly on your computer: we do not run an
+account server and receive nothing from your sign-in. GitHub sees that you signed in to Hades. Teams and other
+providers are not part of this version.
 
 ## What stays on your computer
 

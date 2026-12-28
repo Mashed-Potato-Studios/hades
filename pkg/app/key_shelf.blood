@@ -20,12 +20,6 @@ pub struct KeyShelf {
     pub tried: bool = false,
     /// The entry that could not be removed, or empty.
     pub failed: str = ""
-    /// The account's worker was told to sign out, and the keys wait for it to finish.
-    pub waiting_sign_out: bool = false
-    /// The removal that waits for the sign-out is the one that closes the window.
-    pub sign_out_quits: bool = false
-    /// The removal worked and the window should close now.
-    pub quit_now: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -57,8 +51,15 @@ pub layer TailedKeys(tail: str): ui.desktop.CredentialHost needs { ui.desktop.Cr
     }
 }
 
+/// Account servers older Hades versions signed in to. Their entries are cleaned with the others.
+pub fn legacy_sign_in_servers(c: Config) -> Vec<str> {
+    let out: Vec<str> = ["http://127.0.0.1:4400"]
+    if !c.server.is_empty() && !out.contains(c.server.clone()) { out.push(c.server.clone()) }
+    out
+}
+
 /// Every entry Hades may have made: (service, account).
-pub fn entries_of(c: Config, servers: Vec<str>) -> Vec<(str, str)> {
+pub fn entries_of(c: Config) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     for p in c.providers { out.push((HADES_KEYS, p.id.clone())) }
     out.push((HADES_KEYS, CHATGPT_ID.clone()))
@@ -66,7 +67,7 @@ pub fn entries_of(c: Config, servers: Vec<str>) -> Vec<(str, str)> {
     out.push((HADES_KEYS, CHATGPT_KNOWN_ENTRY.clone()))
     out.push((HADES_KEYS, UPDATE_LINK_ENTRY.clone()))
     out.push((HADES_KEYS, hades.connect.GITHUB_ENTRY.clone()))
-    for server in servers { out.push((SIGN_IN_KEYS, server.clone())) }
+    for server in legacy_sign_in_servers(c) { out.push((SIGN_IN_KEYS, server.clone())) }
     out
 }
 
@@ -83,33 +84,43 @@ pub fn remove_entries(entries: Vec<(str, str)>) -> Option<str> needs { ui.deskto
 }
 
 priv fn shelf_entries(s: State) -> Vec<(str, str)> {
-    let c = s.saved ?? s.settings.config
-    entries_of(c, known_servers(c))
+    entries_of(s.saved ?? s.settings.config)
 }
 
 /// Whether closing may go on now. A test folder whose window knows of keys or a sign-in asks once first.
 pub fn State.ask_to_quit_keys(mut s: State) -> bool {
     if !s.test_folder { return true }
-    if s.key_shelf.ask_quit || s.key_shelf.waiting_sign_out { return false }
-    if s.keys.len() == 0 && s.plan_email.is_empty() && s.auth.user() is .None { return true }
+    if s.key_shelf.ask_quit { return false }
+    if s.keys.len() == 0 && s.plan_email.is_empty() && s.hub.login.is_empty() { return true }
     s.key_shelf.ask_quit = true
     false
 }
 
 /// Applies a message about the test folder's keys. Returns whether the window should close now.
-/// Removing keys first tells the account's worker to sign out the same way its Sign out button does.
-pub fn take_key_shelf(mut s: State, m: KeyShelfMsg, account: charon.client.Wires) -> bool {
+pub fn take_key_shelf(mut s: State, m: KeyShelfMsg) -> bool needs { ui.desktop.CredentialHost } {
     match m {
         .RemoveKeys | .QuitRemove => {
-            if !s.test_folder || s.key_shelf.waiting_sign_out { return false }
+            if !s.test_folder { return false }
             let quitting = m is .QuitRemove
             if quitting { s.key_shelf.ask_quit = false }
-            s.auth.update(charon.client.Msg.SignOut, account)
-            // A marker after the sign-out: when the worker takes it, the sign-out is over.
-            let _ = account.asks.try_send(charon.client.Ask.Cancel)
-            s.key_shelf.waiting_sign_out = true
-            s.key_shelf.sign_out_quits = quitting
-            false
+            match remove_entries(shelf_entries(s)) {
+                .None => {
+                    s.key_shelf.tried = true
+                    s.key_shelf.failed = ""
+                    s.keys = []
+                    s.plan_email = ""
+                    quitting
+                }
+                .Some(why) => {
+                    s.key_shelf.tried = true
+                    s.key_shelf.failed = why.clone()
+                    if quitting {
+                        s.problem = "The test key for $why could not be removed."
+                        s.key_shelf.ask_quit = true
+                    }
+                    false
+                }
+            }
         }
         .QuitKeep => {
             s.key_shelf.ask_quit = false
@@ -119,43 +130,6 @@ pub fn take_key_shelf(mut s: State, m: KeyShelfMsg, account: charon.client.Wires
             s.key_shelf.ask_quit = false
             false
         }
-    }
-}
-
-/// Removes the keys once the account's worker has handled the sign-out asked before it.
-/// Returns whether the state changed.
-pub fn finish_key_removal(mut s: State, account: charon.client.Wires) -> bool needs { ui.desktop.CredentialHost } {
-    if !s.key_shelf.waiting_sign_out || account.asks.len() > 0u64 { return false }
-    s.key_shelf.waiting_sign_out = false
-    let quitting = s.key_shelf.sign_out_quits
-    s.key_shelf.sign_out_quits = false
-    match remove_entries(shelf_entries(s)) {
-        .None => {
-            s.key_shelf.tried = true
-            s.key_shelf.failed = ""
-            s.keys = []
-            s.plan_email = ""
-            if quitting { s.key_shelf.quit_now = true }
-        }
-        .Some(why) => {
-            s.key_shelf.tried = true
-            s.key_shelf.failed = why.clone()
-            if quitting {
-                s.problem = "The test key for $why could not be removed."
-                s.key_shelf.ask_quit = true
-            }
-        }
-    }
-    true
-}
-
-/// Whether a removal asked for on quitting worked and the window should close.
-pub fn State.take_key_quit(mut s: State) -> bool {
-    if s.key_shelf.quit_now {
-        s.key_shelf.quit_now = false
-        true
-    } else {
-        false
     }
 }
 
