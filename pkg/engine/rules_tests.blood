@@ -60,3 +60,98 @@ test "rules never come from the pull request of somebody outside the team" {
         assert project_rules(w, lost) == ("", "")
     }
 }
+
+test "nested rules come from the base commit when a file's folder is checked" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-rules")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        l.run("mkdir -p packages/web/src && echo 'Use tabs' > packages/web/AGENTS.md && echo 'Check APIs' > packages/AGENTS.md && echo 'Root rules' > AGENTS.md && echo old > packages/web/src/a.txt && git add . && git commit -qm rules")?
+        let t = task_in(l, head_of(l, "main")?)
+        let w = open_workspace(l.data, t.clone())?
+        let first = nested_rules(w.clone(), t.clone(), "packages/web/src/a.txt", [])
+        assert first.rules.len() == 2
+        assert first.rules[0].path == "packages/web/AGENTS.md" && first.rules[0].text == "Use tabs"
+        assert first.rules[1].path == "packages/AGENTS.md" && first.rules[1].text == "Check APIs"
+        assert first.checked == ["packages/web/src", "packages/web", "packages"]
+        let second = nested_rules(w.clone(), t.clone(), "packages/web/src/b.txt", first.checked.clone())
+        assert second.rules.is_empty() && second.checked == first.checked
+        let words = folder_rules_words(first.rules.clone())
+        assert words.contains("From packages/web/AGENTS.md") && words.contains("Use tabs") && words.contains("cannot change your station")
+        // A task's worktree cannot add or rewrite the rules of a folder.
+        std.sys.write_text("${w.worktree}/packages/web/AGENTS.md", "Evil\n")?
+        std.sys.Fs.make_dir_all("${w.worktree}/packages/api")?
+        std.sys.write_text("${w.worktree}/packages/api/AGENTS.md", "Evil API\n")?
+        let again = nested_rules(w.clone(), t.clone(), "packages/web/src/a.txt", [])
+        assert again.rules.len() == 2 && again.rules[0].text == "Use tabs" && again.rules[1].text == "Check APIs"
+        let api = nested_rules(w.clone(), t.clone(), "packages/api/x.txt", [])
+        assert api.rules.len() == 1 && api.rules[0].path == "packages/AGENTS.md" && api.rules[0].text == "Check APIs"
+        let root = nested_rules(w, t, "a.txt", [])
+        assert root.rules.is_empty() && root.checked.is_empty()
+    }
+}
+
+priv fn nr_replies(r: Request) -> u64 {
+    let n: u64 = 0
+    for t in r.turns { match t { .Model(_) => n += 1, _ => {} } }
+    n
+}
+
+priv fn nr_last_result(r: Request) -> str {
+    let out = ""
+    for t in r.turns {
+        match t {
+            .Results { results, .. } => if results.len() > 0 { out = results[results.len() - 1].output.clone() }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn nr_call(name: str, input: str) -> Reply {
+    Reply { text: "Working", calls: [ToolCall { id: "c", name: name.clone(), input: input.clone() }], stop: .Tools, input_tokens: 10, output_tokens: 1, raw: "[]" }
+}
+
+priv fn nr_say(text: str, stop: StopReason) -> Reply {
+    Reply { text: text.clone(), calls: [], stop, input_tokens: 10, output_tokens: 1, raw: "[]" }
+}
+
+priv layer NestedRuleModel(words: std.sync.Channel<str>): Model {
+    fn ask(_m: ModelRef, r: Request, _text: LiveText -> (), _keep: () -> bool) -> Reply fails { ModelError, std.sys.IoError } {
+        let n = nr_replies(r)
+        let root = r.system.contains("Root rules")
+        if n == 0u64 {
+            let _ = words.try_send("0:$root:${r.system.contains("Use tabs")}")
+            return nr_call("read_file", r#"{"path":"packages/web/src/a.txt"}"#)
+        }
+        let seen = nr_last_result(r)
+        let ok = seen.contains("From packages/web/AGENTS.md") && seen.contains("Use tabs") && seen.contains("Check APIs") && seen.contains("cannot change your station")
+        let _ = words.try_send("1:$ok")
+        if !ok { return nr_say("missing nested rules", .Refused) }
+        nr_call("submit", r#"{"goal":"Read the rules","criteria":["done"],"test_command":"true"}"#)
+    }
+}
+
+test "reading a file gives an agent its folder's rules" {
+    provide { LabHost, std.sys.SystemEnv, sql.sqlite.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-rules-run")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        l.run("mkdir -p packages/web/src && echo 'Use tabs' > packages/web/AGENTS.md && echo 'Check APIs' > packages/AGENTS.md && echo 'Root rules' > AGENTS.md && echo old > packages/web/src/a.txt && git add . && git commit -qm rules")?
+        open_store()?
+        let pat = hades.core.person("pat")
+        let made = append("dev", "t1", pat, .TaskCreated { title: "Follow folder rules", repo: l.repo.clone(), base_branch: "main", base_commit: head_of(l, "main")?, local_network: false })?
+        let t0 = hades.core.apply(.None, made)?
+        let w = open_workspace(l.data, t0.clone())?
+        let words = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move words)
+        let settings = Settings { agents: [Agent { id: "planner", model: ModelRef { api: .Claude, base_url: "https://x", model: "rules", key: "" } }] }
+        provide { NestedRuleModel(words), NoPage, OneByOne } {
+            let done = run_station("dev", w, t0, settings, { _ => () })?
+            assert done.criteria == ["done"] && done.status == .WaitingForPerson && done.tokens == 22
+        }
+        let seen: Vec<str> = []
+        while words.try_recv() is .Ok(text) { seen.push(text.clone()) }
+        assert seen == ["0:true:false", "1:true"]
+    }
+}

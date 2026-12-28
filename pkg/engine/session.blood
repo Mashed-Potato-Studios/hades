@@ -60,6 +60,12 @@ struct Session {
     failures: u64
     /// Set after a provider refuses a picture; none is sent again in this session.
     no_pictures: bool
+    /// The project's own rules from the base commit.
+    rules_text: str
+    /// Project skills discovered from the base commit.
+    skills: Vec<Skill>
+    /// Folders whose nested rules were already checked in this session.
+    rules_checked: Vec<str>
 }
 
 /// What using a tool led to. `Over` means the session has ended.
@@ -285,16 +291,50 @@ priv fn Session.with_picture(mut s: Session, looked: Looked) -> Did {
     .Result { output: looked.output.clone(), failed: false, picture: looked.picture.clone() }
 }
 
+@derive(std.Json)
+priv struct ToolPathArg { path: str }
+
+priv fn tool_path(input: str) -> Option<str> {
+    try {
+        let a = std.json.decode<ToolPathArg>(input)?
+        .Some(a.path.clone())
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Any nested project rules for the folder a file tool touched, read from the base commit.
+priv fn Session.rules_for_call(mut s: Session, call: ToolCall) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Some(path) = tool_path(call.input) else { return "" }
+    try {
+        let rel = inside(s.w.clone(), path)?
+        let found = nested_rules(s.w.clone(), s.t.clone(), rel, s.rules_checked.clone())
+        s.rules_checked = found.checked.clone()
+        folder_rules_words(found.rules)
+    } catch {
+        ToolError.Failed { .. } => ""
+        std.sys.IoError { .. } => ""
+    }
+}
+
 priv fn Session.use_tool(mut s: Session, config: Settings, a: Agent, call: ToolCall) -> Did needs { sql.Db, Crew, Page, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
     let splits = call.name == "split" && s.t.station is .Spec && s.t.may_split
     if call.name == "submit" || splits { return s.submit(config, call)? }
+    if call.name == "load_skill" {
+        return match load_skill_result(s.skills.clone(), call.input.clone()) {
+            .Ok(output) => .Result { output, failed: false },
+            .Err(detail) => .Result { output: detail, failed: true },
+        }
+    }
     if call.name == "run_command" { return s.command(config, call)? }
     if call.name == "send_helpers" { return s.send_helpers(config, a, call)? }
     if call.name == "look_at_page" {
         let looked = look_page(s.t.id, call)
         return s.with_picture(looked)
     }
-    try { .Result { output: use_file_tool(s.w, s.policy, call)?, failed: false } } catch {
+    try {
+        let output = use_file_tool(s.w.clone(), s.policy.clone(), call.clone())?
+        let more = if call.name == "read_file" || call.name == "edit_file" { s.rules_for_call(call.clone()) } else { "" }
+        .Result { output: if more.is_empty() { output } else { "$output\n\n$more" }, failed: false }
+    } catch {
         ToolError.Failed(d) => .Result { output: d, failed: true }
         _ => ?
     }
@@ -336,6 +376,7 @@ priv fn Session.use_tools(mut s: Session, config: Settings, a: Agent, calls: Vec
 /// The tools for this station. Build and Review may look at the app they build, when there is one.
 priv fn Session.tools(s: Session, config: Settings) -> Vec<ToolSpec> needs { Page } {
     let tools = worktree_tools(s.policy.worktree_writable)
+    if s.skills.len() > 0u64 { tools.push(load_skill_tool()) }
     if look_tool(s.t.station) is .Some(spec) {
         if Page.has_app(s.t.id) { tools.push(spec) }
     }
@@ -485,9 +526,11 @@ priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveTex
         "${listed("Existing tests this change edits or deletes:", tests)}${listed("Every changed file:", files)}\n\nThe change:\n${shorten(without_keys(config, diff_text(s.w, base)?), DIFF_HALF)}${round_words(s.t)}"
     } else { "" }
     s.extra = extra
+    s.rules_text = without_keys(config, rules_block(s.w, s.t))
+    s.skills = project_skills(s.w, s.t)
     s.hear(without_keys(config, opening(s.t, s.extra)))
     let designer_built = s.t.authors.any { x => x.kind is .Agent && hades.core.job_of(x.id) == DESIGNER_ID }
-    let system = "$COMMON\n${role_text(s.t.station, a, designer_built, s.t.is_goal, s.t.may_split)}\n${without_keys(config, rules_block(s.w, s.t))}\n${a.instructions}".trim()
+    let system = "$COMMON\n${role_text(s.t.station, a, designer_built, s.t.is_goal, s.t.may_split)}\n${s.rules_text}\n${skills_block(s.skills.clone())}\n${a.instructions}".trim()
     // A turn budget is a batch, not the end of the work. Keep starting fresh batches while the
     // agent is still using tokens; only the token limit or a person stops it.
     loop {
@@ -530,7 +573,7 @@ pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Se
         }
         let policy = SandboxPolicy { worktree_writable: t.station is .Build, ..policy_of(w, t, config.toolchains) }
         let running = record(device, t, me, .StationStarted(t.station))?
-        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, talk: [], extra: "", summary: "", held: 0, sum_from: SUMMARY_FROM, pictures: 0, failure: "", failures: 0, no_pictures: false }
+        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, talk: [], extra: "", summary: "", held: 0, sum_from: SUMMARY_FROM, pictures: 0, failure: "", failures: 0, no_pictures: false, rules_text: "", skills: [], rules_checked: [] }
         let problem = try {
             s.run(config, a, on_text)?
             ""

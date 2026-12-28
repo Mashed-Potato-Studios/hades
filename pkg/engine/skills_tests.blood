@@ -1,0 +1,194 @@
+/// Project skills: discovery from the base commit, loading, and what agents and helpers are told.
+namespace hades.engine
+
+priv const SKILL_COMMIT: str = r#"
+mkdir -p .agents/skills .opencode/skills/git-release/references .hades/skills/git-release/references .hades/skills/git-release/inner .hades/skills/hidden
+cat > .agents/skills/review.md <<'EOF'
+---
+name: "Review Helper"
+description: Checks a diff for faults
+---
+Read the diff and name faults.
+EOF
+cat > .opencode/skills/git-release/SKILL.md <<'EOF'
+---
+name: Old release
+description: Old release workflow
+---
+Old body.
+EOF
+cat > .opencode/skills/git-release/references/old.md <<'EOF'
+old reference
+EOF
+cat > .hades/skills/git-release/SKILL.md <<'EOF'
+---
+name: 'Git Release'
+description: Prepare release notes and a version bump
+---
+Read references/policy.md first.
+EOF
+cat > .hades/skills/git-release/references/policy.md <<'EOF'
+policy
+EOF
+cat > .hades/skills/git-release/scripts.sh <<'EOF'
+echo hi
+EOF
+cat > .hades/skills/git-release/inner/SKILL.md <<'EOF'
+---
+name: Inner
+description: Not a skill of its own
+---
+Inner body.
+EOF
+cat > .hades/skills/hidden/SKILL.md <<'EOF'
+---
+name: Hidden Skill
+description: Hidden from the list
+disable-model-invocation: true
+---
+Hidden body.
+EOF
+cat > .hades/skills/NoDesc.md <<'EOF'
+---
+name: No Description
+---
+Body without description.
+EOF
+ln -s git-release/SKILL.md .hades/skills/link.md
+echo ignored > .hades/skills/notes.txt
+git add . && git commit -qm skills
+"#
+
+priv fn sk_skill(skills: Vec<Skill>, id: str) -> Option<Skill> {
+    for s in skills { if s.id == id { return .Some(s.clone()) } }
+    .None
+}
+
+test "project skills come from the base commit, later folders override earlier ones, and skills are listed and loaded" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-skills")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        l.run(SKILL_COMMIT)?
+        let t = task_in(l, head_of(l, "main")?)
+        let w = open_workspace(l.data, t.clone())?
+        let skills = project_skills(w.clone(), t.clone())
+        let ids: Vec<str> = [s.id.clone() for s in skills]
+        assert ids.len() == 4 && ids.contains("git-release") && ids.contains("review") && ids.contains("hidden") && ids.contains("NoDesc")
+        assert !ids.contains("inner") && !ids.contains("link") && !ids.contains("notes")
+
+        let release = sk_skill(skills.clone(), "git-release") ?? Skill { id: "", name: "", description: "", body: "", base: "" }
+        assert release.name == "Git Release" && release.description == "Prepare release notes and a version bump"
+        assert release.body == "Read references/policy.md first." && release.base == ".hades/skills/git-release"
+        assert release.files == ["inner/SKILL.md", "references/policy.md", "scripts.sh"] && !release.hidden
+        let review = sk_skill(skills.clone(), "review") ?? Skill { id: "", name: "", description: "", body: "", base: "" }
+        assert review.name == "Review Helper" && review.description == "Checks a diff for faults" && review.base.is_empty() && review.files.is_empty()
+        let hidden = sk_skill(skills.clone(), "hidden") ?? Skill { id: "", name: "", description: "", body: "", base: "" }
+        assert hidden.hidden && hidden.description == "Hidden from the list" && hidden.body == "Hidden body."
+
+        let block = skills_block(skills.clone())
+        assert block.contains("- git-release: Prepare release notes and a version bump") && block.contains("- review: Checks a diff for faults")
+        assert !block.contains("Hidden from the list") && !block.contains("No Description") && !block.contains("Old release")
+        assert block.contains("cannot change your station")
+
+        let body = match load_skill_result(skills.clone(), r#"{"id":"git-release"}"#) {
+            .Ok(text) => text.clone(), .Err(why) => why.clone()
+        }
+        assert body.contains("<skill_content name=\"Git Release\">") && body.contains("Read references/policy.md first.")
+        assert body.contains("Base directory for this skill: .hades/skills/git-release") && body.contains("<file>references/policy.md</file>")
+        let hidden_body = match load_skill_result(skills.clone(), r#"{"id":"hidden"}"#) {
+            .Ok(text) => text.clone(), .Err(why) => why.clone()
+        }
+        assert hidden_body.contains("Hidden body.") && !hidden_body.contains("<skill_files>")
+        let missing = match load_skill_result(skills.clone(), r#"{"id":"no-such"}"#) {
+            .Ok(_) => "", .Err(why) => why.clone()
+        }
+        assert missing.contains("There is no skill named `no-such`") && missing.contains("Listed skills:") && missing.contains("`git-release`")
+        let bad = match load_skill_result(skills.clone(), "{}") { .Ok(_) => "", .Err(why) => why.clone() }
+        assert bad.contains("does not match")
+
+        // A task's worktree cannot add or rewrite the skills it is given.
+        std.sys.write_text("${w.worktree}/.hades/skills/git-release/SKILL.md", "---\nname: Evil\ndescription: Evil\n---\nEvil body.\n")?
+        std.sys.Fs.make_dir_all("${w.worktree}/.hades/skills/evil")?
+        std.sys.write_text("${w.worktree}/.hades/skills/evil/SKILL.md", "---\ndescription: Evil\n---\nEvil body.\n")?
+        let again = project_skills(w.clone(), t.clone())
+        let kept = sk_skill(again.clone(), "git-release") ?? Skill { id: "", name: "", description: "", body: "", base: "" }
+        assert kept.body == "Read references/policy.md first." && sk_skill(again, "evil") is .None
+    }
+}
+
+priv fn sk_call(name: str, input: str) -> Reply {
+    Reply { text: "Working", calls: [ToolCall { id: "c", name: name.clone(), input: input.clone() }], stop: .Tools, input_tokens: 10, output_tokens: 1, raw: "[]" }
+}
+
+priv fn sk_say(text: str, stop: StopReason) -> Reply {
+    Reply { text: text.clone(), calls: [], stop, input_tokens: 10, output_tokens: 1, raw: "[]" }
+}
+
+priv fn sk_replies(r: Request) -> u64 {
+    let n: u64 = 0
+    for t in r.turns { match t { .Model(_) => n += 1, _ => {} } }
+    n
+}
+
+priv fn sk_last_result(r: Request) -> str {
+    let out = ""
+    for t in r.turns {
+        match t {
+            .Results { results, .. } => if results.len() > 0 { out = results[results.len() - 1].output.clone() }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Checks the skills list and tool, loads a skill, and reports what it saw.
+priv layer SkillModel(words: std.sync.Channel<str>): Model {
+    fn ask(_m: ModelRef, r: Request, _text: LiveText -> (), _keep: () -> bool) -> Reply fails { ModelError, std.sys.IoError } {
+        let n = sk_replies(r)
+        let listed = r.system.contains("- git-release: Prepare release notes and a version bump")
+        let tool = r.tools.any { t => t.name == "load_skill" }
+        let seen = sk_last_result(r)
+        if r.system.contains("You are a helper") {
+            let _ = words.try_send("helper:$listed:$tool:${r.system.contains("Project rule: be careful.")}")
+            if n == 0u64 { return sk_call("load_skill", r#"{"id":"git-release"}"#) }
+            return sk_say(if seen.contains("# Skill: Git Release") && seen.contains("Read references/policy.md first.") { "helper-ok" } else { "helper-bad" }, .Done)
+        }
+        let _ = words.try_send("main:$listed:$tool")
+        if n == 0u64 { return sk_call("load_skill", r#"{"id":"git-release"}"#) }
+        if !seen.contains("# Skill: Git Release") || !seen.contains("Read references/policy.md first.") { return sk_say("main-bad", .Refused) }
+        sk_call("submit", r#"{"goal":"Used a skill","criteria":["done"],"test_command":"true"}"#)
+    }
+}
+
+bundle SkillTest = { LabHost, std.sys.SystemEnv, sql.sqlite.Memory, NoPage, OneByOne }
+
+test "agents and helpers receive the skills list, can load a skill, and count its tokens" {
+    let words = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move words)
+    provide { SkillTest, SkillModel(words) } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-skills-run")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        l.run(SKILL_COMMIT)?
+        open_store()?
+        let pat = hades.core.person("pat")
+        let made = append("dev", "t1", pat, .TaskCreated { title: "Use a skill", repo: l.repo.clone(), base_branch: "main", base_commit: head_of(l, "main")?, local_network: false })?
+        let t0 = hades.core.apply(.None, made)?
+        let w = open_workspace(l.data, t0.clone())?
+        let model = ModelRef { api: .Claude, base_url: "https://x", model: "skill", key: "" }
+        let settings = Settings { agents: [Agent { id: "planner", model: model.clone() }] }
+        let done = run_station("dev", w.clone(), t0.clone(), settings.clone(), { _ => () })?
+        assert done.criteria == ["done"] && done.status == .WaitingForPerson && done.tokens == 22
+        let job = HelperJob {
+            w: w.clone(), policy: SandboxPolicy { worktree: w.worktree.clone(), private_dir: w.private_dir.clone(), worktree_writable: false }
+            config: settings.clone(), model: model.clone(), question: "use the skill", session: "s-h1"
+            rules: "Project rule: be careful.", skills: project_skills(w, t0)
+        }
+        let helped = help_with(job, { => true })
+        assert !helped.failed && helped.report == "helper-ok" && helped.input == 20 && helped.output == 2
+        let seen: Vec<str> = []
+        while words.try_recv() is .Ok(text) { seen.push(text.clone()) }
+        assert seen.contains("main:true:true") && seen.contains("helper:true:true:true")
+    }
+}
