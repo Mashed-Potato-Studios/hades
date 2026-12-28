@@ -1,0 +1,117 @@
+/// Background subagents, profile selection, continuation and child tools.
+namespace hades.engine
+
+priv const SUBAGENT_SCRIPT: str = r#"
+mkdir -p .hades/agents
+cat > .hades/agents/explore.md <<'EOF'
+---
+description: Looks through the project
+mode: subagent
+---
+Find the facts and answer briefly.
+EOF
+git add . && git commit -qm subagent
+"#
+
+priv fn sa_replies(r: Request) -> u64 {
+    let n: u64 = 0
+    for t in r.turns { match t { .Model(_) => n += 1, _ => {} } }
+    n
+}
+
+priv fn sa_last_user(r: Request) -> str {
+    let out = ""
+    for t in r.turns { match t { .User(text) => out = text.clone(), _ => {} } }
+    out
+}
+
+priv fn sa_has_user(r: Request, needle: str) -> bool {
+    let found = false
+    for t in r.turns { match t { .User(text) => if text.contains(needle.clone()) { found = true }, _ => {} } }
+    found
+}
+
+priv fn sa_last_result(r: Request) -> str {
+    let out = ""
+    for t in r.turns {
+        match t {
+            .Results { results, .. } => if results.len() > 0 { out = results[results.len() - 1].output.clone() }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn sa_session_from(r: Request) -> str {
+    let out = ""
+    for t in r.turns {
+        match t {
+            .Results { results, .. } => for x in results {
+                if x.output.contains("in session `") {
+                    let text = x.output.clone()
+                    let at = std.text.find(text.clone(), "in session `") ?? 0
+                    let rest = text[at + 12..text.len].clone()
+                    let end = std.text.find(rest.clone(), "`") ?? rest.len
+                    out = rest[0..end].clone()
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn sa_call(name: str, input: str) -> Reply {
+    Reply { text: "Working", calls: [ToolCall { id: "c", name: name.clone(), input: input.clone() }], stop: .Tools, input_tokens: 10, output_tokens: 1, raw: "[]" }
+}
+
+priv fn sa_say(text: str, stop: StopReason) -> Reply {
+    Reply { text: text.clone(), calls: [], stop, input_tokens: 10, output_tokens: 1, raw: "[]" }
+}
+
+priv layer SubagentModel: Model {
+    fn ask(_m: ModelRef, r: Request, _text: LiveText -> (), _keep: () -> bool) -> Reply fails { ModelError, std.sys.IoError } {
+        if r.system.contains("You are a subagent") {
+            if sa_replies(r.clone()) == 0u64 { return sa_call("glob", r#"{"pattern":"*.txt"}"#) }
+            if sa_last_user(r.clone()).contains("second") { return sa_say("second child report", .Done) }
+            let seen = sa_last_result(r.clone())
+            return sa_say(if seen.contains("a.txt") { "first child report" } else { "first child could not find the file" }, .Done)
+        }
+        let n = sa_replies(r.clone())
+        if n == 0u64 { return sa_call("subagent", r#"{"agent":"explore","description":"look up","prompt":"first question"}"#) }
+        if n == 1u64 {
+            let sid = sa_session_from(r.clone())
+            return sa_call("subagent", "{\"agent\":\"explore\",\"description\":\"look up\",\"prompt\":\"second question\",\"session_id\":\"$sid\"}")
+        }
+        if sa_has_user(r.clone(), "first child report") && sa_has_user(r.clone(), "second child report") {
+            return sa_call("submit", r#"{"goal":"Used a subagent","criteria":["done"],"test_command":"true"}"#)
+        }
+        sa_say("missing background reports", .Refused)
+    }
+}
+
+bundle SubagentTest = { LabHost, std.sys.SystemEnv, sql.sqlite.Memory, SubagentModel, NoPage, OneByOne }
+
+test "a subagent runs in the background, can be continued by session ID, and keeps its own tools" {
+    provide { SubagentTest } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-subagent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        l.run(SUBAGENT_SCRIPT)?
+        open_store()?
+        let pat = hades.core.person("pat")
+        let made = append("dev", "t1", pat, .TaskCreated { title: "Ask a child", repo: l.repo.clone(), base_branch: "main", base_commit: head_of(l, "main")?, local_network: false })?
+        let t0 = hades.core.apply(.None, made)?
+        let w = open_workspace(l.data, t0.clone())?
+        let settings = Settings { agents: [
+            Agent { id: "planner", model: ModelRef { api: .Claude, base_url: "https://x", model: "parent", key: "" } }
+        ] }
+        let done = run_station("dev", w, t0, settings, { _ => () })?
+        assert done.criteria == ["done"] && done.status == .WaitingForPerson
+        // Two parent replies, one child glob step and three child text replies: two child reports.
+        assert done.tokens == 66
+        let log = load("t1")?
+        assert log.any { e => e.body is .ToolCalled { name, .. } && name == "subagent" }
+        assert log.any { e => e.body is .ToolCalled { name, .. } && name == "glob" } == false
+    }
+}

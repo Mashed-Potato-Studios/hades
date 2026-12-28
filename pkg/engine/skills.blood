@@ -47,7 +47,7 @@ priv fn skill_id_ok(id: str) -> bool {
     for b in bytes {
         let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
         let digit = b >= '0' && b <= '9'
-        if !(letter || digit || b == '-' || b == '_' || b == '.') { return false }
+        if !(letter || digit || b == '-' || b == '_' || b == '.' || b == ':') { return false }
     }
     bytes[0] != '.'
 }
@@ -209,18 +209,183 @@ priv fn skills_in_root(w: Workspace, commit: str, root: str, files: Vec<RepoFile
     out
 }
 
-/// Every skill of the project at the task's base commit, with later sources overriding earlier ones.
-pub fn project_skills(w: Workspace, t: hades.core.Task) -> Vec<Skill> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
-    let commit = base_content_commit(t)
-    if commit.is_empty() { return [] }
+
+priv const SKILL_CATALOG_LIMIT: u64 = 262_144
+priv const SKILL_CATALOG_FILES: u64 = 512
+priv const GLOBAL_SKILL_ROOTS: [str; 4] = [".claude/skills", ".agents/skills", ".config/opencode/skills", ".config/hades/skills"]
+
+@derive(std.Json)
+priv struct CatalogConfig { catalogs: Vec<str> = [], mcp: Vec<McpServer> = [] }
+
+@derive(std.Json)
+priv struct CatalogEntry { name: str = "", files: Vec<str> = [] }
+
+@derive(std.Json)
+priv struct CatalogIndex { skills: Vec<CatalogEntry> = [] }
+
+priv fn read_fs_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let got: std.Result<str, bool> = try { .Ok(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .Err(false)
+        std.Malformed { .. } => .Err(false)
+    }
+    match got { .Ok(text) => if text.trim().is_empty() { .None } else { .Some(text) }, .Err(_) => .None }
+}
+
+priv fn fs_md_files(base: str, rel: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 6u64 || out.len() >= SKILL_CATALOG_FILES { return }
+    let path = if rel.is_empty() { base.clone() } else { "$base/$rel" }
+    let entries = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if out.len() >= SKILL_CATALOG_FILES { break }
+        if e.name.starts_with(".") || e.name == "node_modules" { continue }
+        let child = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        if e.kind is .Dir { fs_md_files(base.clone(), child, depth + 1u64, mut out) }
+        else if e.kind is .File && (e.name.ends_with(".md")) { out.push(child.clone()) }
+    }
+}
+
+/// Skills in a folder of this computer, such as the person's global skill folders.
+priv fn global_root_skills(base: str) -> Vec<Skill> needs { std.sys.Fs } {
     let out: Vec<Skill> = []
-    for root in SKILL_ROOTS {
-        let files = repo_files(w.clone(), commit.clone(), root.clone())
-        if !files.is_empty() {
-            let added = skills_in_root(w.clone(), commit.clone(), root.clone(), files)
-            for s in added { out = put_skill(out, s) }
+    let files: Vec<str> = []
+    fs_md_files(base.clone(), "", 0u64, mut files)
+    if files.is_empty() { return out }
+    let dirs: Vec<str> = []
+    for rel in files.clone() {
+        let parts = rel.split("/")
+        if parts.len() >= 2 && parts[parts.len() - 1] == "SKILL.md" {
+            let kept: Vec<str> = [parts[i].clone() for i in 0..parts.len() - 1]
+            dirs.push(std.text.join(kept, "/"))
         }
     }
+    for rel in files {
+        let parts = rel.split("/")
+        let leaf = parts[parts.len() - 1].clone()
+        let flat = parts.len() == 1 && leaf.ends_with(".md")
+        let nested = leaf == "SKILL.md" && parts.len() >= 2 && parts.len() <= SKILL_DEPTH_MAX
+        if !flat && !nested { continue }
+        let id = if flat { leaf[0..leaf.len - 3].clone() } else { parts[parts.len() - 2].clone() }
+        if !skill_id_ok(id) { continue }
+        if nested {
+            let kept: Vec<str> = [parts[i].clone() for i in 0..parts.len() - 1]
+            let dir = std.text.join(kept, "/")
+            let parent_skill = dirs.clone().any { other => other != dir && dir.starts_with("$other/") }
+            if parent_skill { continue }
+        }
+        let .Some(text) = read_fs_text("$base/$rel") else { continue }
+        let parsed = parse_skill_text(text, id.clone())
+        out = put_skill(out, Skill {
+            id: id.clone(), name: parsed.name.clone(), description: parsed.description.clone(),
+            body: parsed.body.clone(), base: "", files: [], hidden: parsed.hidden
+        })
+    }
+    out
+}
+
+/// The person's global skill folders, from lowest to highest precedence.
+pub fn global_skills() -> Vec<Skill> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return [] }
+    let out: Vec<Skill> = []
+    for root in GLOBAL_SKILL_ROOTS {
+        let base = "$home/$root"
+        if std.sys.Fs.exists(base.clone()) ?? false {
+            for s in global_root_skills(base) { out = put_skill(out, s) }
+        }
+    }
+    out
+}
+
+/// Fetches one small HTTPS or local HTTP text resource with curl, or none on any trouble.
+pub fn fetch_url(url: str, limit: u64 = SKILL_CATALOG_LIMIT) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    if !web_url_ok(url.clone()) { return .None }
+    let bytes = std.bytes.Bytes.new()
+    let spec = RunSpec {
+        program: "/usr/bin/curl"
+        args: ["-fsSL", "--max-time", "5", "--max-filesize", "${limit}", url.clone()]
+        env: ["PATH=/usr/bin:/bin"]
+        drop_stderr: true
+        timeout_ns: 8_000_000_000u64
+    }
+    let over = false
+    let end: std.Result<RunEnd, bool> = try {
+        .Ok(run_streaming(spec, { b =>
+            if over { return false }
+            bytes.push_bytes(b)
+            if bytes.len() > limit { over = true; return false }
+            true
+        })?)
+    } catch { std.sys.IoError { .. } => .Err(false) }
+    match end {
+        .Ok(e) => if e == .Exited(0) && !over { .Some(std.text.from_utf8_lossy(bytes.view_of())) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+priv fn catalog_path_ok(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains("..") || path.contains("?") || path.contains("#") || path.contains(" ") { return false }
+    true
+}
+
+priv fn catalog_skills_from(w: Workspace, commit: str, base: str) -> Vec<Skill> needs { std.sys.Process, std.sys.Clock } {
+    let out: Vec<Skill> = []
+    let root = if base.ends_with("/") { base.clone() } else { "$base/" }
+    let .Some(index_text) = fetch_url("${root}index.json") else { return out }
+    let index = try { std.json.decode<CatalogIndex>(index_text)? } catch { std.json.Bad { .. } => return out }
+    let count = 0u64
+    for entry in index.skills {
+        if count >= 20u64 { break }
+        let id = entry.name.trim().clone()
+        if !skill_id_ok(id) { continue }
+        let manifest = if entry.files.contains("SKILL.md".clone()) { "SKILL.md".clone() }
+            else if entry.files.contains("${id}.md".clone()) { "${id}.md".clone() } else { continue }
+        if !catalog_path_ok(manifest.clone()) { continue }
+        let .Some(text) = fetch_url("${root}${id}/${manifest}") else { continue }
+        let parsed = parse_skill_text(text, id.clone())
+        out = put_skill(out, Skill {
+            id: id.clone(), name: parsed.name.clone(), description: parsed.description.clone(),
+            body: parsed.body.clone(), base: "", files: [], hidden: parsed.hidden
+        })
+        count += 1
+    }
+    out
+}
+
+/// Skills listed by HTTP catalogs in `.hades/skills.json` or `.opencode/skills.json`.
+pub fn catalog_skills(w: Workspace, t: hades.core.Task) -> Vec<Skill> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let rev = base_content_commit(t)
+    if rev.is_empty() { return [] }
+    let commit = try { commit_id(w.place(), rev)? } catch { GitError.Failed { .. } => "", std.sys.IoError { .. } => "" }
+    if commit.is_empty() { return [] }
+    let out: Vec<Skill> = []
+    for path in [".hades/skills.json", ".opencode/skills.json"] {
+        let .Some(text) = read_blob(w.clone(), commit.clone(), path) else { continue }
+        let config = try { std.json.decode<CatalogConfig>(text)? } catch { std.json.Bad { .. } => continue }
+        let bases = config.catalogs.clone()
+        for base in bases {
+            for s in catalog_skills_from(w.clone(), commit.clone(), base) { out = put_skill(out, s) }
+        }
+        for s in mcp_skills_for(config.mcp.clone()) { out = put_skill(out, s) }
+    }
+    out
+}
+
+
+/// Every skill available to a task: global, project, then HTTP catalogs, later ones overriding earlier IDs.
+pub fn project_skills(w: Workspace, t: hades.core.Task) -> Vec<Skill> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let out: Vec<Skill> = global_skills()
+    for s in global_mcp_skills() { out = put_skill(out, s) }
+    let commit = base_content_commit(t)
+    if !commit.is_empty() {
+        for root in SKILL_ROOTS {
+            let files = repo_files(w.clone(), commit.clone(), root.clone())
+            if !files.is_empty() {
+                let added = skills_in_root(w.clone(), commit.clone(), root.clone(), files)
+                for s in added { out = put_skill(out, s) }
+            }
+        }
+    }
+    for s in catalog_skills(w, t) { out = put_skill(out, s) }
     out
 }
 

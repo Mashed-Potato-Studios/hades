@@ -1,0 +1,68 @@
+/// A person answers one tool call that an agent's permission rules mark as ask.
+namespace hades.core
+
+priv fn tp_building() -> Vec<Event> {
+    let es = to_build()
+    es.push(ev(agent("builder"), .StationStarted(.Build)))
+    es
+}
+
+priv fn tp_asked() -> Vec<Event> {
+    let es = tp_building()
+    es.push(ev(agent("builder"), .ToolPermissionRequested { call_id: "c1", action: "edit", resource: "src/a.txt" }))
+    es
+}
+
+test "an approved tool call runs once and only as asked" {
+    let es = tp_asked()
+    let asked = replay(es)?
+    assert asked.status is .WaitingForPerson && asked.permission_asked == "c1"
+    assert asked.permission_action == "edit" && asked.permission_resource == "src/a.txt"
+    assert broken(es, ev(engine(), .ToolPermissionUsed("c1"))) == .Some(.NotReady)
+    es.push(ev(me(), .ToolPermissionApproved("c1")))
+    let t = replay(es)?
+    assert t.status is .Running && t.permission_allowed == "c1" && t.permission_asked == ""
+    assert broken(es, ev(me(), .ToolPermissionApproved("c2"))) == .Some(.NotApproved)
+    assert broken(es, ev(agent("builder"), .ToolPermissionUsed("c1"))) == .Some(.WrongActor)
+    es.push(ev(engine(), .ToolPermissionUsed("c1")))
+    assert replay(es)?.permission_allowed == ""
+    assert broken(es, ev(engine(), .ToolPermissionUsed("c1"))) == .Some(.NotApproved)
+}
+
+test "only a person answers a tool permission question" {
+    let es = tp_asked()
+    assert broken(es, ev(agent("builder"), .ToolPermissionApproved("c1"))) == .Some(.WrongActor)
+    assert broken(es, ev(engine(), .ToolPermissionApproved("c1"))) == .Some(.WrongActor)
+    assert broken(es, ev(me(), .ToolPermissionApproved("c2"))) == .Some(.NotApproved)
+    assert broken(tp_building(), ev(me(), .ToolPermissionApproved("c1"))) == .Some(.NotApproved)
+    assert broken(tp_building(), ev(engine(), .ToolPermissionRequested { call_id: "c1", action: "edit", resource: "a" })) == .Some(.WrongActor)
+}
+
+test "nothing else moves while a tool permission question waits" {
+    let es = tp_asked()
+    assert broken(es, ev(agent("builder"), .Committed("c1"))) == .Some(.NotReady)
+    assert broken(es, ev(agent("builder"), .ToolCalled { call_id: "c2", name: "read_file", input: "{}" })) == .Some(.NotReady)
+    assert broken(es, ev(me(), .MessageSent("use a smaller edit"))) == .None
+    assert broken(es, ev(me(), .Cancelled("stop"))) == .None
+}
+
+test "refusing, pausing or cancelling drops the tool permission" {
+    let refused = tp_asked()
+    refused.push(ev(me(), .ToolPermissionRefused { call_id: "c1", reason: "not that file" }))
+    let t = replay(refused)?
+    assert t.status is .Running && t.permission_allowed == "" && t.notes.contains("not that file")
+    let paused = tp_asked()
+    paused.push(ev(me(), .ToolPermissionApproved("c1")))
+    paused.push(ev(engine(), .Paused("stop")))
+    assert replay(paused)?.permission_allowed == ""
+    let cancelled = tp_asked()
+    cancelled.push(ev(me(), .Cancelled("stop")))
+    assert replay(cancelled)?.permission_asked == ""
+}
+
+test "the engine never answers a tool permission question by itself" {
+    let es = tp_asked()
+    let t = replay(es)?
+    assert own_answer(t) is .None
+    assert broken(es, ev(engine(), .ToolPermissionUsed("c1"))) == .Some(.NotReady)
+}

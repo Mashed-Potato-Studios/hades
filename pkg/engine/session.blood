@@ -39,6 +39,8 @@ pub struct Settings {
     /// The most tokens the whole team may use in a day. At the limit nothing new starts; work
     /// that has begun is finished. 0 is no limit.
     pub day_tokens: u64 = 0
+    /// Extra instruction file paths or patterns in the project.
+    pub instructions: Vec<str> = []
 }
 
 /// How often in a row a tool may fail in exactly the same way before the task waits for a person.
@@ -91,8 +93,10 @@ struct Session {
     failures: u64
     /// Set after a provider refuses a picture; none is sent again in this session.
     no_pictures: bool
-    /// The project's own rules from the base commit.
+    /// The project's own rules from the base commit, plus global and configured instructions.
     rules_text: str
+    /// The last global instruction text read from the person's home folder.
+    global_rules: str
     /// Project skills discovered from the base commit.
     skills: Vec<Skill>
     /// Folders whose nested rules were already checked in this session.
@@ -490,7 +494,20 @@ priv fn Session.use_tool(mut s: Session, config: Settings, a: Agent, call: ToolC
     let (action, resource) = tool_action(call.clone())
     match decide(layered([base_rules(), a.permissions.clone()]), action.clone(), resource.clone()) {
         .Deny => return .Result { output: "Permission denied: `${action}` on `${resource}` is not allowed for ${a.id}.", failed: true },
-        .Ask => return .Result { output: "Permission needed: `${action}` on `${resource}` needs a person's approval for ${a.id}. Ask the person to allow it or change the agent's permissions.", failed: true },
+        .Ask => {
+            let _ = s.log(.ToolPermissionRequested {
+                call_id: call.id.clone(), action: action.clone(), resource: resource.clone()
+            })?;
+            while s.t.status is .WaitingForPerson {
+                std.sys.Clock.sleep(std.time.millis(250))
+                s.t = catch_up(s.t)?
+            }
+            if !(s.t.status is .Running) { return .Over }
+            if s.t.permission_allowed != call.id {
+                return .Result { output: "A person refused permission: `${action}` on `${resource}` was not allowed for ${a.id}.", failed: true }
+            }
+            s.t = record(s.device.clone(), s.t.clone(), hades.core.engine(), .ToolPermissionUsed(call.id.clone()))?
+        }
         .Allow => {}
     }
     let splits = call.name == "split" && s.t.station is .Spec && s.t.may_split
@@ -672,6 +689,7 @@ priv fn Session.reply(mut s: Session, config: Settings, a: Agent, tools: Vec<Too
 
 /// One request and what follows from it. Returns `false` once the session is over.
 priv fn Session.turn(mut s: Session, config: Settings, a: Agent, system: str, on_text: LiveText -> ()) -> bool needs { Working } fails { sql.Error, StoreError, hades.core.RuleError, ModelError, std.sys.IoError, SandboxError } {
+    let _ = s.refresh_global_rules(config.clone())
     if s.collect_children(config.clone())? is .Over { return false }
     let tools = s.tools(config)
     let r = s.reply(config, a, tools, system, on_text)?
@@ -702,6 +720,17 @@ priv fn Session.turn(mut s: Session, config: Settings, a: Agent, system: str, on
     }
 }
 
+priv fn Session.refresh_global_rules(mut s: Session, config: Settings) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let now = global_rules_text()
+    if now == s.global_rules { return false }
+    s.global_rules = now
+    let full = without_keys(config.clone(), rules_bundle(s.w.clone(), s.t.clone(), config.instructions.clone()))
+    if full == s.rules_text { return false }
+    s.rules_text = full.clone()
+    s.hear("Global instructions changed while this session was open. The current instructions are:\n$full")
+    true
+}
+
 priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveText -> ()) needs { Working } fails { sql.Error, StoreError, hades.core.RuleError, ModelError, std.sys.IoError, SandboxError, GitError } {
     let review = s.t.station is .Review
     let extra = if review {
@@ -712,7 +741,8 @@ priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveTex
         "${listed("Existing tests this change edits or deletes:", tests)}${listed("Every changed file:", files)}\n\nThe change:\n${shorten(without_keys(config, diff_text(s.w, base)?), DIFF_HALF)}${round_words(s.t)}"
     } else { "" }
     s.extra = extra
-    s.rules_text = without_keys(config, rules_block(s.w, s.t))
+    s.global_rules = global_rules_text()
+    s.rules_text = without_keys(config.clone(), rules_bundle(s.w.clone(), s.t.clone(), config.instructions.clone()))
     s.skills = project_skills(s.w, s.t)
     s.hear(without_keys(config, opening(s.t, s.extra)))
     let designer_built = s.t.authors.any { x => x.kind is .Agent && hades.core.job_of(x.id) == DESIGNER_ID }
@@ -760,7 +790,7 @@ pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Se
         }
         let policy = SandboxPolicy { worktree_writable: t.station is .Build, ..policy_of(w, t, config.toolchains) }
         let running = record(device, t, me, .StationStarted(t.station))?
-        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, talk: [], extra: "", summary: "", held: 0, sum_from: SUMMARY_FROM, pictures: 0, failure: "", failures: 0, no_pictures: false, rules_text: "", skills: [], rules_checked: [], children: [] }
+        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, talk: [], extra: "", summary: "", held: 0, sum_from: SUMMARY_FROM, pictures: 0, failure: "", failures: 0, no_pictures: false, rules_text: "", global_rules: "", skills: [], rules_checked: [], children: [] }
         let problem = try {
             s.run(config, a, on_text)?
             ""

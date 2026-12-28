@@ -60,6 +60,11 @@ layer Model.Scripted: Model {
         if m.model == "chopped" { return if s.last.is_empty() { say("", .CutOff) } else { say("saw ${s.last}", .Refused) } }
         if m.model == "leaky" { return if s.replies == 0 { call("run_command", "{\"command\":\"echo $KEY\"}") } else { say("saw ${s.last}", .Refused) } }
         if m.model == "online" { return if s.replies == 0 { call("run_command", "{\"command\":\"echo ran\",\"network\":true}") } else { say("saw ${s.last}", .Refused) } }
+        if m.model == "needs_allow" {
+            if s.replies == 0 { return call("write_file", r#"{"path":"b.txt","content":"x\n"}"#) }
+            if s.last.contains("refused permission") { return say("refused: ${s.last}", .Refused) }
+            return call("submit", r#"{"summary":"done"}"#)
+        }
         if m.model == "blurts" { return say("the key is $KEY", .Refused) }
         if m.model == "spent" { fail .LimitReached("The plan is used up.") }
         // Says whether the second request of a session named it as the first did.
@@ -652,4 +657,47 @@ test "a reviewer rejects for faults, not for taste, and hears when it is the las
     assert round_words(t).is_empty()
     assert round_words(hades.core.Task { rounds: 1, ..t.clone() }).contains("1 of 3") && !round_words(hades.core.Task { rounds: 1, ..t.clone() }).contains("person")
     assert round_words(hades.core.Task { rounds: 2, ..t }).contains("waits for a person")
+}
+
+priv const ANSWER_PERMISSION: str = r#"
+for i in $(seq 200); do
+    n=$(/usr/bin/sqlite3 -cmd '.timeout 2000' "$1" "SELECT count(*) FROM events WHERE kind = 'tool_permission_requested'")
+    [ "$n" = 1 ] && break
+    sleep 0.05
+  done
+  /usr/bin/sqlite3 -cmd '.timeout 2000' "$1" "INSERT INTO events VALUES ('phone', 1000, 't1', 'person', 'pat', 0, '$2', 1, '$3')"
+"#
+
+priv fn gated_staff(model: str) -> Settings {
+    let base = staff(model)
+    let agents: Vec<Agent> = []
+    for a in base.agents.clone() {
+        if a.id == "builder" {
+            agents.push(Agent { permissions: [Rule { action: "edit", resource: "b.txt", effect: .Ask }], ..a.clone() })
+        } else { agents.push(a.clone()) }
+    }
+    Settings { agents, ..base.clone() }
+}
+
+priv fn asked_result(kind: str, payload: str) -> str needs { std.r#test.Asserts, LabHost, std.sys.Env, Model, Page, charon.crypto.System } fails { std.sys.IoError, GitError, sql.Error, StoreError, hades.core.RuleError } {
+    let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let path = "${std.path.resolve(tmp.path())?}/hades.db"
+    provide { sql.sqlite.Open(path, .{}), OneByOne } {
+        let r = make_rig(tmp.path(), "true")?
+        let _ = run_streaming(RunSpec { program: "/bin/sh", args: ["-c", DETACH, "sh", "/bin/sh", "-c", ANSWER_PERMISSION, "sh", path.clone(), kind.clone(), payload.clone()], env: ["PATH=/usr/bin:/bin"] }) { _ => true }?
+        let t = run_station("dev", r.w, r.t, gated_staff("needs_allow"), { _ => () })?
+        let used = load("t1")?.any { e => e.body is .ToolPermissionUsed(_) }
+        let refused = load("t1")?.any { e => e.body is .ToolPermissionRefused { .. } }
+        "$used|$refused|${t.head}|${t.last_reason}"
+    }
+}
+
+test "an agent waits for another process to answer its tool permission question" {
+    provide { LabHost, std.sys.SystemEnv, Model.Scripted, NoPage } {
+        let yes = asked_result("tool_permission_approved", r#"{"ToolPermissionApproved":{"call_id":"c"}}"#)?
+        assert yes.starts_with("true|false|") && !yes.contains("refused permission")
+        let no = asked_result("tool_permission_refused", r#"{"ToolPermissionRefused":{"call_id":"c","reason":"do not touch that file"}}"#)?
+        assert no.starts_with("false|true||") && no.contains("refused permission")
+    }
 }

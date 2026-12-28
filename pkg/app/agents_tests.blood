@@ -44,6 +44,14 @@ layer Acted: hades.engine.Model needs { std.sys.Clock } {
             let (n, _) = ag_seen(r)
             return if n == 0 { ag_call("run_command", r#"{"command":"echo ran","network":true}"#) } else { ag_call("submit", AG_SPEC) }
         }
+        if m.model == "gated" {
+            if r.system.contains("at Spec") { return ag_call("submit", AG_SPEC) }
+            if r.system.contains("at Plan") { return ag_call("submit", r#"{"steps":[{"text":"write it","files":["ok.txt"],"meets":[0]}]}"#) }
+            if r.system.contains("the reviewer") { return ag_call("submit", r#"{"approve":true,"reason":"ok"}"#) }
+            let (n, _) = ag_seen(r)
+            if n == 0 { return ag_call("write_file", r#"{"path":"ok.txt","content":"x\n"}"#) }
+            return ag_call("submit", r#"{"summary":"done"}"#)
+        }
         if m.model == "echo" { fail .Rejected { status: 401, detail: "bad key ${m.key}" } }
         while keep_going() { std.sys.Clock.sleep(std.time.millis(20)) }
         fail .Stopped
@@ -68,8 +76,13 @@ priv enum AgStep { Does { m: Msg }, Sees { place: str } }
 
 /// Starts both threads on an empty project with a connected server, creates a
 /// task and follows `steps`. Then closes the window. Returns what the window knew at the end.
-priv fn ag_play(root: str, model: str, steps: Vec<AgStep>) -> State needs { std.r#test.Asserts, Parts, sql.sqlite.Sqlite, std.tasks.Tasks } fails { std.sys.IoError, sql.Error, BadConfig } {
+priv fn ag_play(root: str, model: str, steps: Vec<AgStep>, profile: str = "") -> State needs { std.r#test.Asserts, Parts, sql.sqlite.Sqlite, std.tasks.Tasks } fails { std.sys.IoError, sql.Error, BadConfig } {
     let repo = make_repo(root)?
+    if !profile.is_empty() {
+        std.sys.Fs.make_dir_all("$repo/.hades/agents")?
+        std.sys.write_text("$repo/.hades/agents/builder.md", profile)?
+        sh("cd '$repo' && git add . && git commit -qm profile")?
+    }
     let dir = "$root/data"
     std.sys.Fs.make_dir_all(dir)?
     save_config(dir, ag_config(model))?
@@ -143,6 +156,22 @@ test "an agent's network question waits for the person and goes on after yes" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let _ = ag_play(tmp.path(), "online", [.Sees("Spec: Asks for network"), .Does(.AllowNetwork), .Sees("Spec: Waiting for you")])?
         assert ag_log()?.any { e => e.body == .NetworkUsed("echo ran") }
+    }
+}
+
+test "a profile's ask rule waits for a person and goes on after AllowTool" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-agents")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let profile = "---\ndescription: Ask before edits\nmode: primary\npermission:\n  edit: ask\n---\n"
+        let _ = ag_play(tmp.path(), "gated", [
+            .Sees("Spec: Waiting for you"), .Does(.Approve), .Sees("Build: Asks for permission"),
+            .Does(.AllowTool), .Sees("Merge: Waiting for you"), .Does(.Approve), .Sees("Merge: Merged"),
+        ], profile)?
+        let log = ag_log()?
+        assert log.any { e => e.body is .ToolPermissionRequested { .. } }
+        assert log.any { e => e.body is .ToolPermissionApproved { .. } }
+        assert log.any { e => e.body is .ToolPermissionUsed { .. } }
     }
 }
 

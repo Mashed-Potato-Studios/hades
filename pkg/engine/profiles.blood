@@ -33,6 +33,7 @@ priv struct JsonAgent {
     steps: u64 = 0
     model: str = ""
     permissions: Vec<JsonRule> = []
+    permission: Option<std.json.Value> = .None
 }
 
 @derive(std.Json)
@@ -82,35 +83,144 @@ priv fn profile_steps(text: str) -> u64 {
     try { std.num.parse_u64(text.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
 }
 
-priv fn parse_profile_rules(lines: Vec<str>, start: u64, out: Vec<Rule>) -> Vec<Rule> {
+priv fn profile_indent(raw: str) -> u64 {
+    let bytes: [u8] = raw
+    let n = 0u64
+    while n < bytes.len && (bytes[n] == 32u8 || bytes[n] == 9u8) { n += 1u64 }
+    n
+}
+
+/// Splits a YAML-like `key: value` line, with a quoted or unquoted key.
+priv fn yaml_pair(text: str) -> Option<(str, str)> {
+    let t = text.trim().clone()
+    if t.is_empty() { return .None }
+    let bytes: [u8] = t
+    let first = bytes[0]
+    if first == 34u8 || first == 39u8 {
+        let quote = first
+        let i = 2u64
+        while i < bytes.len {
+            if bytes[i] == quote {
+                if quote == 39u8 && i + 1u64 < bytes.len && bytes[i + 1u64] == 39u8 { i += 2u64; continue }
+                let key = t[1..i].clone()
+                let rest = t[i + 1u64..t.len].trim().clone()
+                if !rest.starts_with(":") { return .None }
+                return .Some((key, rest[1..rest.len].trim().clone()))
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    let i = 0u64
+    while i < bytes.len {
+        if bytes[i] == 58u8 {
+            let next = i + 1u64
+            if next >= bytes.len || bytes[next] == 32u8 || bytes[next] == 9u8 {
+                let key = t[0..i].trim().clone()
+                if key.is_empty() { return .None }
+                return .Some((key, t[next..t.len].trim().clone()))
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// The list form of permissions: `- action: edit` with `resource` and `effect` beneath it.
+priv fn parse_profile_rule_list(lines: Vec<str>, out: Vec<Rule>) -> Vec<Rule> {
     let rules: Vec<Rule> = out.clone()
-    let i = start
     let have = false
     let act = ""
     let res = "*"
     let eff = "allow"
-    while i < lines.len() {
-        let raw = lines[i].clone()
+    for raw in lines {
         let trimmed = raw.trim().clone()
-        let indented = raw.starts_with(" ") || raw.starts_with("\t") || trimmed.starts_with("-")
-        if !trimmed.is_empty() && !trimmed.starts_with("#") && !indented { break }
-        if trimmed.is_empty() || trimmed.starts_with("#") { i += 1; continue }
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
         let body = if trimmed.starts_with("-") {
-            if have { if effect_of(eff.clone()) is .Some(e) { rules.push(Rule { action: act.clone(), resource: res.clone(), effect: e }) } }
+            if have { if effect_of(eff.clone()) is .Some(e) { rules.push(Rule { action: canonical_action(act.clone()), resource: profile_unquote(res.clone()), effect: e }) } }
             act = ""
             res = "*"
             eff = "allow"
+            have = false
             trimmed[1..trimmed.len].trim().clone()
         } else { trimmed.clone() }
-        let at = body.find(":") ?? continue
-        let key = body[0..at].trim().clone()
-        let value = profile_unquote(body[at + 1..body.len].clone())
+        let .Some((key, value)) = yaml_pair(body) else { continue }
+        let value = profile_unquote(value)
         if key == "action" { act = value; have = true }
         else if key == "resource" { res = value }
         else if key == "effect" { eff = value }
-        i += 1
     }
-    if have { if effect_of(eff.clone()) is .Some(e) { rules.push(Rule { action: act.clone(), resource: res.clone(), effect: e }) } }
+    if have { if effect_of(eff.clone()) is .Some(e) { rules.push(Rule { action: canonical_action(act.clone()), resource: profile_unquote(res.clone()), effect: e }) } }
+    rules
+}
+
+/// The map form of permissions, as OpenCode writes them:
+/// `edit: deny` or `bash:` followed by wildcard resources and their effects.
+priv fn parse_profile_rule_map(lines: Vec<str>, out: Vec<Rule>) -> Vec<Rule> {
+    let rules: Vec<Rule> = out.clone()
+    let base = 1_000_000_000u64
+    for raw in lines.clone() {
+        let trimmed = raw.trim().clone()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let ind = profile_indent(raw)
+        if ind < base { base = ind }
+    }
+    let pending = ""
+    for raw in lines {
+        let trimmed = raw.trim().clone()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let ind = profile_indent(raw.clone())
+        let .Some((key, value)) = yaml_pair(trimmed) else { continue }
+        let value = profile_unquote(value)
+        if ind <= base {
+            pending = canonical_action(key.clone())
+            if value.is_empty() || value == "[]" { continue }
+            if value.starts_with("{") && value.ends_with("}") {
+                let inner = value[1..value.len - 1].clone()
+                for part in inner.split(",") {
+                    let .Some((sub, eff)) = yaml_pair(part.clone()) else { continue }
+                    if effect_of(profile_unquote(eff.clone())) is .Some(e) {
+                        rules.push(Rule { action: pending.clone(), resource: profile_unquote(sub.clone()), effect: e })
+                    }
+                }
+                pending = ""
+            } else if effect_of(value.clone()) is .Some(e) {
+                rules.push(Rule { action: pending.clone(), resource: "*", effect: e })
+                pending = ""
+            }
+        } else if !pending.is_empty() && effect_of(value.clone()) is .Some(e) {
+            rules.push(Rule { action: pending.clone(), resource: profile_unquote(key.clone()), effect: e })
+        }
+    }
+    rules
+}
+
+priv fn parse_profile_rules(lines: Vec<str>, out: Vec<Rule>) -> Vec<Rule> {
+    let is_list = false
+    for raw in lines.clone() {
+        let trimmed = raw.trim().clone()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        if trimmed.starts_with("-") { is_list = true; break }
+        break
+    }
+    if is_list { parse_profile_rule_list(lines, out) } else { parse_profile_rule_map(lines, out) }
+}
+
+priv fn parse_profile_permission_value(value: str, out: Vec<Rule>) -> Vec<Rule> {
+    let rules: Vec<Rule> = out.clone()
+    let v = value.trim().clone()
+    if v.is_empty() || v == "[]" { return rules }
+    if v.starts_with("{") && v.ends_with("}") {
+        let inner = v[1..v.len - 1].clone()
+        for part in inner.split(",") {
+            let .Some((key, eff)) = yaml_pair(part.clone()) else { continue }
+            if effect_of(profile_unquote(eff.clone())) is .Some(e) {
+                rules.push(Rule { action: canonical_action(key.clone()), resource: "*", effect: e })
+            }
+        }
+    } else if effect_of(v.clone()) is .Some(e) {
+        rules.push(Rule { action: "*", resource: "*", effect: e })
+    }
     rules
 }
 
@@ -135,26 +245,33 @@ priv fn parse_profile_md(text: str, fallback_id: str) -> Profile {
                 let raw = lines[i].clone()
                 let line = raw.trim().clone()
                 if line.is_empty() || line.starts_with("#") { i += 1; continue }
-                let at = line.find(":") ?? { i += 1; continue }
-                let key = line[0..at].trim().clone()
-                let value = profile_unquote(line[at + 1..line.len].clone())
+                let .Some((key, value)) = yaml_pair(line) else { i += 1; continue }
+                let value = profile_unquote(value)
                 if key == "name" && !value.is_empty() { id = value.clone() }
                 else if key == "description" && !value.is_empty() { description = value.clone() }
                 else if key == "mode" && !value.is_empty() { mode = profile_mode(value) }
                 else if key == "hidden" { hidden = std.text.lower(value) == "true" || value == "1" }
                 else if key == "steps" { steps = profile_steps(value) }
                 else if key == "model" { model = value.clone() }
-                else if key == "permissions" {
-                    if value == "[]" || value.is_empty() {
-                        // Indented rules follow a bare `permissions:` line.
+                else if key == "permission" || key == "permissions" {
+                    if value.is_empty() || value == "[]" {
                         let next = i + 1u64
-                        if next < end {
-                            let rest: Vec<str> = [lines[j].clone() for j in next..end]
-                            permissions = parse_profile_rules(rest, 0u64, permissions.clone())
+                        let key_indent = profile_indent(raw)
+                        let block: Vec<str> = []
+                        while next < end {
+                            let r = lines[next].clone()
+                            let t = r.trim().clone()
+                            if t.is_empty() || t.starts_with("#") { block.push(r); next += 1u64; continue }
+                            if profile_indent(r.clone()) <= key_indent && !t.starts_with("-") { break }
+                            block.push(r); next += 1u64
                         }
+                        permissions = parse_profile_rules(block, permissions.clone())
+                        i = next
+                        continue
                     }
+                    permissions = parse_profile_permission_value(value, permissions.clone())
                 }
-                i += 1
+                i += 1u64
             }
             let kept: Vec<str> = [lines[j].clone() for j in end + 1..lines.len()]
             body = std.text.join(kept, "\n").trim().clone()
@@ -164,6 +281,34 @@ priv fn parse_profile_md(text: str, fallback_id: str) -> Profile {
         id, description: charon.core.one_line(description, PROFILE_DESCRIPTION_CUT),
         mode, instructions: body, permissions, hidden, steps, model
     }
+}
+
+priv fn rules_from_json_value(v: std.json.Value, out: Vec<Rule>) -> Vec<Rule> {
+    let rules: Vec<Rule> = out.clone()
+    match v {
+        .Str { value } => if effect_of(value) is .Some(e) { rules.push(Rule { action: "*", resource: "*", effect: e }) }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let action = canonical_action(keys[i].clone())
+                match values[i] {
+                    .Str { value } => if effect_of(value) is .Some(e) { rules.push(Rule { action: action.clone(), resource: "*", effect: e }) }
+                    .Object { keys: subkeys, values: subvalues } => {
+                        for j in 0..subkeys.len() {
+                            match subvalues[j] {
+                                .Str { value } => if effect_of(value) is .Some(e) {
+                                    rules.push(Rule { action: action.clone(), resource: subkeys[j].clone(), effect: e })
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    rules
 }
 
 priv fn read_profile_blob(w: Workspace, commit: str, path: str) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
@@ -253,7 +398,11 @@ pub fn project_profiles(w: Workspace, t: hades.core.Task) -> Vec<Profile> needs 
                 if real.is_empty() || !profile_id_ok(real.clone()) { continue }
                 let rules: Vec<Rule> = []
                 for r in a.permissions {
-                    if effect_of(r.effect.clone()) is .Some(e) { rules.push(Rule { action: r.action.clone(), resource: r.resource.clone(), effect: e }) }
+                    if effect_of(r.effect.clone()) is .Some(e) { rules.push(Rule { action: canonical_action(r.action.clone()), resource: r.resource.clone(), effect: e }) }
+                }
+                match a.permission {
+                    .Some(v) => { rules = rules_from_json_value(v, rules) }
+                    .None => {}
                 }
                 out = put_profile(out, Profile {
                     id: real, description: charon.core.one_line(a.description.clone(), PROFILE_DESCRIPTION_CUT),

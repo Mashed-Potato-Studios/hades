@@ -9,3 +9,158 @@ description: Old reviewer
 mode: subagent
 ---
 Old review body.
+EOF
+cat > .hades/agents/reviewer.md <<'EOF'
+---
+description: Reviews a change carefully
+mode: all
+steps: 7
+model: other
+permissions:
+  - action: edit
+    resource: "*"
+    effect: deny
+  - action: shell
+    resource: "git status *"
+    effect: allow
+  - action: shell
+    resource: "git push *"
+    effect: deny
+---
+Review the change and name faults.
+EOF
+cat > .hades/agents/team/tester.md <<'EOF'
+---
+name: qa
+description: Tests the change
+mode: subagent
+hidden: true
+---
+Run and read the tests.
+EOF
+cat > .hades/agents/explore.md <<'EOF'
+---
+description: Markdown explore
+mode: subagent
+---
+Markdown explore body.
+EOF
+cat > .hades/agents.json <<'EOF'
+{"agents":[
+  {"id":"explore","description":"JSON explore","mode":"subagent","system":"Use the JSON profile.","permissions":[{"action":"read","resource":"*.env","effect":"deny"}]},
+  {"id":"planner","system":"Plan from JSON."}
+]}
+EOF
+git add . && git commit -qm profiles
+"#
+
+priv fn pr_agent(agents: Vec<Agent>, id: str) -> Option<Agent> {
+    for a in agents { if a.id == id { return .Some(a.clone()) } }
+    .None
+}
+
+test "profiles load from markdown and json, override built-ins, and become custom subagents" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-profiles")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        l.run(PROFILE_SCRIPT)?
+        let t = task_in(l, head_of(l, "main")?)
+        let w = open_workspace(l.data, t.clone())?
+        let profiles = project_profiles(w.clone(), t.clone())
+        let ids: Vec<str> = [p.id.clone() for p in profiles]
+        assert ids.contains("reviewer") && ids.contains("qa") && ids.contains("explore") && ids.contains("planner") && ids.len() == 4
+        let reviewer = profiles.find { p => p.id == "reviewer" } ?? Profile { id: "" }
+        assert reviewer.description == "Reviews a change carefully" && reviewer.mode == .Some(.All)
+        assert reviewer.steps == 7 && reviewer.model == "other" && reviewer.instructions == "Review the change and name faults."
+        assert reviewer.permissions.len() == 3 && reviewer.permissions[0].effect == .Deny
+        assert reviewer.permissions[1].action == "shell" && reviewer.permissions[1].resource == "git status *" && reviewer.permissions[1].effect == .Allow
+        let qa = profiles.find { p => p.id == "qa" } ?? Profile { id: "" }
+        assert qa.hidden && qa.description == "Tests the change" && qa.instructions == "Run and read the tests."
+        let explore = profiles.find { p => p.id == "explore" } ?? Profile { id: "" }
+        assert explore.description == "JSON explore" && explore.instructions == "Use the JSON profile." && explore.permissions.len() == 1
+        let planner = profiles.find { p => p.id == "planner" } ?? Profile { id: "" }
+        assert planner.instructions == "Plan from JSON."
+
+        let model = ModelRef { api: .Claude, base_url: "https://x", model: "main", key: "" }
+        let config = Settings { agents: [
+            Agent { id: "planner", model: model.clone(), instructions: "Base plan." },
+            Agent { id: "reviewer", model: model.clone(), instructions: "Base review." },
+            Agent { id: "builder", model: model.clone() },
+        ] }
+        let merged = with_profiles(config.clone(), profiles.clone())
+        assert merged.agents.len() == 5
+        let new_reviewer = pr_agent(merged.agents.clone(), "reviewer") ?? Agent { id: "", model: model.clone() }
+        assert new_reviewer.instructions == "Base review.\n\nReview the change and name faults."
+        assert new_reviewer.mode is .All && new_reviewer.steps == 7 && new_reviewer.permissions.len() == 3
+        let new_planner = pr_agent(merged.agents.clone(), "planner") ?? Agent { id: "", model: model.clone() }
+        assert new_planner.instructions == "Base plan.\n\nPlan from JSON."
+        let new_explore = pr_agent(merged.agents.clone(), "explore") ?? Agent { id: "", model: model.clone() }
+        assert as_subagent(new_explore.clone()) && new_explore.description == "JSON explore" && new_explore.instructions == "Use the JSON profile."
+        assert decide(layered([base_rules(), new_explore.permissions.clone()]), "edit", "a.txt") == .Deny
+        assert decide(layered([base_rules(), new_explore.permissions.clone()]), "shell", "ls") == .Deny
+        assert decide(layered([base_rules(), new_explore.permissions.clone()]), "read", ".env") == .Deny
+        assert decide(layered([base_rules(), new_explore.permissions.clone()]), "read", "a.txt") == .Allow
+        let new_qa = pr_agent(merged.agents.clone(), "qa") ?? Agent { id: "", model: model.clone() }
+        assert new_qa.id == "qa" && new_qa.hidden
+
+        // A worktree file is not a profile of this task.
+        std.sys.write_text("${w.worktree}/.hades/agents/evil.md", "---\ndescription: Evil\nmode: subagent\n---\nEvil.\n")?
+        assert !project_profiles(w, t).any { p => p.id == "evil" }
+    }
+}
+
+priv const PROFILE_OPENCODE_SCRIPT: str = r#"
+mkdir -p .opencode/agents .hades
+cat > .opencode/agents/reviewer.md <<'EOF'
+---
+description: OpenCode style reviewer
+mode: all
+permission:
+  edit: deny
+  bash:
+    "*": ask
+    "git status *": allow
+    "git push *": deny
+  "read":
+    "*.env": deny
+---
+Review it.
+EOF
+cat > .hades/agents.json <<'EOF'
+{"agents":[
+  {"id":"tester","description":"JSON permissions map","permission":{"edit":"deny","bash":{"*":"ask","npm test *":"allow"}}},
+  {"id":"writer","description":"JSON permission string","permission":"ask"}
+]}
+EOF
+git add . && git commit -qm opencode-profiles
+"#
+
+test "opencode permission maps and action aliases work in markdown and json" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-profiles")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let l = make_lab(tmp.path())?
+        l.run(PROFILE_OPENCODE_SCRIPT)?
+        let t = task_in(l, head_of(l, "main")?)
+        let w = open_workspace(l.data, t.clone())?
+        let profiles = project_profiles(w, t)
+        let reviewer = profiles.find { p => p.id == "reviewer" } ?? Profile { id: "" }
+        assert reviewer.permissions.len() == 5
+        assert reviewer.permissions[0].action == "edit" && reviewer.permissions[0].resource == "*" && reviewer.permissions[0].effect == .Deny
+        assert reviewer.permissions[1].action == "shell" && reviewer.permissions[1].resource == "*" && reviewer.permissions[1].effect == .Ask
+        assert reviewer.permissions[2].action == "shell" && reviewer.permissions[2].resource == "git status *" && reviewer.permissions[2].effect == .Allow
+        assert reviewer.permissions[3].action == "shell" && reviewer.permissions[3].resource == "git push *" && reviewer.permissions[3].effect == .Deny
+        assert reviewer.permissions[4].action == "read" && reviewer.permissions[4].resource == "*.env" && reviewer.permissions[4].effect == .Deny
+        assert decide(reviewer.permissions.clone(), "shell", "git status") == .Allow
+        assert decide(reviewer.permissions.clone(), "shell", "git push origin main") == .Deny
+        assert decide(reviewer.permissions.clone(), "shell", "ls") == .Ask
+        assert decide(reviewer.permissions.clone(), "edit", "a.txt") == .Deny
+        let tester = profiles.find { p => p.id == "tester" } ?? Profile { id: "" }
+        assert tester.permissions.len() == 3 && tester.permissions[0].action == "edit" && tester.permissions[0].effect == .Deny
+        assert tester.permissions[1].action == "shell" && tester.permissions[1].resource == "*" && tester.permissions[1].effect == .Ask
+        assert tester.permissions[2].action == "shell" && tester.permissions[2].resource == "npm test *" && tester.permissions[2].effect == .Allow
+        let writer = profiles.find { p => p.id == "writer" } ?? Profile { id: "" }
+        assert writer.permissions.len() == 1 && writer.permissions[0].action == "*" && writer.permissions[0].resource == "*" && writer.permissions[0].effect == .Ask
+    }
+}

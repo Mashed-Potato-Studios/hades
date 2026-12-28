@@ -1,0 +1,349 @@
+/// Skills served by MCP servers over Streamable HTTP, using the MCP Skills extension.
+namespace hades.engine
+
+priv const MCP_BODY_LIMIT: u64 = 600_000
+priv const MCP_SKILL_SIZE_LIMIT: u64 = 65_536
+priv const MCP_PAGES_MAX: u64 = 5
+priv const MCP_SKILLS_MAX: u64 = 20
+priv const MCP_PROTOCOL_FALLBACK: str = "2025-06-18"
+
+@derive(std.Json)
+pub struct McpServer {
+    pub name: str = ""
+    pub url: str = ""
+}
+
+priv struct McpReply { status: u64, session: str, body: str }
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn list_len(v: std.json.Value) -> u64 {
+    match v { .List { items } => items.len(), _ => 0u64 }
+}
+
+priv fn list_at(v: std.json.Value, i: u64) -> std.json.Value {
+    match v { .List { items } => if i < items.len() { items[i].clone() } else { .Null }, _ => .Null }
+}
+
+/// Plain `http://` only reaches this computer, and no address may carry user info.
+pub fn web_url_ok(url: str) -> bool {
+    if url.is_empty() || url.len > 2048u64 { return false }
+    let bytes: [u8] = url
+    for b in bytes {
+        if b <= 32u8 || b == 127u8 || b == 34u8 || b == 39u8 || b == 92u8 { return false }
+    }
+    if url.starts_with("https://") {
+        let rest = url[8..url.len].clone()
+        if rest.is_empty() || rest.starts_with("/") || rest.starts_with("#") || rest.starts_with("?") { return false }
+        let end = rest.len
+        for sep in ["/", "?", "#"] {
+            if find_opt(rest.clone(), sep) is .Some(at) && at < end { end = at }
+        }
+        let authority = rest[0..end].clone()
+        return !authority.is_empty() && !authority.contains("@")
+    }
+    if url.starts_with("http://") {
+        let rest = url[7..url.len].clone()
+        if rest.is_empty() { return false }
+        let end = rest.len
+        for sep in ["/", "?", "#"] {
+            if find_opt(rest.clone(), sep) is .Some(at) && at < end { end = at }
+        }
+        let authority = rest[0..end].clone()
+        if authority.is_empty() || authority.contains("@") { return false }
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            if authority == host { return true }
+            if authority.starts_with("$host:") {
+                let port = authority[host.len() + 1u64..authority.len].clone()
+                if port.is_empty() { return false }
+                let pb: [u8] = port
+                for b in pb { if b < 48u8 || b > 57u8 { return false } }
+                return true
+            }
+        }
+        return false
+    }
+    false
+}
+
+priv fn mcp_number(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn parse_mcp_http(raw: str) -> Option<McpReply> {
+    let at = 0u64
+    let skip = 0u64
+    match find_opt(raw.clone(), "\r\n\r\n") {
+        .Some(found) => { at = found; skip = 4u64 }
+        .None => match find_opt(raw.clone(), "\n\n") {
+            .Some(found) => { at = found; skip = 2u64 }
+            .None => return .None
+        }
+    }
+    let head = raw[0..at].clone()
+    let body = raw[at + skip..raw.len].clone()
+    let lines = head.split("\n")
+    if lines.is_empty() { return .None }
+    let first = lines[0].trim().clone()
+    let sp = find_opt(first.clone(), " ") ?? return .None
+    let after = first[sp + 1u64..first.len].trim().clone()
+    let parts = after.split(" ")
+    if parts.is_empty() { return .None }
+    let status = mcp_number(parts[0].clone()) ?? return .None
+    let session = ""
+    for i in 1..lines.len() {
+        let line = lines[i].trim().clone()
+        let low = std.text.lower(line.clone())
+        if low.starts_with("mcp-session-id:") {
+            session = line[15u64..line.len].trim().clone()
+        }
+    }
+    .Some(McpReply { status, session, body })
+}
+
+priv fn mcp_http(url: str, payload: str, session: str, proto: str) -> Option<McpReply> needs { std.sys.Process, std.sys.Clock } {
+    if !web_url_ok(url.clone()) { return .None }
+    let bytes = std.bytes.Bytes.new()
+    let args: Vec<str> = [
+        "-sS", "--max-time", "4", "--max-filesize", "524288", "-i", "-X", "POST",
+        "-H", "Content-Type: application/json",
+        "-H", "Accept: application/json, text/event-stream",
+        "-H", "Expect:"
+    ]
+    if !session.is_empty() { args.push("-H"); args.push("mcp-session-id: $session") }
+    if !proto.is_empty() { args.push("-H"); args.push("mcp-protocol-version: $proto") }
+    args.push("--data-binary")
+    args.push("@-")
+    args.push(url.clone())
+    let spec = RunSpec {
+        program: "/usr/bin/curl", args, env: ["PATH=/usr/bin:/bin"], stdin: payload.clone(),
+        drop_stderr: true, timeout_ns: 6_000_000_000u64
+    }
+    let over = false
+    let end: std.Result<RunEnd, bool> = try {
+        .Ok(run_streaming(spec, { b =>
+            if over { return false }
+            bytes.push_bytes(b)
+            if bytes.len() > MCP_BODY_LIMIT { over = true; return false }
+            true
+        })?)
+    } catch { std.sys.IoError { .. } => .Err(false) }
+    let .Ok(e) = end else { return .None }
+    let good = match e { .Exited { code } => code == 0u8, .TimedOut => true, _ => false }
+    if !good || over || bytes.len() == 0u64 { return .None }
+    parse_mcp_http(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+priv fn jval(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    match jval(v, key) { .Str { value } => value.clone(), _ => "" }
+}
+
+priv fn jint(v: std.json.Value, key: str) -> Option<u64> { jval(v, key).as_u64() }
+
+priv fn mcp_rpc_response(body: str, want_id: u64) -> Option<std.json.Value> {
+    let trimmed = body.trim().clone()
+    if trimmed.starts_with("{") {
+        let v = std.json.Value.parse(trimmed) ?? return .None
+        if jint(v.clone(), "id") == .Some(want_id) { return .Some(v) }
+        return .None
+    }
+    let data: Vec<str> = []
+    for raw in body.split("\n") {
+        let line = raw.trim().clone()
+        if line.is_empty() {
+            if !data.is_empty() {
+                let joined = std.text.join(data.clone(), "\n")
+                data = []
+                let parsed = std.json.Value.parse(joined) ?? .Null
+                if jint(parsed.clone(), "id") == .Some(want_id) { return .Some(parsed) }
+            }
+            continue
+        }
+        if line.starts_with("data:") {
+            let chunk = line[5u64..line.len].trim().clone()
+            if !chunk.is_empty() { data.push(chunk) }
+        }
+    }
+    if !data.is_empty() {
+        let joined = std.text.join(data, "\n")
+        let parsed = std.json.Value.parse(joined) ?? .Null
+        if jint(parsed.clone(), "id") == .Some(want_id) { return .Some(parsed) }
+    }
+    .None
+}
+
+priv fn mcp_digest_ok(digest: str) -> bool {
+    if !digest.starts_with("sha256:") || digest.len != 71u64 { return false }
+    let hex = digest[7u64..digest.len].clone()
+    let bs: [u8] = hex
+    for b in bs { if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) { return false } }
+    true
+}
+
+priv fn mcp_slug(text: str) -> str {
+    let low = std.text.lower(text.trim().clone())
+    let out = ""
+    let gap = false
+    for c in std.text.chars(low) {
+        let cp: u32 = c
+        let ok = (cp >= 97u32 && cp <= 122u32) || (cp >= 48u32 && cp <= 57u32)
+            || cp == 45u32 || cp == 95u32 || cp == 46u32
+        if ok {
+            if gap && !out.is_empty() { out.push("-") }
+            gap = false
+            if out.len < 48u64 { std.text.push_scalar(mut out, cp) }
+        } else if !out.is_empty() {
+            gap = true
+        }
+    }
+    out
+}
+
+priv fn mcp_server_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len > 24u64 { return false }
+    for c in std.text.chars(name.clone()) {
+        let cp: u32 = c
+        let ok = (cp >= 97u32 && cp <= 122u32) || (cp >= 65u32 && cp <= 90u32) || (cp >= 48u32 && cp <= 57u32)
+            || cp == 45u32 || cp == 95u32 || cp == 46u32
+        if !ok { return false }
+    }
+    true
+}
+
+/// Finds the manifest resource in a skill entry, and checks its digest format and size.
+priv fn mcp_manifest(entry: std.json.Value) -> Option<(str, u64)> {
+    let uri = jstr(entry.clone(), "uri")
+    if uri.is_empty() || !uri.ends_with("/SKILL.md") { return .None }
+    let resources = jval(entry, "resources")
+    let n = list_len(resources.clone())
+    if n == 0u64 { return .None }
+    for i in 0..n {
+        let r = list_at(resources.clone(), i)
+        if jstr(r.clone(), "uri") == uri {
+            let digest = jstr(r.clone(), "digest")
+            let size = jint(r, "size") ?? return .None
+            if !mcp_digest_ok(digest.clone()) || size == 0u64 || size > MCP_SKILL_SIZE_LIMIT { return .None }
+            return .Some((digest, size))
+        }
+    }
+    .None
+}
+
+/// Skills one MCP server lists and serves. Any unreachable or invalid server gives none.
+pub fn mcp_server_skills(server: McpServer) -> Vec<Skill> needs { std.sys.Process, std.sys.Clock } {
+    let out: Vec<Skill> = []
+    let server_name = server.name.trim().clone()
+    let url = server.url.trim().clone()
+    if !mcp_server_name_ok(server_name.clone()) || !web_url_ok(url.clone()) { return out }
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"experimental\":{\"io.modelcontextprotocol/skills\":{}}},\"clientInfo\":{\"name\":\"hades\",\"version\":\"1.0\"}}}"
+    let hello = mcp_http(url.clone(), init, "", "") ?? return out
+    if hello.status < 200u64 || hello.status >= 300u64 { return out }
+    let hello_rpc = mcp_rpc_response(hello.body, 1) ?? return out
+    let hello_result = jval(hello_rpc, "result")
+    if hello_result.is_null() { return out }
+    let proto = match jstr(hello_result, "protocolVersion") { "" => MCP_PROTOCOL_FALLBACK.clone(), p => p }
+    let session = hello.session.clone()
+    let note = mcp_http(url.clone(), "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", session.clone(), proto.clone())
+    let _ = note
+    let cursor = ""
+    let page = 0u64
+    let next_id = 2u64
+    let added = 0u64
+    while page < MCP_PAGES_MAX && added < MCP_SKILLS_MAX {
+        let params = if cursor.is_empty() { "{}".clone() } else { "{\"cursor\":${quote(cursor.clone())}}" }
+        let list_body = "{\"jsonrpc\":\"2.0\",\"id\":$next_id,\"method\":\"skills/list\",\"params\":$params}"
+        let id = next_id
+        next_id += 1u64
+        let rep = mcp_http(url.clone(), list_body, session.clone(), proto.clone()) ?? break
+        if rep.status < 200u64 || rep.status >= 300u64 { break }
+        let env = mcp_rpc_response(rep.body, id) ?? break
+        let result = jval(env, "result")
+        if result.is_null() { break }
+        let skills_v = jval(result.clone(), "skills")
+        let count = list_len(skills_v.clone())
+        if count == 0u64 { break }
+        for i in 0..count {
+            if added >= MCP_SKILLS_MAX { break }
+            let entry = list_at(skills_v.clone(), i)
+            let .Some((digest, size)) = mcp_manifest(entry.clone()) else { continue }
+            let fm = jval(entry.clone(), "frontmatter")
+            let raw_name = jstr(fm.clone(), "name")
+            let raw_desc = jstr(fm, "description")
+            if raw_name.trim().is_empty() || raw_desc.trim().is_empty() { continue }
+            let slug = mcp_slug(raw_name.clone())
+            if slug.is_empty() { continue }
+            let skill_id = "${server_name}:$slug"
+            if skill_id.len > 64u64 { continue }
+            let manifest_uri = jstr(entry, "uri")
+            let read_id = next_id
+            next_id += 1u64
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":$read_id,\"method\":\"resources/read\",\"params\":{\"uri\":${quote(manifest_uri.clone())}}}"
+            let read_rep = mcp_http(url.clone(), body, session.clone(), proto.clone()) ?? continue
+            if read_rep.status < 200u64 || read_rep.status >= 300u64 { continue }
+            let read_env = mcp_rpc_response(read_rep.body, read_id) ?? continue
+            let read_result = jval(read_env, "result")
+            let contents = jval(read_result, "contents")
+            let ccount = list_len(contents.clone())
+            let text = ""
+            for j in 0..ccount {
+                let item = list_at(contents.clone(), j)
+                let got_uri = jstr(item.clone(), "uri")
+                if !got_uri.is_empty() && got_uri != manifest_uri { continue }
+                match jval(item, "text") {
+                    .Str { value } => { text = value.clone(); break }
+                    _ => {}
+                }
+            }
+            if text.is_empty() { continue }
+            let bytes: [u8] = text.clone()
+            if bytes.len != size { continue }
+            let real_digest = "sha256:${std.enc.hex_str(std.crypto.sha256(bytes))}"
+            if real_digest != digest { continue }
+            let parsed = parse_skill_text(text.clone(), slug.clone())
+            let want_name = charon.core.one_line(raw_name.trim().clone(), SKILL_NAME_CUT)
+            let want_desc = charon.core.one_line(raw_desc.trim().clone(), SKILL_DESCRIPTION_CUT)
+            if parsed.name != want_name || parsed.description != want_desc { continue }
+            if (out.any { s => s.id == skill_id }) { continue }
+            out.push(Skill {
+                id: skill_id.clone(), name: want_name, description: want_desc, body: parsed.body,
+                base: "", files: [], hidden: false
+            })
+            added += 1u64
+        }
+        let next_cursor = jstr(result, "nextCursor")
+        if next_cursor.is_empty() { break }
+        cursor = next_cursor
+        page += 1u64
+    }
+    out
+}
+
+/// Skills from every configured MCP server, each under `<server>:<skill>`.
+pub fn mcp_skills_for(servers: Vec<McpServer>) -> Vec<Skill> needs { std.sys.Process, std.sys.Clock } {
+    let out: Vec<Skill> = []
+    for server in servers {
+        if out.len() >= MCP_SKILLS_MAX { break }
+        for s in mcp_server_skills(server) {
+            if out.len() >= MCP_SKILLS_MAX { break }
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// MCP skills from the person's global skills settings, in their home folder.
+pub fn global_mcp_skills() -> Vec<Skill> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return [] }
+    let out: Vec<Skill> = []
+    for rel in [".config/hades/skills.json", ".config/opencode/skills.json"] {
+        let .Some(text) = read_fs_text("$home/$rel") else { continue }
+        let cfg = try { std.json.decode<CatalogConfig>(text)? } catch { std.json.Bad { .. } => continue }
+        for s in mcp_skills_for(cfg.mcp.clone()) { out.push(s.clone()) }
+    }
+    out
+}
