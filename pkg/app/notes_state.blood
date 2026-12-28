@@ -1,0 +1,234 @@
+/// Developer Notes: the notebook's pages and the editor on show.
+namespace hades.app
+
+pub const NOTES_MAX_PAGES: u64 = 32
+pub const NOTES_TITLE_MAX: u64 = 200
+pub const NOTES_DATE_MAX: u64 = 80
+
+@derive(Eq, Show, std.Json)
+pub struct NotePage {
+    pub title: str = ""
+    pub body: str = ""
+    pub date: str = ""
+    pub bookmarked: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Notebook {
+    pub pages: Vec<NotePage> = []
+    pub current: u64 = 0
+}
+
+pub struct NotesDoc {
+    pub field: WordsField
+    pub page: u64,
+    pub gen: u64,
+}
+
+impl std.Eq for NotesDoc {
+    fn eq(a: Self, b: Self) -> bool {
+        a.page == b.page && a.gen == b.gen && a.field == b.field
+    }
+}
+
+impl std.Show for NotesDoc {
+    fn show(x: Self, mut s: str) { s.push(WordsField.text(x.field)) }
+}
+
+@derive(Eq, Show)
+pub struct NotesState {
+    pub loaded: bool = false,
+    pub dirty: bool = false,
+    pub save_in: u64 = 0,
+    pub gen: u64 = 0,
+    pub doc: Option<NotesDoc> = .None,
+}
+
+@derive(Eq, Show)
+pub enum NotesMsg {
+    Title { text: str }
+    Date { text: str }
+    SelectPage { page: u64 }
+    PrevPage
+    NextPage
+    NewPage
+    DeletePage
+    ToggleBookmark
+}
+
+/// A notebook always has at least one page, and points at one of its pages.
+pub fn notebook_ready(nb: Notebook) -> Notebook {
+    let pages = nb.pages.clone()
+    if pages.is_empty() { pages.push(NotePage {}) }
+    let current = if nb.current < pages.len() { nb.current } else { 0u64 }
+    Notebook { pages, current }
+}
+
+/// The day for a new page, from the clock the window already has.
+pub fn note_today(s: State) -> str {
+    if s.hub.now_s == 0u64 { return "" }
+    let dt = std.time.utc(std.time.Timestamp { ns: s.hub.now_s.to_i64() * 1_000_000_000i64 })
+    std.text.trim(std.time.format_civil(dt, "%e %B %Y"))
+}
+
+/// Cuts a single-line page field to its limit without breaking UTF-8.
+priv fn note_cut(text: str, max: u64) -> str {
+    let out = std.text.replace(std.text.replace(text, "\r\n", " "), "\n", " ")
+    if out.len <= max { return out }
+    let at = std.text.floor_char_boundary(out.clone(), max)
+    out[0u64..at].clone()
+}
+
+/// Makes the page's body field the one for the open page.
+priv fn State.notes_ensure_doc(mut s: State) {
+    let nb = notebook_ready(s.places.notes.clone())
+    s.places.notes = nb
+    let cur = s.places.notes.current
+    let need = match s.notes.doc {
+        .Some(d) => d.page != cur,
+        .None => true,
+    }
+    if need {
+        let body = if cur < s.places.notes.pages.len() { s.places.notes.pages[cur].body.clone() } else { "" }
+        let field = words_new(move body)
+        s.notes.gen += 1u64
+        s.notes.doc = .Some(NotesDoc { field, page: cur, gen: s.notes.gen })
+    }
+}
+
+pub fn State.notes_open(mut s: State) {
+    s.places.notes = notebook_ready(s.places.notes.clone())
+    s.notes.loaded = true
+    s.notes_ensure_doc()
+}
+
+/// Copies the editor's text into the open page. Says whether it changed.
+pub fn State.notes_sync_body(mut s: State) -> bool {
+    let .Some(d) = s.notes.doc.clone() else { return false }
+    let cur = s.places.notes.current
+    if d.page != cur || cur >= s.places.notes.pages.len() { return false }
+    let text = d.field.text()
+    if s.places.notes.pages[cur].body == text { return false }
+    s.places.notes.pages[cur].body = text
+    true
+}
+
+/// Marks the notebook as changed and asks the next few ticks to save it.
+pub fn State.notes_touch(mut s: State) {
+    s.notes.dirty = true
+    s.notes.save_in = 4u64
+    let cur = s.places.notes.current
+    if cur < s.places.notes.pages.len() {
+        let page = s.places.notes.pages[cur].clone()
+        if page.date.trim().is_empty() && (!page.title.trim().is_empty() || !page.body.trim().is_empty()) {
+            s.places.notes.pages[cur] = NotePage { date: note_today(s), ..page }
+        }
+    }
+}
+
+/// Sends the notebook to the desk when it has changed, once.
+pub fn State.notes_flush(mut s: State) -> Option<Command> {
+    if !s.notes.dirty { return .None }
+    s.notes.dirty = false
+    s.notes.save_in = 0u64
+    .Some(.KeepNotes { notes: s.places.notes.clone() })
+}
+
+pub fn State.notes_tick(mut s: State) -> Option<Command> {
+    if s.notes.save_in > 0u64 {
+        s.notes.save_in -= 1u64
+        if s.notes.save_in == 0u64 { return s.notes_flush() }
+    }
+    .None
+}
+
+priv fn State.notes_go(mut s: State, page: u64) {
+    let nb = notebook_ready(s.places.notes.clone())
+    if page >= nb.pages.len() || page == s.places.notes.current { return }
+    let _ = s.notes_sync_body()
+    s.places.notes = Notebook { current: page, ..s.places.notes.clone() }
+    s.notes.doc = .None
+    s.notes_ensure_doc()
+    s.notes_touch()
+}
+
+pub fn State.notes_msg(mut s: State, move m: NotesMsg) -> Vec<Command> {
+    s.notes_open()
+    let cur = s.places.notes.current
+    match m {
+        .Title { text } => {
+            if cur < s.places.notes.pages.len() {
+                let page = s.places.notes.pages[cur].clone()
+                s.places.notes.pages[cur] = NotePage { title: note_cut(text, NOTES_TITLE_MAX), ..page }
+                s.notes_touch()
+            }
+        }
+        .Date { text } => {
+            if cur < s.places.notes.pages.len() {
+                let page = s.places.notes.pages[cur].clone()
+                s.places.notes.pages[cur] = NotePage { date: note_cut(text, NOTES_DATE_MAX), ..page }
+                s.notes_touch()
+            }
+        }
+        .SelectPage { page } => s.notes_go(page),
+        .PrevPage => if cur > 0u64 { s.notes_go(cur - 1u64) },
+        .NextPage => if cur + 1u64 < s.places.notes.pages.len() { s.notes_go(cur + 1u64) },
+        .NewPage => {
+            if s.places.notes.pages.len() >= NOTES_MAX_PAGES {
+                s.problem = "This notebook has $NOTES_MAX_PAGES pages already. Remove one before adding another."
+                return []
+            }
+            let _ = s.notes_sync_body()
+            s.places.notes.pages.push(NotePage { date: note_today(s) })
+            s.places.notes = Notebook { current: s.places.notes.pages.len() - 1u64, ..s.places.notes.clone() }
+            s.notes.doc = .None
+            s.notes_ensure_doc()
+            s.notes_touch()
+        }
+        .DeletePage => {
+            if s.places.notes.pages.len() <= 1u64 {
+                s.problem = "A notebook keeps at least one page."
+                return []
+            }
+            let _ = s.notes_sync_body()
+            let kept: Vec<NotePage> = []
+            for i in 0..s.places.notes.pages.len() {
+                if i != cur { kept.push(s.places.notes.pages[i].clone()) }
+            }
+            s.places.notes.pages = kept
+            let next = std.num.min(cur, s.places.notes.pages.len() - 1u64)
+            s.places.notes = Notebook { current: next, ..s.places.notes.clone() }
+            s.notes.doc = .None
+            s.notes_ensure_doc()
+            s.notes_touch()
+        }
+        .ToggleBookmark => {
+            if cur < s.places.notes.pages.len() {
+                let page = s.places.notes.pages[cur].clone()
+                s.places.notes.pages[cur] = NotePage { bookmarked: !page.bookmarked, ..page }
+                s.notes_touch()
+            }
+        }
+    }
+    []
+}
+
+priv fn notes_into(mut slot: Option<NotesDoc>, m: WordsMsg) -> WordsWant {
+    match std.mem.take(mut slot) {
+        .Some(d) => {
+            let doc = d
+            let want = doc.field.apply(m)
+            slot = .Some(doc)
+            want
+        }
+        .None => .Nothing,
+    }
+}
+
+/// A message to the body field's text: apply it and copy the text to the page.
+pub fn State.words_notes(mut s: State, m: WordsMsg) -> WordsWant {
+    if s.notes.doc is .None { s.notes_open() }
+    let want = notes_into(mut s.notes.doc, m)
+    if s.notes_sync_body() { s.notes_touch() }
+    want
+}
