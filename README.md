@@ -1,0 +1,87 @@
+# Hades
+
+Hades is a desktop preview for working on Git projects with AI agents, with a person in charge of review and merge. Agents plan a task, make changes in their own copy of the project, run the tests, and review each other's work. You approve the spec, allow network access when asked, and see every changed line before you merge.
+
+Hades runs on macOS (Apple chip, macOS 15 or newer) and Linux (x64 or ARM64). Windows is being built and is not supported yet. It is a preview, and nobody outside the team has checked its protection yet. Read [Safety](https://hades-mps.vercel.app/safety/) before using it on a project whose loss or leak you could not live with.
+
+## Download Hades
+
+The newest preview can be downloaded for Mac and Linux. No invite is required.
+
+- **Download:** https://hades-mps.vercel.app/download/
+- **Help, install steps, requirements and removing Hades:** https://hades-mps.vercel.app/help/ (source: [site/help.md](site/help.md))
+- **What is new:** https://hades-mps.vercel.app/new/
+- **Safety and limits:** https://hades-mps.vercel.app/safety/ (source: [site/safety.md](site/safety.md))
+- **Privacy:** [site/privacy.md](site/privacy.md)
+- **Models and services:** [docs/models.md](docs/models.md)
+
+## Build from a checkout
+
+You need Git, network access for fetching dependencies, and the Blood toolchain pinned in [workspace.blood](workspace.blood): **Blood 0.0.21**. Put `blood` on your `PATH` so that `blood --version` prints `0.0.21`. Blood's releases are at https://github.com/anomalyco/blood/releases.
+
+### macOS (Apple chip, macOS 15 or newer)
+
+Install Apple's command-line developer tools and Blood 0.0.21 first:
+
+    xcode-select --install
+    # Install Blood 0.0.21 from https://github.com/anomalyco/blood/releases/tag/v0.0.21
+    blood --version
+
+Then fetch the locked dependencies and build and open Hades from the checkout:
+
+    git clone https://github.com/Mashed-Potato-Studios/hades.git
+    cd hades
+    blood pkg fetch
+    sh scripts/run-app.sh
+
+`scripts/run-app.sh` builds a local, unsigned app and opens it. It accepts an optional data folder. Without one, Hades uses `~/Library/Application Support/Hades`.
+
+### Linux (Ubuntu 24.04, x64 or ARM64)
+
+`scripts/linux-ready.sh` prepares Ubuntu 24.04. It uses `sudo` unless you are root. Before running it, note what it changes on your computer:
+
+- installs build and runtime packages with `apt-get`, including `git`, `clang-19`, `lld-19`, `sqlite3`, `openssl`, `python3`, Wayland/X11/DBus/font/SSL development packages, `bubblewrap`, `passt` and `libsecret-tools`;
+- downloads Blood 0.0.21 and wgpu-native v29.0.1.1, checks their SHA-256, and replaces Ubuntu's `passt` with a Debian 13 build;
+- copies wgpu headers and `libwgpu_native.a` into `/usr/local/include` and `/usr/local/lib`;
+- installs Blood under `~/.blood/toolchains/v0.0.21`, links `~/.blood/default` and `~/.blood/bin/blood`, and writes a `clang-19` wrapper (`cc`) and `env` file into the folder you pass.
+
+Choose a folder for those files, then load the generated environment and run Hades:
+
+    sh scripts/linux-ready.sh "$HOME/hades-build-tools"
+    . "$HOME/hades-build-tools/env"
+    blood pkg fetch
+    sh scripts/run-app.sh
+
+On other Linux distributions, use `scripts/linux-ready.sh` as the list of packages and steps and install Blood 0.0.21 yourself. `scripts/run-app.sh` builds a local, unsigned copy; it does not build an installable package.
+
+Ubuntu 24.04 and newer block bubblewrap user namespaces with AppArmor, so agents cannot run commands there unless that restriction is disabled. The Linux workflow disables it on its runner for tests (`sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0`); do that only if you understand the tradeoff.
+
+### Other build notes
+
+- Local builds are not signed, notarized, or uploaded. Official Mac signing and notarization, Linux release packages, the website and the signed update feed come from the maintainers' release process. See [docs/releases.md](docs/releases.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
+- Blood is pre-alpha. Hades pins 0.0.21; other Blood versions are not tested.
+
+## Sign-in, models, and Charon
+
+Hades works without an account. GitHub sign-in is optional: **Settings → GitHub** uses GitHub's device flow with Hades' GitHub App for pull requests. See [docs/accounts.md](docs/accounts.md) and [docs/github.md](docs/github.md). Model access is separate and comes from the service you choose: OpenRouter, a ChatGPT plan, OpenCode, Claude with an API key, or your own server. You pay that service, and its key or sign-in is kept in your computer's key storage. See [docs/models.md](docs/models.md).
+
+`charon/` is a login kit in this repository and a workspace member. Some of its packages are used by Hades, but current Hades sign-in does not use Charon's accounts server, teams, or invites; Hades needs no accounts server. `charon/` is covered by the same MIT license for Hades-owned code. See [charon/README.md](charon/README.md), [docs/accounts.md](docs/accounts.md) and [docs/server.md](docs/server.md).
+
+## Contributing and getting help
+
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) for the source map, checks and pull-request workflow.
+- Report security problems privately as described in [SECURITY.md](SECURITY.md). Do not open a public issue for a vulnerability.
+- Maintainers preparing a public source release: see [docs/open-source-release.md](docs/open-source-release.md).
+- More documentation: [docs/agents.md](docs/agents.md) (agent profiles and permissions), [docs/notes.md](docs/notes.md) (Developer Notebook), [docs/skills.md](docs/skills.md) (project rules and skills).
+
+## License
+
+Hades-owned code and documentation, including Hades-owned code in `charon/`, are licensed under the [MIT License](LICENSE). Copyright (c) 2026 Mashed Potato Studios.
+
+The MIT license does not relicense third-party components or assets. Existing notices stay in place:
+
+- [site/licences.md](site/licences.md) lists the third-party work that ships with Hades and its typefaces, including Blood and what Blood contains.
+- [pkg/release/linux/wgpu-licences.txt](pkg/release/linux/wgpu-licences.txt) covers wgpu-native for Linux.
+- Typeface and icon licenses: [pkg/app/fonts/Barlow-OFL.txt](pkg/app/fonts/Barlow-OFL.txt), [pkg/app/fonts/Inter-OFL.txt](pkg/app/fonts/Inter-OFL.txt), [pkg/app/fonts/JetBrainsMono-OFL.txt](pkg/app/fonts/JetBrainsMono-OFL.txt), and [pkg/app/fonts/Lucide-LICENSE.txt](pkg/app/fonts/Lucide-LICENSE.txt).
+
+Before public source publication, maintainers still need to confirm rights for bundled assets, media and marks. [docs/open-source-release.md](docs/open-source-release.md) lists the remaining gates and does not mean the repository has been cleared for publication.
