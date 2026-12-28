@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Some Windows SDK wide-character helpers reference this run-time flag; Clang does not emit
+// the header's alternatename pragma, so provide it as a selectable symbol here too.
+__declspec(selectany) int _Avx2WmemEnabled = 0;
+
 #define CRED_OK 0
 #define CRED_ERR_NOT_FOUND (-1)
 #define CRED_ERR_ACCESS_DENIED (-2)
