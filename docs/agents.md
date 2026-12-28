@@ -118,3 +118,7 @@ network except through `run_command` with explicit approval.
   progress (a file change in Build, or handing in work at Spec, Plan or Review); after 30 tool calls without a
   file change (20 after the first change, 50 in a read-only station); or after 150,000 tokens spent after the
   last file change without another change.
+- A test command that cannot start (a missing command, or a loader or interpreter error such as `dyld`) pauses
+  at Test with that reason and does not count a failed round. A paused task offers **Change test command**: it
+  saves the new command and resumes. When the diff holds only content files, it first suggests a `test -s` check
+  of those files. Changing the command after failed tests runs them again on the existing commit at Test.

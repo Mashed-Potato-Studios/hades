@@ -56,6 +56,8 @@ pub fn State.clear_task(mut s: State, id: str) {
     s.give = .None
     s.peek = .None
     s.spec_open = .None
+    s.editing_test_command = false
+    s.test_command_edit = ""
     s.proof_leave()
     s.pulls.open = .None
     if !id.is_empty() {
@@ -63,6 +65,37 @@ pub fn State.clear_task(mut s: State, id: str) {
     }
     s.files_forget()
     s.follow_preview(id)
+}
+
+/// Whether a path is a plain content file whose existence a small test can check.
+priv fn note_file(path: str) -> bool {
+    let low = std.text.lower(path)
+    low.ends_with(".md") || low.ends_with(".mdx") || low.ends_with(".markdown")
+        || low.ends_with(".txt") || low.ends_with(".rst") || low.ends_with(".adoc")
+}
+
+/// Whether a path can go into a shell command without quoting.
+priv fn shell_path_ok(path: str) -> bool {
+    if path.is_empty() { return false }
+    let bs: [u8] = path
+    for b in bs {
+        let letter = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+        let digit = b >= 48u8 && b <= 57u8
+        if !(letter || digit || b == 46u8 || b == 47u8 || b == 45u8 || b == 95u8) { return false }
+    }
+    true
+}
+
+/// A small file check for a change that only writes or edits content files, or empty if the change is more.
+priv fn content_check(s: State) -> str {
+    let files = diff_files(s.diff.clone())
+    if files.is_empty() { return "" }
+    let parts: Vec<str> = []
+    for f in files {
+        if f.binary || f.change is .Deleted || !note_file(f.path.clone()) || !shell_path_ok(f.path.clone()) { return "" }
+        parts.push("test -s ${f.path}")
+    }
+    if parts.is_empty() { "" } else { std.text.join(parts, " && ") }
 }
 
 /// Commands that need the open task. Nothing happens if there is none.
@@ -78,12 +111,41 @@ priv fn State.about_task(mut s: State, msg: Msg) -> Vec<Command> {
             [.Say { task, text: written, picked }]
         }
         .PauseTask => [.Pause { task }]
-        .ResumeTask => [.Resume { task }]
+        .ResumeTask => {
+            s.editing_test_command = false
+            s.test_command_edit = ""
+            [.Resume { task }]
+        }
         .AcceptWork => if hades.core.may_accept(t) { [.Approve { task, station: .Review, commit: t.head.clone() }] } else { [] }
         .TakeOver => [.TakeOver { task }]
         .HandBack => [.HandBack { task }]
         .FinishBuild => [.FinishBuild { task }]
         .TryAgain => [.TryAgain { task }]
+        .EditTestCommand => {
+            let suggested = content_check(s)
+            s.test_command_edit = if suggested.is_empty() { t.test_command.clone() } else { suggested }
+            s.editing_test_command = true
+            []
+        }
+        .CancelTestCommand => {
+            s.editing_test_command = false
+            s.test_command_edit = ""
+            []
+        }
+        .DraftTestCommandEdit { text } => {
+            s.test_command_edit = text.clone()
+            []
+        }
+        .SaveTestCommand => {
+            let command = s.test_command_edit.trim().clone()
+            if command.is_empty() {
+                s.problem = "The test command cannot be empty."
+                return []
+            }
+            s.editing_test_command = false
+            s.test_command_edit = ""
+            [.SetTestCommand { task, test_command: command }]
+        }
         .AllowNetwork => [.AllowNetwork { task, command: t.network_asked.clone() }]
         .RefuseNetwork => [.RefuseNetwork { task, command: t.network_asked.clone() }]
         .AllowTool => [.AllowTool { task, call_id: t.permission_asked.clone() }]
@@ -336,8 +398,10 @@ priv fn State.apply(mut s: State, msg: Msg) -> Vec<Command> {
             s.ask_remove = ""
             if task.is_empty() { [] } else { [.RemoveWorktree { task }] }
         }
-        .SendMessage | .PauseTask | .ResumeTask | .AcceptWork | .TakeOver | .HandBack | .FinishBuild | .TryAgain | .AllowNetwork
-        | .RefuseNetwork | .AllowTool | .RefuseTool | .SetLocalNetwork { .. } | .Approve | .Reject | .SubmitSpec | .SubmitPlan => s.about_task(msg)
+        .SendMessage | .PauseTask | .ResumeTask | .AcceptWork | .TakeOver | .HandBack | .FinishBuild | .TryAgain
+        | .EditTestCommand | .CancelTestCommand | .DraftTestCommandEdit { .. } | .SaveTestCommand
+        | .AllowNetwork | .RefuseNetwork | .AllowTool | .RefuseTool | .SetLocalNetwork { .. } | .Approve | .Reject
+        | .SubmitSpec | .SubmitPlan => s.about_task(msg)
         .Permits(m) => s.permits_msg(m),
         .Hub(m) => s.hub_msg(m),
         .Send(m) => s.send_msg(m.clone()),
