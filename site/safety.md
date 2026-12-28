@@ -13,23 +13,24 @@ Hades lets AI agents run commands on your computer. This page says what holds th
 - **Get your keys from Hades.** Keys stay in your computer's key storage. They are not passed to an agent's commands, and Hades removes them from its logs.
 - **Use Git.** Hades makes the commits, and it does not run Git hooks.
 
-Your system enforces the rules about files and network, not the agent's good will. On a Mac it is Apple's sandbox, on Linux it is bubblewrap. If that cannot start, the command does not run.
+Your system enforces the rules about files and network, not the agent's good will. On a Mac it is Apple's sandbox, on Linux it is bubblewrap, and on Windows it is an AppContainer. If that cannot start, the command does not run.
 
 ## What it still can do
 
 - **Read all of the project's copy.** That is everything in Git, so also a password that somebody once committed.
-- **Read programs and system files.** That includes `/usr` and `/etc`, on a Mac also Homebrew and Xcode, and on Linux also `/opt`. Folders that you name as toolchains in Settings can be read as well.
-- **Learn whether a file exists.** On a Mac a command that knows a path can see its size and date, but not what is in it. On Linux it cannot see the file at all.
+- **Read programs and system files.** That includes `/usr` and `/etc`, on a Mac also Homebrew and Xcode, on Linux also `/opt`, and on Windows `C:\Windows` and programs installed for all users. Folders that you name as toolchains in Settings can be read as well.
+- **Learn whether a file exists.** On a Mac a command that knows a path can see its size and date, but not what is in it. On Linux and Windows it cannot see the file at all.
 - **Use your computer's time and disk.** A command ends after a time limit. There is no limit on memory or disk space.
 - **Write bad code.** Read it before you merge.
+- **Make a new `.git` folder on Windows or Linux.** It cannot change an existing `.git`, but it can create one inside its worktree. Hades stages changes without looking inside any `.git` folder, so this cannot make Hades run a program.
 
 ## When you open a door
 
 **Allow once** gives one command the whole internet and your home network, and on a Mac also other programs on this computer. It could send the project's copy anywhere. Allow only what you understand.
 
-**Commands may use servers on this computer** is a switch for a new task, and off at first. With it on, tests reach every server on this computer, databases included.
+**Commands may use servers on this computer** is a switch for a new task, and off at first. With it on, tests reach every server on this computer, databases included. On Windows, run `hades-sandbox.exe --setup-local` once as an administrator first so the local sandbox is allowed to reach this computer's servers.
 
-**Run this app** starts the project's own program in the same closed folder, but it can reach other programs on this computer. On a Mac it also learns the names of files that change anywhere on it. If packages must be installed first, that step has the internet.
+**Run this app** starts the project's own program in the same closed folder, but it can reach other programs on this computer. On a Mac it also learns the names of files that change anywhere on it. If packages must be installed first, that step has the internet. On Windows, running the app and viewing its pages inside Hades is not available in this preview.
 
 **The terminal is yours.** It is an ordinary terminal with all your rights. No agent types in it.
 

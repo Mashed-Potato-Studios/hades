@@ -353,18 +353,55 @@ static void make_app_temp(const wchar_t *private_dir, const wchar_t *profile) {
     }
 }
 
-static PSID ensure_profile(const wchar_t *name) {
+static BOOL profile_mapping_exists(PSID sid) {
+    LPWSTR text = NULL;
+    if (!ConvertSidToStringSidW(sid, &text)) return FALSE;
+    wchar_t key[512];
+    int n = _snwprintf_s(key, 512, _TRUNCATE,
+        L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppContainer\\Mappings\\%ls", text);
+    LocalFree(text);
+    if (n < 0) return FALSE;
+    HKEY opened = NULL;
+    LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_READ, &opened);
+    if (rc != ERROR_SUCCESS) return FALSE;
+    RegCloseKey(opened);
+    return TRUE;
+}
+
+static PSID derive_profile(const wchar_t *name) {
     PSID sid = NULL;
-    HRESULT hr = CreateAppContainerProfile(name, name, L"Hades agent command sandbox", NULL, 0, &sid);
-    if (FAILED(hr)) {
-        if (hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
-            hr = DeriveAppContainerSidFromAppContainerName(name, &sid);
-        }
-    }
-    if (FAILED(hr) || !sid) {
-        failf(L"Agents cannot run commands, because Hades could not create its Windows sandbox (error 0x%08lX).", (unsigned long)hr);
-    }
+    HRESULT hr = DeriveAppContainerSidFromAppContainerName(name, &sid);
+    if (FAILED(hr) || !sid) return NULL;
     return sid;
+}
+
+static PSID ensure_profile(const wchar_t *name) {
+    PSID sid = derive_profile(name);
+    if (sid && profile_mapping_exists(sid)) return sid;
+    // Only the first command for this account creates the profile. A named mutex keeps two first commands apart.
+    HANDLE lock = CreateMutexW(NULL, FALSE, L"Local\\Hades.Agent.ProfileSetup");
+    if (lock) WaitForSingleObject(lock, INFINITE);
+    HRESULT last = E_FAIL;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        sid = derive_profile(name);
+        if (sid && profile_mapping_exists(sid)) {
+            if (lock) ReleaseMutex(lock);
+            if (lock) CloseHandle(lock);
+            return sid;
+        }
+        PSID made = NULL;
+        last = CreateAppContainerProfile(name, name, L"Hades agent command sandbox", NULL, 0, &made);
+        if (SUCCEEDED(last) && made) {
+            if (lock) ReleaseMutex(lock);
+            if (lock) CloseHandle(lock);
+            return made;
+        }
+        Sleep(100);
+    }
+    if (lock) ReleaseMutex(lock);
+    if (lock) CloseHandle(lock);
+    failf(L"Agents cannot run commands, because Hades could not create its Windows sandbox (error 0x%08lX).", (unsigned long)last);
+    return NULL;
 }
 
 static void print_sid(PSID sid) {
@@ -511,19 +548,22 @@ int wmain(int argc, wchar_t **argv) {
     protect_git(dot_git, sid);
     free(dot_git);
 
-    SID_AND_ATTRIBUTES capability;
+    SID_AND_ATTRIBUTES capabilities[2];
     PSID internet_sid = NULL;
+    PSID home_sid = NULL;
     SECURITY_CAPABILITIES sc;
     ZeroMemory(&sc, sizeof(sc));
     sc.AppContainerSid = sid;
     if (full) {
-        if (!ConvertStringSidToSidW(L"S-1-15-3-1", &internet_sid)) {
-            failf(L"Agents cannot run commands, because Hades could not prepare internet access for its sandbox (error %lu).", (unsigned long)GetLastError());
+        if (!ConvertStringSidToSidW(L"S-1-15-3-1", &internet_sid) || !ConvertStringSidToSidW(L"S-1-15-3-3", &home_sid)) {
+            failf(L"Agents cannot run commands, because Hades could not prepare network access for its sandbox (error %lu).", (unsigned long)GetLastError());
         }
-        capability.Sid = internet_sid;
-        capability.Attributes = SE_GROUP_ENABLED;
-        sc.Capabilities = &capability;
-        sc.CapabilityCount = 1;
+        capabilities[0].Sid = internet_sid;
+        capabilities[0].Attributes = SE_GROUP_ENABLED;
+        capabilities[1].Sid = home_sid;
+        capabilities[1].Attributes = SE_GROUP_ENABLED;
+        sc.Capabilities = capabilities;
+        sc.CapabilityCount = 2;
     }
 
     size_t attr_size = 0;
@@ -599,6 +639,7 @@ int wmain(int argc, wchar_t **argv) {
     HeapFree(GetProcessHeap(), 0, attrs);
     free(cmdline);
     if (internet_sid) LocalFree(internet_sid);
+    if (home_sid) LocalFree(home_sid);
     if (code == 0xC0000142u) {
         say_wide(L"Agents cannot run commands, because Git Bash could not start inside the Windows sandbox. Update Git for Windows to 2.98 or a build with AppContainer support.\n");
         return 125;

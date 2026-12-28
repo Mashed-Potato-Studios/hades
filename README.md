@@ -2,11 +2,11 @@
 
 Hades is a desktop preview for working on Git projects with AI agents, with a person in charge of review and merge. Agents plan a task, make changes in their own copy of the project, run the tests, and review each other's work. You approve the spec, allow network access when asked, and see every changed line before you merge.
 
-Hades runs on macOS (Apple chip, macOS 15 or newer) and Linux (x64 or ARM64). Windows is being built and is not supported yet. It is a preview, and nobody outside the team has checked its protection yet. Read [Safety](https://hades-mps.vercel.app/safety/) before using it on a project whose loss or leak you could not live with.
+Hades runs on macOS (Apple chip, macOS 15 or newer), Linux (x64 or ARM64), and as a preview on Windows 11 x64. It is a preview, and nobody outside the team has checked its protection yet. Read [Safety](https://hades-mps.vercel.app/safety/) before using it on a project whose loss or leak you could not live with.
 
 ## Download Hades
 
-The newest preview can be downloaded for Mac and Linux. No invite is required.
+The newest preview can be downloaded for Mac, Windows and Linux. No invite is required. On Windows, unzip it, keep `hades-sandbox.exe` beside `Hades.exe`, and install Git for Windows 2.98 or newer for all users. Windows does not yet show a running project's pages inside Hades or change over to a new version by itself; [Help](https://hades-mps.vercel.app/help/) lists the limits and the one-time administrator step for local-network tasks.
 
 - **Download:** https://hades-mps.vercel.app/download/
 - **Help, install steps, requirements and removing Hades:** https://hades-mps.vercel.app/help/ (source: [site/help.md](site/help.md))
@@ -56,9 +56,28 @@ On other Linux distributions, use `scripts/linux-ready.sh` as the list of packag
 
 Ubuntu 24.04 and newer block bubblewrap user namespaces with AppArmor, so agents cannot run commands there unless that restriction is disabled. The Linux workflow disables it on its runner for tests (`sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0`); do that only if you understand the tradeoff.
 
+### Windows (Windows 11 x64)
+
+Install Git for Windows 2.98 or newer for all users (the 2.98 release candidate works), Blood 0.0.21, and LLVM's `clang` on `PATH` (or set `BLOOD_CC` to its path). Then fetch the locked dependencies, build Hades and `hades-sandbox.exe`, and open Hades:
+
+    git clone https://github.com/Mashed-Potato-Studios/hades.git
+    cd hades
+    blood pkg fetch
+    powershell -ExecutionPolicy Bypass -File scripts\run-app-windows.ps1
+
+To build and pack a release zip by hand, from a checkout at the exact commit:
+
+    powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1 VERSION COMMIT DAY OUT
+
+It writes `OUT\hades-VERSION-windows-x64.zip` with `hades.exe`, `hades-sandbox.exe` and the notices. Local-network tasks on Windows need one administrator step per account, from a PowerShell in the `hades` folder:
+
+    .\hades-sandbox.exe --setup-local
+
+Agents' commands run in a Windows AppContainer with Git Bash. Running the app and looking at its pages inside Hades, and automatic change-over to a new version, are not part of the Windows preview yet.
+
 ### Other build notes
 
-- Local builds are not signed, notarized, or uploaded. Official Mac signing and notarization, Linux release packages, the website and the signed update feed come from the maintainers' release process. See [docs/releases.md](docs/releases.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
+- Local builds are not signed, notarized, or uploaded. Official Mac signing and notarization, Linux and Windows release packages, the website and the signed update feed come from the maintainers' release process. See [docs/releases.md](docs/releases.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
 - Blood is pre-alpha. Hades pins 0.0.21; other Blood versions are not tested.
 
 ## Sign-in, models, and Charon
