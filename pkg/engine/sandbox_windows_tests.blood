@@ -1,0 +1,67 @@
+/// The Windows AppContainer command, built and checked on every system.
+namespace hades.engine
+
+test "Windows wraps the command in the helper with an AppContainer policy" {
+    let p = SandboxPolicy { worktree: "C:\\Users\\pat\\wt", private_dir: "C:\\Users\\pat\\home", toolchains: ["C:\\Tools\\node"], network: .Local }
+    let b = boxed(std.os.Os.Windows, p, "echo hi", ["a b"])?
+    assert b.program == "hades-sandbox.exe"
+    assert b.args == [
+        "--worktree", "C:\\Users\\pat\\wt", "--private", "C:\\Users\\pat\\home",
+        "--mode", "write", "--network", "local", "--git", "C:\\Program Files\\Git",
+        "--toolchain", "C:\\Tools\\node", "--",
+        "C:\\Program Files\\Git\\bin\\sh.exe", "-c", WIN_WRAPPER.clone(), "sh", "a b",
+    ]
+    assert b.env == [
+        "HOME=C:\\Users\\pat\\home", "USERPROFILE=C:\\Users\\pat\\home",
+        "APPDATA=C:\\Users\\pat\\home", "LOCALAPPDATA=C:\\Users\\pat\\home",
+        "TEMP=C:\\Users\\pat\\home", "TMP=C:\\Users\\pat\\home", "TMPDIR=C:\\Users\\pat\\home",
+        "PATH=C:\\Tools\\node;C:\\Program Files\\Git\\cmd;C:\\Program Files\\Git\\bin;C:\\Program Files\\Git\\usr\\bin;C:\\Program Files\\Git\\mingw64\\bin;C:\\Windows\\System32;C:\\Windows",
+        "LANG=C.UTF-8", "LC_ALL=C.UTF-8",
+        "SystemRoot=C:\\Windows", "COMSPEC=C:\\Windows\\System32\\cmd.exe",
+        "HADES_SANDBOX_SCRIPT=echo hi", "pnpm_config_strict_dep_builds=false",
+    ]
+}
+
+test "Windows read-only worktrees and all three network choices use the same helper" {
+    let base = SandboxPolicy { worktree: "C:\\wt", private_dir: "C:\\priv", worktree_writable: false }
+    for (network, word) in [(NetworkAccess.None, "none"), (NetworkAccess.Local, "local"), (NetworkAccess.Full, "full")] {
+        let b = boxed(std.os.Os.Windows, SandboxPolicy { network, ..base.clone() }, "true", [])?
+        assert b.args[5] == "read"
+        assert b.args[7] == word
+        assert b.args[9] == "C:\\Program Files\\Git"
+    }
+}
+
+test "Windows paths must be drive folders without quotes, control bytes or another colon" {
+    let ok = ["C:\\wt", "C:\\Users\\pat\\wt", "C:/Users/pat/wt"]
+    for path in ok {
+        let b = boxed(std.os.Os.Windows, SandboxPolicy { worktree: path.clone(), private_dir: "C:\\priv" }, "true", [])?
+        assert b.program == "hades-sandbox.exe"
+    }
+    let bad = ["", "relative", "/tmp/wt", "C:", "C:\\", "C:relative", "C:\\a\"b", "C:\\a\nb", "C:\\a:b", "C:\\a\x01b"]
+    for path in bad {
+        for r in [
+            try boxed(std.os.Os.Windows, SandboxPolicy { worktree: path.clone(), private_dir: "C:\\priv" }, "true", []),
+            try boxed(std.os.Os.Windows, SandboxPolicy { worktree: "C:\\wt", private_dir: path.clone() }, "true", []),
+            try boxed(std.os.Os.Windows, SandboxPolicy { worktree: "C:\\wt", private_dir: "C:\\priv", toolchains: [path.clone()] }, "true", []),
+        ] {
+            assert r is .Err(.BadPath)
+        }
+    }
+}
+
+test "Windows names what is missing and says why a probe did not pass" {
+    match windows_probe_problem(true, .Lost, "") {
+        .Some(SandboxError.NotReady { why }) => assert why.contains("hades-sandbox.exe"),
+        _ => assert false,
+    }
+    assert windows_probe_problem(false, .Exited(0), "") is .None
+    match windows_probe_problem(false, .Exited(1), "Agents cannot run commands, because Git Bash could not start.\nmore") {
+        .Some(SandboxError.NotReady { why }) => assert why == "Agents cannot run commands, because Git Bash could not start.",
+        _ => assert false,
+    }
+    match windows_probe_problem(false, .Exited(1), "") {
+        .Some(SandboxError.NotReady { why }) => assert why.contains("Git for Windows 2.98"),
+        _ => assert false,
+    }
+}

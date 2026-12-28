@@ -1,5 +1,6 @@
 /// The command lines that run agent commands and tests inside a sandbox around the worktree.
-/// The Mac's profile lives in `sandbox_mac.blood`; Linux's bubblewrap and pasta in `sandbox_linux.blood`.
+/// The Mac's profile lives in `sandbox_mac.blood`; Linux's bubblewrap and pasta in `sandbox_linux.blood`;
+/// Windows's AppContainer command in `sandbox_windows.blood`.
 namespace hades.engine
 
 /// `Local` reaches every server on this computer, including databases, so only a person turns it on.
@@ -69,7 +70,24 @@ pub fn boxed(system: std.os.Os, p: SandboxPolicy, script: str, args: Vec<str>) -
     match system {
         .MacOs => mac_boxed(p, script, args)?,
         .Linux => linux_boxed(p, script, args)?,
+        .Windows => windows_boxed(p, script, args)?,
         _ => fail .NotReady { why: NOT_READY_WHY.clone() },
+    }
+}
+
+/// The absolute helper beside Hades on Windows, or `program` itself elsewhere. Tests may name it in an environment variable.
+pub fn helper_program(program: str) -> str needs { std.sys.Process, std.sys.Env } {
+    if !(std.os.target() is .Windows) || program != WIN_HELPER { return program.clone() }
+    let set = std.sys.Env.var("HADES_SANDBOX_HELPER") ?? ""
+    if !set.is_empty() { return set }
+    match try std.sys.Process.self_path() {
+        .Ok(path) => {
+            let back = std.text.rfind(path.clone(), "\\") ?? 0u64
+            let slash = std.text.rfind(path.clone(), "/") ?? 0u64
+            let at = if slash > back { slash } else { back }
+            if at > 0u64 && at < path.len { "${path[0..at]}\\$WIN_HELPER" } else { program.clone() }
+        }
+        .Err(_) => program.clone(),
     }
 }
 
@@ -93,13 +111,13 @@ priv fn probe_problem(p: SandboxPolicy, missing: bool, end: RunEnd, output: str)
     .Some(.NotReady { why: "Agents cannot run commands, because this computer does not let bubblewrap start: $shown" })
 }
 
-/// Checks that Linux's tools can start the sandbox. Checked before every command, so a change made
+/// Checks that Linux's or Windows's tools can start the sandbox. Checked before every command, so a change made
 /// while Hades is open is noticed too. On the Mac nothing new is run.
-pub fn ensure_ready(system: std.os.Os, p: SandboxPolicy) -> () needs { std.sys.Process, std.sys.Clock } fails { SandboxError } {
-    if !(system is .Linux) { return }
+pub fn ensure_ready(system: std.os.Os, p: SandboxPolicy) -> () needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { SandboxError } {
+    if !(system is .Linux) && !(system is .Windows) { return }
     let probe = boxed(system, p, "exit 0", [])?
     let spec = RunSpec {
-        program: probe.program.clone(), args: probe.args.clone(), cwd: p.worktree.clone(),
+        program: helper_program(probe.program.clone()), args: probe.args.clone(), cwd: p.worktree.clone(),
         env: probe.env.clone(), timeout_ns: PROBE_TIMEOUT_NS,
     }
     let out = std.bytes.Bytes.new()
@@ -118,7 +136,8 @@ pub fn ensure_ready(system: std.os.Os, p: SandboxPolicy) -> () needs { std.sys.P
         }
     }
     let text = if said.is_empty() { std.text.from_utf8_lossy(out.view_of()) } else { said }
-    match probe_problem(p, missing, end, text) {
+    let problem = if system is .Windows { windows_probe_problem(missing, end, text) } else { probe_problem(p, missing, end, text) }
+    match problem {
         .Some(e) => fail e,
         .None => {}
     }
@@ -137,12 +156,12 @@ pub struct SandboxJob {
 /// Runs a script on its own. See `run_job`.
 pub fn run_sandboxed(
     p: SandboxPolicy, script: str, timeout_ns: u64, on_output: [u8] -> bool,
-) -> RunEnd needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, SandboxError } {
+) -> RunEnd needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, SandboxError } {
     run_job(p, SandboxJob { script: script.clone(), timeout_ns }, on_output)?
 }
 
 /// Common project programs found on the sandbox's PATH, in one line for the agent. Empty when the probe cannot run.
-pub fn sandbox_programs(p: SandboxPolicy) -> str needs { std.sys.Process, std.sys.Clock } {
+pub fn sandbox_programs(p: SandboxPolicy) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
     let out = std.bytes.Bytes.new()
     let script = "for n in node npm npx pnpm yarn bun corepack python3 pip3 uv cargo rustc go swift make cc clang; do if command -v \"$$n\" >/dev/null 2>&1; then printf '%s ' \"$$n\"; fi; done"
     let found: Option<str> = try {
@@ -168,12 +187,12 @@ pub fn sandbox_programs(p: SandboxPolicy) -> str needs { std.sys.Process, std.sy
 
 /// Runs `job` with `/bin/sh` inside the sandbox. There is no unsandboxed fallback: if the
 /// sandbox cannot be applied, its program exits without starting the command.
-pub fn run_job(p: SandboxPolicy, job: SandboxJob, on_output: [u8] -> bool) -> RunEnd needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, SandboxError } {
+pub fn run_job(p: SandboxPolicy, job: SandboxJob, on_output: [u8] -> bool) -> RunEnd needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, SandboxError } {
     let system = std.os.target()
     ensure_ready(system, p)?
     let b = boxed(system, p, job.script, job.args)?
     let spec = RunSpec {
-        program: b.program.clone(), args: b.args.clone()
+        program: helper_program(b.program.clone()), args: b.args.clone()
         stdin: job.stdin.clone(), drop_stderr: job.drop_stderr
         cwd: p.worktree.clone(), env: b.env.clone()
         timeout_ns: job.timeout_ns

@@ -1,0 +1,96 @@
+/// The Windows sandbox: an AppContainer with Git Bash, started by `hades-sandbox.exe`.
+namespace hades.engine
+
+/// The program beside Hades that applies the sandbox and starts Git Bash inside it.
+pub const WIN_HELPER: str = "hades-sandbox.exe"
+
+/// Git Bash reads the command text from this variable, so quotes and newlines never become command-line quoting.
+pub const WIN_SCRIPT_VAR: str = "HADES_SANDBOX_SCRIPT"
+
+/// The fixed shell text that runs the variable's contents with the given arguments.
+pub const WIN_WRAPPER: str = r#"eval "$HADES_SANDBOX_SCRIPT""#
+
+/// Windows paths must name a folder on a drive, not the drive root, with no quote or control byte.
+pub fn check_windows_path(path: str) fails { SandboxError } {
+    let bytes: [u8] = path
+    if bytes.len < 4u64 { fail .BadPath }
+    let drive = (bytes[0] >= 65u8 && bytes[0] <= 90u8) || (bytes[0] >= 97u8 && bytes[0] <= 122u8)
+    if !drive || bytes[1] != 58u8 || (bytes[2] != 92u8 && bytes[2] != 47u8) { fail .BadPath }
+    let at: u64 = 0
+    for b in bytes {
+        if b < 32u8 || b == 127u8 || b == 34u8 || (b == 58u8 && at != 1u64) { fail .BadPath }
+        at += 1
+    }
+}
+
+/// The Windows PATH inside a command's sandbox: the person's toolchain folders first, then the system's.
+pub fn sandbox_path_windows(base: str, toolchains: Vec<str>) -> str {
+    let out = ""
+    for t in toolchains {
+        out.push(t.clone())
+        out.push(";")
+    }
+    out.push(base.clone())
+    out
+}
+
+priv fn windows_network_name(n: NetworkAccess) -> str {
+    match n {
+        .None => "none".clone(),
+        .Local => "local".clone(),
+        .Full => "full".clone(),
+    }
+}
+
+/// Builds the helper's command line and the environment Git Bash sees.
+pub fn windows_boxed(p: SandboxPolicy, script: str, args: Vec<str>) -> Boxed fails { SandboxError } {
+    check_windows_path(p.worktree)?
+    check_windows_path(p.private_dir)?
+    for t in p.toolchains { check_windows_path(t)? }
+    if script.contains("\0") {
+        fail .NotReady { why: "Agents cannot run commands, because this command holds a byte the Windows sandbox cannot pass." }
+    }
+    let all: Vec<str> = [
+        "--worktree", p.worktree.clone(),
+        "--private", p.private_dir.clone(),
+        "--mode", if p.worktree_writable { "write".clone() } else { "read".clone() },
+        "--network", windows_network_name(p.network),
+        "--git", GIT_ROOT_WINDOWS.clone(),
+    ]
+    for t in p.toolchains {
+        all.push("--toolchain")
+        all.push(t.clone())
+    }
+    all.push("--")
+    all.push(SH_PROGRAM_WINDOWS.clone())
+    all.push("-c")
+    all.push(WIN_WRAPPER.clone())
+    all.push("sh")
+    for a in args { all.push(a.clone()) }
+    let path = sandbox_path_windows(GIT_PATH_WINDOWS.clone(), p.toolchains.clone())
+    Boxed {
+        program: WIN_HELPER.clone(), args: all
+        env: [
+            "HOME=${p.private_dir}", "USERPROFILE=${p.private_dir}",
+            "APPDATA=${p.private_dir}", "LOCALAPPDATA=${p.private_dir}",
+            "TEMP=${p.private_dir}", "TMP=${p.private_dir}", "TMPDIR=${p.private_dir}",
+            "PATH=$path", "LANG=C.UTF-8", "LC_ALL=C.UTF-8",
+            "SystemRoot=C:\\Windows", "COMSPEC=C:\\Windows\\System32\\cmd.exe",
+            "HADES_SANDBOX_SCRIPT=$script", PNPM_BUILDS.clone(),
+        ]
+    }
+}
+
+/// Why a Windows sandbox probe did not pass, as a sentence the person sees.
+pub fn windows_probe_problem(missing: bool, end: RunEnd, output: str) -> Option<SandboxError> {
+    if !missing && end is .Exited(0) { return .None }
+    if missing {
+        return .Some(.NotReady { why: "Agents cannot run commands, because Hades is missing its Windows sandbox program, hades-sandbox.exe. Install Hades again." })
+    }
+    let first = first_line(output)
+    if first.is_empty() {
+        .Some(.NotReady { why: "Agents cannot run commands, because the Windows sandbox did not start. Check that Git for Windows 2.98 or newer is installed." })
+    } else {
+        .Some(.NotReady { why: first })
+    }
+}

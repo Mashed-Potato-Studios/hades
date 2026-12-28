@@ -27,6 +27,8 @@
   var platform = (ua && ua.platform) || navigator.platform || "";
   if (/mac/i.test(platform)) {
     choose("mac-arm64");
+  } else if (/win/i.test(platform)) {
+    choose("windows-x64");
   } else if (/linux/i.test(platform)) {
     var seen = (navigator.platform || "") + " " + ((ua && ua.architecture) || "") + " " + (navigator.userAgent || "");
     var pick = function (arch) {
