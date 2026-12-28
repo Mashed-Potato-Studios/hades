@@ -53,6 +53,17 @@ pub fn check_path(path: str) fails { SandboxError } {
     }
 }
 
+/// The PATH inside a command's sandbox: the person's toolchain folders first, then the system's.
+pub fn sandbox_path(base: str, toolchains: Vec<str>) -> str {
+    let out = ""
+    for t in toolchains {
+        out.push(t.clone())
+        out.push(":")
+    }
+    out.push(base.clone())
+    out
+}
+
 /// Builds the command line for one system. `script` is the shell's text and `args` reach it as `$1`, `$2`….
 pub fn boxed(system: std.os.Os, p: SandboxPolicy, script: str, args: Vec<str>) -> Boxed fails { SandboxError } {
     match system {
@@ -128,6 +139,31 @@ pub fn run_sandboxed(
     p: SandboxPolicy, script: str, timeout_ns: u64, on_output: [u8] -> bool,
 ) -> RunEnd needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, SandboxError } {
     run_job(p, SandboxJob { script: script.clone(), timeout_ns }, on_output)?
+}
+
+/// Common project programs found on the sandbox's PATH, in one line for the agent. Empty when the probe cannot run.
+pub fn sandbox_programs(p: SandboxPolicy) -> str needs { std.sys.Process, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let script = "for n in node npm npx pnpm yarn bun corepack python3 pip3 uv cargo rustc go swift make cc clang; do if command -v \"$$n\" >/dev/null 2>&1; then printf '%s ' \"$$n\"; fi; done"
+    let found: Option<str> = try {
+        let end = run_sandboxed(p, script, 5_000_000_000, { b =>
+            out.push_bytes(b)
+            out.len() < 4096u64
+        })?
+        if end is .Exited(0) { .Some(std.text.from_utf8_lossy(out.view_of()).trim()) } else { .None }
+    } catch {
+        SandboxError.BadPath => .None,
+        SandboxError.NotReady { why: _ } => .None,
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match found {
+        .None => "".clone(),
+        .Some(got) => if got.is_empty() {
+            "No common project programs (node, npm, pnpm, python3, make and similar) were found on PATH in the command sandbox; check once before using any tool.".clone()
+        } else {
+            "Common project programs on PATH in the command sandbox: $got. A program checked here that is absent is not installed; check once before using any other tool.".clone()
+        }
+    }
 }
 
 /// Runs `job` with `/bin/sh` inside the sandbox. There is no unsandboxed fallback: if the

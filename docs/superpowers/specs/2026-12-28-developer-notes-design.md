@@ -1,144 +1,132 @@
-# Developer Notes in Hades' own style
+# Developer Notebook in Hades' own style
 
 - **Date:** 2026-12-28
-- **Status:** proposed; waiting for the person's approval. Nothing here is built yet.
-- **Supersedes:** the reverted leather-bound notebook from `c179b6e`. That screen used leather, cream paper,
-  stitching, ruled lines and a red ribbon, which do not belong to Hades' look.
+- **Status:** implemented in 0.1.18.
+- **Supersedes:** the private, plain-text notebook proposed in the earlier version of this file and the
+  reverted leather-bound notebook from `c179b6e`.
 
 ## 1. Purpose
 
-Every developer keeps a notebook of things that come up while working: what to try next, a decision and why,
-a question, a snippet, a reminder for tomorrow. Developer Notes gives that notebook a home inside Hades.
+Hades keeps one shared developer notebook for the person and their AI teammates. It is a diary of
+what was planned, decided and thought about throughout the day, across every project the person
+works on. A solo developer gets teammates who write down their thoughts and questions and read
+what the person and the other teammates wrote.
 
-It is one personal notebook for the person using Hades. It is not attached to a project, a worktree, a task or
-an agent, and it is not seen by any of them. The physical-notebook idea stays in how it behaves: numbered pages,
-a subject and date on each page, bookmarks, and a place to write at length. The look is Hades' own look.
+The notebook is not a task log and it is not owned by a task. Every entry belongs to a **project**.
+Work done by a task files its entries under that task's project and names the task it came from.
+The person's own notes also belong to a project; there are no general notes without a project.
 
 ## 2. Where it lives
 
-- The sidebar keeps its place. A new icon button sits beside the Settings gear, in the same row as **New task**.
-  It uses the same 32x32 quiet button as Settings, with the tooltip and screen-reader name **Developer Notes**.
-- Pressing it opens **Developer Notes** in the main area, where Settings and New task open. The project tabs,
-  task list, bottom line and window chrome stay as they are. The screen works whether or not a project is open.
-- Leaving the screen saves any pending edits. The notebook stays in the Hades data folder on this computer.
+- **Notebook screen:** an icon button beside Settings in the task list opens **Notebook** in the
+  main area, like Settings and New task. The left side lists **All projects** and each known
+  project; the right side is the diary, grouped by day with each project's entries together.
+- **Notebook tool in a task:** the task dock has a **Notebook** tool next to History. It shows the
+  same diary filtered to the open task's project. Writing a note there files it under that project
+  and attaches the open task.
+- The screen works with or without a project open. Leaving it keeps any draft note until it is
+  added or cancelled.
 
 ## 3. The look
 
-Developer Notes is built from the same parts as Settings and New task. It does not bring its own colours,
-textures or shadows.
+The notebook is built from Hades' own parts, in both the dark and light themes:
 
-- **Ground and surfaces:** black ground, `raised()` for the selected page row and hover states, `edge()` for
-  1px borders. No gradients, paper colours, leather, stitching, shadows or decorative canvas drawing.
-- **Text:** headings use `title_ink` (the screen title is 28 pt); labels use 12 pt medium muted text; writing
-  uses the regular body face. The subject is the only larger field, 17 pt semibold, as a page heading should
-  read clearly above its text.
-- **Red:** stays what it already means in Hades: the one main action, the current station, and what is
-  dangerous or needs the person. A bookmark is not red; it is an icon and a word in the page list. The
-  delete-page action is the existing `Danger` action.
-- **Controls:** buttons are `action()` in its existing tones; fields use the existing entry/editor styling:
-  black fill, 1 px `edge()` border, 7 pt corners, white caret and text, muted label above the field. The body
-  editor uses the existing multiline text field rather than a paper-styled editor, with selection in a quiet
-  grey tint and comfortable line spacing.
-- **No skeuomorphism:** no page turning animation, no faux ruled lines, no ribbon, no cover, no spine, no
-  printed masthead. The notebook is suggested by numbered pages, subject/date fields and bookmarks.
+- black/white ground, `side()` cards, 1 px `edge()` borders and 7-10 pt corners;
+- headings in the title face, labels in muted medium text, writing in the body face;
+- `blood()` red only for the one main action;
+- no leather, paper, ruled lines, stitching, ribbons or other skeuomorphism.
 
-## 4. Layout
+Each entry is a quiet card with the author's portrait, their name and role, the time, a small kind
+badge (**Spec**, **Plan**, **Parts** or **Note**) and the task it came from when it has one. Pressing
+the task opens that task. Markdown is rendered with the existing Files Markdown reader.
 
-At the window's normal 1360 x 860 and its smallest 1080 x 700, the main area holds two columns with the
-standard 28 pt page padding:
+## 4. What goes in
 
-```
-Developer Notes                                    [ New page ]
-Yours alone. Not shared with projects, tasks or agents.        Saved
+### Automatic planning entries
 
-Pages                    +---------------------------------------------+
-1  Untitled           ☆  | SUBJECT                                     |
-   Dec 28                | [ Fixing the loop guard                     ] |
-2  What I tried       ★  |                                             |
-   Dec 27                | DATE                                        |
-3  Tomorrow              | [ 28 December 2026                         ] |
-   Dec 26                |                                             |
-                         | [                                           |
-                         |   Write here...                             |
-                         |                                             |
-                         |                                             |
-                         |                                             |
-                         | ]                                           |
-                         |                                             |
-                         | [ Bookmark ]  [ Delete page ]               |
-                         +---------------------------------------------+
-```
+When the line records a planner's structured result, Hades also adds a Markdown entry under the
+task's project, signed by whoever submitted it and naming the task:
 
-- **Page list** on the left, 220 pt wide, scrolls when there are many pages. Each row is a selectable item like
-  a task in the sidebar: page number, subject (or **Untitled** in muted text), date (or **No date**), and a
-  bookmark icon when marked. The open page has a `raised()` background and white text. A press selects it.
-- **Editor** fills the rest. Subject and date are single-line fields with labels above them. The body is a
-  large multiline field that fills the remaining height and scrolls inside itself. It keeps line breaks and
-  plain text as typed; it is not a Markdown preview or a rich-text editor.
-- **Header:** the screen title and the one-line privacy note are on the left; **New page** is on the right.
-  A quiet save state (**Saved** / **Saving…**) sits near the header and never blinks.
-- **Page actions:** below the body editor, **Bookmark** / **Remove bookmark** and **Delete page**. The last
-  page cannot be deleted. Deleting a page that has any subject, date or writing asks first in the same dialog
-  style as other work that would be lost; an empty page is removed at once.
-- With the sidebar folded, the main area simply gets wider. At the smallest window the page list stays 200 pt
-  and the editor keeps at least 480 pt; nothing folds or opens a menu.
+- **Spec:** goal, numbered acceptance criteria and test command.
+- **Plan:** numbered steps with files and the criteria each meets.
+- **Parts:** each part's title, brief, builder and earlier parts it waits for.
 
-## 5. How pages work
+The automatic entry is written at the same time as the log event (`record` in the engine) so every
+path — an agent's `submit`/`split` and a person's form — records it. Other events do not create
+entries automatically.
 
-- A fresh notebook has one empty page. A new page gets today's date, becomes the open page and is added at the
-  end of the list. The notebook holds 1 to 32 pages; at 32 pages **New page** says why it cannot add another.
-- Subject is one line, at most 200 bytes; date is one line, at most 80 bytes; line breaks in either become
-  spaces. Body text keeps all whitespace and lines. The body has no separate formatting toolbar.
-- A page with writing and no date gets today's date when it is first written on. Any page's date can be
-  edited by hand, so an old entry can carry its real date.
-- **Bookmark** toggles the page's mark. The icon appears in the list, the button's word changes, and the
-  screen reader says **Bookmarked**. It has no colour of its own.
-- **Next** and **Previous** are not separate buttons; the page list is the navigation. A click on another page
-  first syncs the body field to the current page, then loads the chosen page's body.
-- Text editing keeps full keyboard behaviour through the existing field widget: selection, copy, paste, undo,
-  redo, scrolling and the normal caret. There is no autocomplete, spell-checker change or formatting command.
+### Teammate notes
 
-## 6. Saving and privacy
+Every station agent has two tools:
 
-- Changes save after a short pause (about 400 ms) and immediately when leaving Developer Notes or closing the
-  window. The save state is quiet and honest: **Saving…** while pending, **Saved** once written.
-- The notebook is stored with the app's own local state in `workspaces.json` under its `notes` field, so it
-  survives restarts and updates with the rest of Hades' settings. It is not written into any project folder,
-  worktree, Git repository, task log or event stream.
-- Agents cannot read it: it is not a tool, skill, rule or task field, and it is never added to a model request.
-  No key, token or network request is involved. It is not sent to GitHub or any server.
-- The notebook is per installation, not per project and not synced between computers. A corrupt or missing
-  `notes` value falls back to one empty page and does not stop Hades from opening.
+- `read_notebook` reads the **whole notebook across every project**, with optional `project`,
+  `limit` and `before` filters. The answer is oldest first, keeps the newest entries that fit, and
+  says when older entries were left out.
+- `write_notebook` adds a Markdown note under the caller's task project and task, signed with the
+  caller's teammate identity. Notes are at most 6,000 bytes, secrets are redacted, and the tool
+  returns the new entry ID.
 
-## 7. What is not included
+The common agent instructions tell teammates to read the notebook at the start of each station and
+to write when they have something worth saying in their own voice: a decision and why, an opinion,
+something they noticed, or a question for the person. They never wait for an answer.
 
-Rich text, Markdown rendering, images or attachments, folders or tags, search, export or import, sharing,
-sync between computers, project-specific notes, agent access, reminders and a menu-bar quick note. Each would
-need its own thought; none is needed for the notebook to be useful.
+### The person's notes
 
-## 8. How it will be built
+A person can write a Markdown note under any project:
 
-- `pkg/app/notes_state.blood`: `NotePage` and `Notebook` models, page selection/add/remove, subject/date/body
-  edits, bookmark, the 32-page and field limits, today's date, dirty flag, debounce ticks, flush and the
-  bridge to the existing multiline field. No new font, colour or canvas helper.
-- `pkg/app/notes_view.blood`: the Hades-styled screen described above using `look.blood` tokens and the
-  existing button, field and list patterns. No custom paper/leather painting.
-- Wiring in `types.blood` (`Screen.Notes`, `Workspaces.notes`, note state/messages/commands), `update.blood`,
-  `panels.blood`, `workspaces.blood`, `desk.blood`, `view.blood`, `tasks_view.blood` and `words_places.blood`.
-  The existing multiline text widget is reused; the temporary `WordsPaper` editor from the reverted commit is
-  not brought back.
-- Tests in `notes_tests.blood` for page rules, editing, switching pages, autosave/flush, persistence,
-  privacy (not in tasks/events), page limits and layout fit; `gallery_notes.blood` for rendered pictures at
-  large and small window sizes; updated screen/click tests for the sidebar button and screen navigation.
-- `docs/notes.md` explains the feature in the same voice as the rest of `docs/`.
+- on the Notebook screen, choose a project first, then **Write a note**;
+- in a task's Notebook tool, the open task's project is already chosen and the task is attached.
 
-## 9. Done when
+The composer uses the existing multiline editor with **Preview** / **Edit** and **Add note** /
+**Cancel**. Added notes are immediate and visible to every teammate on that task's next read.
+Notes cannot be added without a project. This first version has no editing or deleting of already
+added entries.
 
-- A person presses the sidebar button, writes on several pages, bookmarks one, edits a date, deletes an empty
-  page and deletes a written page only after confirming.
-- The notebook is still there after quitting and reopening Hades, and leaving the screen mid-edit does not
-  lose the last keystrokes.
-- Agents and tasks never see the notebook, and no note text appears in `hades.db`, task logs, Git or network
-  traffic.
-- Pictures at 1360 x 860 and 1080 x 700 look like the rest of Hades: black ground, grey borders, white text,
-  red only where Hades already uses it, no paper or leather imagery. All app and engine tests pass.
+## 5. Markdown
+
+Notes, teammate notes and automatic entries are Markdown. The composer reuses the existing
+multiline field; previews and entries reuse the Markdown reader and layout used by Files. No new
+rich-text engine or formatting toolbar is added.
+
+## 6. Storage and privacy
+
+- Entries are stored in a `notebook` table in Hades' own `hades.db` in the data folder, not in any
+  worktree, Git repository, diff or pull request. Starting fresh with tasks removes them with the
+  database.
+- Columns keep the local day and time (`day`, `hm`) snapshotted when written, the project path,
+  optional task ID and title, author actor kind and ID, kind and Markdown body.
+- The notebook is local to this computer and is not sent to GitHub or synced. It is shared with
+  the task's agents: when a teammate reads the notebook, its text goes to the configured model
+  provider. Keys are removed from teammate-written notes before they are stored.
+- The window loads the notebook from the desk thread as news; the desk sends the full list again
+  only when the entry count or highest ID changes.
+
+## 7. How it is built
+
+- `pkg/engine/notebook.blood`: `Note`, local day/time stamp, `add`, `list`, automatic Markdown for
+  Spec/Plan/Parts, agent read/write formatting, tool schemas and `actor_words`.
+- `pkg/engine/store.blood`: `notebook` table and index in the store schema.
+- `pkg/engine/flow.blood`: `record` adds automatic entries after a successful append.
+- `pkg/engine/prompts.blood`, `session.blood`, `permissions.blood`: notebook instructions, the two
+  tools for station agents, handling and permission actions.
+- `pkg/app/notebook_state.blood`: notebook state, day/project grouping, project list, draft
+  composer, note limit and add command.
+- `pkg/app/notebook_view.blood`: Notebook screen, task Notebook tool, entry cards and composer.
+- Wiring in `pkg/panels/types.blood`, `pkg/app/types.blood`, `update.blood`, `view.blood`,
+  `panels_view.blood`, `panels_over.blood`, `dock_view.blood`, `desk.blood`, `main.blood`,
+  `tasks_view.blood`, `words_field.blood`, `words_places.blood`, `md_view.blood` and
+  `workspaces.blood`.
+- Tests in `pkg/engine/notebook_tests.blood` and `pkg/app/notebook_tests.blood`, plus updated
+  panel, task-pane, icon and screen tests for the new tool and sidebar button.
+- `docs/notes.md` describes the feature for readers of the docs.
+
+## 8. Done when
+
+- The sidebar opens Notebook; All projects shows days with project-separated entries; choosing a
+  project shows only that project and lets the person write a Markdown note with preview.
+- A task's Notebook tool shows that task's project across tasks, writes under that project with the
+  task attached, and links entries back to tasks.
+- Recording Spec, Plan and Parts adds readable Markdown entries under the task's project; agents
+  read the entire notebook and write notes under their task's project with their own name.
+- Notes never appear in a worktree, Git diff or pull request; keys in teammate notes are redacted.
+- The engine, app and panel suites pass and the app builds for Linux.

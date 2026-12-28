@@ -1,0 +1,296 @@
+/// The shared developer notebook: a dated diary of notes from the person and every AI teammate.
+namespace hades.engine
+
+/// One entry in the notebook. Every entry belongs to one project, and may also name a task.
+@derive(Eq, Show)
+pub struct Note {
+    pub id: u64
+    pub at_ms: i64
+    /// Local calendar day, as 2026-12-28.
+    pub day: str
+    /// Local time, as 09:42.
+    pub hm: str
+    pub repo: str
+    pub task_id: str
+    pub task_title: str
+    pub actor: hades.core.Actor
+    /// spec, plan, parts, or note.
+    pub kind: str
+    pub body: str
+}
+
+@derive(sql.Row)
+priv struct NoteRow {
+    id: i64
+    at_ms: i64
+    day: str
+    hm: str
+    repo: str
+    task_id: str
+    task_title: str
+    actor_kind: str
+    actor_id: str
+    kind: str
+    body: str
+}
+
+@derive(std.Json)
+priv struct ReadNoteArgs {
+    project: str = ""
+    limit: u64 = 0
+    before: u64 = 0
+}
+
+@derive(std.Json)
+priv struct WriteNoteArgs {
+    text: str
+}
+
+/// How long one note written by an agent may be.
+pub const NOTE_MAX: u64 = 6_000
+/// The largest answer `read_notebook` gives at once.
+priv const NOTEBOOK_READ_MAX: u64 = 48_000
+priv const READ_DEFAULT: u64 = 200
+priv const READ_MOST: u64 = 500
+
+/// The local day and time now, or UTC when the computer cannot say.
+pub fn note_time_now() -> (str, str) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let dt = match try std.time.local(now) {
+        .Ok(d) => d,
+        .Err(e) => {
+            let _ = e
+            std.time.utc(now)
+        }
+    }
+    (std.time.format_date(dt.date), std.time.format_civil(dt, "%H:%M"))
+}
+
+priv fn note_kind_word(k: hades.core.ActorKind) -> str {
+    match k { .Person => "person", .Agent => "agent", .Engine => "engine" }
+}
+
+priv fn note_kind_of(s: str) -> hades.core.ActorKind {
+    if s == "person" { .Person } else if s == "agent" { .Agent } else { .Engine }
+}
+
+/// The place of a project in the notebook: its folder name.
+pub fn project_name(repo: str) -> str {
+    match std.path.file_name_view(repo.clone()) {
+        .Some(viewed) => viewed.to_owned(),
+        .None => repo.clone(),
+    }
+}
+
+/// Adds one entry to the notebook and returns it.
+pub fn add(repo: str, task_id: str, task_title: str, by: hades.core.Actor, kind: str, body: str) -> Note needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at_ms = std.sys.Clock.wall().ns / 1_000_000
+    let (day, hm) = note_time_now()
+    let kind_word = note_kind_word(by.kind)
+    let id = sql"INSERT INTO notebook(at_ms, day, hm, repo, task_id, task_title, actor_kind, actor_id, kind, body)
+        VALUES (${at_ms}, ${day}, ${hm}, $repo, $task_id, $task_title, $kind_word, ${by.id}, $kind, $body) RETURNING id".scalar<i64>()?
+    return Note {
+        id: id.to_u64(), at_ms, day, hm, repo: repo.clone(), task_id: task_id.clone(), task_title: task_title.clone(),
+        actor: by.clone(), kind: kind.clone(), body: body.clone()
+    }
+}
+
+/// Every entry, oldest first.
+pub fn list() -> Vec<Note> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, at_ms, day, hm, repo, task_id, task_title, actor_kind, actor_id, kind, body
+        FROM notebook ORDER BY at_ms, id".query_as<NoteRow>()?
+    let out: Vec<Note> = []
+    for r in rows {
+        out.push(Note {
+            id: r.id.to_u64(), at_ms: r.at_ms, day: r.day.clone(), hm: r.hm.clone(), repo: r.repo.clone(),
+            task_id: r.task_id.clone(), task_title: r.task_title.clone(),
+            actor: hades.core.Actor { kind: note_kind_of(r.actor_kind.clone()), id: r.actor_id.clone() },
+            kind: r.kind.clone(), body: r.body.clone()
+        })
+    }
+    out
+}
+
+/// The Markdown entry a recorded planning event leaves in the notebook, or empty kind for others.
+pub fn auto_entry(body: hades.core.Body) -> (str, str) {
+    match body {
+        .SpecSubmitted { goal, criteria, test_command } => {
+            let out = "**Goal:** ${goal.trim()}\n\n**Acceptance criteria**\n"
+            let n = 1u64
+            for c in criteria {
+                out.push("${n}. ${c.trim()}\n")
+                n += 1u64
+            }
+            if !test_command.trim().is_empty() {
+                out.push("\n**Test command:** `${test_command.trim()}`")
+            }
+            ("spec", out.trim().clone())
+        }
+        .PlanSubmitted { steps } => {
+            let out = ""
+            if steps.is_empty() {
+                out.push("_No steps._")
+            }
+            for i in 0..steps.len() {
+                let s = steps[i]
+                out.push("${i + 1u64}. ${s.text.trim()}")
+                if !s.files.is_empty() {
+                    out.push("\n   - Files: ${std.text.join(s.files, ", ")}")
+                }
+                if !s.meets.is_empty() {
+                    let nums: Vec<str> = ["${m + 1u64}" for m in s.meets]
+                    out.push("\n   - Meets criteria: ${std.text.join(nums, ", ")}")
+                }
+                if i + 1u64 < steps.len() { out.push("\n") }
+            }
+            ("plan", out.trim().clone())
+        }
+        .PartsSubmitted { parts } => {
+            let out = ""
+            for i in 0..parts.len() {
+                let p = parts[i]
+                out.push("${i + 1u64}. **${p.title.trim()}**")
+                if !p.brief.trim().is_empty() {
+                    out.push("\n\n   ${p.brief.trim()}")
+                }
+                if !p.builder.is_empty() {
+                    out.push("\n   - Builder: ${p.builder}")
+                }
+                if !p.after.is_empty() {
+                    let nums: Vec<str> = ["${a + 1u64}" for a in p.after]
+                    out.push("\n   - After parts: ${std.text.join(nums, ", ")}")
+                }
+                if i + 1u64 < parts.len() { out.push("\n\n") }
+            }
+            ("parts", out.trim().clone())
+        }
+        _ => ("", "")
+    }
+}
+
+/// Files a recorded spec, plan or goal parts entry under the task's project. Other events do nothing.
+pub fn after_record(t: hades.core.Task, by: hades.core.Actor, body: hades.core.Body) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let (kind, text) = auto_entry(body)
+    if kind.is_empty() { return }
+    let _ = add(t.repo.clone(), t.id.clone(), t.title.clone(), by, kind, text)?
+}
+
+/// How an agent is named in the notebook text it reads.
+pub fn actor_words(a: hades.core.Actor) -> str {
+    match a.kind {
+        .Person => "Person".clone()
+        .Engine => "Hades".clone()
+        .Agent => {
+            let (job, n) = hades.core.job_and_number(a.id.clone())
+            let name = match job {
+                "planner" => "Planner".clone()
+                "builder" => "Front-end developer".clone()
+                "back_end" => "Back-end developer".clone()
+                "designer" => "Designer".clone()
+                "reviewer" => "Tester and reviewer".clone()
+                other => if other.is_empty() { "Teammate".clone() } else { other.clone() }
+            }
+            if n >= 2u64 { "$name $n" } else { name }
+        }
+    }
+}
+
+priv fn kind_words(kind: str) -> str {
+    match kind {
+        "spec" => "Spec".clone()
+        "plan" => "Plan".clone()
+        "parts" => "Parts".clone()
+        _ => "Note".clone()
+    }
+}
+
+/// The tools agents use to read and add to the notebook.
+pub fn read_tool() -> ToolSpec {
+    ToolSpec {
+        name: "read_notebook"
+        description: "Reads the team's shared developer notebook, a diary of notes and plans from the person and every AI teammate across all projects. Read it at the start of a station to catch up on what was decided, what happened and what the person asked. Give `project` to see one project only, `limit` for the newest entries, or `before` for entries older than one entry ID."
+        schema: r#"{"type":"object","properties":{"project":{"type":"string","description":"A project path or folder name. Leave out for the whole notebook."},"limit":{"type":"integer","minimum":1,"maximum":500},"before":{"type":"integer","minimum":1,"description":"Only entries older than this entry ID."}}}"#
+    }
+}
+
+pub fn write_tool() -> ToolSpec {
+    ToolSpec {
+        name: "write_notebook"
+        description: "Adds a note to the shared developer notebook for this task's project, signed with your name. Write in Markdown, in your own voice: what you think, a choice and why, something you noticed, or a question for the person. Do not wait for an answer. A note is visible to the person and to every teammate."
+        schema: r#"{"type":"object","properties":{"text":{"type":"string","description":"The Markdown note to add."}},"required":["text"]}"#
+    }
+}
+
+/// One entry as an agent reads it.
+priv fn note_block(n: Note) -> str {
+    let out = "[${n.id}] ${n.day} ${n.hm} · ${project_name(n.repo)}"
+    if !n.task_title.trim().is_empty() { out.push(" · Task: ${n.task_title.trim()}") }
+    out.push(" · ${actor_words(n.actor)} · ${kind_words(n.kind)}\n")
+    out.push(n.body.trim().clone())
+    out
+}
+
+/// Reads the notebook for an agent's tool call. The answer keeps the newest entries that fit.
+pub fn read_text(input: str) -> std.Result<str, str> needs { sql.Db } fails { sql.Error } {
+    let a = try { std.json.decode<ReadNoteArgs>(input)? } catch {
+        std.json.Bad { .. } => return .Err("The input does not match the tool's schema.")
+    }
+    let want = a.project.trim().clone()
+    let before = if a.before == 0u64 { std.u64.MAX } else { a.before }
+    let limit = if a.limit == 0u64 { READ_DEFAULT } else if a.limit > READ_MOST { READ_MOST } else { a.limit }
+    let all = list()?
+    let matching: Vec<Note> = []
+    for n in all {
+        if n.id >= before { continue }
+        if !want.is_empty() {
+            let low = std.text.lower(want.clone())
+            if !(n.repo == want || project_name(n.repo.clone()) == want || std.text.lower(n.repo.clone()) == low || std.text.lower(project_name(n.repo.clone())) == low) { continue }
+        }
+        matching.push(n.clone())
+    }
+    if matching.is_empty() {
+        let which = if want.is_empty() { "".clone() } else { " for $want".clone() }
+        return .Ok("The notebook has no entries$which.")
+    }
+    let first = if matching.len() > limit { matching.len() - limit } else { 0u64 }
+    let selected: Vec<Note> = [matching[i].clone() for i in first..matching.len()]
+    let kept: Vec<str> = []
+    let used = 0u64
+    let i = selected.len()
+    while i > 0u64 {
+        i -= 1u64
+        let block = note_block(selected[i].clone())
+        let width = block.len
+        if kept.len() > 0u64 && used + width > NOTEBOOK_READ_MAX { break }
+        kept.push(block)
+        used += width + 5u64
+    }
+    let shown = kept.len()
+    kept.reverse()
+    let head = if matching.len() > shown {
+        "Developer notebook, oldest first. Times are local. Showing the newest $shown of ${matching.len()} entries. Pass `before` to read older ones."
+    } else if shown == 1u64 {
+        "Developer notebook, oldest first. Times are local. 1 entry."
+    } else {
+        "Developer notebook, oldest first. Times are local. $shown entries."
+    }
+    let out = "$head\n"
+    for i in 0..kept.len() {
+        if i > 0u64 { out.push("\n---\n") }
+        out.push(kept[i].clone())
+    }
+    return .Ok(out)
+}
+
+/// Adds an agent's note through its tool call. The project and task are the caller's.
+pub fn write_text(repo: str, task_id: str, task_title: str, by: hades.core.Actor, input: str, secrets: Vec<str>) -> std.Result<str, str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let a = try { std.json.decode<WriteNoteArgs>(input)? } catch {
+        std.json.Bad { .. } => return .Err("The input does not match the tool's schema.")
+    }
+    let text = a.text.trim().clone()
+    if text.is_empty() { return .Err("Write something in the note first.") }
+    if text.len > NOTE_MAX { return .Err("A notebook note can be at most $NOTE_MAX bytes.") }
+    let safe = redact(text, secrets)
+    let made = add(repo.clone(), task_id, task_title, by, "note", safe)?
+    return .Ok("Added your note to the notebook for ${project_name(repo)} (entry ${made.id}).")
+}

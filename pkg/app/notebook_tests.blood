@@ -1,0 +1,161 @@
+/// The shared notebook: grouping, the screen, the task tool and adding notes.
+namespace hades.app
+
+priv fn nb_note(id: u64, day: str, hm: str, repo: str, task_id: str, task_title: str, actor: hades.core.Actor, kind: str, body: str) -> hades.engine.Note {
+    hades.engine.Note {
+        id, at_ms: id.to_i64(), day: day.clone(), hm: hm.clone(), repo: repo.clone(), task_id: task_id.clone(),
+        task_title: task_title.clone(), actor: actor.clone(), kind: kind.clone(), body: body.clone()
+    }
+}
+
+priv fn nb_a() -> hades.core.Actor { hades.core.agent("planner") }
+priv fn nb_b() -> hades.core.Actor { hades.core.agent("builder") }
+priv fn nb_me() -> hades.core.Actor { hades.core.person("device") }
+
+priv fn nb_state() -> State {
+    let notes: Vec<hades.engine.Note> = [
+        nb_note(1u64, "2026-12-27", "16:10", "/r/tidepool", "t1", "Export tides", nb_a(), "spec", "**Goal:** Export tides"),
+        nb_note(2u64, "2026-12-28", "09:42", "/r/tidepool", "t1", "Export tides", nb_a(), "plan", "1. Add the encoder"),
+        nb_note(3u64, "2026-12-28", "10:15", "/r/hades", "t2", "Notebook", nb_b(), "note", "I think it should feel like a diary."),
+    ]
+    State {
+        tasks: [
+            hades.core.Task { id: "t1", title: "Export tides", repo: "/r/tidepool", ..a_task("t1") },
+            hades.core.Task { id: "t2", title: "Notebook", repo: "/r/hades", ..a_task("t2") },
+        ],
+        places: Workspaces { open: "/r/tidepool", list: [Workspace { repo: "/r/tidepool" }, Workspace { repo: "/r/hades" }] },
+        notebook: NotebookState { notes },
+        ..a_state()
+    }
+}
+
+priv fn nb_has_text(s: State, text: str) -> bool {
+    let x = Shown { s: s.clone() }
+    let w = ui.Scene.open<Msg>(16_384, 1360.0, 860.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, show)
+    for n in w.a11y.curr.nodes {
+        if w.a11y.speak(n.id).contains(text) { return true }
+    }
+    false
+}
+
+priv fn nb_project_btn(i: u64) -> ui.Id { at(["main", "notebook", "columns", "projects"]).index(i).child("action") }
+priv fn nb_feed() -> ui.Id { at(["main", "notebook", "columns", "feed"]) }
+
+test "entries group by day newest first, projects together, oldest entry first" {
+    let days = notebook_grouped(nb_state().notebook.notes, "")
+    assert days.len() == 2u64
+    assert days[0].day == "2026-12-28" && days[1].day == "2026-12-27"
+    assert days[0].groups.len() == 2u64
+    assert days[0].groups[0].repo == "/r/tidepool" && days[0].groups[0].notes.len() == 1u64
+    assert days[0].groups[1].repo == "/r/hades"
+    let one = notebook_grouped(nb_state().notebook.notes, "/r/tidepool")
+    assert one.len() == 2u64 && one[0].groups.len() == 1u64 && one[1].groups.len() == 1u64
+    assert notebook_day_words("2026-12-28") == "28 December 2026"
+    let ps = notebook_projects(nb_state())
+    assert ps == ["/r/tidepool", "/r/hades"]
+}
+
+test "the notebook opens from the sidebar and shows every project by day" {
+    let s = nb_state()
+    assert press(s, at(["tasks", "top", "notebook", "action"])) == [Msg.ShowNotebook]
+    let opened = State { screen: .Notebook, ..s.clone() }
+    assert says(opened, nb_project_btn(0u64)).contains("All projects")
+    assert says(opened, nb_project_btn(1u64)).contains("tidepool")
+    assert says(opened, nb_project_btn(2u64)).contains("hades")
+    assert press(opened, nb_project_btn(1u64)) == [Msg.Notebook(.Filter { repo: "/r/tidepool" })]
+    let filtered = opened.clone()
+    let _ = update(mut filtered, .Notebook(.Filter { repo: "/r/tidepool" }));
+    assert nb_has_text(filtered, "28 December 2026")
+    assert nb_has_text(filtered, "Add the encoder")
+    assert !nb_has_text(filtered, "I think it should feel like a diary.")
+    // The full view shows both projects and their entries under their own names.
+    let all = reopened_all(s);
+    assert nb_has_text(all, "Export tides") && nb_has_text(all, "diary")
+}
+
+priv fn reopened_all(s: State) -> State {
+    let out = s.clone()
+    let _ = update(mut out, .ShowNotebook)
+    out
+}
+
+test "a note can only be written under a chosen project, and is shared with the team" {
+    let s = reopened_all(nb_state())
+    assert says(s, nb_feed().child("pick")).contains("Choose a project")
+    assert press(s, nb_feed().child("write")).is_empty()
+    let filtered = s.clone()
+    let _ = update(mut filtered, .Notebook(.Filter { repo: "/r/tidepool" }));
+    assert says(filtered, nb_feed().child("feed_head").child("write")).contains("Write a note")
+    assert press(filtered, nb_feed().child("feed_head").child("write")) == [Msg.Notebook(.Write { repo: "/r/tidepool", task: "" })]
+    let writing = filtered.clone()
+    let _ = update(mut writing, .Notebook(.Write { repo: "/r/tidepool", task: "" }));
+    assert writing.notebook.draft is .Some(_)
+    assert says(writing, nb_feed().child("composer").child("shared")).contains("Shared with this project's tasks and its AI teammates.")
+    assert press(writing, nb_feed().child("composer").child("buttons").child("cancel")) == [Msg.Notebook(.Cancel)]
+    assert press(writing, nb_feed().child("composer").child("buttons").child("add")) == [Msg.Notebook(.Add)]
+    assert press(writing, nb_feed().child("composer").child("buttons").child("preview")) == [Msg.Notebook(.Preview { on: true })]
+    let typed = writing.clone()
+    let _ = update(mut typed, .Words(WordsMsg { at: .Notebook, act: .Text { text: "Remember the API limit." } }));
+    let got = update(mut typed, .Notebook(.Add))
+    assert got == [.NotebookAdd { repo: "/r/tidepool", task: "", text: "Remember the API limit." }]
+    assert typed.notebook.draft is .None
+    let empty = writing.clone()
+    let _ = update(mut empty, .Notebook(.Add))
+    assert empty.problem.contains("Write something")
+    assert empty.notebook.draft is .Some(_)
+}
+
+test "the task notebook shows its project's diary and files notes under that project and task" {
+    let t = hades.core.Task { id: "t1", title: "Export tides", repo: "/r/tidepool", ..a_task("t1") }
+    let places = Workspaces { open: "/r/tidepool", list: [
+        Workspace { repo: "/r/tidepool", task: "t1", layout: hades.panels.open(hades.panels.standard(), .Notebook) },
+        Workspace { repo: "/r/hades" },
+    ] }
+    let s = State {
+        tasks: [t], open: "t1", tool_picked: true, places,
+        ..nb_state()
+    }
+    assert says(s, at(["dock", "group_0", "tabs", "tab_notebook", "main", "action"])).contains("Notebook")
+    assert nb_has_text(s, "Add the encoder")
+    assert nb_has_text(s, "Export tides")
+    assert !nb_has_text(s, "I think it should feel like a diary.")
+    let write = at(["dock", "group_0", "body", "notebook_tool", "head", "write"])
+    assert press(s, write) == [Msg.Notebook(.Write { repo: "/r/tidepool", task: "t1" })]
+    let writing = s.clone()
+    let _ = update(mut writing, .Notebook(.Write { repo: "/r/tidepool", task: "t1" }));
+    let _ = update(mut writing, .Words(WordsMsg { at: .Notebook, act: .Text { text: "My note." } }));
+    assert update(mut writing, .Notebook(.Add)) == [.NotebookAdd { repo: "/r/tidepool", task: "t1", text: "My note." }]
+}
+
+test "news from the desk brings the notebook into the window" {
+    let s = a_state()
+    let notes: Vec<hades.engine.Note> = [nb_note(1u64, "2026-12-28", "09:42", "/r/tidepool", "t1", "Export tides", nb_me(), "note", "Hello")]
+    assert take_news_changed(mut s, .Notebook { notes: notes.clone() })
+    assert s.notebook.notes == notes
+}
+
+test "a note preview renders Markdown, and its draft stays out of the feed" {
+    let filtered = reopened_all(nb_state())
+    let _ = update(mut filtered, .Notebook(.Filter { repo: "/r/tidepool" }));
+    let _ = update(mut filtered, .Notebook(.Write { repo: "/r/tidepool", task: "" }));
+    let _ = update(mut filtered, .Words(WordsMsg { at: .Notebook, act: .Text { text: "## Plan\n\n- Keep it simple" } }));
+    let _ = update(mut filtered, .Notebook(.Preview { on: true }));
+    assert nb_has_text(filtered, "Keep it simple")
+    assert press(filtered, nb_feed().child("composer").child("buttons").child("edit")) == [Msg.Notebook(.Preview { on: false })]
+}
+
+
+test "Notebook sits on the top bar at any screen and at any project" {
+    let s = State { screen: .Line, places: (Workspaces {}).visit("/r/tidepool", "main", ""), ..nb_state() }
+    let btn = at(["layer", "window", "topbar", "bar", "notebook"])
+    assert says(s, btn).contains("Notebook")
+    assert press(s, btn) == [Msg.ShowNotebook]
+    let selected = reopened_all(s)
+    let x = Shown { s: selected.clone() }
+    let w = ui.Scene.open<Msg>(4096, 1360.0, 860.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(x, mut sh, ui.OutlineText {}, show)
+    assert selected.screen is .Notebook && w.rect_of(btn) is .Some(_)
+}

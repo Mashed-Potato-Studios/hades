@@ -1,0 +1,117 @@
+/// The shared developer notebook: its entries, automatic planning notes and the agent tools.
+namespace hades.engine
+
+priv layer NoteClock(wall_ns: i64, off: i64): std.sys.Clock {
+    fn now() -> u64 { 0u64 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: wall_ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { off }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn nb_planner() -> hades.core.Actor { hades.core.agent("planner") }
+priv fn nb_builder() -> hades.core.Actor { hades.core.agent("builder") }
+priv fn nb_person() -> hades.core.Actor { hades.core.person("pat") }
+
+priv fn nb_created(title: str, repo: str) -> hades.core.Task needs { sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError } {
+    let made = append("dev", "t1", nb_person(), .TaskCreated { title: title.clone(), repo: repo.clone(), base_branch: "main", base_commit: "b0", local_network: false })?
+    hades.core.apply(.None, made)?
+}
+
+test "a note belongs to its project and keeps the local day and time" {
+    provide { NoteClock(0i64, -18000i64), sql.sqlite.Memory } {
+        open_store()?
+        let made = add("/home/pat/tidepool", "t1", "Export tides", nb_planner(), "note", "First thought.")?
+        assert made.day == "1969-12-31" && made.hm == "19:00"
+        assert made.repo == "/home/pat/tidepool" && made.task_id == "t1" && made.task_title == "Export tides"
+        assert made.actor == nb_planner() && made.kind == "note"
+        assert project_name(made.repo.clone()) == "tidepool"
+        assert list()? == [made]
+    }
+}
+
+test "recording a spec or a plan adds a Markdown diary entry under the task's project" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        open_store()?
+        let t0 = nb_created("Export tides", "/home/pat/tidepool")?
+        let t1 = record("dev", t0, nb_planner(), .SpecSubmitted { goal: "Export tides as JSON", criteria: ["It lists heights", "The file exists"], test_command: "test -s out.json" })?
+        let notes = list()?
+        assert notes.len() == 1u64
+        assert notes[0].kind == "spec" && notes[0].repo == "/home/pat/tidepool"
+        assert notes[0].task_id == "t1" && notes[0].task_title == "Export tides"
+        assert notes[0].body.contains("**Goal:** Export tides as JSON")
+        assert notes[0].body.contains("1. It lists heights") && notes[0].body.contains("2. The file exists")
+        assert notes[0].body.contains("`test -s out.json`")
+        let t2 = record("dev", t1, nb_person(), .Approved { station: .Spec, commit: "" })?
+        let steps: Vec<hades.core.PlanStep> = [hades.core.PlanStep { text: "Add the JSON encoder", files: ["Sources/Export.swift"], meets: [0, 1] }]
+        let _ = record("dev", t2, nb_planner(), .PlanSubmitted(steps))?
+        let all = list()?
+        assert all.len() == 2u64
+        assert all[1].kind == "plan" && all[1].task_id == "t1"
+        assert all[1].body.contains("1. Add the JSON encoder")
+        assert all[1].body.contains("Sources/Export.swift")
+        assert all[1].body.contains("Meets criteria: 1, 2")
+    }
+}
+
+test "a goal's parts become a diary entry too" {
+    let (kind, text) = auto_entry(.PartsSubmitted { parts: [
+        hades.core.Part { title: "Encoder", brief: "Write the JSON encoder.", builder: "back_end", after: [] },
+        hades.core.Part { title: "Button", brief: "Add the export button.", builder: "builder", after: [0] },
+    ] })
+    assert kind == "parts"
+    assert text.contains("1. **Encoder**") && text.contains("Write the JSON encoder.")
+    assert text.contains("Builder: back_end")
+    assert text.contains("2. **Button**") && text.contains("After parts: 1")
+}
+
+test "an agent reads the whole notebook across projects and may filter one" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        open_store()?
+        let _ = add("/home/pat/tidepool", "t1", "Export tides", nb_planner(), "spec", "**Goal:** Export tides")?
+        let _ = add("/home/pat/hades", "t2", "Notebooks", nb_builder(), "note", "I think the columns should be wider.")?
+        let _ = add("/home/pat/tidepool", "t1", "Export tides", nb_builder(), "note", "The encoder is done.")?
+        let all = match read_text("{}")? { .Ok(s) => s, .Err(e) => e }
+        assert all.contains("**Goal:** Export tides") && all.contains("I think the columns should be wider.")
+        assert all.contains("The encoder is done.")
+        assert all.contains("Planner") && all.contains("Front-end developer")
+        assert all.contains("tidepool") && all.contains("hades")
+        let one = match read_text("{\"project\":\"tidepool\"}")? { .Ok(s) => s, .Err(e) => e }
+        assert one.contains("**Goal:** Export tides") && one.contains("The encoder is done.")
+        assert !one.contains("I think the columns should be wider.")
+        let old = match read_text("{\"before\":3}")? { .Ok(s) => s, .Err(e) => e }
+        assert old.contains("**Goal:** Export tides") && old.contains("I think the columns should be wider.")
+        assert !old.contains("The encoder is done.")
+        let limited = match read_text("{\"limit\":1}")? { .Ok(s) => s, .Err(e) => e }
+        assert limited.contains("The encoder is done.") && !limited.contains("**Goal:** Export tides")
+        assert limited.contains("Showing the newest 1 of 3 entries")
+    }
+}
+
+test "an agent writes a Markdown note under its task's project, and keys are removed" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        open_store()?
+        let secret = "sk-test-0123456789"
+        let got = match write_text("/home/pat/tidepool", "t1", "Export tides", nb_builder(), "{\"text\":\"I think we should keep it flat. The key $secret must not be here.\"}", [secret.clone()])? {
+            .Ok(s) => s,
+            .Err(e) => e,
+        }
+        assert got.contains("Added your note to the notebook for tidepool")
+        let notes = list()?
+        assert notes.len() == 1u64 && notes[0].kind == "note" && notes[0].repo == "/home/pat/tidepool"
+        assert notes[0].actor == nb_builder() && notes[0].task_id == "t1"
+        assert notes[0].body.contains("I think we should keep it flat.") && notes[0].body.contains("[key removed]")
+        assert !notes[0].body.contains(secret)
+        let empty = match write_text("/home/pat/tidepool", "t1", "Export tides", nb_builder(), "{\"text\":\"   \"}", [])? { .Ok(s) => s, .Err(e) => e }
+        assert empty.contains("Write something")
+        let bad = match write_text("/home/pat/tidepool", "t1", "Export tides", nb_builder(), "{}", [])? { .Ok(s) => s, .Err(e) => e }
+        assert bad.contains("does not match") && list()?.len() == 1u64
+    }
+}
+
+test "the notebook tools are offered to agents and their permissions have names" {
+    assert read_tool().name == "read_notebook" && read_tool().schema.contains("\"project\"")
+    assert write_tool().name == "write_notebook" && write_tool().schema.contains("\"text\"")
+    assert tool_action(ToolCall { id: "1", name: "read_notebook", input: "{}" }) == ("read", "notebook")
+    assert tool_action(ToolCall { id: "1", name: "write_notebook", input: "{}" }) == ("note", "notebook")
+    assert COMMON.contains("read_notebook") && COMMON.contains("write_notebook")
+}

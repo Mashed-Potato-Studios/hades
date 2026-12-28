@@ -1,0 +1,240 @@
+/// The shared developer notebook: the whole diary on its own screen, and a project's diary in a task.
+namespace hades.app
+
+priv const NOTEBOOK_LIST_W: f32 = 220.0
+priv const NOTEBOOK_LIST_SMALL_W: f32 = 190.0
+
+priv fn note_kind_words(kind: str) -> str {
+    match kind {
+        "spec" => "Spec"
+        "plan" => "Plan"
+        "parts" => "Parts"
+        _ => "Note"
+    }
+}
+
+priv fn notebook_project_button(s: State, i: u64, repo: str, label: str, mut v: ui.View<Msg>) needs { Skin } {
+    let selected = s.notebook.project == repo
+    let st = v.style(ui.Style {
+        bg: .Some(if selected { raised() } else { raised().with_alpha(0.0) })
+        hover_bg: .Some(raised())
+        pressed_bg: .Some(raised().with_alpha(0.7))
+        radius: 7.0
+        font: ui.Font.sized(13.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        color: .Some(if selected { text() } else { muted() })
+        hover_color: .Some(text())
+        border_w: 0.0
+        pad: ui.Insets.xy(12.0, 0.0)
+        text_align: .Some(.Left)
+        animate: true
+    })
+    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 34.0 } }) { mut v =>
+        v.button_box("action", label.clone(), .Fill, .Fill, st, .Notebook(.Filter { repo: repo.clone() }))
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    }
+}
+
+priv fn draw_note_meta(s: State, n: hades.engine.Note, team: Team, mut v: ui.View<Msg>) needs { Skin } {
+    let name = team.name(n.actor.clone())
+    let role = match team.mate(n.actor.clone()) {
+        .Some(m) => job_name(m.role).clone(),
+        .None => "You".clone(),
+    }
+    let name_st = ink(mut v, text(), 13.0, ui.FACE_SEMIBOLD)
+    let quiet_st = ink(mut v, muted(), 12.0, ui.FACE_REGULAR)
+    let kind_st = ink(mut v, muted(), 11.0, ui.FACE_MEDIUM)
+    let kind_bg = v.style(ui.Style { bg: .Some(side()), border_w: 1.0, border: .Some(edge()), radius: 5.0, pad: ui.Insets.xy(7.0, 3.0) })
+    v.row("meta", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.stack("face", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 } }) { mut v =>
+            portrait(team, n.actor.clone(), "portrait", 26.0, mut v)
+        }
+        v.col("who", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+            v.text("name", name.clone(), name_st)
+            v.text("role", "$role · ${n.hm}", quiet_st)
+        }
+        v.row("kind_box", ui.Box { h: .Hug, style: kind_bg }) { mut v =>
+            v.text("kind", note_kind_words(n.kind.clone()), kind_st)
+        }
+        v.spacer("space", .Fill, .Fixed { pt: 0.0 })
+        let task_live = !n.task_id.is_empty() && s.tasks.any { t => t.id == n.task_id }
+        if task_live {
+            let title = if n.task_title.trim().is_empty() { n.task_id.clone() } else { n.task_title.trim().clone() }
+            let short = charon.core.one_line(title.clone(), 40u64)
+            action(mut v, "task", "Task · $short", .Quiet, .OpenTask { id: n.task_id.clone() })
+        } else if !n.task_title.trim().is_empty() {
+            v.text_box("task", "Task · ${n.task_title.trim()}", .Hug, .Hug, quiet_st)
+        }
+    }
+}
+
+priv fn draw_note_card(s: State, n: hades.engine.Note, width: f32, team: Team, mut v: ui.View<Msg>) needs { Skin } {
+    let body = n.body.trim().clone()
+    let parts = md_parts(body.clone())
+    let body_w = std.num.max(120.0, width - 24.0)
+    let card = v.style(ui.Style { bg: .Some(side()), border_w: 1.0, border: .Some(edge()), radius: 10.0, pad: ui.Insets.all(12.0) })
+    v.col("note_${n.id}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card }) { mut v =>
+        draw_note_meta(s.clone(), n.clone(), team, mut v)
+        if parts.is_empty() {
+            v.text_box("body", body.clone(), .Fill, .Hug, body_ink(mut v))
+        } else {
+            draw_md_note(s.clone(), parts, body_w, mut v)
+        }
+    }
+}
+
+priv fn draw_notebook_days(s: State, notes: Vec<hades.engine.Note>, repo: str, width: f32, mut v: ui.View<Msg>) needs { Skin } {
+    let days = notebook_grouped(notes, repo.clone())
+    let team = s.team()
+    let day_st = ink(mut v, text(), 17.0, ui.FACE_SEMIBOLD)
+    let project_st = ink(mut v, muted(), 12.0, ui.FACE_MEDIUM)
+    if days.is_empty() {
+        let words = if repo.is_empty() {
+            "Nothing in the notebook yet. Write a note, or let your AI teammates add one."
+        } else {
+            "Nothing in this project's notebook yet. Write a note, or let its AI teammates add one."
+        }
+        v.text_box("empty", words, .Fill, .Hug, quiet_ink(mut v))
+    }
+    for i in 0..days.len() {
+        let d = days[i].clone()
+        v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+            v.text_box("day", notebook_day_words(d.day.clone()), .Fill, .Hug, day_st)
+            for g in 0..d.groups.len() {
+                let grp = d.groups[g].clone()
+                v.col_ix(g, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    v.row("project", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        icon(mut v, "icon", "folder", 14.0, 12.0, 1u8, muted())
+                        v.decorative()
+                        v.text_box("name", hades.engine.project_name(grp.repo.clone()), .Hug, .Hug, project_st)
+                        v.spacer("space", .Fill, .Fixed { pt: 0.0 })
+                    }
+                    for j in 0..grp.notes.len() {
+                        draw_note_card(s.clone(), grp.notes[j].clone(), width, team.clone(), mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_notebook_composer(s: State, d: NotebookDraft, width: f32, mut v: ui.View<Msg>) needs { Skin } {
+    let inner_w = std.num.max(120.0, width - 24.0)
+    let card = v.style(ui.Style { bg: .Some(pane()), border_w: 1.0, border: .Some(muted().with_alpha(0.45)), radius: 10.0, pad: ui.Insets.all(12.0) })
+    let heading = ink(mut v, text(), 13.0, ui.FACE_SEMIBOLD)
+    let quiet = quiet_ink(mut v)
+    v.col("composer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("heading", "Write a note for ${hades.engine.project_name(d.repo.clone())}", .Fill, .Hug, heading)
+        }
+        v.text_box("shared", "Markdown. Shared with this project's tasks and its AI teammates.", .Fill, .Hug, quiet)
+        if d.preview {
+            let parts = md_parts(d.field.text())
+            let box_st = v.style(ui.Style { bg: .Some(side()), border_w: 1.0, border: .Some(edge()), radius: 7.0, pad: ui.Insets.all(10.0) })
+            v.scroll("preview_scroll", ui.Box { w: .Fill, h: .Hug, max_h: 300.0, style: box_st }) { mut v =>
+                if parts.is_empty() {
+                    v.text_box("empty", "Nothing to show yet. Write a note first.", .Fill, .Hug, quiet_ink(mut v))
+                } else {
+                    draw_md_note(s.clone(), parts, std.num.max(100.0, inner_w - 20.0), mut v)
+                }
+            }
+        } else {
+            words_field_view(d.field.clone(), .Notebook, WordsSpec { key: "field", name: "Write a note in Markdown…", width: inner_w, rows_max: 10u64 }, mut v)
+        }
+        v.row("buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            if d.preview {
+                action(mut v, "edit", "Edit", .Plain, .Notebook(.Preview { on: false }))
+            } else {
+                action(mut v, "preview", "Preview", .Plain, .Notebook(.Preview { on: true }))
+            }
+            v.spacer("space", .Fill, .Fixed { pt: 0.0 })
+            action(mut v, "cancel", "Cancel", .Quiet, .Notebook(.Cancel))
+            action(mut v, "add", "Add note", .Main, .Notebook(.Add))
+        }
+    }
+}
+
+priv fn notebook_draft_for(s: State, repo: str, task: str, from_task: bool) -> Option<NotebookDraft> {
+    match s.notebook.draft.clone() {
+        .Some(d) => {
+            if d.repo != repo { return .None }
+            if from_task && !task.is_empty() && !d.task.is_empty() && d.task != task { return .None }
+            .Some(d)
+        }
+        .None => .None,
+    }
+}
+
+/// The Notebook screen: the whole diary across projects.
+pub fn draw_notebook(s: State, width: f32, height: f32, mut v: ui.View<Msg>) needs { Skin } {
+    let title = title_ink(mut v, 28.0)
+    let quiet = quiet_ink(mut v)
+    let _ = height
+    let pad = v.style(ui.Style { pad: ui.Insets { left: PAGE_PAD, top: 8.0, right: PAGE_PAD, bottom: 16.0 }, animate: true, fade_enter: true, enter_dy: 8.0 })
+    let list_w = if width < 900.0 { NOTEBOOK_LIST_SMALL_W } else { NOTEBOOK_LIST_W }
+    let feed_w = std.num.max(240.0, width - PAGE_PAD * 2.0 - list_w - 18.0)
+    let projects = notebook_projects(s)
+    let filter = s.notebook.project.clone()
+    let has_filter = !filter.is_empty()
+    let draft = notebook_draft_for(s.clone(), filter.clone(), "", false)
+    v.col("notebook", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: pad }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .End }) { mut v =>
+            v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text_box("title", "Notebook", .Fill, .Hug, title)
+                v.text_box("subtitle", "A shared diary of what you and your AI teammates work on, project by project.", .Fill, .Hug, quiet)
+            }
+        }
+        v.row("columns", ui.Box { w: .Fill, h: .Fill, gap: 18.0, align: .Start }) { mut v =>
+            v.col("projects", ui.Box { w: .Fixed { pt: list_w }, h: .Fill, gap: 4.0 }) { mut v =>
+                notebook_project_button(s.clone(), 0u64, "", "All projects", mut v)
+                for i in 0..projects.len() {
+                    let repo = projects[i].clone()
+                    notebook_project_button(s.clone(), i + 1u64, repo.clone(), hades.engine.project_name(repo), mut v)
+                }
+            }
+            v.col("feed", ui.Box { w: .Fixed { pt: feed_w }, h: .Fill, gap: 10.0 }) { mut v =>
+                v.row("feed_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    let name = if has_filter { hades.engine.project_name(filter.clone()) } else { "All projects".clone() }
+                    v.text_box("title", name.clone(), .Fill, .Hug, ink(mut v, text(), 15.0, ui.FACE_SEMIBOLD))
+                    if has_filter && draft is .None {
+                        action(mut v, "write", "Write a note", .Plain, .Notebook(.Write { repo: filter.clone(), task: "" }))
+                    }
+                }
+                if draft is .Some(d) {
+                    draw_notebook_composer(s.clone(), d, feed_w, mut v)
+                } else if !has_filter {
+                    v.text_box("pick", "Choose a project on the left to write a note for it.", .Fill, .Hug, quiet)
+                }
+                v.scroll("feed_scroll", ui.Box { w: .Fill, h: .Fill, gap: 16.0 }) { mut v =>
+                    draw_notebook_days(s.clone(), s.notebook.notes.clone(), filter.clone(), feed_w, mut v)
+                }
+            }
+        }
+    }
+}
+
+/// The Notebook tool inside a task: the same diary filtered to the task's project.
+pub fn draw_notebook_tool(s: State, w: f32, h: f32, mut v: ui.View<Msg>) needs { Skin } {
+    let _ = h
+    let pad = tool_pad(mut v)
+    let .Some(t) = s.task() else { return }
+    let repo = t.repo.clone()
+    let content_w = std.num.max(160.0, w - TOOL_PAD_X * 2.0)
+    let quiet = quiet_ink(mut v)
+    let draft = notebook_draft_for(s.clone(), repo.clone(), t.id.clone(), true)
+    v.col("notebook_tool", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: pad }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            icon(mut v, "icon", "folder", 14.0, 12.0, 1u8, muted())
+            v.decorative()
+            v.text_box("project", hades.engine.project_name(repo.clone()), .Fill, .Hug, ink(mut v, text(), 13.0, ui.FACE_SEMIBOLD))
+            if draft is .None {
+                action(mut v, "write", "Write a note", .Plain, .Notebook(.Write { repo: repo.clone(), task: t.id.clone() }))
+            }
+        }
+        if draft is .Some(d) {
+            draw_notebook_composer(s.clone(), d, content_w, mut v)
+        }
+        v.scroll("feed_scroll", ui.Box { w: .Fill, h: .Fill, gap: 16.0 }) { mut v =>
+            draw_notebook_days(s.clone(), s.notebook.notes.clone(), repo.clone(), content_w, mut v)
+        }
+    }
+}

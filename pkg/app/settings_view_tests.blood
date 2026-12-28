@@ -46,17 +46,44 @@ test "settings every limit field and both buttons send their messages" {
     assert settings_press(s, settings_at(["end", "back"])) == [Msg.ShowLine]
 }
 
-test "Appearance offers dark and light, and picking one changes the draft" {
+test "Appearance offers every palette, and picking one shows at once before Save" {
     let s = settings_test_state()
     assert says(s, settings_at(["form", "appearance", "head", "name"])) == "Appearance, text"
-    assert settings_press(s, settings_at(["form", "appearance", "body", "themes", "dark"])) == [Msg.PickTheme { theme: "dark" }]
-    assert settings_press(s, settings_at(["form", "appearance", "body", "themes", "light"])) == [Msg.PickTheme { theme: "light" }]
+    for id in THEME_IDS {
+        let group = if id == "system" || id == "dark" || id == "oled" || id == "light" { "themes_a" } else { "themes_b" }
+        assert settings_press(s, settings_at(["form", "appearance", "body", "themes", group, id.clone()])) == [Msg.PickTheme { theme: id.clone() }]
+    }
     let changed = s.clone()
     let _ = update(mut changed, .PickTheme { theme: "light" })
-    assert changed.settings.config.theme == "light"
+    assert changed.settings.config.theme == "light" && changed.theme_id() == "light"
+    // The saved settings are still dark, yet the window is already light.
+    assert changed.saved is .Some(_) && (changed.saved ?? changed.settings.config).theme == "dark"
+    let _ = update(mut changed, .PickTheme { theme: "oled" })
+    assert changed.theme_id() == "oled" && changed.settings.config.theme == "oled"
     let _ = update(mut changed, .PickTheme { theme: "sepia" })
-    assert changed.settings.config.theme == "light"
+    assert changed.settings.config.theme == "oled"
+    let _ = update(mut changed, .PickTheme { theme: "light" })
     assert update(mut changed, .SaveSettings) == [.SaveConfig { config: Config { theme: "light", ..changed.settings.config.clone() } }]
+}
+
+test "settings tabs switch sections and keep the System theme following the computer" {
+    let s = settings_test_state()
+    for (key, tab) in [("team", SettingsTab.Team), ("models", SettingsTab.Models), ("more", SettingsTab.More), ("general", SettingsTab.General)] {
+        assert settings_press(s, settings_at(["tabs", key.clone()])) == [Msg.SettingsTab { tab: tab.clone() }]
+    }
+    let dark = State { theme_preview: .Some("system".clone()), system_light: false, ..s.clone() }
+    let light = State { theme_preview: .Some("system".clone()), system_light: true, ..s.clone() }
+    assert dark.theme_id() == "dark" && !dark.light()
+    assert light.theme_id() == "light" && light.light()
+    let team = State { settings_tab: .Team, ..s.clone() }
+    assert says(team, settings_at(["form", "agents", "head", "name"])).contains("Team")
+    assert says(team, settings_at(["form", "limits"])) == ""
+    let models = State { settings_tab: .Models, ..s.clone() }
+    assert says(models, settings_at(["form", "mine", "head", "name"])).contains("My models")
+    assert says(models, settings_at(["form", "services", "head", "name"])).contains("Services")
+    let more = State { settings_tab: .More, ..s.clone() }
+    assert says(more, settings_at(["form", "about", "head", "name"])).contains("About")
+    assert says(more, settings_at(["form", "start_over", "head", "name"])).contains("Start over")
 }
 
 test "the window draws in the saved light theme with black text on white" {
@@ -94,7 +121,6 @@ priv fn settings_layout_state() -> State {
 
 priv fn settings_layout_field_ids() -> Vec<ui.Id> {
     let ids: Vec<ui.Id> = []
-    for i in 0..3u64 { ids.push(settings_at(["form", "agents", "body", "list"]).index(i).child("more").child("notes").child("box").child("input")) }
     for key in ["turns", "tokens", "minutes"] { ids.push(settings_box(["form", "limits", "body", "numbers", key.clone()])) }
     for key in ["at_once", "day_tokens"] { ids.push(settings_box(["form", "limits", "body", "team_limits", key.clone()])) }
     ids.push(settings_box(["form", "limits", "body", "toolchains"])); ids
@@ -231,21 +257,34 @@ test "settings save and back stay on screen and every field scrolls into reach a
 }
 
 test "settings sections line up on a 200 point label column with controls no wider than 620" {
-    let s = settings_test_state(); let x = Shown { s: s.clone() }
-    let w = ui.Scene.open<Msg>(4096, 1360.0, 860.0); w.prefer(.Instant)
+    let base = settings_test_state()
+    for tab in [SettingsTab.General, .Models, .Team] {
+        let s = State { settings_tab: tab, ..base.clone() }; let x = Shown { s: s.clone() }
+        let w = ui.Scene.open<Msg>(4096, 1360.0, 2400.0); w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark); let _ = w.step_with(x, mut sh, ui.OutlineText {}, show)
+        let parts: Vec<ui.Id> = []
+        if tab is .General {
+            parts.push(settings_at(["form", "appearance"]))
+            parts.push(settings_at(["form", "limits"]))
+        } else if tab is .Models {
+            parts.push(settings_at(["form", "mine"]))
+            parts.push(settings_at(["form", "services"]))
+        } else { parts.push(settings_at(["form", "agents"])) }
+        for i in 1..parts.len() {
+            let .Some(above) = w.rect_of(parts[i - 1]) else { assert false; return }
+            let .Some(here) = w.rect_of(parts[i]) else { assert false; return }
+            assert (here.y - (above.y + above.h) - 40.0).abs() < 0.1
+        }
+        for sec in parts {
+            let .Some(head) = w.rect_of(sec.child("head")) else { assert false; return }
+            let .Some(body) = w.rect_of(sec.child("body")) else { assert false; return }
+            assert (head.w - 200.0).abs() < 0.1 && body.w > 0.0 && body.w <= 620.5
+            assert head.x >= 0.0 && body.x > head.x && body.x + body.w <= 1360.0
+        }
+    }
+    let team = State { settings_tab: .Team, ..base.clone() }; let x = Shown { s: team.clone() }
+    let w = ui.Scene.open<Msg>(4096, 1360.0, 2400.0); w.prefer(.Instant)
     let sh = ui.Window.headless(.Dark); let _ = w.step_with(x, mut sh, ui.OutlineText {}, show)
-    let parts: Vec<ui.Id> = [settings_at(["form", "appearance"]), settings_at(["form", "mine"]), settings_at(["form", "agents"]), settings_at(["form", "services"]), settings_at(["form", "limits"])]
-    for i in 1..parts.len() {
-        let .Some(above) = w.rect_of(parts[i - 1]) else { assert false; return }
-        let .Some(here) = w.rect_of(parts[i]) else { assert false; return }
-        assert (here.y - (above.y + above.h) - 40.0).abs() < 0.1
-    }
-    for sec in parts {
-        let .Some(head) = w.rect_of(sec.child("head")) else { assert false; return }
-        let .Some(body) = w.rect_of(sec.child("body")) else { assert false; return }
-        assert (head.w - 200.0).abs() < 0.1 && body.w > 0.0 && body.w <= 620.5
-        assert head.x >= 0.0 && body.x > head.x && body.x + body.w <= 1360.0
-    }
     let list = settings_at(["form", "agents", "body", "list"])
     let .Some(r0) = w.rect_of(list.index(0)) else { assert false; return }
     let .Some(r1) = w.rect_of(list.index(1)) else { assert false; return }

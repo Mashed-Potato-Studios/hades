@@ -1,0 +1,184 @@
+/// The shared notebook as the window shows it: grouped by day and project, and the draft note.
+namespace hades.app
+
+@derive(Eq, Show)
+pub enum NotebookMsg {
+    Filter { repo: str }
+    Write { repo: str, task: str }
+    Preview { on: bool }
+    Add
+    Cancel
+}
+
+/// The note being written, and the project and task it will be filed under.
+pub struct NotebookDraft {
+    pub field: WordsField
+    pub repo: str
+    pub task: str
+    pub preview: bool = false
+}
+
+impl std.Eq for NotebookDraft {
+    fn eq(a: Self, b: Self) -> bool {
+        a.repo == b.repo && a.task == b.task && a.preview == b.preview && a.field == b.field
+    }
+}
+
+impl std.Show for NotebookDraft {
+    fn show(x: Self, mut s: str) { s.push(x.repo.clone()) }
+}
+
+@derive(Eq, Show)
+pub struct NotebookState {
+    /// Every entry, oldest first, as the desk last sent them.
+    pub notes: Vec<hades.engine.Note> = []
+    /// The project filter, or empty for all projects.
+    pub project: str = ""
+    pub draft: Option<NotebookDraft> = .None
+}
+
+/// One project's entries inside a day, oldest first.
+@derive(Eq, Show)
+pub struct NotebookGroup { pub repo: str, pub notes: Vec<hades.engine.Note> }
+
+/// One day's entries, with each project together.
+@derive(Eq, Show)
+pub struct NotebookDay { pub day: str, pub groups: Vec<NotebookGroup> }
+
+/// The entries grouped by day, newest day first, and inside a day by project.
+pub fn notebook_grouped(notes: Vec<hades.engine.Note>, repo: str) -> Vec<NotebookDay> {
+    let filtered: Vec<hades.engine.Note> = []
+    let days: Vec<str> = []
+    for n in notes {
+        if !repo.is_empty() && n.repo != repo { continue }
+        filtered.push(n.clone())
+        if !days.contains(n.day.clone()) { days.push(n.day.clone()) }
+    }
+    days.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(b.clone(), a.clone()) })
+    let out: Vec<NotebookDay> = []
+    for day in days {
+        let groups: Vec<NotebookGroup> = []
+        for n in filtered.clone() {
+            if n.day != day { continue }
+            let found = false
+            for i in 0..groups.len() {
+                if groups[i].repo == n.repo {
+                    let old = groups[i].clone()
+                    let notes = old.notes.clone()
+                    notes.push(n.clone())
+                    groups[i] = NotebookGroup { repo: old.repo.clone(), notes }
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                groups.push(NotebookGroup { repo: n.repo.clone(), notes: [n.clone()] })
+            }
+        }
+        out.push(NotebookDay { day: day.clone(), groups })
+    }
+    out
+}
+
+/// Every project the notebook can show or file a note under.
+pub fn notebook_projects(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.places.list {
+        if !w.repo.is_empty() && !out.contains(w.repo.clone()) { out.push(w.repo.clone()) }
+    }
+    for n in s.notebook.notes {
+        if !n.repo.is_empty() && !out.contains(n.repo.clone()) { out.push(n.repo.clone()) }
+    }
+    for t in s.tasks {
+        if !t.repo.is_empty() && !out.contains(t.repo.clone()) { out.push(t.repo.clone()) }
+    }
+    out
+}
+
+/// A day as 2026-12-28 written for reading.
+pub fn notebook_day_words(day: str) -> str {
+    let parts = day.split("-")
+    if parts.len() != 3u64 { return day.clone() }
+    let year = parts[0].clone()
+    let month = std.text.parse_u64(parts[1]) ?? 0u64
+    let date = std.text.parse_u64(parts[2]) ?? 0u64
+    let names: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    if month < 1u64 || month > 12u64 || date < 1u64 { return day.clone() }
+    let name = names[month - 1u64].clone()
+    "${date} $name $year"
+}
+
+/// Whether `repo` is one of the projects a note can be filed under.
+pub fn notebook_has_project(s: State, repo: str) -> bool { notebook_projects(s).contains(repo.clone()) }
+
+pub fn State.words_notebook(mut s: State, m: WordsMsg) -> WordsWant {
+    let want: WordsWant = .Nothing
+    let taken = std.mem.take(mut s.notebook.draft)
+    match taken {
+        .Some(d) => {
+            let doc = d
+            let got = doc.field.apply(m)
+            s.notebook.draft = .Some(doc)
+            want = got
+        }
+        .None => {}
+    }
+    want
+}
+
+/// Applies one message about the notebook screen or a task's notebook tool.
+pub fn State.notebook_msg(mut s: State, m: NotebookMsg) -> Vec<Command> {
+    match m {
+        .Filter { repo } => {
+            s.notebook.project = repo.clone()
+            let close_draft = match s.notebook.draft {
+                .Some(d) => d.repo != repo,
+                .None => false,
+            }
+            if close_draft { s.notebook.draft = .None }
+            []
+        }
+        .Write { repo, task } => {
+            if repo.is_empty() { return [] }
+            let same = match s.notebook.draft.clone() {
+                .Some(d) => d.repo == repo && d.task == task,
+                .None => false,
+            }
+            if !same {
+                s.notebook.draft = .Some(NotebookDraft { field: words_new(""), repo: repo.clone(), task: task.clone(), preview: false })
+                s.problem = ""
+            }
+            []
+        }
+        .Preview { on } => {
+            let taken = std.mem.take(mut s.notebook.draft)
+            match taken {
+                .Some(d) => { s.notebook.draft = .Some(NotebookDraft { preview: on, ..d.clone() }) }
+                .None => {}
+            }
+            []
+        }
+        .Cancel => { s.notebook.draft = .None; [] }
+        .Add => {
+            let taken = std.mem.take(mut s.notebook.draft)
+            match taken {
+                .Some(d) => {
+                    let text = d.field.text().trim().clone()
+                    if text.is_empty() {
+                        s.problem = "Write something in the note first."
+                        s.notebook.draft = .Some(d)
+                        return []
+                    }
+                    if text.len > 12_000u64 {
+                        s.problem = "That note is too long. Keep it under 12,000 characters."
+                        s.notebook.draft = .Some(d)
+                        return []
+                    }
+                    s.problem = ""
+                    [.NotebookAdd { repo: d.repo.clone(), task: d.task.clone(), text }]
+                }
+                .None => []
+            }
+        }
+    }
+}
