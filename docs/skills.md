@@ -58,6 +58,8 @@ description: Prepare release notes, version bumps and GitHub releases
 - Global skills come from the person's home folder: `~/.claude/skills`, `~/.agents/skills`,
   `~/.config/opencode/skills` and `~/.config/hades/skills`, in that order. Project skills override global skills
   with the same ID.
+- At most 50 skills are offered. When the list is full, a skill from a later source replaces the earliest one, so
+  project and catalog skills are not crowded out by global skills.
 
 ### HTTP skill catalogs
 
