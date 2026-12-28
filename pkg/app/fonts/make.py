@@ -30,6 +30,7 @@ CODES = {
     "person": (57759, "@person"), "plusminus": (58124, "@plusminus"), "sidebar.left": (57642, "@sidebar"),
     "terminal": (57729, "@terminal"), "tray.and.arrow.up": (57758, "upload"), "wrench": (57777, "wrench"),
     "xmark": (57778, "x"), "xmark.circle": (57476, "circle-x"),
+    "curlybraces": (58125, "braces"), "doc": (58126, "file"), "photo": (58127, "image"),
 }
 # Own drawings: lines to draw, shapes to fill, lines to cut out.
 OWN = {
@@ -58,6 +59,16 @@ def lines_of(name):
             yield f"M{n['cx'] - r} {n['cy']}a{r} {r} 0 1 0 {2 * r} 0a{r} {r} 0 1 0 {-2 * r} 0z"
         elif tag == "line":
             yield f"M{n['x1']} {n['y1']}L{n['x2']} {n['y2']}"
+        elif tag == "rect":
+            x, y, w, h = n["x"], n["y"], n["width"], n["height"]
+            rx = min(n.get("rx", 0.0), w / 2)
+            ry = min(n.get("ry", rx), h / 2)
+            if rx <= 0 or ry <= 0:
+                yield f"M{x} {y}h{w}v{h}h{-w}z"
+            else:
+                yield (f"M{x + rx} {y}H{x + w - rx}A{rx} {ry} 0 0 1 {x + w} {y + ry}V{y + h - ry}"
+                       f"A{rx} {ry} 0 0 1 {x + w - rx} {y + h}H{x + rx}A{rx} {ry} 0 0 1 {x} {y + h - ry}"
+                       f"V{y + ry}A{rx} {ry} 0 0 1 {x + rx} {y}z")
         else:
             raise SystemExit(f"{name}: {tag} is not handled")
 

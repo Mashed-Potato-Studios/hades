@@ -25,7 +25,7 @@ def coded(name: str) -> str:
 
 lines = [
     "/// The seven typefaces Hades brings where Apple's fonts are not: Barlow Condensed Regular",
-    "/// in place of Avenir Next Condensed, the four Inter text weights, JetBrains Mono, and 28",
+    "/// in place of Avenir Next Condensed, the four Inter text weights, JetBrains Mono, and 31",
     "/// icons cut from Lucide. All are free to ship. Made by scripts/make-font-files.py.",
     "namespace hades.app",
     "",
