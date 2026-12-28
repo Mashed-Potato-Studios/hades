@@ -122,3 +122,7 @@ network except through `run_command` with explicit approval.
   at Test with that reason and does not count a failed round. A paused task offers **Change test command**: it
   saves the new command and resumes. When the diff holds only content files, it first suggests a `test -s` check
   of those files. Changing the command after failed tests runs them again on the existing commit at Test.
+- `look_at_page` is offered only when the app is running, starting or has a saved run command. A failed look tells
+  the agent not to retry it, and the review prompts say to judge the change itself when no page can be opened.
+- A commit that changes only Markdown or documentation files skips the designer even if the spec had a visual
+  criterion. The reviewer alone approves the change.
