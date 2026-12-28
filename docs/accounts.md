@@ -32,10 +32,22 @@ Copy the addresses below exactly. `localhost` instead of `127.0.0.1` does not wo
 
 ## Give the keys to Hades
 
-Run this in Terminal. It makes a file that only you can read, and opens it:
+Hades shows **Sign in** on the first start. Until the keys are there, it explains what is missing and offers
+**Work without an account**.
+
+Run this in Terminal. It makes a file that only you can read, and opens it.
+
+On a Mac:
 
     f="$HOME/Library/Application Support/Hades/accounts-keys.env"
     (umask 077 && touch "$f") && chmod 600 "$f" && open -e "$f"
+
+On Linux (in the data folder `$XDG_DATA_HOME/hades`, or `~/.local/share/hades` when that is not set):
+
+    d="${XDG_DATA_HOME:-$HOME/.local/share}/hades"
+    mkdir -p "$d"
+    f="$d/accounts-keys.env"
+    (umask 077 && touch "$f") && chmod 600 "$f" && xdg-open "$f"
 
 Put in the lines you have, then save:
 
