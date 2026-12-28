@@ -13,7 +13,7 @@ Hades is a desktop app written in Blood. Issues and pull requests are welcome. K
 
 | Area | What lives there |
 | --- | --- |
-| [pkg/app](pkg/app) | Desktop window, screens and app state: setup, settings, task views, tools and panels, updates UI, icons, and Mac/Linux platform bridges. |
+| [pkg/app](pkg/app) | Desktop window, screens and app state: setup, settings, task views, tools and panels, updates UI, icons, and Mac/Linux/Windows platform bridges. |
 | [pkg/core](pkg/core) | Pure rules: event types, the fold from events to task state, goals, pulls, permissions, permits and network policy. |
 | [pkg/engine](pkg/engine) | System-facing engine: agent loop, tools, prompts, model providers, sandbox, files, Git, commits, projects, Notebook and processes. |
 | [pkg/panels](pkg/panels) | Pure panel layout rules. |
@@ -46,6 +46,7 @@ For local work, run the narrowest checks that cover your change, then the full s
 - `blood lint pkg/core` (name packages; a bare `blood lint` also checks downloaded packages and takes minutes).
 - `blood test pkg charon --all-reaching --timeout 60` for the full set used by CI.
 - `sh pkg/release/linux/install_tests.sh` on Linux for the installer tests.
+- On Windows, `powershell -ExecutionPolicy Bypass -File scripts\run-app-windows.ps1` builds and opens a local app with `hades-sandbox.exe` beside it; `powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1 VERSION COMMIT DAY OUT` packs the release zip. Agent-command tests need Git for Windows 2.98 or newer and an interactive desktop session; set `HADES_SANDBOX_HELPER` to the built `hades-sandbox.exe` when running `blood test pkg/engine` from a terminal outside the app folder.
 - `sh charon/check.sh` to check Charon standalone; it copies `charon/` elsewhere, builds the examples, and needs ports 4400 and 4401 free.
 - `node --test site/ask_test.mjs` if you change `site/ask.mjs`.
 
@@ -56,7 +57,7 @@ For local work, run the narrowest checks that cover your change, then the full s
 - Add or update tests beside the code you change (`*_tests.blood`, or the Node test for `site/ask.mjs`). Update documentation and notices when behavior, supported systems, or third-party assets change.
 - List the exact checks you ran and their results, and say which checks you could not run (for example Linux-only or macOS-only checks).
 - Do not commit generated build folders (`.blood/`, `build/`), downloaded toolchains, credentials, or personal data.
-- Changes to permissions, sandbox rules, signing or releases deserve extra care: explain the behavior change and include tests that show what is allowed and refused.
+- Changes to permissions, sandbox rules, signing or releases deserve extra care: explain the behavior change and include tests that show what is allowed and refused. On Windows the sandbox is a Windows AppContainer started by `hades-sandbox.exe`; keep its filesystem and network cases covered by `pkg/engine/sandbox_windows_tests.blood` and the real engine tests.
 
 Official Mac signing, notarization, Linux packages, website uploads, update feeds and invites are maintainer-only steps described in [docs/releases.md](docs/releases.md). Contributors do not need Apple certificates, update signing keys, Vercel or Resend credentials, or the release Mac.
 
