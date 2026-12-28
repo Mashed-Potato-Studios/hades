@@ -111,3 +111,47 @@ test "the sandbox itself stops a write through a link" {
         assert !std.sys.Fs.exists("${w.worktree}/../outside/new")?
     }
 }
+
+test "glob and grep find files and text with the usual filters" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-tools")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = tool_box(tmp.path())?
+        std.sys.write_text("${w.worktree}/src/b.txt", "Two words\nsecond line\n")?
+        std.sys.write_text("${w.worktree}/src/.hidden.txt", "secret\n")?
+        std.sys.write_text("${w.worktree}/README.md", "hello\n")?
+        let globbed = using(w, "glob", r#"{"pattern":"*.txt","path":"src"}"#)?
+        assert globbed.contains("src/a.txt") && globbed.contains("src/b.txt") && !globbed.contains(".hidden")
+        let all = using(w, "glob", r#"{"pattern":"**/*.txt","path":"src","hidden":true}"#)?
+        assert all.contains("src/.hidden.txt")
+        let found = using(w, "grep", r#"{"pattern":"Two"}"#)?
+        assert found.contains("src/b.txt:1:Two words") && !found.contains("second line")
+        assert using(w, "grep", r#"{"pattern":"two"}"#)? == "./src/a.txt:2:two\n"
+        assert using(w, "grep", r#"{"pattern":"two","case_sensitive":false}"#)?.contains("Two words")
+        assert using(w, "grep", r#"{"pattern":"T.o","literal":true}"#)? == "Nothing found."
+        assert using(w, "grep", r#"{"pattern":"second","include":"*.txt"}"#)?.contains("second line")
+    }
+}
+
+test "write_file, patch, replace_all and todo_write cover multi-file work" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-tools")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = tool_box(tmp.path())?
+        assert using(w, "write_file", r#"{"path":"src/new.txt","content":"alpha\nbeta\n"}"#)? == "Wrote `src/new.txt`."
+        assert using(w, "read_file", r#"{"path":"src/new.txt"}"#)? == "alpha\nbeta\n"
+        assert using(w, "write_file", r#"{"path":"src/new.txt","content":"x"}"#, false)?.contains("no tool named")
+        let patched = using(w, "patch", r#"{"files":[{"path":"src/new.txt","changes":[{"old":"alpha","new":"A"}]},{"path":"src/b.txt","old":"","new":"B\n"}]}"#)?
+        assert patched.contains("Changed `src/new.txt`.") && patched.contains("Changed `src/b.txt`.")
+        assert std.sys.Fs.read_text("${w.worktree}/src/new.txt")? == "A\nbeta\n"
+        assert std.sys.Fs.read_text("${w.worktree}/src/b.txt")? == "B\n"
+        assert using(w, "edit_file", r#"{"path":"src/new.txt","old":"a","new":"z","replace_all":true}"#)? == "Changed `src/new.txt`."
+        assert std.sys.Fs.read_text("${w.worktree}/src/new.txt")? == "A\nbetz\n"
+        assert using(w, "patch", r#"{"files":[{"path":"src/b.txt","delete":true}]}"#)? == "Deleted `src/b.txt`."
+        assert !std.sys.Fs.exists("${w.worktree}/src/b.txt")?
+        let todo = match todo_write_text(r#"{"todos":[{"text":"read","status":"completed"},{"text":"fix","status":"in_progress"},{"text":"test"}]}"#) {
+            .Ok(text) => text.clone(), .Err(why) => why.clone()
+        }
+        assert todo == "Task list:\n[x] read\n[~] fix\n[ ] test"
+    }
+}

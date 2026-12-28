@@ -52,7 +52,71 @@ priv fn send_crew(dir: str, places: hades.connect.Places, w: Wires, jobs: Vec<ha
     all
 }
 
-/// Sends all helpers at once.
+/// How many background subagents one Hades process can run at once.
+priv const SUBAGENT_WORKERS: u64 = 8
+
+/// One background worker. It waits on the shared job channel and answers on the shared result channel.
+priv fn subagent_work(w: Wires) needs { hades.engine.Model, sql.Db, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    loop {
+        match w.subagent_jobs.recv_timeout(CREW_LOOK_NS) {
+            .Ok(job) => {
+                let next_look: u64 = 0
+                let done = hades.engine.run_child_job(job.clone(), { => hades.engine.still_running(job.task.clone(), mut next_look) })
+                let _ = w.subagent_done.try_send(done)
+            }
+            .Err(.Timeout) => if w.subagent_jobs.is_closed() { return },
+            .Err(.Closed) => return,
+        }
+    }
+}
+
+/// Runs until the subagent job channel closes at shutdown.
+pub fn run_subagents(dir: str, w: Wires) needs { Helping, sql.Db, std.tasks.Tasks } {
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..SUBAGENT_WORKERS {
+            workers.push_linear(fork {
+                let pass = share_pass_lock(w.pass)
+                defer drop_pass_lock(move pass)
+                let requests = "$dir/requests/subagent-${std.sync.next_unique_id()}"
+                defer { std.sys.Fs.remove_tree(requests) ?? () }
+                provide { charon.curl.Curl } {
+                    provide { hades.connect.LivePass(hades.connect.real_places()) } {
+                        provide { OnePass(pass), hades.engine.Model.Curl(requests) } {
+                            subagent_work(w)
+                        }
+                    }
+                }
+            })
+        }
+        for worker in move workers { std.tasks.Task.join_ok<()>(move worker) }
+    }
+}
+
+/// Sends helpers at once, and queues background child agents.
 pub layer AppCrew(dir: str, places: hades.connect.Places, w: Wires): hades.engine.Crew needs { Helping, sql.Db, std.tasks.Tasks } {
     fn send(jobs: Vec<hades.engine.HelperJob>, t: hades.core.Task) -> Vec<hades.engine.Helped> { send_crew(dir, places, w, jobs, t) }
+    fn start(job: hades.engine.ChildJob, _t: hades.core.Task) -> Option<hades.engine.ChildDone> {
+        let owner = job.owner.clone()
+        let session = job.session_id.clone()
+        let description = job.description.clone()
+        match w.subagent_jobs.try_send(job.clone()) {
+            .Ok(_) => .None,
+            .Err(_) => .Some(hades.engine.ChildDone {
+                owner, session_id: session, description, failed: true,
+                error: "The background subagent pool is not running.".clone()
+            })
+        }
+    }
+    fn take_done(owner: str) -> Vec<hades.engine.ChildDone> {
+        let out: Vec<hades.engine.ChildDone> = []
+        let total = w.subagent_done.len()
+        for _ in 0..total {
+            match w.subagent_done.try_recv() {
+                .Ok(done) => if done.owner == owner { out.push(done) } else { let _ = w.subagent_done.try_send(done) },
+                _ => break,
+            }
+        }
+        out
+    }
 }

@@ -1,0 +1,317 @@
+/// Project agent profiles: Markdown and JSON agents loaded from the task's base commit.
+namespace hades.engine
+
+priv const PROFILE_ROOTS: [str; 4] = [".claude/agents", ".agents/agents", ".opencode/agents", ".hades/agents"]
+priv const PROFILE_LIST_LIMIT: u64 = 1_048_576
+priv const PROFILE_TEXT_LIMIT: u64 = 65_536
+priv const PROFILE_DESCRIPTION_CUT: u64 = 300
+priv const PROFILE_FILES_MAX: u64 = 200
+
+@derive(Eq, Show)
+pub struct Profile {
+    pub id: str
+    pub description: str = ""
+    pub mode: Option<AgentMode> = .None
+    pub instructions: str = ""
+    pub permissions: Vec<Rule> = []
+    pub hidden: bool = false
+    pub steps: u64 = 0
+    pub model: str = ""
+}
+
+@derive(std.Json)
+priv struct JsonRule { action: str = "", resource: str = "", effect: str = "" }
+
+@derive(std.Json)
+priv struct JsonAgent {
+    id: str = ""
+    description: str = ""
+    mode: str = ""
+    system: str = ""
+    instructions: str = ""
+    hidden: bool = false
+    steps: u64 = 0
+    model: str = ""
+    permissions: Vec<JsonRule> = []
+}
+
+@derive(std.Json)
+priv struct JsonAgentsFile { agents: Vec<JsonAgent> = [] }
+
+priv struct AgentPath { path: str }
+
+priv fn profile_id_ok(id: str) -> bool {
+    let bytes: [u8] = id
+    if bytes.len == 0 || bytes.len > 96 || id.starts_with("/") || id.ends_with("/") || id.contains("//") { return false }
+    let parts = id.split("/")
+    for p in parts {
+        if p.is_empty() || p == "." || p == ".." { return false }
+        let bytes: [u8] = p
+        for c in bytes {
+            let ok = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 46u8 || c == 95u8
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+priv fn profile_rel_ok(rel: str) -> bool {
+    for part in rel.split("/") {
+        if part.is_empty() || part.starts_with(".") || part == "node_modules" { return false }
+    }
+    true
+}
+
+priv fn profile_unquote(value: str) -> str {
+    let t = value.trim().clone()
+    if t.len >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        return t[1..t.len - 1].clone()
+    }
+    t
+}
+
+priv fn profile_mode(text: str) -> Option<AgentMode> {
+    let low = std.text.lower(text.trim())
+    if low == "primary" { .Some(.Primary) }
+    else if low == "subagent" { .Some(.Subagent) }
+    else if low == "all" { .Some(.All) }
+    else { .None }
+}
+
+priv fn profile_steps(text: str) -> u64 {
+    try { std.num.parse_u64(text.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+}
+
+priv fn parse_profile_rules(lines: Vec<str>, start: u64, out: Vec<Rule>) -> Vec<Rule> {
+    let rules: Vec<Rule> = out.clone()
+    let i = start
+    let have = false
+    let act = ""
+    let res = "*"
+    let eff = "allow"
+    while i < lines.len() {
+        let raw = lines[i].clone()
+        let trimmed = raw.trim().clone()
+        let indented = raw.starts_with(" ") || raw.starts_with("\t") || trimmed.starts_with("-")
+        if !trimmed.is_empty() && !trimmed.starts_with("#") && !indented { break }
+        if trimmed.is_empty() || trimmed.starts_with("#") { i += 1; continue }
+        let body = if trimmed.starts_with("-") {
+            if have { if effect_of(eff.clone()) is .Some(e) { rules.push(Rule { action: act.clone(), resource: res.clone(), effect: e }) } }
+            act = ""
+            res = "*"
+            eff = "allow"
+            trimmed[1..trimmed.len].trim().clone()
+        } else { trimmed.clone() }
+        let at = body.find(":") ?? continue
+        let key = body[0..at].trim().clone()
+        let value = profile_unquote(body[at + 1..body.len].clone())
+        if key == "action" { act = value; have = true }
+        else if key == "resource" { res = value }
+        else if key == "effect" { eff = value }
+        i += 1
+    }
+    if have { if effect_of(eff.clone()) is .Some(e) { rules.push(Rule { action: act.clone(), resource: res.clone(), effect: e }) } }
+    rules
+}
+
+priv fn parse_profile_md(text: str, fallback_id: str) -> Profile {
+    let id = fallback_id.clone()
+    let description = ""
+    let mode: Option<AgentMode> = .None
+    let permissions: Vec<Rule> = []
+    let hidden = false
+    let steps = 0u64
+    let model = ""
+    let body = text.trim().clone()
+    let lines = text.lines()
+    if lines.len() >= 2 && lines[0].trim() == "---" {
+        let end = lines.len()
+        for i in 1..lines.len() {
+            if lines[i].trim() == "---" { end = i; break }
+        }
+        if end < lines.len() {
+            let i = 1u64
+            while i < end {
+                let raw = lines[i].clone()
+                let line = raw.trim().clone()
+                if line.is_empty() || line.starts_with("#") { i += 1; continue }
+                let at = line.find(":") ?? { i += 1; continue }
+                let key = line[0..at].trim().clone()
+                let value = profile_unquote(line[at + 1..line.len].clone())
+                if key == "name" && !value.is_empty() { id = value.clone() }
+                else if key == "description" && !value.is_empty() { description = value.clone() }
+                else if key == "mode" && !value.is_empty() { mode = profile_mode(value) }
+                else if key == "hidden" { hidden = std.text.lower(value) == "true" || value == "1" }
+                else if key == "steps" { steps = profile_steps(value) }
+                else if key == "model" { model = value.clone() }
+                else if key == "permissions" {
+                    if value == "[]" || value.is_empty() {
+                        // Indented rules follow a bare `permissions:` line.
+                        let next = i + 1u64
+                        if next < end {
+                            let rest: Vec<str> = [lines[j].clone() for j in next..end]
+                            permissions = parse_profile_rules(rest, 0u64, permissions.clone())
+                        }
+                    }
+                }
+                i += 1
+            }
+            let kept: Vec<str> = [lines[j].clone() for j in end + 1..lines.len()]
+            body = std.text.join(kept, "\n").trim().clone()
+        }
+    }
+    Profile {
+        id, description: charon.core.one_line(description, PROFILE_DESCRIPTION_CUT),
+        mode, instructions: body, permissions, hidden, steps, model
+    }
+}
+
+priv fn read_profile_blob(w: Workspace, commit: str, path: str) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let got: Option<GitOut> = try {
+        .Some(git_raw_going_head(w.place(), ["cat-file", "blob", "$commit:$path"], true, "", GitExtra {}, { => true }, PROFILE_TEXT_LIMIT + 1)?)
+    } catch {
+        GitError.Failed { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+    let raw = match got {
+        .Some(o) => if o.code == 0 && !o.stopped { o.text } else { "" }
+        .None => ""
+    }
+    if raw.contains("\0") || raw.trim().is_empty() { return .None }
+    if raw.len > PROFILE_TEXT_LIMIT {
+        let bytes: [u8] = raw
+        return .Some("${std.text.from_utf8_lossy(bytes[0..PROFILE_TEXT_LIMIT]).trim()}\n[The rest is left out: the profile is longer than 64 KB.]")
+    }
+    .Some(raw)
+}
+
+priv fn profile_files(w: Workspace, commit: str, root: str) -> Vec<AgentPath> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let out: Vec<AgentPath> = []
+    let got: Option<GitOut> = try {
+        .Some(git_raw_going_head(w.place(), ["ls-tree", "-r", "-z", commit.clone(), "--", root.clone()], true, "", GitExtra {}, { => true }, PROFILE_LIST_LIMIT)?)
+    } catch {
+        GitError.Failed { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+    let raw = match got {
+        .Some(o) => if o.code == 0 && !o.stopped && o.text.len < PROFILE_LIST_LIMIT { o.text } else { "" }
+        .None => ""
+    }
+    let prefix = "$root/"
+    for entry in raw.split("\0") {
+        if entry.is_empty() { continue }
+        let tab = entry.find("\t") ?? continue
+        let meta = entry[0..tab].clone()
+        let path = entry[tab + 1..entry.len].clone()
+        let fields = meta.split(" ")
+        if fields.len() < 3 || fields[1] != "blob" || fields[0] == "120000" { continue }
+        if !path.starts_with(prefix) || !path.ends_with(".md") { continue }
+        let rel = path[prefix.len()..path.len].clone()
+        if !profile_rel_ok(rel) { continue }
+        if out.len() >= PROFILE_FILES_MAX { break }
+        out.push(AgentPath { path })
+    }
+    out
+}
+
+priv fn put_profile(list: Vec<Profile>, p: Profile) -> Vec<Profile> {
+    let out: Vec<Profile> = []
+    let found = false
+    for old in list {
+        if old.id == p.id { out.push(p.clone()); found = true } else { out.push(old.clone()) }
+    }
+    if !found { out.push(p.clone()) }
+    out
+}
+
+/// Agent profiles from Markdown files and `.hades/agents.json`, later sources overriding earlier IDs.
+pub fn project_profiles(w: Workspace, t: hades.core.Task) -> Vec<Profile> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let rev = base_content_commit(t)
+    if rev.is_empty() { return [] }
+    let commit = try { commit_id(w.place(), rev)? } catch {
+        GitError.Failed { .. } => ""
+        std.sys.IoError { .. } => ""
+    }
+    if commit.is_empty() { return [] }
+    let out: Vec<Profile> = []
+    for root in PROFILE_ROOTS {
+        for f in profile_files(w.clone(), commit.clone(), root.clone()) {
+            let prefix = "$root/"
+            let rel = f.path[prefix.len()..f.path.len].clone()
+            let fallback = rel[0..rel.len - 3].clone()
+            let .Some(text) = read_profile_blob(w.clone(), commit.clone(), f.path) else { continue }
+            let parsed = parse_profile_md(text, fallback)
+            if profile_id_ok(parsed.id.clone()) { out = put_profile(out, parsed) }
+        }
+    }
+    let json_path = ".hades/agents.json"
+    if read_profile_blob(w.clone(), commit.clone(), json_path) is .Some(text) {
+        try {
+            let file = std.json.decode<JsonAgentsFile>(text)?
+            for a in file.agents {
+                let real = a.id.trim().clone()
+                if real.is_empty() || !profile_id_ok(real.clone()) { continue }
+                let rules: Vec<Rule> = []
+                for r in a.permissions {
+                    if effect_of(r.effect.clone()) is .Some(e) { rules.push(Rule { action: r.action.clone(), resource: r.resource.clone(), effect: e }) }
+                }
+                out = put_profile(out, Profile {
+                    id: real, description: charon.core.one_line(a.description.clone(), PROFILE_DESCRIPTION_CUT),
+                    mode: profile_mode(a.mode.clone()), instructions: if a.system.is_empty() { a.instructions.clone() } else { a.system.clone() },
+                    permissions: rules, hidden: a.hidden, steps: a.steps, model: a.model.clone()
+                })
+            }
+        } catch { std.json.Bad { .. } => {} }
+    }
+    out
+}
+
+priv fn profile_model(config: Settings, p: Profile) -> ModelRef {
+    if p.model.trim().is_empty() { return ModelRef { api: .Claude, base_url: "", model: "", key: "" } }
+    let asked = p.model.trim().clone()
+    let cut = std.text.rfind(asked.clone(), "/") ?? asked.len
+    let tail = if cut < asked.len { asked[cut + 1..asked.len].clone() } else { asked.clone() }
+    for a in config.agents.clone() {
+        if a.model.model == asked || a.model.model == tail { return a.model.clone() }
+    }
+    ModelRef { api: .Claude, base_url: "", model: "", key: "" }
+}
+
+/// Applies project profiles to the configured team. Matching IDs extend a built-in agent;
+/// new IDs become subagents. Later permission rules override earlier ones.
+pub fn with_profiles(config: Settings, profiles: Vec<Profile>) -> Settings {
+    let agents: Vec<Agent> = []
+    let known_ids: Vec<str> = []
+    for old in config.agents.clone() {
+        let found = profiles.find { p => p.id == old.id }
+        let base = old.clone()
+        match found {
+            .Some(p) => {
+                let instructions = if p.instructions.is_empty() { base.instructions.clone() } else if base.instructions.is_empty() { p.instructions.clone() } else { "${base.instructions}\n\n${p.instructions}" }
+                let all = layered([base.permissions.clone(), p.permissions.clone()])
+                agents.push(Agent {
+                    instructions, description: if p.description.is_empty() { base.description.clone() } else { p.description.clone() },
+                    mode: p.mode ?? base.mode, hidden: base.hidden || p.hidden,
+                    steps: if p.steps > 0u64 { p.steps } else { base.steps },
+                    permissions: all, ..base.clone()
+                })
+            }
+            .None => agents.push(base)
+        }
+        known_ids.push(old.id.clone())
+    }
+    for p in profiles {
+        if known_ids.contains(p.id.clone()) { continue }
+        let rules = read_only_rules()
+        for r in p.permissions.clone() { rules.push(r.clone()) }
+        agents.push(Agent {
+            id: p.id.clone(), model: profile_model(config.clone(), p.clone()), instructions: p.instructions.clone(),
+            description: p.description.clone(), mode: p.mode ?? .Subagent, hidden: p.hidden,
+            steps: p.steps, permissions: rules
+        })
+    }
+    Settings { agents, ..config.clone() }
+}
+
+/// Whether a profile/mode is offered as a subagent.
+pub fn as_subagent(a: Agent) -> bool { a.mode is .Subagent | .All }

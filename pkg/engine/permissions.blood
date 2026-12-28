@@ -1,0 +1,100 @@
+/// Ordered permission rules for agents, modeled on OpenCode's allow/ask/deny rules.
+namespace hades.engine
+
+@derive(Copy, Eq, Show)
+pub enum Effect { Allow, Ask, Deny }
+
+/// One permission rule. Actions and resources match with `*` and `?`; the last match wins.
+@derive(Eq, Show)
+pub struct Rule { pub action: str, pub resource: str, pub effect: Effect }
+
+/// Parses `allow`, `ask` or `deny`, in any letter case.
+pub fn effect_of(text: str) -> Option<Effect> {
+    let low = std.text.lower(text.trim())
+    if low == "allow" { .Some(.Allow) }
+    else if low == "ask" { .Some(.Ask) }
+    else if low == "deny" { .Some(.Deny) }
+    else { .None }
+}
+
+pub fn effect_name(e: Effect) -> str {
+    match e { .Allow => "allow", .Ask => "ask", .Deny => "deny" }
+}
+
+/// Whole-string wildcard matching: `*` is any run, `?` is one character.
+pub fn wildcard(pattern: str, text: str) -> bool {
+    // A shell-style rule ending in " *" also matches the bare command.
+    if pattern.len > 2 && pattern.ends_with(" *") {
+        let bare = pattern[0..pattern.len - 2]
+        if text == bare { return true }
+    }
+    let pi = 0u64
+    let ti = 0u64
+    let star: Option<u64> = .None
+    let mark = 0u64
+    let pb: [u8] = pattern
+    let tb: [u8] = text
+    while ti < tb.len {
+        if pi < pb.len && (pb[pi] == 63u8 || pb[pi] == tb[ti]) { pi += 1; ti += 1 }
+        else if pi < pb.len && pb[pi] == 42u8 { star = .Some(pi); pi += 1; mark = ti }
+        else if star is .Some(at) { pi = at + 1; mark += 1; ti = mark }
+        else { return false }
+    }
+    while pi < pb.len && pb[pi] == 42u8 { pi += 1 }
+    pi == pb.len
+}
+
+/// The effect of `rules` for one action and resource. With no match, Hades keeps its old behavior and allows.
+pub fn decide(rules: Vec<Rule>, action: str, resource: str) -> Effect {
+    let out: Effect = .Allow
+    for r in rules {
+        if wildcard(r.action.clone(), action.clone()) && wildcard(r.resource.clone(), resource.clone()) {
+            out = r.effect
+        }
+    }
+    out
+}
+
+/// The default policy: everything the built-in tools already gate is allowed unless a profile narrows it.
+pub fn base_rules() -> Vec<Rule> {
+    [Rule { action: "*", resource: "*", effect: .Allow }]
+}
+
+/// The rules of a subagent that should only read and search unless a profile allows more.
+pub fn read_only_rules() -> Vec<Rule> {
+    [
+        Rule { action: "*", resource: "*", effect: .Allow },
+        Rule { action: "edit", resource: "*", effect: .Deny },
+        Rule { action: "shell", resource: "*", effect: .Deny },
+    ]
+}
+
+/// Appends later rulesets in order, preserving last-match-wins.
+pub fn layered(sets: Vec<Vec<Rule>>) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for rules in sets { for r in rules { out.push(r.clone()) } }
+    out
+}
+
+priv fn input_field(input: str, name: str) -> str {
+    let value = std.json.Value.parse(input) ?? .Null
+    match value.get(name) ?? .Null { .Str { value } => value.clone(), _ => "" }
+}
+
+/// The permission action and resource for one tool call.
+pub fn tool_action(call: ToolCall) -> (str, str) {
+    if call.name == "read_file" { return ("read", input_field(call.input.clone(), "path")) }
+    if call.name == "glob" { return ("glob", input_field(call.input.clone(), "pattern")) }
+    if call.name == "search" || call.name == "grep" { return ("grep", input_field(call.input.clone(), if call.name == "search" { "text" } else { "pattern" })) }
+    if call.name == "edit_file" || call.name == "write_file" { return ("edit", input_field(call.input.clone(), "path")) }
+    if call.name == "patch" {
+        let path = input_field(call.input.clone(), "path")
+        return ("edit", if path.is_empty() { "*" } else { path })
+    }
+    if call.name == "run_command" { return ("shell", input_field(call.input.clone(), "command")) }
+    if call.name == "load_skill" { return ("skill", input_field(call.input.clone(), "id")) }
+    if call.name == "subagent" { return ("subagent", input_field(call.input.clone(), "agent")) }
+    if call.name == "send_helpers" { return ("subagent", "helper") }
+    if call.name == "look_at_page" { return ("page", input_field(call.input.clone(), "path")) }
+    ("tool", call.name.clone())
+}

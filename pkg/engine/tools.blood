@@ -23,11 +23,26 @@ priv struct ReadArgs { path: str, first_line: u64 = 1, line_count: u64 = 1000 }
 priv struct SearchArgs { text: str }
 
 @derive(std.Json)
-priv struct Swap { old: str, new: str }
+priv struct Swap { old: str, new: str, replace_all: bool = false }
 
 /// One change stands in `old` and `new`, several stand in `changes`.
 @derive(std.Json)
-priv struct EditArgs { path: str, old: Option<str> = .None, new: Option<str> = .None, changes: Vec<Swap> = [] }
+priv struct EditArgs { path: str, old: Option<str> = .None, new: Option<str> = .None, changes: Vec<Swap> = [], replace_all: bool = false }
+
+@derive(std.Json)
+priv struct GlobArgs { pattern: str, path: str = "", hidden: bool = false, limit: u64 = 100 }
+
+@derive(std.Json)
+priv struct GrepArgs { pattern: str, path: str = "", include: str = "", literal: bool = false, case_sensitive: bool = true, limit: u64 = 100 }
+
+@derive(std.Json)
+priv struct WriteArgs { path: str, content: str }
+
+@derive(std.Json)
+priv struct PatchFile { path: str, old: Option<str> = .None, new: Option<str> = .None, changes: Vec<Swap> = [], delete: bool = false }
+
+@derive(std.Json)
+priv struct PatchArgs { files: Vec<PatchFile> }
 
 @derive(std.Json)
 pub struct CommandArgs { pub command: str, pub network: bool = false }
@@ -43,14 +58,34 @@ priv fn worktree_tools(can_edit: bool) -> Vec<ToolSpec> {
             schema: r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"#
         },
         ToolSpec {
+            name: "glob", description: "Finds files whose paths match a wildcard pattern. `*` matches any run including folders, `?` one character. Give a relative folder in `path` to narrow the search."
+            schema: r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"hidden":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":1000}},"required":["pattern"]}"#
+        },
+        ToolSpec {
+            name: "grep", description: "Searches file contents with a regular expression, or literal text when `literal` is true. Returns paths, line numbers and matching lines."
+            schema: r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"include":{"type":"string"},"literal":{"type":"boolean"},"case_sensitive":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":1000}},"required":["pattern"]}"#
+        },
+        ToolSpec {
             name: "run_command", description: "Runs a shell command in the worktree. It has no network, cannot see files outside the worktree and system tools. Temporary files belong in $$TMPDIR. /tmp cannot be written. Git cannot be used here. Set `network` to true only when the command needs the internet. A person may have to allow each of these, so first use what is already here, then put everything you need from the internet into one command. It may be refused."
             schema: r#"{"type":"object","properties":{"command":{"type":"string"},"network":{"type":"boolean"}},"required":["command"]}"#
+        },
+        ToolSpec {
+            name: "todo_write", description: "Updates the working task list for a long job. Each item has `text` and `status`: pending, in_progress or completed."
+            schema: r#"{"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"text":{"type":"string"},"status":{"type":"string"}},"required":["text"]}}},"required":["todos"]}"#
         },
     ]
     if can_edit {
         out.push(ToolSpec {
-            name: "edit_file", description: "Changes a file. Each change replaces `old` with `new`, in order, and each `old` must appear exactly once. Give all changes to one file together: either all are made or none. To create a file, give one change with an empty `old`."
-            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"changes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"]}}},"required":["path","changes"]}"#
+            name: "edit_file", description: "Changes a file. Each change replaces `old` with `new`, in order, and each `old` must appear exactly once unless `replace_all` is true. Give all changes to one file together: either all are made or none. To create a file, give one change with an empty `old`."
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"replace_all":{"type":"boolean"},"changes":{"type":"array","minItems":1,"items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["old","new"]}}},"required":["path","changes"]}"#
+        })
+        out.push(ToolSpec {
+            name: "write_file", description: "Creates or completely replaces one text file in the worktree."
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}"#
+        })
+        out.push(ToolSpec {
+            name: "patch", description: "Makes changes to several files in one call. Each file is changed with edit_file fields, or deleted with `delete`."
+            schema: r#"{"type":"object","properties":{"files":{"type":"array","minItems":1,"items":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},"replace_all":{"type":"boolean"},"changes":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string"},"new":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["old","new"]}},"delete":{"type":"boolean"}},"required":["path"]}}},"required":["files"]}"#
         })
     }
     out
@@ -124,8 +159,10 @@ priv fn swapped(path: str, before: str, changes: Vec<Swap>) -> str fails { ToolE
         let which = if changes.len() == 1 { "`old`" } else { "`old` of change $n" }
         if c.old.is_empty() { fail .Failed("$which is empty, and `$path` already exists. Give the text to replace.") }
         let parts = text.split(c.old)
-        if parts.len() != 2 { fail .Failed("$which appears ${parts.len() - 1} times in `$path`. It must appear exactly once. Nothing was changed.") }
-        text = "${parts[0]}${c.new}${parts[1]}"
+        if parts.len() == 1 { fail .Failed("$which appears 0 times in `$path`. Nothing was changed.") }
+        if !c.replace_all && parts.len() != 2 { fail .Failed("$which appears ${parts.len() - 1} times in `$path`. It must appear exactly once. Nothing was changed.") }
+        if c.replace_all { text = std.text.replace(text, c.old, c.new) }
+        else { text = "${parts[0]}${c.new}${parts[1]}" }
     }
     text
 }
@@ -134,7 +171,7 @@ priv fn edit_file(w: Workspace, p: SandboxPolicy, a: EditArgs) -> str needs { st
     let path = inside(w, a.path)?
     let changes = a.changes.clone()
     if changes.is_empty() {
-        if a.old is .Some(old) { if a.new is .Some(new) { changes.push(Swap { old: old.clone(), new: new.clone() }) } }
+        if a.old is .Some(old) { if a.new is .Some(new) { changes.push(Swap { old: old.clone(), new: new.clone(), replace_all: a.replace_all }) } }
         if changes.is_empty() { fail .Failed("The input does not match the tool's schema.") }
     }
     if changes.len() == 1 && changes[0].old.is_empty() {
@@ -150,15 +187,124 @@ priv fn edit_file(w: Workspace, p: SandboxPolicy, a: EditArgs) -> str needs { st
     "Changed `$path`${if changes.len() == 1 { "" } else { " in ${changes.len()} places" }}."
 }
 
+priv fn base_name(path: str) -> str {
+    let cut = std.text.rfind(path.clone(), "/") ?? path.len
+    if cut < path.len { path[cut + 1..path.len].clone() } else { path.clone() }
+}
+
+priv fn glob_path(pattern: str, path: str) -> bool {
+    if wildcard(pattern.clone(), path.clone()) { return true }
+    !pattern.contains("/") && wildcard(pattern.clone(), base_name(path))
+}
+
+priv const LIST_FILES: str = r#"
+base=$1
+[ -d "$base" ] || { echo 'There is no such folder.' >&2; exit 1; }
+find "$base" \( -name .git -o -name node_modules -o -name .build \) -prune -o -type f -print | LC_ALL=C sort | head -20000
+"#
+
+priv fn glob_files(w: Workspace, p: SandboxPolicy, a: GlobArgs) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { ToolError, std.sys.IoError, SandboxError } {
+    let pattern = a.pattern.trim().clone()
+    if pattern.is_empty() { fail .Failed("Give a pattern to find files.") }
+    let base = if a.path.trim().is_empty() { ".".clone() } else { inside(w, a.path.trim().clone())? }
+    let limit = if a.limit == 0u64 { 100u64 } else if a.limit > 1000u64 { 1000u64 } else { a.limit }
+    let listed = file_job(p, LIST_FILES, [base.clone()])?.text()?
+    let out: Vec<str> = []
+    for line in listed.lines() {
+        let path = if line.starts_with("./") { line[2..line.len].clone() } else { line.clone() }
+        if path.is_empty() || path == "There is no such folder." { continue }
+        if !a.hidden && (path.split("/").any { part => part.starts_with(".") }) { continue }
+        if !glob_path(pattern.clone(), path.clone()) { continue }
+        if !out.contains(path.clone()) { out.push(path.clone()) }
+        if out.len() >= limit { break }
+    }
+    if out.is_empty() { "Nothing found." } else { std.text.join(out, "\n") }
+}
+
+priv const GREP_SCRIPT: str = r#"
+pat=$1; target=$2; inc=$3; lit=$4; cs=$5; limit=$6
+[ -z "$target" ] && target=.
+if [ "$target" != "." ]; then target="./$target"; fi
+set -- -RIn --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.build
+if [ "$lit" = "1" ]; then set -- "$@" -F; fi
+if [ "$cs" = "0" ]; then set -- "$@" -i; fi
+if [ -n "$inc" ]; then set -- "$@" "--include=$inc"; fi
+set -- "$@" -e "$pat" "$target"
+grep "$@" | cut -c1-500 | head -n "$limit"
+true
+"#
+
+priv fn grep_files(w: Workspace, p: SandboxPolicy, a: GrepArgs) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { ToolError, std.sys.IoError, SandboxError } {
+    let pattern = a.pattern.trim().clone()
+    if pattern.is_empty() { fail .Failed("Give some text or a pattern to find.") }
+    let target = if a.path.trim().is_empty() { ".".clone() } else { inside(w, a.path.trim().clone())? }
+    let limit = if a.limit == 0u64 { 100u64 } else if a.limit > 1000u64 { 1000u64 } else { a.limit }
+    let got = file_job(p, GREP_SCRIPT, [pattern, target, a.include.clone(), if a.literal { "1" } else { "0" }, if a.case_sensitive { "1" } else { "0" }, "${limit}"])?.text()?
+    if got.is_empty() { "Nothing found." } else { got }
+}
+
+priv fn write_worktree_file(w: Workspace, p: SandboxPolicy, a: WriteArgs) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { ToolError, std.sys.IoError, SandboxError } {
+    if !p.worktree_writable { fail .Failed("You cannot change files at this station.") }
+    let path = inside(w, a.path)?
+    if a.content.len > 4_000_000u64 { fail .Failed("The file is too large to write here.") }
+    let _ = file_job(p, "mkdir -p \"$$(dirname \"./$$1\")\" && cat > \"./$$1\"", [path.clone()], a.content.clone())?.text()?
+    "Wrote `$path`."
+}
+
+priv fn patch_files(w: Workspace, p: SandboxPolicy, a: PatchArgs) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { ToolError, std.sys.IoError, SandboxError } {
+    if !p.worktree_writable { fail .Failed("You cannot change files at this station.") }
+    if a.files.is_empty() { fail .Failed("Give at least one file to patch.") }
+    let out = ""
+    for f in a.files {
+        let path = inside(w, f.path.clone())?
+        if f.delete {
+            let _ = file_job(p.clone(), "test -f \"./$$1\" || { echo 'There is no such file.'; exit 1; }; rm -f \"./$$1\"", [path.clone()])?.text()?
+            out.push("Deleted `$path`.\n")
+            continue
+        }
+        let changes = f.changes.clone()
+        if changes.is_empty() {
+            if f.old is .Some(old) { if f.new is .Some(new) { changes.push(Swap { old: old.clone(), new: new.clone(), replace_all: false }) } }
+        }
+        if changes.is_empty() { fail .Failed("No changes were given for `$path`.") }
+        let _ = edit_file(w.clone(), p.clone(), EditArgs { path: f.path.clone(), changes })? 
+        out.push("Changed `$path`.\n")
+    }
+    out.trim().clone()
+}
+
 /// Runs one of the file tools.
 pub fn use_file_tool(w: Workspace, p: SandboxPolicy, call: ToolCall) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { ToolError, std.sys.IoError, SandboxError } {
     try {
         if call.name == "read_file" { return read_worktree_file(w, p, std.json.decode<ReadArgs>(call.input)?)? }
         if call.name == "search" { return search(p, std.json.decode<SearchArgs>(call.input)?)? }
+        if call.name == "glob" { return glob_files(w, p, std.json.decode<GlobArgs>(call.input)?)? }
+        if call.name == "grep" { return grep_files(w, p, std.json.decode<GrepArgs>(call.input)?)? }
         if call.name == "edit_file" && p.worktree_writable { return edit_file(w, p, std.json.decode<EditArgs>(call.input)?)? }
+        if call.name == "write_file" && p.worktree_writable { return write_worktree_file(w, p, std.json.decode<WriteArgs>(call.input)?)? }
+        if call.name == "patch" && p.worktree_writable { return patch_files(w, p, std.json.decode<PatchArgs>(call.input)?)? }
     } catch {
         std.json.Bad { .. } => fail ToolError.Failed("The input does not match the tool's schema.")
         _ => ?
     }
     fail .Failed("There is no tool named `${call.name}` here.")
+}
+
+@derive(std.Json)
+priv struct TodoLine { text: str = "", status: str = "pending" }
+
+@derive(std.Json)
+priv struct TodoArgs { todos: Vec<TodoLine> = [] }
+
+/// Formats a task list the model can read back after updating it.
+pub fn todo_write_text(input: str) -> std.Result<str, str> {
+    let a = try { std.json.decode<TodoArgs>(input)? } catch { std.json.Bad { .. } => return .Err("The input does not match the tool's schema.") }
+    if a.todos.is_empty() { return .Ok("The task list is empty.") }
+    let out = "Task list:\n"
+    for t in a.todos {
+        let status = std.text.lower(t.status.trim())
+        let mark = if status == "completed" || status == "done" { "[x]" } else if status == "in_progress" || status == "doing" { "[~]" } else { "[ ]" }
+        out.push("$mark ${t.text.trim()}\n")
+    }
+    .Ok(out.trim().clone())
 }

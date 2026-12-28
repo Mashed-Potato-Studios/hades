@@ -1,8 +1,23 @@
 /// One agent working at one station, from its first request to its submission.
 namespace hades.engine
 
-/// Set up by the person. `id` matches the owner of a station.
-pub struct Agent { pub id: str, pub model: ModelRef, pub instructions: str = "" }
+/// How an agent profile may be used: as a main station agent, a subagent, or both.
+@derive(Copy, Eq, Show, std.Json)
+pub enum AgentMode { Primary, Subagent, All }
+
+/// Set up by the person, or by a project profile layered over a teammate.
+pub struct Agent {
+    pub id: str
+    pub model: ModelRef
+    pub instructions: str = ""
+    pub description: str = ""
+    pub mode: AgentMode = .Primary
+    pub hidden: bool = false
+    /// A positive cap on model steps for this agent, or 0 for the team's usual limit.
+    pub steps: u64 = 0
+    /// Rules appended after the default policy. Last matching rule wins.
+    pub permissions: Vec<Rule> = []
+}
 
 @derive(Copy)
 pub struct Limits {
@@ -33,6 +48,22 @@ priv const SAME_FAILURES: u64 = 10
 priv const DIFF_HALF: u64 = 100_000
 
 bundle Working = { sql.Db, Model, Page, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System, Crew }
+
+@derive(Eq, Show)
+struct ChildState {
+    session: str
+    agent: str
+    description: str
+    turns: Vec<Turn> = []
+    running: bool = false
+    ready: bool = false
+    noticed: bool = false
+    text: str = ""
+    error: str = ""
+    input: u64 = 0
+    output: u64 = 0
+    failed: bool = false
+}
 
 struct Session {
     device: str
@@ -66,10 +97,14 @@ struct Session {
     skills: Vec<Skill>
     /// Folders whose nested rules were already checked in this session.
     rules_checked: Vec<str>
+    /// Background child agents and their saved conversations.
+    children: Vec<ChildState>
 }
 
 /// What using a tool led to. `Over` means the session has ended.
 enum Did { Result { output: str, failed: bool, picture: str = "" }, Over }
+
+enum ChildNews { None, Told, Over }
 
 priv fn Settings.secrets(c: Settings) -> Vec<str> {
     let out: Vec<str> = [a.model.key.clone() for a in c.agents]
@@ -315,9 +350,158 @@ priv fn Session.rules_for_call(mut s: Session, call: ToolCall) -> str needs { st
     }
 }
 
+@derive(std.Json)
+priv struct SubagentArgs { agent: str = "", description: str = "", prompt: str = "", session_id: str = "" }
+
+priv fn subagent_tool_spec(config: Settings) -> Option<ToolSpec> {
+    let ids: Vec<str> = []
+    let lines: Vec<str> = []
+    for a in config.agents.clone() {
+        if !as_subagent(a.clone()) || a.hidden { continue }
+        ids.push("\"${a.id}\"")
+        let d = if a.description.is_empty() { "runs as a subagent".clone() } else { a.description.clone() }
+        lines.push("- ${a.id}: $d")
+    }
+    if ids.is_empty() { return .None }
+    let schema = "{\"type\":\"object\",\"properties\":{\"agent\":{\"type\":\"string\",\"enum\":[${std.text.join(ids, ",")}]},\"description\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"}},\"required\":[\"agent\",\"description\",\"prompt\"]}"
+    let description = "Starts a subagent in the background, or continues one with `session_id`. It returns at once with a session ID; the report arrives later as a background-result message, so do not poll. Available agents:\n${std.text.join(lines, "\n")}"
+    .Some(ToolSpec { name: "subagent", description, schema })
+}
+
+priv fn child_tools_for(skills: Vec<Skill>, permissions: Vec<Rule>, writable: bool) -> Vec<ToolSpec> {
+    let out: Vec<ToolSpec> = []
+    for t in worktree_tools(writable) {
+        let action = if t.name == "read_file" { "read" }
+            else if t.name == "glob" { "glob" }
+            else if t.name == "search" || t.name == "grep" { "grep" }
+            else if t.name == "edit_file" || t.name == "write_file" || t.name == "patch" { "edit" }
+            else if t.name == "run_command" { "shell" }
+            else if t.name == "todo_write" { "todo" }
+            else { "tool" }
+        if decide(permissions.clone(), action, "x".clone()) is .Deny { continue }
+        out.push(t.clone())
+    }
+    if !skills.is_empty() && decide(permissions.clone(), "skill", "x".clone()) != .Deny { out.push(load_skill_tool()) }
+    out
+}
+
+priv fn Session.apply_child_done(mut s: Session, d: ChildDone) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError } {
+    let at: Option<u64> = .None
+    for i in 0..s.children.len() { if s.children[i].session == d.session_id { at = .Some(i); break } }
+    let .Some(i) = at else { return true }
+    s.children[i].running = false
+    s.children[i].ready = true
+    s.children[i].noticed = false
+    s.children[i].turns = d.turns.clone()
+    s.children[i].text = d.text.clone()
+    s.children[i].error = d.error.clone()
+    s.children[i].failed = d.failed
+    s.children[i].input += d.input
+    s.children[i].output += d.output
+    if d.input + d.output > 0u64 {
+        if !s.log(.TokensUsed { input: d.input, output: d.output })? { return false }
+    }
+    true
+}
+
+priv fn Session.collect_children(mut s: Session, config: Settings) -> ChildNews needs { sql.Db, Crew, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError } {
+    let _ = config
+    for d in Crew.take_done(s.id.clone()) {
+        if !s.apply_child_done(d)? { return .Over }
+    }
+    let told = false
+    for i in 0..s.children.len() {
+        if !s.children[i].ready || s.children[i].noticed { continue }
+        let c = s.children[i].clone()
+        let state = if c.failed { "failed" } else { "completed" }
+        let body = if c.failed {
+            if c.error.is_empty() { c.text.clone() } else if c.text.is_empty() { c.error.clone() } else { "${c.error}\n\n${c.text}" }
+        } else { c.text.clone() }
+        let desc = std.text.replace(c.description.clone(), "\"", "'")
+        let msg = "<background-result kind=\"subagent\" session=\"${c.session}\" state=\"$state\" description=\"$desc\">\n$body\n</background-result>"
+        s.hear(msg)
+        s.children[i].noticed = true
+        told = true
+    }
+    if told { .Told } else { .None }
+}
+
+priv fn Session.start_subagent(mut s: Session, config: Settings, a: Agent, call: ToolCall) -> Did needs { sql.Db, Crew, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError } {
+    let args = try { std.json.decode<SubagentArgs>(without_keys(config.clone(), call.input.clone()))? } catch { std.json.Bad { .. } => return .Result { output: "The input does not match the tool's schema.", failed: true } }
+    let prompt = args.prompt.trim().clone()
+    if prompt.is_empty() { return .Result { output: "Give the subagent a prompt.", failed: true } }
+    if prompt.len > 20_000u64 { return .Result { output: "A subagent prompt can be at most 20,000 bytes.", failed: true } }
+    let target = args.agent.trim().clone()
+    let wanted_session = args.session_id.trim().clone()
+    let at: Option<u64> = .None
+    if !wanted_session.is_empty() {
+        for i in 0..s.children.len() { if s.children[i].session == wanted_session { at = .Some(i); break } }
+        if at is .None { return .Result { output: "There is no subagent session named `$wanted_session`.", failed: true } }
+    }
+    let existing: Option<ChildState> = match at { .Some(i) => .Some(s.children[i].clone()), .None => .None }
+    let chosen = if target.is_empty() {
+        match existing { .Some(st) => st.agent.clone(), .None => "" }
+    } else { target.clone() }
+    if existing is .Some(st) {
+        if st.running { return .Result { output: "Subagent `${st.session}` is still running. Wait for its result before sending a follow-up.", failed: true } }
+        if !target.is_empty() && target != st.agent { return .Result { output: "Subagent `${st.session}` belongs to `${st.agent}`, not `$target`.", failed: true } }
+    } else {
+        if !wanted_session.is_empty() { return .Result { output: "There is no subagent session named `$wanted_session`.", failed: true } }
+        if chosen.is_empty() { return .Result { output: "Name a subagent to start.", failed: true } }
+    }
+    let found = config.agents.clone().find { x => x.id == chosen && as_subagent(x.clone()) }
+    let .Some(agent) = found else {
+        let names: Vec<str> = ["`${x.id}`" for x in config.agents if as_subagent(x.clone()) && !x.hidden]
+        let tell = if names.is_empty() { "No subagents are set up in this project.".clone() } else { "Name one of ${std.text.join(names, ", ")}." }
+        return .Result { output: "There is no subagent named `$chosen`. $tell", failed: true }
+    }
+    let desc_in = charon.core.one_line(args.description.trim().clone(), 120)
+    let description = if existing is .Some(st) {
+        if desc_in.is_empty() { st.description.clone() } else { desc_in.clone() }
+    } else if desc_in.is_empty() { "Subagent ${agent.id}".clone() } else { desc_in.clone() }
+    let permissions = layered([base_rules(), agent.permissions.clone()])
+    let tools = child_tools_for(s.skills.clone(), permissions.clone(), s.policy.worktree_writable)
+    let system = child_system(agent.clone(), s.rules_text.clone(), s.skills.clone())
+    let model = if agent.model.base_url.is_empty() { a.model.clone() } else { agent.model.clone() }
+    let turns: Vec<Turn> = match existing { .Some(st) => st.turns.clone(), .None => [] }
+    turns.push(.User(prompt.clone()))
+    let session_id = match existing { .Some(st) => st.session.clone(), .None => "sub-${std.sync.next_unique_id()}" }
+    let job = ChildJob {
+        owner: s.id.clone(), session_id: session_id.clone(), description: description.clone(), agent_id: agent.id.clone(),
+        w: s.w.clone(), policy: s.policy.clone(), model, system, tools, skills: s.skills.clone(), permissions,
+        secrets: config.secrets(), turns: turns.clone(), steps: agent.steps, command_ns: config.limits.command_ns, task: s.t.clone()
+    }
+    if existing is .None {
+        s.children.push(ChildState { session: session_id.clone(), agent: agent.id.clone(), description: description.clone(), turns: turns.clone(), running: true })
+    } else {
+        let .Some(i) = at else { return .Result { output: "The subagent session could not be found.", failed: true } }
+        s.children[i].running = true
+        s.children[i].ready = false
+        s.children[i].noticed = false
+        s.children[i].turns = turns.clone()
+    }
+    if Crew.start(job, s.t.clone()) is .Some(done) {
+        if !s.apply_child_done(done)? { return .Over }
+    }
+    .Result { output: "Started subagent `${agent.id}` in session `$session_id`: $description.\nIt is working in the background and its report will arrive later as a background-result message. Continue with other work or call submit when ready; do not poll.", failed: false }
+}
+
 priv fn Session.use_tool(mut s: Session, config: Settings, a: Agent, call: ToolCall) -> Did needs { sql.Db, Crew, Page, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
+    let (action, resource) = tool_action(call.clone())
+    match decide(layered([base_rules(), a.permissions.clone()]), action.clone(), resource.clone()) {
+        .Deny => return .Result { output: "Permission denied: `${action}` on `${resource}` is not allowed for ${a.id}.", failed: true },
+        .Ask => return .Result { output: "Permission needed: `${action}` on `${resource}` needs a person's approval for ${a.id}. Ask the person to allow it or change the agent's permissions.", failed: true },
+        .Allow => {}
+    }
     let splits = call.name == "split" && s.t.station is .Spec && s.t.may_split
     if call.name == "submit" || splits { return s.submit(config, call)? }
+    if call.name == "todo_write" {
+        return match todo_write_text(call.input.clone()) {
+            .Ok(output) => .Result { output, failed: false },
+            .Err(detail) => .Result { output: detail, failed: true },
+        }
+    }
+    if call.name == "subagent" { return s.start_subagent(config, a, call)? }
     if call.name == "load_skill" {
         return match load_skill_result(s.skills.clone(), call.input.clone()) {
             .Ok(output) => .Result { output, failed: false },
@@ -377,6 +561,7 @@ priv fn Session.use_tools(mut s: Session, config: Settings, a: Agent, calls: Vec
 priv fn Session.tools(s: Session, config: Settings) -> Vec<ToolSpec> needs { Page } {
     let tools = worktree_tools(s.policy.worktree_writable)
     if s.skills.len() > 0u64 { tools.push(load_skill_tool()) }
+    if subagent_tool_spec(config.clone()) is .Some(spec) { tools.push(spec) }
     if look_tool(s.t.station) is .Some(spec) {
         if Page.has_app(s.t.id) { tools.push(spec) }
     }
@@ -487,6 +672,7 @@ priv fn Session.reply(mut s: Session, config: Settings, a: Agent, tools: Vec<Too
 
 /// One request and what follows from it. Returns `false` once the session is over.
 priv fn Session.turn(mut s: Session, config: Settings, a: Agent, system: str, on_text: LiveText -> ()) -> bool needs { Working } fails { sql.Error, StoreError, hades.core.RuleError, ModelError, std.sys.IoError, SandboxError } {
+    if s.collect_children(config.clone())? is .Over { return false }
     let tools = s.tools(config)
     let r = s.reply(config, a, tools, system, on_text)?
     s.held = r.held
@@ -562,6 +748,7 @@ priv fn has_begun(t: hades.core.Task) -> bool needs { sql.Db } fails { sql.Error
 /// Runs the agent that owns the task's station until it submits, is stopped, or has to pause.
 pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Settings, on_text: LiveText -> ()) -> hades.core.Task needs { Working } fails { sql.Error, StoreError, hades.core.RuleError } {
     let t = catch_up(known)?
+    let config = with_profiles(config, project_profiles(w.clone(), t.clone()))
     let me = t.owner_of(t.station)
     if !(t.status is .Queued) || !(me.kind is .Agent) { return t }
     // An agent that joined has the model and the instructions of the teammate with that job.
@@ -573,7 +760,7 @@ pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Se
         }
         let policy = SandboxPolicy { worktree_writable: t.station is .Build, ..policy_of(w, t, config.toolchains) }
         let running = record(device, t, me, .StationStarted(t.station))?
-        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, talk: [], extra: "", summary: "", held: 0, sum_from: SUMMARY_FROM, pictures: 0, failure: "", failures: 0, no_pictures: false, rules_text: "", skills: [], rules_checked: [] }
+        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, talk: [], extra: "", summary: "", held: 0, sum_from: SUMMARY_FROM, pictures: 0, failure: "", failures: 0, no_pictures: false, rules_text: "", skills: [], rules_checked: [], children: [] }
         let problem = try {
             s.run(config, a, on_text)?
             ""
