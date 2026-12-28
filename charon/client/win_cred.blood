@@ -1,0 +1,112 @@
+/// Windows Credential Manager storage for `SystemKeys`. Windows keeps at most 2,560 bytes in one
+/// generic credential, so a secret is stored in numbered raw pieces of 2,000 bytes.
+namespace charon.client
+
+priv const WIN_CRED_OK: i32 = 0i32
+priv const WIN_CRED_ERR_NOT_FOUND: i32 = -1i32
+priv const WIN_CRED_ERR_ACCESS_DENIED: i32 = -2i32
+priv const WIN_CRED_ERR_INVALID_KEY: i32 = -3i32
+priv const WIN_CRED_ERR_INVALID_SECRET: i32 = -4i32
+pub const WIN_CRED_PART_BYTES: u64 = 2_000u64
+priv const WIN_CRED_MAX_PARTS: u64 = 33u64
+
+@target(os = "windows")
+pub extern service WinCredSys {
+    fn get(svc: [u8], acct: [u8], part: u64, mut out: [u8], mut out_len: u64) -> i32 = "charon_win_cred_get"
+    fn set(svc: [u8], acct: [u8], part: u64, secret: [u8]) -> i32 = "charon_win_cred_set"
+    fn delete(svc: [u8], acct: [u8], part: u64) -> i32 = "charon_win_cred_delete"
+}
+
+priv fn win_code(code: i32) fails { ui.desktop.CredentialError } {
+    if code == WIN_CRED_OK { return }
+    if code == WIN_CRED_ERR_NOT_FOUND { fail .NotFound }
+    if code == WIN_CRED_ERR_ACCESS_DENIED { fail .AccessDenied }
+    if code == WIN_CRED_ERR_INVALID_KEY { fail .InvalidKey }
+    if code == WIN_CRED_ERR_INVALID_SECRET { fail .InvalidSecret }
+    fail .Failed
+}
+
+priv fn win_get_part(service_name: str, account: str, part: u64) -> Option<Vec<u8>> fails { ui.desktop.CredentialError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let room: [u8] = std.slice.new<u8>(ui.desktop.MAX_CREDENTIAL_SECRET_BYTES, 0u8)
+    defer std.mem.volatile_zero(mut room)
+    let len: u64 = 0u64
+    let code = WinCredSys.get(service_name, account, part, mut room, mut len)
+    if code == WIN_CRED_ERR_NOT_FOUND { return .None }
+    win_code(code)?
+    if len == 0u64 || len > ui.desktop.MAX_CREDENTIAL_SECRET_BYTES { fail .Failed }
+    let out: Vec<u8> = Vec.with_capacity_u8(len)
+    out.push_bytes(room[0..len])
+    .Some(out)
+}
+
+priv fn win_store_part(service_name: str, account: str, part: u64, piece: [u8]) fails { ui.desktop.CredentialError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let code = WinCredSys.set(service_name, account, part, piece)
+    win_code(code)?
+}
+
+priv fn win_delete_part(service_name: str, account: str, part: u64) -> bool fails { ui.desktop.CredentialError } {
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let code = WinCredSys.delete(service_name, account, part)
+    if code == WIN_CRED_ERR_NOT_FOUND { return false }
+    win_code(code)?
+    true
+}
+
+priv fn win_get_with(service_name: str, account: str) -> Vec<u8> fails { ui.desktop.CredentialError } {
+    ui.desktop.validate_credential_key(service_name, account)?
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let out: Vec<u8> = []
+    let part = 0u64
+    loop {
+        if part >= WIN_CRED_MAX_PARTS { fail .Failed }
+        let got = win_get_part(service_name, account, part)?
+        let .Some(piece) = got else {
+            if part == 0u64 { fail .NotFound }
+            break
+        }
+        if out.len() + piece.len() > ui.desktop.MAX_CREDENTIAL_SECRET_BYTES {
+            std.Vec.zeroize(mut piece)
+            fail .Failed
+        }
+        out.push_bytes(piece.view_of())
+        std.Vec.zeroize(mut piece)
+        part += 1
+    }
+    if out.is_empty() { fail .Failed }
+    out
+}
+
+priv fn win_store_with(service_name: str, account: str, secret: [u8]) fails { ui.desktop.CredentialError } {
+    ui.desktop.validate_credential_key(service_name, account)?
+    ui.desktop.validate_credential_secret(secret)?
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    let at = 0u64
+    let part = 0u64
+    while at < secret.len {
+        if part >= WIN_CRED_MAX_PARTS { fail .Failed }
+        let end = if secret.len - at > WIN_CRED_PART_BYTES { at + WIN_CRED_PART_BYTES } else { secret.len }
+        win_store_part(service_name, account, part, secret[at..end])?
+        at = end
+        part += 1
+    }
+    let clearing = part
+    while clearing < WIN_CRED_MAX_PARTS + 1u64 {
+        let gone = win_delete_part(service_name, account, clearing)?
+        if !gone { break }
+        clearing += 1
+    }
+}
+
+priv fn win_delete_with(service_name: str, account: str) fails { ui.desktop.CredentialError } {
+    ui.desktop.validate_credential_key(service_name, account)?
+    if !(std.os.target() is .Windows) { fail .Unsupported }
+    if !win_delete_part(service_name, account, 0u64)? { fail .NotFound }
+    let part = 1u64
+    while part < WIN_CRED_MAX_PARTS + 1u64 {
+        let gone = win_delete_part(service_name, account, part)?
+        if !gone { break }
+        part += 1
+    }
+}

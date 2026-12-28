@@ -13,6 +13,7 @@ pub fn primary_name_command(system: std.os.Os) -> Option<ComputerCommand> {
 pub fn hostname_command(system: std.os.Os) -> Option<ComputerCommand> {
     if system is .MacOs { .Some(ComputerCommand { program: "/bin/hostname", args: [] }) }
     else if system is .Linux { .Some(ComputerCommand { program: "/usr/bin/hostname", args: [] }) }
+    else if system is .Windows { .Some(ComputerCommand { program: "C:\\Windows\\System32\\hostname.exe", args: [] }) }
     else { .None }
 }
 
@@ -56,15 +57,21 @@ pub fn reduce_motion_answer(system: std.os.Os, output: [u8]) -> bool {
     false
 }
 
-/// The folder Hades keeps its settings and log in. `None` when no home is known.
-pub fn data_dir_for(system: std.os.Os, home: Option<str>, xdg_data_home: Option<str>) -> Option<str> {
+/// The folder Hades keeps its settings and log in. `data_home` is XDG_DATA_HOME on Linux and
+/// LOCALAPPDATA on Windows. `None` when no home is known.
+pub fn data_dir_for(system: std.os.Os, home: Option<str>, data_home: Option<str>) -> Option<str> {
     if system is .MacOs {
         if home is .Some(h) && !h.is_empty() { return .Some("$h/Library/Application Support/Hades") }
         return .None
     }
     if system is .Linux {
-        if xdg_data_home is .Some(x) && !x.is_empty() && x.starts_with("/") { return .Some("$x/hades") }
+        if data_home is .Some(x) && !x.is_empty() && x.starts_with("/") { return .Some("$x/hades") }
         if home is .Some(h) && !h.is_empty() { return .Some("$h/.local/share/hades") }
+        return .None
+    }
+    if system is .Windows {
+        if data_home is .Some(x) && !x.is_empty() { return .Some("$x\\Hades") }
+        if home is .Some(h) && !h.is_empty() { return .Some("$h\\AppData\\Local\\Hades") }
         return .None
     }
     if home is .Some(h) && !h.is_empty() { return .Some("$h/.hades") }
@@ -72,7 +79,16 @@ pub fn data_dir_for(system: std.os.Os, home: Option<str>, xdg_data_home: Option<
 }
 
 pub fn data_dir() -> Option<str> needs { std.sys.Env } {
-    data_dir_for(std.os.target(), std.sys.Env.var("HOME"), std.sys.Env.var("XDG_DATA_HOME"))
+    let system = std.os.target()
+    if system is .Windows {
+        let home = match std.sys.Env.var("USERPROFILE") {
+            .Some(h) => h,
+            .None => std.sys.Env.var("HOME") ?? "",
+        }
+        let home_arg: Option<str> = if home.is_empty() { .None } else { .Some(home) }
+        return data_dir_for(system, home_arg, std.sys.Env.var("LOCALAPPDATA"))
+    }
+    data_dir_for(system, std.sys.Env.var("HOME"), std.sys.Env.var("XDG_DATA_HOME"))
 }
 
 /// The first line a program writes, or nothing if it fails.
@@ -125,7 +141,8 @@ pub fn system_light_answer(system: std.os.Os, output: [u8]) -> bool {
 }
 
 /// Whether this computer is set to a light appearance. No answer means dark, Hades' own default.
-pub fn system_is_light() -> bool needs { std.sys.Process, std.sys.Clock } {
+pub fn system_is_light() -> bool needs { std.sys.Process, std.sys.Clock, ComputerInfo } {
+    if std.os.target() is .Windows { return ComputerInfo.system_light() }
     let .Some(cmd) = system_light_command(std.os.target()) else { return false }
     let out: Vec<u8> = []
     let spec = hades.engine.RunSpec { program: cmd.program.clone(), args: cmd.args.clone(), timeout_ns: 5_000_000_000 }
@@ -137,7 +154,8 @@ pub fn system_is_light() -> bool needs { std.sys.Process, std.sys.Clock } {
 }
 
 /// Whether this computer is set to Reduce Motion. The window library does not report it.
-pub fn reduce_motion() -> bool needs { std.sys.Process, std.sys.Clock } {
+pub fn reduce_motion() -> bool needs { std.sys.Process, std.sys.Clock, ComputerInfo } {
+    if std.os.target() is .Windows { return ComputerInfo.reduce_motion() }
     let .Some(cmd) = reduce_motion_command(std.os.target()) else { return false }
     let out: Vec<u8> = []
     let spec = hades.engine.RunSpec { program: cmd.program.clone(), args: cmd.args.clone(), timeout_ns: 5_000_000_000 }
@@ -151,8 +169,10 @@ pub fn reduce_motion() -> bool needs { std.sys.Process, std.sys.Clock } {
 /// Opens the data folder for this account only, and makes sure no other Hades is using it.
 pub fn open_home(dir: str) -> std.os.Fd needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
-    let spec = hades.engine.RunSpec { program: "/bin/chmod", args: ["700", dir.clone()], timeout_ns: 5_000_000_000 }
-    let _ = hades.engine.run_streaming(spec, { _ => true })?
+    if !(std.os.target() is .Windows) {
+        let spec = hades.engine.RunSpec { program: "/bin/chmod", args: ["700", dir.clone()], timeout_ns: 5_000_000_000 }
+        let _ = hades.engine.run_streaming(spec, { _ => true })?
+    }
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/lock"), .ReadWriteCreate, 0o600)?
     errdefer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
