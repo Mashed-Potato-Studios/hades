@@ -55,6 +55,17 @@ layer Model.Scripted: Model {
         // Hands in nothing again and again. With "wavering", every fifth try is something that works.
         if m.model == "insists" || (m.model == "wavering" && s.replies % 5u64 != 4u64) { return call("submit", "{}") }
         if m.model == "wavering" { return call("search", "{\"text\":\"one\"}") }
+        if m.model == "drifts" { return call("search", "{\"text\":\"n${s.replies}\"}") }
+        if m.model == "fails" { return call("run_command", "{\"command\":\"exit 1 # ${s.replies}\"}") }
+        if m.model == "probes" {
+            if s.replies < 2u64 { return call("run_command", "{\"command\":\"exit 1 # ${s.replies}\"}") }
+            if s.replies == 2u64 { return call("edit_file", "{\"path\":\"b.txt\",\"old\":\"\",\"new\":\"x\\n\"}") }
+            return call("submit", r#"{"summary":"done"}"#)
+        }
+        if m.model == "expensive" {
+            if s.replies == 0u64 { return call("edit_file", "{\"path\":\"b.txt\",\"old\":\"\",\"new\":\"x\\n\"}") }
+            return Reply { text: "Working", calls: [ToolCall { id: "c", name: "search", input: "{\"text\":\"n${s.replies}\"}" }], stop: .Tools, input_tokens: 60_000, output_tokens: 1, raw: "[]" }
+        }
         if m.model == "quiet" { return if s.replies < 2 { say("Hm", if s.last.is_empty() { .CutOff } else { .Done }) } else { say("I will not", .Refused) } }
         // Says what it was told right after a reply that was cut off.
         if m.model == "chopped" { return if s.last.is_empty() { say("", .CutOff) } else { say("saw ${s.last}", .Refused) } }
@@ -149,18 +160,64 @@ test "turn limits start another batch, while the token limit still pauses the ta
     }
 }
 
-test "an agent that fails in the same way ten times in a row waits for a person" {
+test "an agent that fails in the same way three times waits for a person" {
     provide { Line } {
         let tmp = std.r#test.TempDir.with_prefix("hades-line")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let r = make_rig(tmp.path(), "true")?
         let a = run_station("dev", r.w, r.t, staff("insists"), { _ => () })?
-        assert a.status == .Paused && a.last_reason.contains("the same thing 10 times") && a.tokens == 110
+        assert a.status == .Paused && a.last_reason.contains("the same thing 3 times") && a.tokens == 33
         assert hades.core.replay(load("t1")?)? == a
         let again = record("dev", a, hades.core.person("pat"), .Resumed(""))?
-        let b = run_station("dev", r.w, again, staff("wavering", Limits { tokens: 200 }), { _ => () })?
+        let b = run_station("dev", r.w, again, staff("drifts", Limits { tokens: 200 }), { _ => () })?
         assert b.status == .Paused && b.last_reason.contains("200 tokens")
     }
+}
+
+test "an agent that fails or looks around without changing files waits for a person" {
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let failed = run_station("dev", r.w, r.t, staff("fails"), { _ => () })?
+        assert failed.status == .Paused && failed.last_reason.contains("5 failed tool calls without changing any files")
+    }
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let around = run_station("dev", r.w, r.t, staff("drifts"), { _ => () })?
+        assert around.status == .Paused && around.last_reason.contains("30 tool calls without changing any files")
+    }
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let changed = run_station("dev", r.w, r.t, staff("expensive"), { _ => () })?
+        assert changed.status == .Paused && changed.last_reason.contains("150000 tokens after its last file change")
+    }
+}
+
+test "a file change clears the failures and calls before it" {
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let done = run_station("dev", r.w, r.t, staff("probes"), { _ => () })?
+        assert done.station is .Test && done.status is .Queued
+        assert std.sys.Fs.exists("${r.w.worktree}/b.txt")?
+    }
+}
+
+test "prompts keep a simple content task small" {
+    let spec = role_text(.Spec)
+    assert spec.contains("must not install anything") && spec.contains("document or content file")
+    assert spec.contains("leave `visual` out for content written into an existing page")
+    let build = role_text(.Build)
+    assert build.contains("do not build or start the whole app") && build.contains("install tools or run unrelated checks")
+    let review = role_text(.Review)
+    assert review.contains("the app does not have to be built or opened in a browser")
+    assert COMMON.contains("Keep the work in proportion to the task") && COMMON.contains("Homebrew")
 }
 
 test "a person can speak to a working agent, and stop it" {

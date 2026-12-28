@@ -43,8 +43,16 @@ pub struct Settings {
     pub instructions: Vec<str> = []
 }
 
-/// How often in a row a tool may fail in exactly the same way before the task waits for a person.
-priv const SAME_FAILURES: u64 = 10
+/// How often in the same way a tool may fail before the task waits for a person.
+priv const SAME_FAILURES: u64 = 3
+/// How many tool calls may fail without a file change before the task waits for a person.
+priv const IDLE_FAILURES: u64 = 5
+/// Tool calls without a file change before the task waits for a person. A read-only station hands in its work instead.
+priv const IDLE_CALLS_BEFORE_CHANGE: u64 = 30
+priv const IDLE_CALLS_AFTER_CHANGE: u64 = 20
+priv const IDLE_CALLS_READ_ONLY: u64 = 50
+/// Tokens spent after the last file change, without another change, before the task waits for a person.
+priv const IDLE_TOKENS_AFTER_CHANGE: u64 = 150_000
 
 /// How much of each end of a diff a reviewer sees.
 priv const DIFF_HALF: u64 = 100_000
@@ -88,9 +96,15 @@ struct Session {
     told: u64
     /// How many pictures this session has sent to the model.
     pictures: u64
-    /// The last tool use if it failed, with what came of it, and how often in a row it failed just so.
-    failure: str
-    failures: u64
+    /// The last tool failures by their tool, input and output, and how often each repeated since the last file change.
+    failure_keys: Vec<str>
+    failure_counts: Vec<u64>
+    /// Whether this session changed a file, how many tool calls since it last did, and how many of those failed.
+    changed: bool
+    idle_calls: u64
+    idle_failures: u64
+    /// Token count at the start or at the last file change, to know what was spent without progress.
+    progress_tokens: u64
     /// Set after a provider refuses a picture; none is sent again in this session.
     no_pictures: bool
     /// The project's own rules from the base commit, plus global and configured instructions.
@@ -541,13 +555,62 @@ priv fn Session.use_tool(mut s: Session, config: Settings, a: Agent, call: ToolC
     }
 }
 
-/// Counts failures that repeat without anything else between them. No limit of turns catches these,
-/// and each one costs the person tokens.
-priv fn Session.is_stuck(mut s: Session, c: ToolCall, output: str, failed: bool) -> bool {
-    let now = if failed { "${c.name}\n${c.input}\n$output" } else { "" }
-    s.failures = if !failed { 0 } else if now == s.failure { s.failures + 1 } else { 1 }
-    s.failure = now
-    s.failures >= SAME_FAILURES
+priv fn is_change_tool(name: str) -> bool {
+    name == "edit_file" || name == "write_file" || name == "patch"
+}
+
+priv fn Session.count_failure(mut s: Session, sig: str) -> u64 {
+    for i in 0..s.failure_keys.len() {
+        if s.failure_keys[i] == sig {
+            s.failure_counts[i] += 1
+            return s.failure_counts[i]
+        }
+    }
+    s.failure_keys.push(sig.clone())
+    s.failure_counts.push(1)
+    1
+}
+
+priv fn Session.reset_progress(mut s: Session) {
+    s.changed = true
+    s.progress_tokens = s.t.tokens
+    s.idle_calls = 0
+    s.idle_failures = 0
+    s.failure_keys = []
+    s.failure_counts = []
+}
+
+priv fn Session.idle_calls_limit(s: Session) -> u64 {
+    if s.station is .Build { if s.changed { IDLE_CALLS_AFTER_CHANGE } else { IDLE_CALLS_BEFORE_CHANGE } }
+    else { IDLE_CALLS_READ_ONLY }
+}
+
+priv fn Session.idle_calls_what(s: Session) -> str {
+    if s.policy.worktree_writable { "without changing any files" } else { "without handing in the work" }
+}
+
+/// Counts tool calls and failures without progress, so an agent that circles waits for a person.
+/// Returns why it should stop, or empty to go on.
+priv fn Session.note_tool(mut s: Session, c: ToolCall, output: str, failed: bool) -> str {
+    if !failed && is_change_tool(c.name.clone()) {
+        s.reset_progress()
+        return ""
+    }
+    s.idle_calls += 1
+    if failed {
+        s.idle_failures += 1
+        let sig = "${c.name}\n${c.input}\n$output"
+        if s.count_failure(sig) >= SAME_FAILURES {
+            return "The ${s.me.id} tried the same thing $SAME_FAILURES times, and it failed in the same way each time. Say what to do differently, then resume."
+        }
+        if s.idle_failures >= IDLE_FAILURES {
+            return "The ${s.me.id} had $IDLE_FAILURES failed tool calls ${s.idle_calls_what()}. Say what to do differently, then resume."
+        }
+    }
+    if s.idle_calls >= s.idle_calls_limit() {
+        return "The ${s.me.id} made ${s.idle_calls_limit()} tool calls ${s.idle_calls_what()}. Say what to do differently, then resume."
+    }
+    ""
 }
 
 /// Runs the reply's tools in order. Returns `false` once the session is over.
@@ -555,13 +618,14 @@ priv fn Session.use_tools(mut s: Session, config: Settings, a: Agent, calls: Vec
     let results: Vec<ToolResult> = []
     for c in calls {
         if !s.log(.ToolCalled { call_id: c.id.clone(), name: c.name.clone(), input: shorten(without_keys(config, c.input), CLIP_HALF) })? { return false }
-        match s.use_tool(config, a, c)? {
+        match s.use_tool(config, a, c.clone())? {
             .Over => return false
             .Result { output, failed, picture } => {
                 let safe = without_keys(config, output)
                 if !s.log(.ToolFinished { call_id: c.id.clone(), output: shorten(safe, CLIP_HALF), failed })? { return false }
-                if s.is_stuck(c, output, failed) {
-                    s.stop(config, "The ${s.me.id} tried the same thing $SAME_FAILURES times, and it failed in the same way each time. Say what to do differently, then resume.")?
+                let stop = s.note_tool(c, output, failed)
+                if !stop.is_empty() {
+                    s.stop(config, stop)?
                     return false
                 }
                 results.push(ToolResult { call_id: c.id.clone(), output: shorten(safe, SHOWN_HALF), failed, picture })
@@ -696,7 +760,7 @@ priv fn Session.turn(mut s: Session, config: Settings, a: Agent, system: str, on
     s.held = r.held
     if !s.log(.TokensUsed { input: r.input_tokens, output: r.output_tokens })? { return false }
     if !r.text.trim().is_empty() && !s.log(.MessageSent(without_keys(config, r.text)))? { return false }
-    match r.stop {
+    let keep = match r.stop {
         .Refused => {
             s.stop(config, "The model declined to go on: ${r.text}")?
             false
@@ -718,6 +782,12 @@ priv fn Session.turn(mut s: Session, config: Settings, a: Agent, system: str, on
             true
         }
     }
+    if !keep { return false }
+    if s.changed && s.t.tokens >= s.progress_tokens + IDLE_TOKENS_AFTER_CHANGE {
+        s.stop(config, "The ${s.me.id} used $IDLE_TOKENS_AFTER_CHANGE tokens after its last file change without changing any files again. Say what to do differently, then resume.")?
+        return false
+    }
+    true
 }
 
 priv fn Session.refresh_global_rules(mut s: Session, config: Settings) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
@@ -790,7 +860,8 @@ pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Se
         }
         let policy = SandboxPolicy { worktree_writable: t.station is .Build, ..policy_of(w, t, config.toolchains) }
         let running = record(device, t, me, .StationStarted(t.station))?
-        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, talk: [], extra: "", summary: "", held: 0, sum_from: SUMMARY_FROM, pictures: 0, failure: "", failures: 0, no_pictures: false, rules_text: "", global_rules: "", skills: [], rules_checked: [], children: [] }
+        let start_tokens = running.tokens
+        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, talk: [], extra: "", summary: "", held: 0, sum_from: SUMMARY_FROM, pictures: 0, failure_keys: [], failure_counts: [], changed: false, idle_calls: 0, idle_failures: 0, progress_tokens: start_tokens, no_pictures: false, rules_text: "", global_rules: "", skills: [], rules_checked: [], children: [] }
         let problem = try {
             s.run(config, a, on_text)?
             ""

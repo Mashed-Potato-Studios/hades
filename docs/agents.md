@@ -107,3 +107,14 @@ network except through `run_command` with explicit approval.
 - `todo_write` keeps a task list (`pending`, `in_progress`, `completed`) in the conversation.
 - `send_helpers` fans out up to four quick read-only lookups; `load_skill` loads a listed skill; `subagent`
   starts background children.
+
+## Staying on task
+
+- The planner chooses a small check that fits the task. Content-only work checks the file itself instead of
+  building or starting the app, and does not add visual page checks unless the task changes a page.
+- Builders use the tools the project already has, run the task's test command before submitting and only rerun it
+  after changing files, and report failures outside the task instead of working around them or fixing unrelated code.
+- A task pauses for a person when a tool fails in the same way 3 times; after 5 failed tool calls without
+  progress (a file change in Build, or handing in work at Spec, Plan or Review); after 30 tool calls without a
+  file change (20 after the first change, 50 in a read-only station); or after 150,000 tokens spent after the
+  last file change without another change.
