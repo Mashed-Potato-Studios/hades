@@ -15,7 +15,7 @@ Hades lets AI agents run commands on your computer. This page says what holds th
 
 Your system enforces the rules about files and network, not the agent's good will. On a Mac it is Apple's sandbox, on Linux it is bubblewrap, and on Windows it is an AppContainer. If that cannot start, the command does not run.
 
-This applies to the built-in harness. The optional Codex CLI harness is different: Codex runs outside Hades's command sandbox and applies its own `read-only` or `workspace-write` sandbox, so Hades's file, network and approval rules do not wrap the Codex process. Codex gets a temporary copy of its own login record with its config, plugins and hooks left out, but it can still read files your account can read. Use it only when you accept that boundary; the built-in harness remains the default.
+This applies to the built-in harness. The optional Codex CLI and OpenCode CLI harnesses are different: they run outside Hades's command sandbox, so Hades's file, network and approval rules do not wrap the CLI process. Codex applies its own `read-only` or `workspace-write` sandbox; OpenCode runs with `--auto` and its own permissions. Each gets a temporary copy of its own login record with user config, plugins and hooks left out, but it can still read files your account can read. Use them only when you accept that boundary; the built-in harness remains the default.
 
 ## What it still can do
 

@@ -1,0 +1,204 @@
+/// The OpenCode CLI harness: JSON events, isolated XDG folders, auth restore, limits and submission.
+namespace hades.engine
+
+priv const OPENCODE_FAKE: str = r#"#!/bin/sh
+printf '%s\n' "$@" > "@ARGS@"
+printf '%s\n' '{"type":"text","sessionID":"ses-1","part":{"type":"text","text":"{\"goal\":\"g\",\"criteria\":[\"c\"],\"test_command\":\"true\"}"}}'
+printf '%s\n' '{"type":"step_finish","sessionID":"ses-1","part":{"type":"step-finish","reason":"stop","tokens":{"input":100,"output":8,"reasoning":2,"cache":{"read":40,"write":0}}}}'
+"#
+
+priv const OPENCODE_BUILD: str = r#"#!/bin/sh
+printf 'built by opencode\n' > opencode-built.txt
+printf '%s\n' '{"type":"text","sessionID":"ses-build","part":{"type":"text","text":"Built it."}}'
+printf '%s\n' '{"type":"step_finish","sessionID":"ses-build","part":{"type":"step-finish","reason":"stop","tokens":{"input":30,"output":4,"reasoning":0,"cache":{"read":0,"write":0}}}}'
+"#
+
+priv const OPENCODE_LIMIT: str = r#"#!/bin/sh
+printf '%s\n' '{"type":"step_finish","sessionID":"ses-1","part":{"type":"step-finish","reason":"stop","tokens":{"input":200,"output":5,"reasoning":0,"cache":{"read":0,"write":0}}}}'
+sleep 5
+"#
+
+priv const OPENCODE_BAD: str = r#"#!/bin/sh
+printf '%s\n' '{"type":"error","sessionID":"ses-1","error":{"type":"provider.no-route","message":"Model unavailable"}}'
+exit 1
+"#
+
+priv const OPENCODE_AUTH: str = r#"#!/bin/sh
+printf '{"token":"new-token"}' > "$XDG_DATA_HOME/opencode/auth.json"
+printf '%s\n' '{"type":"text","sessionID":"ses-1","part":{"type":"text","text":"{\"goal\":\"g\",\"criteria\":[\"c\"],\"test_command\":\"true\"}"}}'
+printf '%s\n' '{"type":"step_finish","sessionID":"ses-1","part":{"type":"step-finish","reason":"stop","tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}}'
+"#
+
+bundle OpenCodeRig = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live }
+
+priv layer OpenCodeNoModel: Model {
+    fn ask(_m: ModelRef, _r: Request, _on_text: LiveText -> (), _keep_going: () -> bool) -> Reply fails { ModelError } {
+        fail .BadSetup("The OpenCode test does not call the built-in model.")
+    }
+}
+
+bundle OpenCodeLine = { LabHost, std.sys.Env.Test, sql.sqlite.Memory, NoPage, OneByOne, charon.crypto.System, OpenCodeNoModel }
+
+priv fn opencode_script(root: str, name: str, body: str, args_file: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let path = "$root/$name"
+    let script = std.text.replace(body, "@ARGS@", args_file)
+    std.sys.Fs.write(path.clone(), std.bytes.of_str(script))?
+    let spec = RunSpec { program: "/bin/chmod", args: ["755", path.clone()], env: ["PATH=/usr/bin:/bin"] }
+    let _ = run_streaming(spec) { _ => true }?
+    path
+}
+
+test "OpenCode JSON events give text, session and uncached token counts" {
+    provide { OpenCodeRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-opencode")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        let arg_file = "$root/args"
+        let fake = opencode_script(root.clone(), "fake-opencode.sh", OPENCODE_FAKE, arg_file.clone())?
+        let job = OpenCodeJob {
+            task_id: "t1".clone(), station: .Spec, worktree: root.clone(), private_dir: "$root/private".clone(),
+            prompt: "hello opencode".clone(), model: "opencode-go/test".clone(), read_only: true,
+            opencode_path: fake, timeout_ns: 10_000_000_000u64, token_limit: 0u64, secrets: []
+        }
+        let r = run_opencode(job, { _ => () }, { => true })
+        assert r.error.is_empty()
+        assert r.text == "{\"goal\":\"g\",\"criteria\":[\"c\"],\"test_command\":\"true\"}"
+        assert r.input_tokens == 60u64 && r.output_tokens == 10u64 && r.session == "ses-1"
+        let args = std.sys.Fs.read_text(arg_file)?
+        assert args.contains("run\n--standalone\n--format\njson\n--auto")
+        assert args.contains("--model\nopencode-go/test")
+        assert args.trim().ends_with("hello opencode")
+    }
+}
+
+test "OpenCode stops at a task token limit before it can finish" {
+    provide { OpenCodeRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-opencode-limit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        let fake = opencode_script(root.clone(), "limit-opencode.sh", OPENCODE_LIMIT, "$root/args".clone())?
+        let job = OpenCodeJob {
+            task_id: "t1".clone(), station: .Spec, worktree: root.clone(), private_dir: "$root/private".clone(),
+            prompt: "hello".clone(), read_only: true, opencode_path: fake, token_limit: 100u64, timeout_ns: 10_000_000_000u64
+        }
+        let r = run_opencode(job, { _ => () }, { => true })
+        assert r.limit_hit && r.error.contains("limit")
+        assert r.input_tokens == 200u64 && r.output_tokens == 5u64
+    }
+}
+
+test "OpenCode reports an error event as a station error" {
+    provide { OpenCodeRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-opencode-bad")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        let fake = opencode_script(root.clone(), "bad-opencode.sh", OPENCODE_BAD, "$root/args".clone())?
+        let job = OpenCodeJob {
+            task_id: "t1".clone(), station: .Spec, worktree: root.clone(), private_dir: "$root/private".clone(),
+            prompt: "hello".clone(), read_only: true, opencode_path: fake
+        }
+        let r = run_opencode(job, { _ => () }, { => true })
+        assert r.error == "Model unavailable"
+    }
+}
+
+test "a refreshed OpenCode login is put back in the person's data folder" {
+    provide { OpenCodeRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-opencode-auth")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let home = "$root/home"
+        std.sys.Env.Test.set("HOME", home.clone())
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        let source = std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "opencode")
+        std.sys.Fs.make_dir_all(source.clone())?
+        std.sys.Fs.write(std.path.join(source, "auth.json"), std.bytes.of_str("{\"token\":\"old-token\"}"))?
+        let fake = opencode_script(root.clone(), "auth-opencode.sh", OPENCODE_AUTH, "$root/args".clone())?
+        let job = OpenCodeJob {
+            task_id: "t1".clone(), station: .Spec, worktree: root.clone(), private_dir: "$root/private".clone(),
+            prompt: "hello".clone(), read_only: true, opencode_path: fake
+        }
+        let r = run_opencode(job, { _ => () }, { => true })
+        assert r.error.is_empty()
+        assert std.sys.Fs.read_text(std.path.join(source, "auth.json"))? == "{\"token\":\"new-token\"}"
+    }
+}
+
+test "OpenCodeProgram uses an explicit path, then HADES_OPENCODE, before its default" {
+    provide { OpenCodeRig } {
+        std.sys.Env.Test.set("HADES_OPENCODE", "/tmp/from-env-opencode".clone())
+        assert opencode_program("/tmp/given-opencode".clone()) == "/tmp/given-opencode"
+        assert opencode_program("") == "/tmp/from-env-opencode"
+        std.sys.Env.Test.unset("HADES_OPENCODE")
+    }
+}
+
+test "a missing OpenCode program is reported instead of crashing the station" {
+    provide { OpenCodeRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-opencode-missing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        let job = OpenCodeJob {
+            task_id: "t1".clone(), station: .Spec, worktree: root.clone(), private_dir: "$root/private".clone(),
+            prompt: "hello".clone(), read_only: true, opencode_path: "$root/no-such-opencode"
+        }
+        let r = run_opencode(job, { _ => () }, { => true })
+        assert r.error.contains("could not start")
+    }
+}
+
+test "an OpenCode station hands its structured result into the task log" {
+    provide { OpenCodeLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-opencode-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        open_store()?
+        let l = make_lab(root.clone())?
+        let base = head_of(l, "main")?
+        let pat = hades.core.person("pat")
+        let created = append("dev", "t1", pat, .TaskCreated { title: "Try it", repo: l.repo.clone(), base_branch: "main", base_commit: base, local_network: false })?
+        let t0 = hades.core.apply(.None, created)?
+        let w = open_workspace(l.data.clone(), t0.clone())?
+        let fake = opencode_script(root.clone(), "line-opencode.sh", OPENCODE_FAKE, "$root/args".clone())?
+        let cfg = Settings {
+            agents: [Agent { id: "planner".clone(), model: ModelRef { api: .Responses, base_url: "".clone(), model: "opencode-go/test".clone(), key: "".clone() } }],
+            harness: "opencode".clone(), opencode_path: fake,
+        }
+        let done = run_station("dev", w, t0, cfg, { _ => () })?
+        assert done.station is .Spec && done.status is .WaitingForPerson
+        assert done.goal == "g" && done.criteria == ["c"] && done.test_command == "true"
+        assert done.tokens == 70u64
+    }
+}
+
+
+test "an OpenCode build station commits the worktree through the normal submit rules" {
+    provide { OpenCodeLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-opencode-build")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        let r = make_rig(root.clone(), "test -f opencode-built.txt")?
+        let fake = opencode_script(root.clone(), "build-opencode.sh", OPENCODE_BUILD, "$root/args".clone())?
+        let cfg = Settings {
+            agents: [Agent { id: "builder".clone(), model: ModelRef { api: .Responses, base_url: "".clone(), model: "opencode-go/test".clone(), key: "".clone() } }],
+            harness: "opencode".clone(), opencode_path: fake,
+        }
+        let done = run_station("dev", r.w.clone(), r.t.clone(), cfg, { _ => () })?
+        assert done.head != r.t.head
+        let built = git_read(r.w.place(), ["show", "${done.head}:opencode-built.txt"])?
+        assert built == "built by opencode\n"
+        assert done.tokens == 34u64
+    }
+}

@@ -1,0 +1,367 @@
+/// Runs one station through the OpenCode CLI harness. OpenCode owns its model loop, context and
+/// tools; Hades owns the task, worktree, station rules, log and approval gates.
+namespace hades.engine
+
+/// What Hades gives the OpenCode CLI for one station.
+pub struct OpenCodeJob {
+    pub task_id: str
+    pub station: hades.core.Station
+    pub worktree: str
+    /// The task's private folder, where OpenCode's temporary XDG folders and auth copy live.
+    pub private_dir: str
+    /// The complete instruction and task opening, passed as the message.
+    pub prompt: str
+    /// OpenCode's `provider/model` choice, or empty for OpenCode's own choice.
+    pub model: str = ""
+    /// Read-only stations cannot change files; Build may change its worktree.
+    pub read_only: bool = true
+    /// An opencode program override, or empty to find the user install or `opencode` on PATH.
+    pub opencode_path: str = ""
+    /// 0 means no time limit.
+    pub timeout_ns: u64 = 0
+    /// 0 means no token limit for this run.
+    pub token_limit: u64 = 0
+    /// Keys that must not appear in anything shown back to the person.
+    pub secrets: Vec<str> = []
+}
+
+/// What one OpenCode CLI station run came to.
+pub struct OpenCodeResult {
+    pub text: str
+    /// Tokens the provider had not cached.
+    pub input_tokens: u64 = 0
+    /// Output tokens, with reasoning tokens included.
+    pub output_tokens: u64 = 0
+    /// Everything held at the end of the last step, cached text included.
+    pub held: u64 = 0
+    pub session: str = ""
+    pub error: str = ""
+    /// The person paused or cancelled the task while OpenCode was running.
+    pub stopped: bool = false
+    /// The run crossed the task's token limit.
+    pub limit_hit: bool = false
+}
+
+pub fn opencode_program(configured: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let given = configured.trim().clone()
+    if !given.is_empty() { return given }
+    let from_env = std.sys.Env.var("HADES_OPENCODE") ?? ""
+    if !from_env.trim().is_empty() { return from_env.trim().clone() }
+    let home = home_dir()
+    if !home.is_empty() {
+        let local = std.path.join(home, ".opencode/bin/opencode")
+        let there = try { std.sys.Fs.exists(local.clone())? } catch { std.sys.IoError { .. } => false }
+        if there { return local }
+        if std.os.target() is .Windows {
+            let exe = "$local.exe"
+            let found = try { std.sys.Fs.exists(exe.clone())? } catch { std.sys.IoError { .. } => false }
+            if found { return exe }
+        }
+        if std.os.target() is .MacOs {
+            for path in ["/opt/homebrew/bin/opencode", "/usr/local/bin/opencode"] {
+                let found = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+                if found { return path.clone() }
+            }
+        }
+    }
+    "opencode".clone()
+}
+
+priv fn opencode_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn opencode_source_data() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if !xdg.trim().is_empty() { return std.path.join(xdg.trim().clone(), "opencode") }
+    let home = home_dir()
+    if home.is_empty() { return "" }
+    let local = std.path.join(home, ".local")
+    std.path.join(std.path.join(local, "share"), "opencode")
+}
+
+priv fn opencode_write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// Puts a refreshed OpenCode login back into the person's own data folder, so Hades never
+/// strands a rotated token in a temporary folder.
+priv fn opencode_restore_auth(source_data: str, run_dir: str, before: str) -> bool needs { std.sys.Fs } {
+    try {
+        if source_data.is_empty() || before.is_empty() { return false }
+        let data = std.path.join(std.path.join(run_dir, "data"), "opencode")
+        let dst = std.path.join(data, "auth.json")
+        let after = try { std.sys.Fs.read_text(dst)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        if after.is_empty() || after == before || !after.trim().starts_with("{") { return false }
+        let src = std.path.join(source_data, "auth.json")
+        std.sys.Fs.write(src, std.bytes.of_str(after))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+@derive(std.Json)
+priv struct OpenCodeCache {
+    read: Option<u64> = .None,
+    @std.Json(rename: "write") write_tokens: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct OpenCodeTokens {
+    input: Option<u64> = .None,
+    output: Option<u64> = .None,
+    reasoning: Option<u64> = .None,
+    cache: Option<OpenCodeCache> = .None,
+}
+
+@derive(std.Json)
+priv struct OpenCodePart {
+    @std.Json(rename: "type") kind: str = "",
+    text: str = "",
+    tokens: Option<OpenCodeTokens> = .None,
+    reason: str = "",
+}
+
+@derive(std.Json)
+priv struct OpenCodeError {
+    @std.Json(rename: "type") kind: str = "",
+    message: str = "",
+}
+
+@derive(std.Json)
+priv struct OpenCodeEvent {
+    @std.Json(rename: "type") kind: str = "",
+    @std.Json(rename: "sessionID") session_id: str = "",
+    part: Option<OpenCodePart> = .None,
+    error: Option<OpenCodeError> = .None,
+    message: str = "",
+}
+
+priv struct OpenCodeUpdate {
+    session: str = ""
+    text: str = ""
+    input: u64 = 0
+    cached: u64 = 0
+    output: u64 = 0
+    held: u64 = 0
+    error: str = ""
+}
+
+priv fn opencode_update_from(kind: str, session_id: str, part: Option<OpenCodePart>, error: Option<OpenCodeError>, message: str) -> OpenCodeUpdate {
+    let u = OpenCodeUpdate {}
+    if !session_id.is_empty() { u.session = session_id.clone() }
+    if kind == "text" {
+        if part is .Some(p) {
+            if !p.text.is_empty() { u.text = p.text.clone() }
+        }
+    }
+    if kind == "step_finish" {
+        if part is .Some(p) {
+            if p.tokens is .Some(t) {
+                let input = t.input ?? 0u64
+                let read = if t.cache is .Some(c) { c.read ?? 0u64 } else { 0u64 }
+                let out = t.output ?? 0u64
+                let reasoning = t.reasoning ?? 0u64
+                u.input = input
+                u.cached = read
+                u.output = out + reasoning
+                u.held = input + out + reasoning
+            }
+        }
+    }
+    if kind == "error" {
+        if error is .Some(e) {
+            if !e.message.trim().is_empty() { u.error = e.message.trim().clone() }
+            else if !e.kind.trim().is_empty() { u.error = e.kind.trim().clone() }
+        }
+        if u.error.is_empty() && !message.trim().is_empty() { u.error = message.trim().clone() }
+    }
+    u
+}
+
+priv fn opencode_update(line: str) -> Option<OpenCodeUpdate> {
+    let trimmed = line.trim().clone()
+    if trimmed.is_empty() || !trimmed.starts_with("{") { return .None }
+    let ev = try { std.json.decode<OpenCodeEvent>(trimmed)? } catch { std.json.Bad { .. } => return .None }
+    if ev.kind.is_empty() { return .None }
+    .Some(opencode_update_from(ev.kind.clone(), ev.session_id.clone(), ev.part.clone(), ev.error.clone(), ev.message.clone()))
+}
+
+priv fn opencode_redact(text: str, secrets: Vec<str>) -> str {
+    if secrets.is_empty() { return text.clone() }
+    redact(text, secrets)
+}
+
+priv struct OpenCodeState {
+    pending: str = ""
+    last_message: str = ""
+    session: str = ""
+    raw_input: u64 = 0
+    cached: u64 = 0
+    output: u64 = 0
+    held: u64 = 0
+    problem: str = ""
+    other: str = ""
+    limit_hit: bool = false
+}
+
+priv fn opencode_feed(mut st: OpenCodeState, line: str, token_limit: u64, secrets: Vec<str>, on_text: LiveText -> ()) -> bool {
+    match opencode_update(line.clone()) {
+        .None => {
+            if !line.trim().is_empty() && st.other.len() < 4096u64 { st.other.push(line.trim().clone()); st.other.push("\n") }
+        }
+        .Some(u) => {
+            if !u.session.is_empty() { st.session = u.session.clone() }
+            if !u.text.is_empty() {
+                st.last_message = u.text.clone()
+                on_text(.Text(opencode_redact(u.text.clone(), secrets.clone())))
+            }
+            if u.input > 0u64 || u.output > 0u64 {
+                st.raw_input += u.input
+                st.cached += u.cached
+                st.output += u.output
+                if u.input + u.output > st.held { st.held = u.input + u.output }
+                if token_limit > 0u64 {
+                    let spent = if st.raw_input > st.cached { st.raw_input - st.cached } else { 0u64 } + st.output
+                    if spent >= token_limit { st.limit_hit = true }
+                }
+            }
+            if !u.error.is_empty() { st.problem = u.error.clone() }
+        }
+    }
+    !st.limit_hit
+}
+
+priv fn opencode_stream(mut st: OpenCodeState, xs: [u8], token_limit: u64, secrets: Vec<str>, on_text: LiveText -> ()) -> bool {
+    if xs.len() > 0u64 {
+        st.pending.push(std.text.from_utf8_lossy(xs))
+        loop {
+            let at = st.pending.find("\n") ?? st.pending.len
+            if at == st.pending.len { break }
+            let line = st.pending[0..at].trim().clone()
+            st.pending = st.pending[at + 1u64..].clone()
+            if !opencode_feed(mut st, line, token_limit, secrets.clone(), on_text) { return false }
+        }
+    }
+    !st.limit_hit
+}
+
+/// Runs the OpenCode CLI for one station. Evidence and errors are returned as text; it does not fail
+/// because a missing program or a refused command belongs to the station, not to Hades.
+pub fn run_opencode(job: OpenCodeJob, on_text: LiveText -> (), keep_going: () -> bool) -> OpenCodeResult needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let program = opencode_program(job.opencode_path.clone())
+    let run_dir = std.path.join(job.private_dir.clone(), "opencode-${std.sync.next_unique_id()}")
+    let result = OpenCodeResult { text: "" }
+    try { std.sys.Fs.make_dir_all(job.private_dir.clone())? } catch { std.sys.IoError { .. } => {} }
+    let _ = try std.sys.Fs.remove_tree(run_dir.clone())
+    let config_root = std.path.join(std.path.join(run_dir.clone(), "config"), "opencode")
+    let data_root = std.path.join(std.path.join(run_dir.clone(), "data"), "opencode")
+    for dir in [config_root.clone(), data_root.clone(), std.path.join(run_dir.clone(), "cache"), std.path.join(run_dir.clone(), "state"), std.path.join(run_dir.clone(), "home"), std.path.join(run_dir.clone(), "tmp")] {
+        let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+        if !made {
+            result.error = "OpenCode could not make its private folders.".clone()
+            return result
+        }
+    }
+    let source_data = opencode_source_data()
+    let auth_before = ""
+    defer {
+        let _ = opencode_restore_auth(source_data.clone(), run_dir.clone(), auth_before.clone())
+        let _ = try std.sys.Fs.remove_tree(run_dir.clone())
+    }
+    let config_path = std.path.join(config_root.clone(), "opencode.json")
+    if (try std.sys.Fs.write(config_path, std.bytes.of_str("{}\n"))) is .Err(e) {
+        result.error = opencode_redact("OpenCode could not write its configuration: $e", job.secrets.clone())
+        return result
+    }
+    // Copy only OpenCode's own auth record into an isolated data folder. User config, plugins,
+    // MCP servers and OpenCode's session database stay out of Hades's runs.
+    if !source_data.is_empty() {
+        let auth_src = std.path.join(source_data, "auth.json")
+        if opencode_exists(auth_src.clone()) {
+            let auth = try { std.sys.Fs.read_text(auth_src)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+            if !auth.is_empty() {
+                let auth_dst = std.path.join(data_root.clone(), "auth.json")
+                let copied = try { opencode_write_private(auth_dst, auth.clone())?; true } catch { std.sys.IoError { .. } => false }
+                if !copied {
+                    result.error = "OpenCode could not copy its login record into its private folder.".clone()
+                    return result
+                }
+                auth_before = auth.clone()
+            }
+        }
+    }
+    let args: Vec<str> = ["run".clone(), "--standalone".clone(), "--format".clone(), "json".clone(), "--auto".clone()]
+    if !job.model.trim().is_empty() { args.push("--model".clone()); args.push(job.model.trim().clone()) }
+    args.push(job.prompt.clone())
+    let path = std.sys.Env.var("PATH") ?? ""
+    let path = if path.is_empty() { git_path() } else { path.clone() }
+    let env: Vec<str> = [
+        "HOME=${run_dir}/home", "USERPROFILE=${run_dir}/home",
+        "TMPDIR=${run_dir}/tmp", "TEMP=${run_dir}/tmp", "TMP=${run_dir}/tmp",
+        "PATH=$path", "XDG_CONFIG_HOME=${run_dir}/config", "XDG_DATA_HOME=${run_dir}/data",
+        "XDG_CACHE_HOME=${run_dir}/cache", "XDG_STATE_HOME=${run_dir}/state",
+        "OPENCODE_CONFIG_PROJECT_DISABLE=1", "GIT_TERMINAL_PROMPT=0",
+        "LANG=C.UTF-8", "LC_ALL=C.UTF-8",
+    ]
+    let env = with_windows_env(env)
+    let spec = RunSpec {
+        program: program.clone(), args, cwd: job.worktree.clone(), env, stdin: "",
+        drop_stderr: false, timeout_ns: job.timeout_ns
+    }
+    let state = OpenCodeState {}
+    let end: RunEnd = .Lost
+    let spawn_error = ""
+    try {
+        end = run_streaming(spec) { xs =>
+            opencode_stream(mut state, xs, job.token_limit, job.secrets.clone(), on_text) && keep_going()
+        }?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            spawn_error = "$path: $kind"
+        }
+    }
+    if state.pending.trim().len > 0u64 { let _ = opencode_feed(mut state, state.pending.trim().clone(), job.token_limit, job.secrets.clone(), on_text) }
+    let uncached = if state.raw_input > state.cached { state.raw_input - state.cached } else { 0u64 }
+    result.text = opencode_redact(state.last_message.trim().clone(), job.secrets.clone())
+    result.input_tokens = uncached
+    result.output_tokens = state.output
+    result.held = state.held
+    result.session = state.session.clone()
+    result.limit_hit = state.limit_hit
+    if state.limit_hit {
+        result.error = "This task reached its limit of ${job.token_limit} tokens.".clone()
+        return result
+    }
+    if !spawn_error.is_empty() {
+        result.error = opencode_redact("OpenCode could not start: $spawn_error", job.secrets.clone())
+        return result
+    }
+    if end is .Stopped {
+        result.stopped = !state.limit_hit && !keep_going()
+        return result
+    }
+    if end is .TimedOut {
+        result.error = "OpenCode reached the time limit for this station.".clone()
+        return result
+    }
+    if !state.problem.trim().is_empty() {
+        result.error = opencode_redact(state.problem.trim().clone(), job.secrets.clone())
+        return result
+    }
+    if end is .Exited(code) {
+        if code != 0u8 {
+            let detail = if state.other.trim().is_empty() { "OpenCode exited with code ${code}." } else { "OpenCode exited with code ${code}: ${state.other.trim()}" }
+            result.error = opencode_redact(detail, job.secrets.clone())
+            return result
+        }
+    } else {
+        result.error = "OpenCode did not finish cleanly.".clone()
+        return result
+    }
+    if result.text.is_empty() {
+        result.error = "OpenCode finished without a final answer.".clone()
+    }
+    result
+}
