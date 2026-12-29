@@ -39,7 +39,7 @@ If a task should reach servers on this computer, such as a local database, run t
 
 That adds the local sandbox to Windows' loopback exemption list. Ordinary commands and tests need no administrator.
 
-Windows is a preview: running a project's app and looking at its pages inside Hades, and changing over to a new version by itself, are not there yet. Agents can run commands and tests, and a new version is installed by unzipping the download again.
+Windows is a preview: running a project's app and looking at its pages inside Hades, and changing over to a new version by itself, are not there yet. Agents can run commands and tests, and a new version is installed by running the new installer. If you installed an older zip by hand, remove that folder after installing the new version.
 
 ## New versions
 
@@ -47,7 +47,7 @@ Hades checks for signed preview updates when it starts and then every hour. When
 
 When a version is ready, Hades says so below your tasks. **Restart to update** changes over. If agents are working, Hades waits for them first. If the new version does not start, you get the one before back, with your data as it was.
 
-In About you can also look at once, turn the daily look off, or choose nightly versions if your invite has them. If Hades cannot change itself where it is, for example because the folder is not yours to change, **Open my download page** brings you to the file. On Windows, Hades tells you when a new version is ready and opens the download page; unzip the new version to replace the old folder.
+In About you can also look at once, turn the daily look off, or choose nightly versions if your invite has them. If Hades cannot change itself where it is, for example because the folder is not yours to change, **Open my download page** brings you to the file. On Windows, Hades tells you when a new version is ready and opens the download page; run the new installer to replace the old version.
 
 ## The first start
 
@@ -156,7 +156,7 @@ It holds the settings, the log of every task and the agents' copies of your proj
 
 1. In Settings, disconnect every service and GitHub. That removes their keys and sign-ins from this computer.
 2. Close Hades.
-3. On a Mac, move Hades from Applications to the Trash. On Linux, run `./install.sh remove` in the folder you unpacked, or in `~/.local/share/hades-app` in the folder of your version. On Windows, close Hades and delete the folder you unzipped.
+3. On a Mac, move Hades from Applications to the Trash. On Linux, run `./install.sh remove` in the folder you unpacked, or in `~/.local/share/hades-app` in the folder of your version. On Windows, close Hades and uninstall it from Settings > Apps.
 4. Delete the folder named above if you want your settings and logs gone too. Work that you have not merged is in there, so look first.
 
 Branches that begin with `hades/` stay in your projects. Delete them with Git if you do not need them.
