@@ -1,0 +1,232 @@
+/// Asks an outside program which models its own sign-in can use, and how hard each can be told to
+/// think. No model runs for this, so it costs no tokens.
+namespace hades.engine
+
+/// One model a program offers, under that program's own names.
+@derive(Eq, Show)
+pub struct HarnessModel {
+    pub provider: str
+    pub id: str
+    pub name: str
+    /// The efforts this model takes, from the least. Empty when it has none to choose.
+    pub efforts: Vec<str> = []
+}
+
+pub struct HarnessModels { pub models: Vec<HarnessModel> = [], pub why: str = "" }
+
+priv const LIST_NS: u64 = 20_000_000_000
+priv const LIST_BYTES: u64 = 16_000_000
+/// How often OpenCode's list is looked at. It starts empty and fills within a second or two.
+priv const OPENCODE_LOOKS: u64 = 40
+
+@derive(std.Json)
+priv struct CodexLevel { effort: str = "" }
+
+@derive(std.Json)
+priv struct CodexModel {
+    slug: str = "",
+    display_name: str = "",
+    visibility: str = "",
+    supported_reasoning_levels: Vec<CodexLevel> = [],
+}
+
+@derive(std.Json)
+priv struct CodexModels { models: Vec<CodexModel> }
+
+@derive(std.Json)
+priv struct OpenCodeVariant { id: str = "" }
+
+@derive(std.Json)
+priv struct OpenCodeAbilities { tools: bool = true }
+
+@derive(std.Json)
+priv struct OpenCodeModel {
+    id: str = "",
+    @std.Json(rename: "providerID") provider: str = "",
+    name: str = "",
+    enabled: bool = true,
+    capabilities: OpenCodeAbilities = OpenCodeAbilities {},
+    variants: Vec<OpenCodeVariant> = [],
+}
+
+@derive(std.Json)
+priv struct OpenCodeModels { data: Vec<OpenCodeModel> }
+
+/// Pi says `null` for a level the model does not have. A level it does not mention is there, except
+/// the top two, so those start as none.
+@derive(std.Json)
+priv struct PiLevels {
+    off: Option<str> = .Some(""),
+    minimal: Option<str> = .Some(""),
+    low: Option<str> = .Some(""),
+    medium: Option<str> = .Some(""),
+    high: Option<str> = .Some(""),
+    xhigh: Option<str> = .None,
+    max: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct PiModel {
+    id: str = "",
+    provider: str = "",
+    name: str = "",
+    reasoning: bool = false,
+    @std.Json(rename: "thinkingLevelMap") levels: PiLevels = PiLevels {},
+}
+
+@derive(std.Json)
+priv struct PiModels { models: Vec<PiModel> = [] }
+
+@derive(std.Json)
+priv struct PiAnswer { command: str = "", data: PiModels = PiModels {} }
+
+/// Keeps what a task may be set to; anything else could be shown but not chosen.
+priv fn kept(harness: str, all: Vec<HarnessModel>) -> Vec<HarnessModel> {
+    let first: Vec<HarnessModel> = []
+    let last: Vec<HarnessModel> = []
+    for m in all {
+        if m.id.is_empty() || !hades.core.task_ai_fits(hades.core.TaskAi { harness: harness.clone(), provider: m.provider.clone(), model: m.id.clone() }) { continue }
+        let efforts: Vec<str> = [e.clone() for e in m.efforts if hades.core.effort_fits(e)]
+        let one = HarnessModel { name: if m.name.trim().is_empty() { m.id.clone() } else { m.name.trim().clone() }, efforts, ..m.clone() }
+        // OpenRouter has hundreds, so what a plan includes comes before it.
+        if m.provider == "openrouter" { last.push(one) } else { first.push(one) }
+    }
+    for m in last { first.push(m.clone()) }
+    first
+}
+
+pub fn codex_models_from(text: str) -> Vec<HarnessModel> {
+    let got = try { std.json.decode<CodexModels>(text)?.models } catch { std.json.Bad { .. } => [] }
+    kept("codex", [
+        HarnessModel { provider: "chatgpt", id: m.slug.clone(), name: m.display_name.clone(), efforts: [l.effort.clone() for l in m.supported_reasoning_levels] }
+        for m in got if m.visibility != "hide"
+    ])
+}
+
+pub fn opencode_models_from(text: str) -> Vec<HarnessModel> {
+    let got = try { std.json.decode<OpenCodeModels>(text)?.data } catch { std.json.Bad { .. } => [] }
+    kept("opencode", [
+        HarnessModel { provider: m.provider.clone(), id: m.id.clone(), name: m.name.clone(), efforts: [x.id.clone() for x in m.variants] }
+        for m in got if m.enabled && m.capabilities.tools
+    ])
+}
+
+priv fn pi_efforts(m: PiModel) -> Vec<str> {
+    let out: Vec<str> = []
+    if !m.reasoning { return out }
+    let l = m.levels
+    if l.off is .Some(_) { out.push("off") }
+    if l.minimal is .Some(_) { out.push("minimal") }
+    if l.low is .Some(_) { out.push("low") }
+    if l.medium is .Some(_) { out.push("medium") }
+    if l.high is .Some(_) { out.push("high") }
+    if l.xhigh is .Some(_) { out.push("xhigh") }
+    if l.max is .Some(_) { out.push("max") }
+    out
+}
+
+pub fn pi_models_from(text: str) -> Vec<HarnessModel> {
+    for line in text.split("\n") {
+        if !line.trim().starts_with("{") { continue }
+        let got = try { std.json.decode<PiAnswer>(line.trim().clone())? } catch { std.json.Bad { .. } => continue }
+        if got.command != "get_available_models" { continue }
+        return kept("pi", [HarnessModel { provider: m.provider.clone(), id: m.id.clone(), name: m.name.clone(), efforts: pi_efforts(m) } for m in got.data.models])
+    }
+    []
+}
+
+/// Runs a program to its end and gives what it printed, or nothing when it failed.
+priv fn printed(spec: RunSpec) -> str needs { std.sys.Process, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let end = try {
+        run_streaming(spec) { xs => out.push_bytes(xs); out.len() < LIST_BYTES }?
+    } catch { std.sys.IoError { .. } => return "" }
+    if end != .Exited(0) { return "" }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The person's own environment, as far as a program needs it to find its sign-in.
+priv fn own_env(program: str, extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    let path = if path.is_empty() { git_path() } else { path.clone() }
+    let home = home_dir()
+    let env: Vec<str> = ["HOME=$home", "USERPROFILE=$home", "PATH=${path_beside(program, path)}", "LANG=C.UTF-8", "LC_ALL=C.UTF-8"]
+    for name in extra {
+        let value = std.sys.Env.var(name) ?? ""
+        if !value.is_empty() { env.push("$name=$value") }
+    }
+    with_windows_env(env)
+}
+
+/// OpenCode tells efforts only through its server, so one is started for a moment on this computer
+/// alone, in the same private folders a station gets. It makes up a password each time and prints it.
+priv fn ask_opencode(program: str, private_dir: str) -> Vec<HarnessModel> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let run_dir = std.path.join(private_dir, "opencode-list-${std.sync.next_unique_id()}")
+    let source = opencode_source_data()
+    let before = try { opencode_rooms(run_dir, source)? } catch { OpenCodeRooms.Refused(_) => return [] }
+    defer {
+        let _ = opencode_restore_auth(source.clone(), run_dir.clone(), before.clone())
+        let _ = try std.sys.Fs.remove_tree(run_dir.clone())
+    }
+    let env = opencode_env(run_dir)
+    let said = std.bytes.Bytes.new()
+    let found: Vec<HarnessModel> = []
+    let serve = RunSpec { program: program.clone(), args: ["serve", "--hostname", "127.0.0.1", "--port", "0"], cwd: run_dir.clone(), env: env.clone(), timeout_ns: LIST_NS }
+    let _ = try run_streaming(serve) { xs =>
+        said.push_bytes(xs)
+        let words = std.text.from_utf8_lossy(said.view_of())
+        let address = line_after(words, "server listening on ")
+        let password = line_after(words, "server password ")
+        if address.is_empty() || password.is_empty() { said.len() < 65_536u64 } else {
+            let env: Vec<str> = [e.clone() for e in env]
+            env.push("OPENCODE_PASSWORD=$password")
+            for _ in 0..OPENCODE_LOOKS {
+                let look = RunSpec {
+                    program: program.clone(), args: ["api", "--server", address.clone(), "GET", "/api/model"], cwd: run_dir.clone(),
+                    env: env.clone(), drop_stderr: true, timeout_ns: 5_000_000_000u64
+                }
+                let now = opencode_models_from(printed(look))
+                // Two looks alike mean that the list is whole.
+                let whole = !now.is_empty() && now.len() == found.len()
+                found = now
+                if whole { break }
+                std.sys.Clock.sleep(std.time.millis(200))
+            }
+            false
+        }
+    }
+    found
+}
+
+/// What follows `label` on its line, or nothing until that line is whole.
+pub fn line_after(said: str, label: str) -> str {
+    let at = try { said.find(label)? } catch { std.NotFound { .. } => return "" }
+    let rest = said[(at + label.len())..]
+    let end = rest.find("\n") ?? 0u64
+    rest[0..end].trim().clone()
+}
+
+/// What `harness` can run with the person's own sign-in there. `why` says why there is nothing.
+pub fn harness_models(harness: str, config: Settings, private_dir: str) -> HarnessModels needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let (name, models) = match harness {
+        "codex" => {
+            let program = codex_program(config.codex_path)
+            ("Codex", codex_models_from(printed(RunSpec {
+                program: program.clone(), args: ["debug", "models"], env: own_env(program, ["CODEX_HOME"]), drop_stderr: true, timeout_ns: LIST_NS
+            })))
+        }
+        "opencode" => ("OpenCode", ask_opencode(opencode_program(config.opencode_path), private_dir))
+        "pi" => {
+            let program = pi_program(config.pi_path)
+            let args: Vec<str> = ["--mode", "rpc"]
+            for a in PI_ALONE { args.push(a.clone()) }
+            ("Pi", pi_models_from(printed(RunSpec {
+                program: program.clone(), args, env: own_env(program, ["PI_CODING_AGENT_DIR"]),
+                stdin: "{\"type\":\"get_available_models\"}\n", drop_stderr: true, timeout_ns: LIST_NS
+            })))
+        }
+        _ => return HarnessModels {}
+    }
+    if models.is_empty() { return HarnessModels { why: "$name gave no models. Check that it is installed and signed in." } }
+    HarnessModels { models }
+}

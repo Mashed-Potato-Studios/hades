@@ -1,0 +1,111 @@
+/// The Pi CLI harness: JSON events, arguments, limits, errors and submission.
+namespace hades.engine
+
+// The shape of Pi 1.10.0's `--mode json` output, with the fields Hades does not read left in.
+priv const PI_FAKE: str = r#"#!/bin/sh
+printf '%s\n' "$@" > "@ARGS@"
+cat > "@ARGS@.stdin"
+printf '%s\n' '{"type":"session","version":3,"id":"ses-1","cwd":"/x"}'
+printf '%s\n' '{"type":"message_end","message":{"role":"system","content":"","sections":{"preamble":"p"}}}'
+printf '%s\n' '{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"not this"}]}}'
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":0,"output":0},"stopReason":"error","errorMessage":"overloaded"}}'
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hm"},{"type":"text","text":"Looking."},{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"a"}}],"usage":{"input":40,"output":5,"cacheRead":1000,"cacheWrite":10,"cost":{"total":0.1}},"stopReason":"toolUse"}}'
+printf '%s' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"goal\":\"caf'
+printf '\303'
+sleep 0.2
+printf '\251'
+printf '%s\n' '\",\"criteria\":[\"c\"],\"test_command\":\"true\"}"}],"usage":{"input":10,"output":5,"cacheRead":1050,"cacheWrite":0},"stopReason":"stop"}}'
+printf '%s\n' '{"type":"agent_settled","aborted":false}'
+"#
+
+priv const PI_BAD: str = r#"#!/bin/sh
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":0,"output":0},"stopReason":"error","errorMessage":"Usage limit reached"}}'
+"#
+
+priv const PI_BUILD: str = r#"#!/bin/sh
+printf 'built by pi\n' > opencode-built.txt
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Built it."}],"usage":{"input":30,"output":4},"stopReason":"stop"}}'
+"#
+
+test "Pi events give the last reply, the session and uncached token counts" {
+    provide { OpenCodeRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pi")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let fake = opencode_script(root, "fake-pi.sh", PI_FAKE, "$root/args")?
+        let job = PiJob { worktree: root.clone(), prompt: "- hello pi", model: "openai-codex/m", effort: "high", pi_path: fake, timeout_ns: 10_000_000_000u64 }
+        let r = run_pi(job, { _ => () }, { => true })
+        assert r.error == ""
+        assert r.text == "{\"goal\":\"café\",\"criteria\":[\"c\"],\"test_command\":\"true\"}"
+        assert r.session == "ses-1" && r.input_tokens == 60u64 && r.output_tokens == 10u64 && r.held == 1065u64
+        let args = std.sys.Fs.read_text("$root/args")?
+        assert args.contains("--tools\nread,grep,find,ls\n--model\nopenai-codex/m\n--thinking\nhigh")
+        assert std.sys.Fs.read_text("$root/args.stdin")? == "- hello pi"
+        let _ = run_pi(PiJob { read_only: false, ..job.clone() }, { _ => () }, { => true })
+        assert std.sys.Fs.read_text("$root/args")?.contains("bash,edit,write")
+        let short = run_pi(PiJob { token_limit: 50u64, ..job.clone() }, { _ => () }, { => true })
+        assert short.limit_hit && short.input_tokens == 50u64
+    }
+}
+
+test "a Pi error or a missing Pi program is reported to the station" {
+    provide { OpenCodeRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pi-bad")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let bad = opencode_script(root, "bad-pi.sh", PI_BAD, "$root/args")?
+        assert run_pi(PiJob { worktree: root.clone(), prompt: "x", pi_path: bad }, { _ => () }, { => true }).error == "Usage limit reached"
+        assert run_pi(PiJob { worktree: root.clone(), prompt: "x", pi_path: "$root/none" }, { _ => () }, { => true }).error.contains("could not start")
+        std.sys.Env.Test.set("HADES_PI", "/tmp/env-pi")
+        assert pi_program("/tmp/given") == "/tmp/given" && pi_program("") == "/tmp/env-pi"
+        std.sys.Env.Test.unset("HADES_PI")
+        assert path_beside("/a/bin/pi", "/usr/bin") == "/a/bin:/usr/bin" && path_beside("pi", "/usr/bin") == "/usr/bin"
+    }
+}
+
+test "a task that picks Pi hands in through the normal rules, and its raw JSON is never shown" {
+    provide { OpenCodeLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pi-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        open_store()?
+        let l = make_lab(root)?
+        let base = head_of(l, "main")?
+        let pat = hades.core.person("pat")
+        let created = append("dev", "t1", pat, .TaskCreated { title: "Try it", repo: l.repo, base_branch: "main", base_commit: base, local_network: false })?
+        let t0 = hades.core.apply(.None, created)?
+        let chosen = record("dev", t0, pat, .AiChosen { ai: hades.core.TaskAi { harness: "pi", provider: "", model: "" } })?
+        let w = open_workspace(l.data, chosen)?
+        let cfg = Settings {
+            agents: [], harness: "builtin", pi_path: opencode_script(root, "line-pi.sh", PI_FAKE, "$root/args")?,
+            roles: [RoleSetup { id: "planner", instructions: "", effort: "", provider: "chatgpt", model: "gpt-5" }]
+        }
+        let live: Vec<str> = []
+        let done = run_station("dev", w, chosen, cfg, { x => if x is .Text(text) { live.push(text.clone()) } })?
+        assert done.station is .Spec && done.status is .WaitingForPerson
+        assert done.goal == "café" && done.criteria == ["c"] && done.tokens == 70u64
+        assert live == ["Looking."]
+        assert !load("t1")?.any { e => e.actor.kind is .Agent && e.body is .MessageSent { .. } }
+        assert std.sys.Fs.read_text("$root/args")?.contains("--model\nopenai-codex/gpt-5")
+    }
+}
+
+test "a Pi build station commits the worktree" {
+    provide { OpenCodeLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pi-build")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let r = make_rig(root, "test -f opencode-built.txt")?
+        let cfg = Settings {
+            agents: [Agent { id: "builder", model: ModelRef { api: .Responses, base_url: "", model: "m", key: "" } }],
+            harness: "pi", pi_path: opencode_script(root, "build-pi.sh", PI_BUILD, "$root/args")?,
+        }
+        let done = run_station("dev", r.w, r.t, cfg, { _ => () })?
+        assert done.head != r.t.head && done.tokens == 34u64
+        assert git_read(r.w.place(), ["show", "${done.head}:opencode-built.txt"])? == "built by pi\n"
+    }
+}

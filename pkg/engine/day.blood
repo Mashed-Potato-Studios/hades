@@ -22,11 +22,23 @@ priv fn midnight_ms() -> i64 needs { std.sys.Clock } {
     }
 }
 
-/// Tokens used by every task since local midnight. Asks the database for the sum, never the log.
-pub fn used_today() -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+/// Tokens used by every task since local midnight, up to and with `until`. Asks the database for the
+/// sum, never the log.
+priv fn used_until(until: i64) -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let since = midnight_ms()
-    let total = sql"SELECT coalesce(sum(CAST(json_extract(payload, '$$.TokensUsed.input') AS INTEGER) + CAST(json_extract(payload, '$$.TokensUsed.output') AS INTEGER)), 0) FROM events WHERE kind = 'tokens_used' AND at_ms >= $since".scalar<i64>()?
+    let total = sql"SELECT coalesce(sum(CAST(json_extract(payload, '$$.TokensUsed.input') AS INTEGER) + CAST(json_extract(payload, '$$.TokensUsed.output') AS INTEGER)), 0) FROM events WHERE kind = 'tokens_used' AND at_ms >= $since AND at_ms <= $until".scalar<i64>()?
     if total <= 0i64 { 0u64 } else { total.to_u64() }
+}
+
+/// Tokens used by every task since local midnight.
+pub fn used_today() -> u64 needs { sql.Db, std.sys.Clock } fails { sql.Error } { used_until(9_000_000_000_000_000i64)? }
+
+/// Whether the daily limit stops this task now, begun or not. Someone who resumed it after the limit
+/// was reached knew that and meant it to go on; then only the task's own limit stops it.
+pub fn day_stops(task: str, limit: u64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if limit == 0u64 || used_today()? < limit { return false }
+    let resumed = sql"SELECT coalesce(max(at_ms), 0) FROM events WHERE task_id = $task AND kind IN ('resumed', 'reopened')".scalar<i64>()?
+    used_until(resumed)? < limit
 }
 
 /// One teammate's tokens today, from the log.
@@ -58,7 +70,7 @@ pub fn used_today_by() -> Vec<UsedBy> needs { sql.Db, std.sys.Clock } fails { sq
     out
 }
 
-/// The sentence shown when the daily limit stops something new, with the limit in thousands.
+/// The sentence shown when the daily limit stops a task, with the limit in thousands.
 pub fn day_limit_words(limit: u64) -> str {
     let digits = "${limit}"
     let out = ""
@@ -67,5 +79,5 @@ pub fn day_limit_words(limit: u64) -> str {
         if i > 0u64 && (n - i) % 3u64 == 0u64 { out.push(",") }
         out.push(digits[i..i + 1u64].clone())
     }
-    "The team used today's limit of $out tokens, so nothing new starts. Resume to start this anyway, or resume it tomorrow."
+    "The team used today's limit of $out tokens, so work stops here. Resume to let this task go on anyway, or resume it tomorrow."
 }

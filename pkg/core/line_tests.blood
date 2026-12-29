@@ -171,10 +171,47 @@ test "a merged task cannot be reopened, only followed by a new linked task" {
     assert child.parent == "t1" && child.title == "Polish it" && child.base_commit == "c1"
 }
 
+test "a person chooses a task's AI: a running station starts again, a paused one stays paused" {
+    let es = building()
+    let codex = TaskAi { harness: "codex".clone(), provider: "".clone(), model: "gpt-5".clone() }
+    assert broken(es.clone(), ev(agent("builder"), .AiChosen { ai: codex.clone() })) == .Some(.WrongActor)
+    assert broken(es.clone(), ev(me(), .AiChosen { ai: TaskAi { harness: "nope".clone(), ..codex.clone() } })) == .Some(.EmptyValue)
+    assert broken(es.clone(), ev(me(), .AiChosen { ai: TaskAi { harness: "codex".clone(), provider: "Bad Name".clone(), model: "m".clone() } })) == .Some(.EmptyValue)
+    es.push(ev(me(), .AiChosen { ai: codex.clone() }))
+    let picked = replay(es.clone())?
+    assert picked.status is .Queued && picked.ai == codex
+    // Once it is running again, asking for the same AI changes nothing.
+    es.push(ev(agent("builder"), .StationStarted(.Build)))
+    let running = replay(es.clone())?
+    assert running.status is .Running
+    assert broken(es.clone(), ev(me(), .AiChosen { ai: codex.clone() })) == .None
+    let again = replay(es)?
+    assert again.status is .Running && again.ai == codex
+    // A paused task keeps waiting for the person.
+    es.push(ev(engine(), .Paused("limit")))
+    es.push(ev(me(), .AiChosen { ai: TaskAi { harness: "opencode".clone(), provider: "opencode-go".clone(), model: "glm".clone() } }))
+    let paused = replay(es)?
+    assert paused.status is .Paused && paused.ai.harness == "opencode" && paused.ai.provider == "opencode-go"
+    // A finished task cannot be changed.
+    let done = to_review("c1")
+    done.push(ev(agent("reviewer"), .Approved { station: .Review, commit: "c1" }))
+    done.push(ev(me(), .Approved { station: .Merge, commit: "c1" }))
+    done.push(ev(engine(), .Merged("c1")))
+    assert broken(done, ev(me(), .AiChosen { ai: TaskAi { harness: "codex".clone(), provider: "".clone(), model: "".clone() } })) == .Some(.Finished)
+}
+
+test "an old choice without an effort still reads, and a bad effort or model is refused" {
+    assert std.json.decode<TaskAi>("{\"harness\":\"pi\",\"provider\":\"\",\"model\":\"m\"}")? == TaskAi { harness: "pi", model: "m" }
+    assert task_ai_fits(TaskAi { harness: "codex", model: "gpt-6.2-sol", effort: "xhigh" })
+    assert !task_ai_fits(TaskAi { harness: "codex", effort: "high\"\nx" }) && !task_ai_fits(TaskAi { harness: "opencode", model: "a#b" })
+}
+
 test "events survive JSON" {
     for e in to_review("c1") {
         assert std.json.decode<Event>(std.json.encode(e))? == e
     }
+    let chosen = ev(me(), .AiChosen { ai: TaskAi { harness: "opencode".clone(), provider: "opencode-go".clone(), model: "glm-5.3-flash".clone() } })
+    assert std.json.decode<Event>(std.json.encode(chosen.clone()))? == chosen
 }
 
 /// An event the current state is ready for, but naming a random commit.

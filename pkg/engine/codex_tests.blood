@@ -5,6 +5,7 @@ priv const CODEX_FAKE: str = r#"#!/bin/sh
 # A stand-in for Codex's JSONL stream. It records its arguments and prompt, then writes a final message.
 printf '%s\n' "$@" > "@ARGS@"
 cat > "@PROMPT@"
+cp "$CODEX_HOME/config.toml" "@ARGS@.toml"
 out=""
 prev=""
 for a in "$@"; do
@@ -101,6 +102,8 @@ test "Codex JSONL events give text, session and uncached token counts" {
         let args = std.sys.Fs.read_text(arg_file)?
         assert args.contains("--sandbox\nread-only") && args.contains("--cd\n$root") && args.contains("-m\ngpt-test")
         assert std.sys.Fs.read_text(prompt_file)? == "hello codex"
+        let toml = std.sys.Fs.read_text("$arg_file.toml")?
+        assert toml.contains("multi_agent = false") && toml.contains("goals = false")
     }
 }
 
@@ -166,6 +169,37 @@ test "a Codex station hands its structured result into the task log" {
         assert done.station is .Spec && done.status is .WaitingForPerson
         assert done.goal == "g" && done.criteria == ["c"] && done.test_command == "true"
         assert done.tokens == 70u64
+        assert !load("t1")?.any { e => e.actor.kind is .Agent && e.body is .MessageSent { .. } }
+    }
+}
+
+
+test "a task that picks Codex from its message box runs Codex while Settings is built in" {
+    provide { CodexLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-codex-pick")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        open_store()?
+        let l = make_lab(root.clone())?
+        let base = head_of(l, "main")?
+        let pat = hades.core.person("pat")
+        let created = append("dev", "t1", pat.clone(), .TaskCreated { title: "Try it", repo: l.repo.clone(), base_branch: "main", base_commit: base, local_network: false })?
+        let t0 = hades.core.apply(.None, created)?
+        let chosen = record("dev", t0, pat, .AiChosen { ai: hades.core.TaskAi { harness: "codex".clone(), provider: "chatgpt".clone(), model: "gpt-pinned".clone() } })?
+        let w = open_workspace(l.data.clone(), chosen.clone())?
+        let fake = codex_script(root.clone(), "pick-codex.sh", CODEX_FAKE, "$root/args".clone(), "$root/prompt".clone())?
+        let cfg = Settings {
+            agents: [],
+            harness: "builtin".clone(),
+            codex_path: fake,
+            roles: [RoleSetup { id: "planner".clone(), instructions: "".clone(), effort: "".clone(), provider: "".clone(), model: "old".clone() }],
+            providers: []
+        }
+        let done = run_station("dev", w, chosen, cfg, { _ => () })?
+        assert done.station is .Spec && done.status is .WaitingForPerson
+        assert done.goal == "g" && done.criteria == ["c"]
+        assert std.sys.Fs.read_text("$root/args")?.contains("-m\ngpt-pinned")
     }
 }
 

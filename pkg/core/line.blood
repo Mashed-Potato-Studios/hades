@@ -205,6 +205,42 @@ priv fn reject(t: Task, by: Actor, s: Station, reason: str) -> Task fails { Rule
     }
 }
 
+/// Whether an effort is one plain word, as every harness spells them.
+pub fn effort_fits(effort: str) -> bool {
+    if effort.len() > 16u64 { return false }
+    let bs: [u8] = effort
+    for b in bs { if b < 97u8 || b > 122u8 { return false } }
+    true
+}
+
+/// Whether a task can be set to this harness, pinned model and effort.
+pub fn task_ai_fits(ai: TaskAi) -> bool {
+    if !known_harness(ai.harness.trim()) || ai.provider.len() > 64u64 || ai.model.len() > 200u64 || !effort_fits(ai.effort) { return false }
+    let p: [u8] = ai.provider
+    for b in p {
+        let small = b >= 97u8 && b <= 122u8
+        let digit = b >= 48u8 && b <= 57u8
+        if !(small || digit || b == 45u8) { return false }
+    }
+    let m: [u8] = ai.model
+    // `#` parts a model from its effort for OpenCode.
+    for b in m { if b <= 32u8 || b == 127u8 || b == 34u8 || b == 35u8 || b == 92u8 { return false } }
+    true
+}
+
+/// A person changes the AI a task runs with. A running station starts again with the new one;
+/// a paused task stays paused until the person resumes it or speaks to it.
+priv fn choose_ai(t: Task, by: Actor, ai: TaskAi) -> Task fails { RuleError } {
+    require(by.kind is .Person, .WrongActor)?
+    require(task_ai_fits(ai), .EmptyValue)?
+    let next = TaskAi {
+        harness: ai.harness.trim().clone(), provider: ai.provider.trim().clone(), model: ai.model.trim().clone(), effort: ai.effort.clone()
+    }
+    if next == t.ai { return t.clone() }
+    let status: Status = if t.status is .Running { .Queued } else { t.status }
+    Task { ai: next, status, ..t.clone() }
+}
+
 /// Only the engine names the designer, once at Review, and only while a person does not own Review.
 priv fn name_designer(t: Task, by: Actor, designer: Actor) -> Task fails { RuleError } {
     require(by.kind is .Engine, .WrongActor)?
@@ -290,6 +326,13 @@ priv fn step(t: Task, by: Actor, body: Body) -> Task fails { RuleError } {
         | .PullWatched { .. } | .PullMerged { .. } | .PullClosed => pull_step(t, by, body)?
         .PermissionsSet { permits } => set_permits(t, by, permits)?
         .SplitAllowed { allowed } => allow_split(t, by, allowed)?
+        .AiChosen { ai } => choose_ai(t, by, ai.clone())?
+        .FilesAwaited { files } => {
+            require(t.station is .Build && (t.status is .Running || t.status is .Queued), .WrongStation)?
+            require(by == t.owner_of(.Build), .WrongActor)?
+            require(!files.is_empty(), .EmptyValue)?
+            Task { status: .Queued, ..t.clone() }
+        }
         .VisualSet { pages } => set_visual(t, by, pages)?
         .PictureTaken { path, commit: c, file, before } => add_picture(t, by, Picture { path: path.clone(), commit: c.clone(), file: file.clone(), before })?
         .NetworkRequested(_) | .NetworkApproved(_) | .NetworkRefused { .. } | .NetworkUsed(_) | .LocalNetworkChanged(_)
@@ -352,6 +395,13 @@ priv fn reopen(t: Task, by: Actor, note: str) -> Task fails { RuleError } {
 
 priv fn advance_state(t: Task, e: Event) -> Task fails { RuleError } {
     require(e.task_id == t.id, .NotCreated)?
+    // Tokens a stopped agent had already used were still paid for, so they count whatever came after.
+    match e.body {
+        .TokensUsed { input, output } => if e.actor.kind is .Agent {
+            return Task { tokens: t.tokens + input + output, spent: t.spent + input + output, ..t.clone() }
+        }
+        _ => {}
+    }
     if t.is_finished() {
         match e.body {
             .Reopened { note } => {
@@ -369,7 +419,7 @@ priv fn advance_state(t: Task, e: Event) -> Task fails { RuleError } {
         match e.body {
             .Resumed { .. } => return resume(t, e.actor)?
             .Cancelled { .. } | .OwnerChanged { .. } | .LocalNetworkChanged(_) | .PermissionsSet(_)
-            | .PullMerged { .. } | .PullClosed | .PullWatched { .. } | .TestCommandChanged { .. } => {}
+            | .PullMerged { .. } | .PullClosed | .PullWatched { .. } | .TestCommandChanged { .. } | .AiChosen { .. } => {}
             .MessageSent(_) => require(e.actor.kind is .Person, .TaskPaused)?
             .Approved { station, .. } => require(station is .Review && may_accept(t), .TaskPaused)?
             _ => fail .TaskPaused

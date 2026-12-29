@@ -1,0 +1,45 @@
+/// The model lists of the outside programs, in the shapes they gave on 2026-12-29.
+namespace hades.engine
+
+// OpenCode 2.6.7 fills its list a moment after it starts, so the first look finds nothing.
+priv const LIST_OPENCODE: str = r#"#!/bin/sh
+if [ "$1" = serve ]; then
+  echo "server listening on http://127.0.0.1:4096"; echo "server password s3cret"; sleep 20; exit 0
+fi
+echo "$OPENCODE_PASSWORD $*" >> "@ARGS@"
+if [ "$(wc -l < "@ARGS@")" -lt 2 ]; then echo '{"data":[]}'; exit 0; fi
+echo '{"location":{},"data":[
+ {"id":"x/router","providerID":"openrouter","name":"Router","capabilities":{"tools":true},"variants":[],"enabled":true},
+ {"id":"glm-5.3","providerID":"opencode-go","name":"GLM-5.3","capabilities":{"tools":true},"variants":[{"id":"low","settings":{}},{"id":"max"}],"enabled":true},
+ {"id":"no-tools","providerID":"opencode-go","name":"N","capabilities":{"tools":false},"enabled":true},
+ {"id":"off","providerID":"opencode-go","name":"O","capabilities":{"tools":true},"enabled":false}]}'
+"#
+
+test "OpenCode is asked through its own server until its list is whole" {
+    provide { OpenCodeRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-list")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        let fake = opencode_script(root, "list-opencode.sh", LIST_OPENCODE, "$root/args")?
+        let got = harness_models("opencode", Settings { agents: [], opencode_path: fake }, "$root/private")
+        assert got.why == "" && got.models.len() == 2u64
+        assert got.models[0] == HarnessModel { provider: "opencode-go", id: "glm-5.3", name: "GLM-5.3", efforts: ["low", "max"] }
+        assert got.models[1].id == "x/router" && got.models[1].efforts.is_empty()
+        assert std.sys.Fs.read_text("$root/args")?.starts_with("s3cret api --server http://127.0.0.1:4096 GET /api/model")
+        assert harness_models("pi", Settings { agents: [], pi_path: "$root/none" }, root).why.contains("Pi gave no models")
+    }
+}
+
+test "Codex hides what it hides itself, and Pi's levels follow its own rule" {
+    let codex = codex_models_from(r#"{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","supported_reasoning_levels":[{"effort":"low","description":"d"},{"effort":"ultra"}]},{"slug":"r","visibility":"hide"}]}"#)
+    assert codex == [HarnessModel { provider: "chatgpt", id: "gpt-6.2-sol", name: "GPT-6.2-Sol", efforts: ["low", "ultra"] }]
+    let pi = pi_models_from(r#"Warning: x
+{"id":"m","type":"response","command":"get_available_models","success":true,"data":{"models":[{"id":"glm-5.3","name":"GLM-5.3","provider":"opencode-go","reasoning":true,"thinkingLevelMap":{"off":null,"minimal":null,"low":"low","medium":null,"high":"high","xhigh":null,"max":"max"}},{"id":"g:1","name":"","provider":"ollama","reasoning":true},{"id":"p","name":"P","provider":"ollama","reasoning":false}]}}"#)
+    assert pi.len() == 3u64
+    assert pi[0].efforts == ["low", "high", "max"]
+    assert pi[1].name == "g:1" && pi[1].efforts == ["off", "minimal", "low", "medium", "high"]
+    assert pi[2].efforts.is_empty()
+    assert codex_models_from("nonsense").is_empty() && opencode_models_from("").is_empty() && pi_models_from("{}").is_empty()
+}

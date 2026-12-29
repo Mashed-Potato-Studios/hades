@@ -137,12 +137,12 @@ priv fn lt_add(repo: str, base: str, id: str, title: str, owner: str) -> hades.c
     hades.engine.record("dev", t, pat, .OwnerChanged { station: .Spec, owner: hades.core.agent(owner) })?
 }
 
-priv fn lt_at_build(t: hades.core.Task) -> hades.core.Task needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
+priv fn lt_at_build(t: hades.core.Task, file: str = "a.txt") -> hades.core.Task needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
     let pat = hades.core.person("dev")
     let planner = hades.core.agent("planner")
     let one = hades.engine.record("dev", t, planner, .SpecSubmitted { goal: "g", criteria: ["c"], test_command: "true" })?
     let two = hades.engine.record("dev", one, pat, .Approved { station: .Spec, commit: "" })?
-    let steps: Vec<hades.core.PlanStep> = [hades.core.PlanStep { text: "write", files: ["a.txt"], meets: [0] }]
+    let steps: Vec<hades.core.PlanStep> = [hades.core.PlanStep { text: "write", files: [file.clone()], meets: [0] }]
     hades.engine.record("dev", two, planner, .PlanSubmitted(steps))?
 }
 
@@ -269,6 +269,39 @@ test "tasks for the same teammate run at the same time, each with an agent of it
             assert agents.contains("planner") && agents.contains("planner-8")
             for _ in 0..8u64 { let _ = go.try_send("go") }
             for i in 0..8u64 { assert lt_wait("w$i", .Spec, .WaitingForPerson, 8_000u64) }
+            let _ = w.commands.try_send(.Quit)
+            assert desk.join_ok()
+            for j in move jobs { assert std.tasks.Task.join_ok<bool>(move j) }
+        }
+        drop_wires(move w)
+    }
+}
+
+test "a running task switches its AI mid-station and goes on with the new model" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-lines-switch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let events = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move events)
+        let go = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move go)
+        let (repo, dir, base) = lt_setup(tmp.path(), "slow", 0u64, 0u64)?
+        let _ = lt_add(repo, base, "t1", "Switch it", "")?
+        let w = new_wires()
+        scope {
+            let desk = fork { desk_part(dir, w) ?? false }
+            let jobs: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..hades.core.MAX_AT_ONCE { jobs.push_linear(fork { lt_worker(dir, w, events, go) ?? false }) }
+            jobs.push_linear(fork { lt_errands(dir, w, events, go) ?? false })
+            assert lt_wait("t1", .Spec, .Running, 8_000u64)
+            lt_pause(60u64)
+            let ai = hades.core.TaskAi { harness: "builtin".clone(), provider: "local".clone(), model: "worker".clone() }
+            let _ = w.commands.try_send(.ChooseAi { task: "t1".clone(), ai: ai.clone() })
+            assert lt_wait("t1", .Spec, .WaitingForPerson, 8_000u64)
+            let t = lt_task("t1")
+            assert t.ai == ai && t.goal == "g" && t.status is .WaitingForPerson
+            let started = lt_log("t1").filter { e => e.body is .StationStarted { .. } }.len()
+            assert started >= 2u64
             let _ = w.commands.try_send(.Quit)
             assert desk.join_ok()
             for j in move jobs { assert std.tasks.Task.join_ok<bool>(move j) }

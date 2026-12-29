@@ -1,0 +1,44 @@
+/// The test report counts what happened and never passes on what the work was about.
+namespace hades.engine
+
+priv fn tr_add(task: str, at_s: i64, body: hades.core.Body) needs { sql.Db, std.sys.Clock } fails { sql.Error, StoreError } {
+    let _ = append("dev", task, hades.core.agent("builder"), body)?
+    let _ = sql"UPDATE events SET at_ms = ${1_800_000_000_000 + at_s * 1000} WHERE rowid = (SELECT max(rowid) FROM events)".exec()?
+}
+
+test "the report adds up time and tokens by station and leaves out every word about the work" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        open_store()?
+        assert test_report()? == "No tasks yet." && !used_for_days(7)?
+        let secret = "SECRET"
+        tr_add("t1", 0, .TaskCreated { title: secret.clone(), repo: "/home/$secret", base_branch: secret.clone(), base_commit: "c", local_network: false })?
+        tr_add("t1", 10, .StationStarted { station: .Build })?
+        tr_add("t1", 20, .TokensUsed { input: 900, output: 100 })?
+        tr_add("t1", 30, .ToolCalled { call_id: "1", name: "run", input: secret.clone() })?
+        tr_add("t1", 40, .ToolFinished { call_id: "1", output: secret.clone(), failed: true })?
+        tr_add("t1", 130, .Committed { commit: "d" })?
+        // Waiting for the test station counts for nobody.
+        tr_add("t1", 1000, .StationStarted { station: .Test })?
+        tr_add("t1", 1060, .TestFinished { commit: "d", exit_code: 1, output: secret.clone() })?
+        tr_add("t1", 1070, .Paused { reason: "The test command could not start: $secret" })?
+        tr_add("t1", 1080, .Paused { reason: "Something about $secret" })?
+        tr_add("t1", 1090, .AiChosen { ai: hades.core.TaskAi { harness: "pi", provider: "x", model: "/Users/$secret/model" } })?
+        tr_add("t2", 2000, .TaskCreated { title: secret.clone(), repo: secret.clone(), base_branch: "main", base_commit: "c", local_network: false })?
+        tr_add("t2", 2010, .FilesAwaited { files: [secret.clone()] })?
+        tr_add("t2", 2020, .Cancelled { reason: secret.clone() })?
+        let text = test_report()?
+        assert !text.contains(secret)
+        assert text.contains("Tasks: 2 started, 0 merged, 1 cancelled")
+        assert text.contains("Build: 1 started, 2 minutes, 1000 tokens") && text.contains("Test: 1 started, 1 minutes, 0 tokens") && !text.contains("Spec:")
+        assert text.contains("Pauses: test command 1, other 1") && text.contains("AI switched to: pi with a local model 1")
+        assert text.contains("Tests: 1 finished, 1 failed") && text.contains("Failed tool calls: 1 of 1")
+        assert text.contains("Waited for a file: 1. Built anyway: 0")
+    }
+}
+
+test "pauses that Hades writes itself are recognised" {
+    assert pause_kind(day_limit_words(1000)) == "day limit"
+    assert pause_kind("This task reached its limit of 5 tokens. Resume to allow as many again.") == "task limit"
+    assert pause_kind(LIMIT_WORDS) == "plan used up"
+    assert pause_kind("Stopped by you.") == "stopped by the person"
+}

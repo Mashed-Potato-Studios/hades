@@ -4,18 +4,25 @@ namespace hades.app
 /// A setting that cannot be used, with a sentence that says what to fix.
 pub enum BadConfig { Field { why: str } }
 
+/// The limits a new install starts with. About 5,000,000 counted tokens in one day used up a real
+/// ChatGPT plan, so a day stops at half of that.
+priv const SAFE_TOKENS: u64 = 1_000_000
+priv const SAFE_AT_ONCE: u64 = 2
+priv const SAFE_DAY_TOKENS: u64 = 2_500_000
+
 /// A fresh set of settings for a new install, with no providers or roles yet.
 pub fn default_config(device: str) -> Config {
     let none = RoleModel { provider: "", model: "", instructions: "" }
-    Config { device: device.clone(), providers: [], planner: none.clone(), builder: none.clone(), reviewer: none.clone(), turns: 60, tokens: 0, command_minutes: 10, toolchains: [], own_limits: true }
+    Config { device: device.clone(), providers: [], planner: none.clone(), builder: none.clone(), reviewer: none.clone(), turns: 60, tokens: SAFE_TOKENS, command_minutes: 10, toolchains: [], at_once: SAFE_AT_ONCE, day_tokens: SAFE_DAY_TOKENS, own_limits: true, safe_limits: true }
 }
 
-/// The limits Hades set by itself until version 0.1.7 go away. A number the person typed stays.
-priv fn without_old_limits(c: Config) -> Config {
-    if c.own_limits { return c.clone() }
+/// Fills every empty limit once, so that no settings file from before leaves a subscription
+/// unprotected. Whoever empties a limit in Settings after that has none.
+priv fn with_safe_limits(c: Config) -> Config {
+    if c.safe_limits { return c.clone() }
     Config {
-        tokens: if c.tokens == 1_000_000 { 0 } else { c.tokens }, at_once: if c.at_once == 2 { 0 } else { c.at_once }
-        day_tokens: if c.day_tokens == 5_000_000 { 0 } else { c.day_tokens }, own_limits: true, ..c.clone()
+        tokens: if c.tokens == 0 { SAFE_TOKENS } else { c.tokens }, at_once: if c.at_once == 0 { SAFE_AT_ONCE } else { c.at_once }
+        day_tokens: if c.day_tokens == 0 { SAFE_DAY_TOKENS } else { c.day_tokens }, own_limits: true, safe_limits: true, ..c.clone()
     }
 }
 
@@ -39,15 +46,13 @@ priv fn cfg_limit(text: str, low: u64, high: u64, sentence: str) -> u64 fails { 
 
 pub fn effort_allowed(effort: str) -> bool { effort.is_empty() || effort == "low" || effort == "medium" || effort == "high" }
 
-pub fn harness_allowed(harness: str) -> bool { harness.is_empty() || harness == "builtin" || harness == "codex" || harness == "opencode" }
+pub fn harness_allowed(harness: str) -> bool { harness.is_empty() || hades.core.known_harness(harness) }
 
+/// An effort as a screen says it. Programs outside Hades have more of them than Settings offers.
 pub fn effort_label(effort: str) -> str {
-    match effort {
-        "low" => "Low".clone()
-        "medium" => "Medium".clone()
-        "high" => "High".clone()
-        _ => "Default".clone()
-    }
+    if effort.is_empty() { return "Default" }
+    if effort == "xhigh" { return "Extra high" }
+    "${std.text.upper(effort[0..1])}${effort[1..]}"
 }
 
 priv const TOKENS_RULE: str = "Tokens per task must be a whole number from 1000 to 100,000,000, or empty for no limit."
@@ -170,7 +175,7 @@ pub fn check_config(c: Config) fails { BadConfig } {
     for r in TEAM { cfg_check_role(c, r)? }
     cfg_check_names(c)?
     check_models(c)?
-    if !harness_allowed(c.harness.clone()) { fail BadConfig.Field("The agent harness must be builtin, codex or opencode.") }
+    if !harness_allowed(c.harness.clone()) { fail BadConfig.Field("The agent harness must be builtin, codex, opencode or pi.") }
     let path_bytes: [u8] = c.codex_path
     if c.codex_path.len > 1024u64 { fail BadConfig.Field("The Codex CLI path can be at most 1024 characters.") }
     for b in path_bytes {
@@ -180,6 +185,11 @@ pub fn check_config(c: Config) fails { BadConfig } {
     if c.opencode_path.len > 1024u64 { fail BadConfig.Field("The OpenCode CLI path can be at most 1024 characters.") }
     for b in opencode_bytes {
         if b < 32 || b == 127 { fail BadConfig.Field("The OpenCode CLI path must be one line without control characters.") }
+    }
+    let pi_bytes: [u8] = c.pi_path
+    if c.pi_path.len > 1024u64 { fail BadConfig.Field("The Pi CLI path can be at most 1024 characters.") }
+    for b in pi_bytes {
+        if b < 32 || b == 127 { fail BadConfig.Field("The Pi CLI path must be one line without control characters.") }
     }
     let turns_rule = "Turns per batch must be a whole number from 1 to 1000."
     let minutes_rule = "Minutes per command must be a whole number from 1 to 120."
@@ -236,7 +246,7 @@ pub fn load_config(dir: str) -> Config needs { std.sys.Fs, std.sys.Clock } fails
     try { check_config(c)? } catch {
         BadConfig.Field(why) => fail BadConfig.Field("The settings file at $path has a problem: $why")
     }
-    with_used_models(without_old_limits(c))
+    with_used_models(with_safe_limits(c))
 }
 
 /// Checks a config and writes it to `settings.json` in `dir` atomically.
@@ -287,7 +297,7 @@ pub fn keep_key(p: Provider, key: str) needs { ui.desktop.CredentialHost } fails
 
 /// Whether a role has a model, and a key for it if it needs one.
 pub fn role_works(c: Config, r: Role, keys: Vec<str>) -> bool {
-    if c.harness == "codex" || c.harness == "opencode" { return true }
+    if hades.core.outside_harness(c.harness) { return true }
     let rm = c.role(r)
     if rm.model.trim().is_empty() { return false }
     c.providers.any { p => p.id == rm.provider && (keys.any { k => k == p.id } || cfg_needs_no_key(p)) }
@@ -295,7 +305,7 @@ pub fn role_works(c: Config, r: Role, keys: Vec<str>) -> bool {
 
 /// Whether at least one agent can work.
 pub fn has_model(c: Config, keys: Vec<str>) -> bool {
-    if c.harness == "codex" || c.harness == "opencode" { return true }
+    if hades.core.outside_harness(c.harness) { return true }
     TEAM.any { r => role_works(c, r, keys) }
 }
 
@@ -377,6 +387,14 @@ priv fn cfg_agent_for(c: Config, r: Role) -> Option<hades.engine.Agent> needs { 
             instructions: rm.instructions.clone(),
         })
     }
+    if c.harness == "pi" {
+        let model = hades.engine.pi_model(rm.provider, rm.model)
+        return .Some(hades.engine.Agent {
+            id: role_id(r),
+            model: hades.engine.ModelRef { api: .Responses, base_url: "", model, key: "", effort: rm.effort.clone() },
+            instructions: rm.instructions.clone(),
+        })
+    }
     if rm.provider.is_empty() || rm.model.trim().is_empty() { return .None }
     let at: Option<u64> = .None
     for i in 0..c.providers.len() {
@@ -406,6 +424,20 @@ pub fn engine_settings(c: Config) -> hades.engine.Settings needs { ui.desktop.Cr
     for p in c.providers {
         if cfg_key_for(p)? is .Some(k) && !k.is_empty() { keys.push(k.clone()) }
     }
+    let roles: Vec<hades.engine.RoleSetup> = []
+    for r in TEAM {
+        let rm = c.role(r)
+        roles.push(hades.engine.RoleSetup {
+            id: role_id(r), instructions: rm.instructions.clone(), effort: rm.effort.clone(),
+            provider: rm.provider.clone(), model: rm.model.clone()
+        })
+    }
+    let services: Vec<hades.engine.ProviderSetup> = []
+    for p in c.providers {
+        if cfg_key_for(p)? is .Some(k) {
+            services.push(hades.engine.ProviderSetup { id: p.id.clone(), api: p.api, base_url: p.base_url.clone(), key: k.clone() })
+        }
+    }
     hades.engine.Settings {
         agents,
         keys: move keys,
@@ -416,5 +448,8 @@ pub fn engine_settings(c: Config) -> hades.engine.Settings needs { ui.desktop.Cr
         harness: c.harness.clone(),
         codex_path: c.codex_path.clone(),
         opencode_path: c.opencode_path.clone(),
+        pi_path: c.pi_path.clone(),
+        roles: move roles,
+        providers: move services,
     }
 }

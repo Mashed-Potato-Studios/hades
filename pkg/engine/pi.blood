@@ -1,0 +1,223 @@
+/// Runs one station through the Pi CLI harness. Pi owns its model loop, context and tools; Hades owns
+/// the task, worktree, station rules, log and approval gates.
+namespace hades.engine
+
+/// Leaves out what the person set up for their own Pi sessions.
+priv const PI_ALONE: [str; 8] = [
+    "--no-session", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes",
+    "--no-context-files", "--no-approve",
+]
+
+/// What Hades gives the Pi CLI for one station.
+pub struct PiJob {
+    pub worktree: str
+    /// The complete instruction and task opening, given on standard input.
+    pub prompt: str
+    /// Pi's `provider/model` choice, or empty for Pi's own default.
+    pub model: str = ""
+    /// Pi's thinking level, or empty for its own default.
+    pub effort: str = ""
+    /// Read-only stations get no shell and no tool that changes files. Pi has no sandbox of its own.
+    pub read_only: bool = true
+    /// A pi program override, or empty to find the user install or `pi` on PATH.
+    pub pi_path: str = ""
+    /// 0 means no time limit.
+    pub timeout_ns: u64 = 0
+    /// 0 means no token limit for this run.
+    pub token_limit: u64 = 0
+    /// Keys that must not appear in anything shown back to the person.
+    pub secrets: Vec<str> = []
+}
+
+pub fn pi_program(configured: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let given = configured.trim().clone()
+    if !given.is_empty() { return given }
+    let from_env = std.sys.Env.var("HADES_PI") ?? ""
+    if !from_env.trim().is_empty() { return from_env.trim().clone() }
+    if std.os.target() is .Windows { return "pi" }
+    let places: Vec<str> = []
+    let home = home_dir()
+    if !home.is_empty() {
+        for rel in [".local/bin/pi", ".vite-plus/bin/pi", ".npm-global/bin/pi", ".bun/bin/pi"] { places.push(std.path.join(home, rel)) }
+    }
+    if std.os.target() is .MacOs { places.push("/opt/homebrew/bin/pi"); places.push("/usr/local/bin/pi") }
+    for path in places {
+        let found = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+        if found { return path.clone() }
+    }
+    "pi"
+}
+
+/// PATH with the program's own folder first. Pi is a Node script, and an app opened from the Dock
+/// does not have the folder that holds `node` on its PATH.
+pub fn path_beside(program: str, path: str) -> str {
+    let folder = std.path.parent(program) ?? ""
+    if folder.is_empty() || folder == "." { return path.clone() }
+    let sep = if std.os.target() is .Windows { ";" } else { ":" }
+    "$folder$sep$path"
+}
+
+/// How Pi names a provider and model, from the service and model chosen in Hades. A service Pi
+/// does not know by name leaves the choice to Pi. A model `picked` from Pi's own list has Pi's names.
+pub fn pi_model(provider: str, model: str, picked: bool = false) -> str {
+    let m = model.trim().clone()
+    if m.is_empty() { return "" }
+    let p = provider.trim().clone()
+    match p {
+        "chatgpt" => "openai-codex/$m"
+        "claude" => "anthropic/$m"
+        "openrouter" => "openrouter/$m"
+        "opencode-go" => "opencode-go/$m"
+        "opencode" => "opencode/$m"
+        "" => m
+        _ => if picked { "$p/$m" } else { "" }
+    }
+}
+
+@derive(std.Json)
+priv struct PiUsage {
+    /// Pi leaves cached text out of `input`.
+    input: u64 = 0,
+    output: u64 = 0,
+    @std.Json(rename: "cacheRead") cache_read: u64 = 0,
+    @std.Json(rename: "cacheWrite") cache_write: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct PiPart {
+    @std.Json(rename: "type") kind: str = "",
+    text: str = "",
+}
+
+@derive(std.Json)
+priv struct PiMessage {
+    content: Vec<PiPart> = [],
+    usage: Option<PiUsage> = .None,
+    @std.Json(rename: "stopReason") stop_reason: str = "",
+    @std.Json(rename: "errorMessage") error: str = "",
+}
+
+@derive(std.Json)
+priv struct PiEvent { message: PiMessage }
+
+/// Only the kind and the speaker, so that events Hades has no use for are never read further.
+@derive(std.Json)
+priv struct PiWho { role: str = "" }
+
+@derive(std.Json)
+priv struct PiHead {
+    @std.Json(rename: "type") kind: str = "",
+    id: str = "",
+    message: Option<PiWho> = .None,
+}
+
+priv struct PiState {
+    pending: std.bytes.Bytes
+    reply: HarnessReply
+    /// What Pi printed that is not an event, such as why it would not start.
+    other: str = ""
+}
+
+priv fn pi_feed(mut st: PiState, line: str, job: PiJob, on_text: LiveText -> ()) -> bool {
+    let line = line.trim().clone()
+    // Each of these repeats the whole reply so far.
+    if line.is_empty() || line.starts_with("{\"type\":\"message_update\"") { return true }
+    if !line.starts_with("{") {
+        if st.other.len() < 4096u64 { st.other.push(line); st.other.push("\n") }
+        return true
+    }
+    let head = try { std.json.decode<PiHead>(line.clone())? } catch { std.json.Bad { .. } => return true }
+    if head.kind == "session" { st.reply.session = head.id.clone() }
+    if head.kind != "message_end" { return true }
+    let .Some(who) = head.message else { return true }
+    if who.role != "assistant" { return true }
+    let m = try { std.json.decode<PiEvent>(line)?.message } catch { std.json.Bad { .. } => return true }
+    let text = ""
+    for p in m.content { if p.kind == "text" { text.push(p.text.clone()) } }
+    if !text.trim().is_empty() {
+        st.reply.text = redact(text.trim().clone(), job.secrets.clone())
+        on_text(.Text(st.reply.text.clone()))
+    }
+    // Pi tries again by itself after a passing failure, so a later good reply clears the error.
+    st.reply.error = if m.stop_reason == "error" || m.stop_reason == "aborted" {
+        if m.error.trim().is_empty() { "Pi stopped before it finished." } else { redact(m.error.trim().clone(), job.secrets.clone()) }
+    } else { "" }
+    if m.usage is .Some(u) {
+        st.reply.input_tokens += u.input + u.cache_write
+        st.reply.output_tokens += u.output
+        st.reply.held = std.num.max(st.reply.held, u.input + u.cache_write + u.cache_read + u.output)
+        if job.token_limit > 0u64 && st.reply.input_tokens + st.reply.output_tokens >= job.token_limit { st.reply.limit_hit = true }
+    }
+    !st.reply.limit_hit
+}
+
+/// Splits bytes, not text, into lines: a piece may end in the middle of a character.
+priv fn pi_stream(mut st: PiState, xs: [u8], job: PiJob, on_text: LiveText -> ()) -> bool {
+    let from = 0u64
+    for i in 0..xs.len() {
+        if xs[i] != 10u8 { continue }
+        st.pending.push_bytes(xs[from..i])
+        from = i + 1u64
+        let line = std.text.from_utf8_lossy(st.pending.view_of())
+        st.pending.clear()
+        if !pi_feed(mut st, line, job, on_text) { return false }
+    }
+    st.pending.push_bytes(xs[from..xs.len()])
+    true
+}
+
+/// Runs the Pi CLI for one station. Like the other harnesses it returns errors as text, because a
+/// missing program or a refused model belongs to the station, not to Hades.
+///
+/// Pi reads its login from the person's own folder instead of a copy: it renews that login under its
+/// own lock, and its flags leave out sessions, extensions, MCP servers, skills and project files.
+pub fn run_pi(job: PiJob, on_text: LiveText -> (), keep_going: () -> bool) -> HarnessReply needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let program = pi_program(job.pi_path.clone())
+    let args: Vec<str> = ["--mode", "json", "--print"]
+    for a in PI_ALONE { args.push(a.clone()) }
+    args.push("--tools")
+    args.push(if job.read_only { "read,grep,find,ls" } else { "read,grep,find,ls,bash,edit,write" })
+    if !job.model.trim().is_empty() { args.push("--model"); args.push(job.model.trim().clone()) }
+    if !job.effort.trim().is_empty() { args.push("--thinking"); args.push(job.effort.trim().clone()) }
+    let path = std.sys.Env.var("PATH") ?? ""
+    let path = if path.is_empty() { git_path() } else { path.clone() }
+    let home = home_dir()
+    let env: Vec<str> = [
+        "HOME=$home", "USERPROFILE=$home", "PATH=${path_beside(program, path)}",
+        "GIT_TERMINAL_PROMPT=0", "LANG=C.UTF-8", "LC_ALL=C.UTF-8",
+    ]
+    for name in ["PI_CODING_AGENT_DIR", "TMPDIR", "TEMP", "TMP"] {
+        let value = std.sys.Env.var(name) ?? ""
+        if !value.is_empty() { env.push("$name=$value") }
+    }
+    let spec = RunSpec {
+        program, args, cwd: job.worktree.clone(), env: with_windows_env(env), stdin: job.prompt.clone(),
+        drop_stderr: false, timeout_ns: job.timeout_ns
+    }
+    let state = PiState { pending: std.bytes.Bytes.new(), reply: HarnessReply { text: "" } }
+    let end: RunEnd = .Lost
+    let spawn_error = ""
+    try {
+        end = run_streaming(spec) { xs => pi_stream(mut state, xs, job, on_text) && keep_going() }?
+    } catch {
+        std.sys.IoError { kind, path } => spawn_error = "$path: $kind"
+    }
+    if !state.pending.is_empty() {
+        let line = std.text.from_utf8_lossy(state.pending.view_of())
+        let _ = pi_feed(mut state, line, job, on_text)
+    }
+    let r = state.reply.clone()
+    let other = redact(state.other.trim().clone(), job.secrets.clone())
+    if r.limit_hit { return r }
+    if !spawn_error.is_empty() { r.error = "Pi could not start: $spawn_error"; return r }
+    match end {
+        .Stopped => { r.stopped = true; r.error = "" }
+        .TimedOut => r.error = "Pi reached the time limit for this station."
+        .Exited(code) => if r.error.is_empty() {
+            if code != 0u8 { r.error = if other.is_empty() { "Pi exited with code $code." } else { "Pi exited with code $code: $other" } }
+            else if r.text.is_empty() { r.error = "Pi finished without a final answer." }
+        }
+        _ => if r.error.is_empty() { r.error = "Pi did not finish cleanly." }
+    }
+    r
+}

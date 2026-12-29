@@ -1,0 +1,459 @@
+/// The AI picker: switches one task's harness or model from its message box, or sets them for a new task.
+namespace hades.app
+
+pub const AI_MENU_W: f32 = 384.0
+pub const AI_CHIP_W: f32 = 184.0
+/// The chip on the new task form, which always says what will run.
+priv const NEW_AI_W: f32 = 260.0
+/// The chip while it shows only a mark.
+priv const AI_CHIP_MARK_W: f32 = 48.0
+priv const AI_TILE_H: f32 = 66.0
+priv const AI_MODEL_ROW_H: f32 = 34.0
+priv const AI_MODELS_MAX_H: f32 = 176.0
+priv const AI_NAME_W: f32 = 210.0
+/// What the picker needs besides its list of models.
+priv const AI_REST_H: f32 = 290.0
+/// More models than this get a search field, and more than the next are not drawn at once.
+priv const AI_SEARCH_FROM: u64 = 8
+priv const AI_ROWS_MAX: u64 = 60
+priv const AI_EFFORTS_A_ROW: u64 = 5
+
+/// The harness this task runs with, from its own choice or else saved Settings.
+pub fn ai_harness_of(c: Config, t: hades.core.Task) -> str { ai_harness_or(c, t.ai) }
+
+priv fn ai_harness_or(c: Config, ai: hades.core.TaskAi) -> str {
+    let chosen = ai.harness.trim().clone()
+    if !chosen.is_empty() { return chosen }
+    let saved = c.harness.trim().clone()
+    if saved.is_empty() { "builtin".clone() } else { saved }
+}
+
+pub fn ai_harness_label(harness: str) -> str {
+    match harness {
+        "codex" => "Codex CLI".clone()
+        "opencode" => "OpenCode CLI".clone()
+        "pi" => "Pi CLI".clone()
+        _ => "Built in".clone()
+    }
+}
+
+pub fn ai_harness_note(harness: str) -> str {
+    match harness {
+        "codex" => "Codex CLI login and sandbox".clone()
+        "opencode" => "OpenCode CLI login and sandbox".clone()
+        "pi" => "Pi CLI login, no sandbox".clone()
+        _ => "Your services and keys in Hades".clone()
+    }
+}
+
+pub fn ai_choice_words(ai: hades.core.TaskAi) -> str {
+    let h = ai_harness_label(ai.harness)
+    let model = if ai.model.trim().is_empty() { "" } else { " with ${ai.model}" }
+    let effort = if ai.effort.is_empty() { "" } else { ", effort ${effort_label(ai.effort)}" }
+    "switched this task to $h$model$effort"
+}
+
+/// The efforts Hades's own loop can ask any service for.
+priv const OWN_EFFORTS: [str; 3] = ["low", "medium", "high"]
+
+/// Everything the picker lists for a harness: My models for Hades's own loop, else what the program told.
+pub fn ai_models(s: State, harness: str) -> Vec<hades.engine.HarnessModel> {
+    if hades.core.outside_harness(harness) {
+        return match (s.harness_lists.find { l => l.harness == harness }) { .Some(l) => l.models.clone(), .None => [] }
+    }
+    let c = s.saved ?? s.settings.config
+    [
+        hades.engine.HarnessModel { provider: m.provider.clone(), id: m.id.clone(), name: m.name.clone(), efforts: [e.clone() for e in OWN_EFFORTS] }
+        for m in c.models if c.providers.any { p => p.id == m.provider }
+    ]
+}
+
+/// The models whose name, ID or service holds every word typed.
+pub fn ai_found(all: Vec<hades.engine.HarnessModel>, words: str) -> Vec<hades.engine.HarnessModel> {
+    let want: Vec<str> = [w.clone() for w in std.text.lower(words.clone()).split(" ") if !w.trim().is_empty()]
+    [m.clone() for m in all if want.all { w => std.text.lower("${m.name} ${m.provider}/${m.id}").contains(w) }]
+}
+
+priv fn ai_same_model(m: hades.engine.HarnessModel, ai: hades.core.TaskAi) -> bool {
+    !ai.model.is_empty() && m.id == ai.model && m.provider == ai.provider
+}
+
+/// The efforts that can be chosen now. OpenCode names an effort only together with a model.
+pub fn ai_efforts(s: State, ai: hades.core.TaskAi) -> Vec<str> {
+    for m in ai_models(s, ai.harness) { if ai_same_model(m, ai) { return m.efforts.clone() } }
+    if ai.harness == "opencode" { return [] }
+    [e.clone() for e in OWN_EFFORTS]
+}
+
+/// What the task runs with now, with the harness from Settings when it has none of its own.
+priv fn ai_now(s: State, t: hades.core.Task) -> hades.core.TaskAi { ai_filled(s, t.ai) }
+
+priv fn ai_filled(s: State, ai: hades.core.TaskAi) -> hades.core.TaskAi {
+    hades.core.TaskAi { harness: ai_harness_or(s.saved ?? s.settings.config, ai), ..ai.clone() }
+}
+
+/// What a new task will run with.
+pub fn new_task_ai(s: State) -> hades.core.TaskAi { ai_filled(s, s.new_task.ai) }
+
+/// What the picker is about: the new task on its form, else the open task while it can change.
+priv fn ai_subject(s: State) -> Option<hades.core.TaskAi> {
+    if s.screen is .NewTask { return .Some(new_task_ai(s)) }
+    match s.task() { .Some(t) => if s.screen is .Line && ai_can_switch(t) { .Some(ai_now(s, t)) } else { .None }, .None => .None }
+}
+
+/// The picker closes when what it is about is gone.
+pub fn State.keep_ai_menu(mut s: State) { if s.ai_menu && ai_subject(s) is .None { s.ai_menu = false } }
+
+priv fn State.ask_harness(mut s: State, harness: str) -> Vec<Command> {
+    if !hades.core.outside_harness(harness) { return [] }
+    let old = s.harness_lists.find { l => l.harness == harness } ?? HarnessList { harness: harness.clone() }
+    if old.loading { return [] }
+    s.harness_lists = [l.clone() for l in s.harness_lists if l.harness != harness]
+    s.harness_lists.push(HarnessList { loading: true, why: "", ..old })
+    [.ListHarness { harness: harness.clone() }]
+}
+
+/// A program that did not answer this time keeps the models it named before.
+pub fn State.harness_listed(mut s: State, harness: str, models: Vec<hades.engine.HarnessModel>, why: str) {
+    let old = ai_models(s, harness)
+    s.harness_lists = [l.clone() for l in s.harness_lists if l.harness != harness]
+    s.harness_lists.push(HarnessList { harness: harness.clone(), models: if models.is_empty() { old } else { models.clone() }, why: why.clone() })
+}
+
+/// The name of the model pinned to this task, or its ID while its list is not here.
+pub fn ai_model_label(s: State, t: hades.core.Task) -> str { ai_model_name(s, ai_now(s, t)) }
+
+priv fn ai_model_name(s: State, now: hades.core.TaskAi) -> str {
+    for m in ai_models(s, now.harness) { if ai_same_model(m, now) { return m.name.clone() } }
+    now.model.clone()
+}
+
+/// What the chip shows beside the mark: a pinned model and effort, as far as there are any.
+pub fn ai_chip_extra(s: State, t: hades.core.Task) -> str {
+    let model = ai_model_label(s, t)
+    if t.ai.effort.is_empty() { return model }
+    if model.is_empty() { effort_label(t.ai.effort) } else { "$model · ${effort_label(t.ai.effort)}" }
+}
+
+/// What the message box's AI chip says to a screen reader.
+pub fn ai_chip_text(s: State, t: hades.core.Task) -> str {
+    let h = ai_harness_label(ai_now(s, t).harness)
+    let extra = ai_chip_extra(s, t)
+    if extra.is_empty() { h } else { "$h · $extra" }
+}
+
+/// Whether this task can change its AI now: not finished, and not holding an open permission question.
+pub fn ai_can_switch(t: hades.core.Task) -> bool {
+    !t.is_finished() && t.network_asked.is_empty() && t.permission_asked.is_empty()
+}
+
+/// Opens, closes and answers the message box's AI picker. Choices gather in a draft, so that a running
+/// station starts again once, not for the harness, the model and the effort each.
+pub fn State.ai_msg(mut s: State, msg: Msg) -> Vec<Command> {
+    match msg {
+        .OpenAiMenu => {
+            let .Some(now) = ai_subject(s) else { s.ai_menu = false; return [] }
+            if s.ai_menu { s.ai_menu = false; return [] }
+            s.ai_menu = true
+            s.peek = .None
+            s.ai_search = ""
+            s.ai_draft = now
+            // Asked again each time, as the person may have signed in to something new meanwhile.
+            return s.ask_harness(s.ai_draft.harness.clone())
+        }
+        .CloseAiMenu => s.ai_menu = false
+        .SearchAi { text } => s.ai_search = text.clone()
+        .DraftAi { ai } => {
+            if !hades.core.task_ai_fits(ai) { return [] }
+            let moved = ai.harness != s.ai_draft.harness
+            // An effort the newly chosen model does not take would only make the program fail.
+            let keep = ai_efforts(s, ai).any { e => e == ai.effort }
+            s.ai_draft = hades.core.TaskAi { effort: if keep { ai.effort.clone() } else { "" }, ..ai.clone() }
+            if moved {
+                s.ai_search = ""
+                if ai_models(s, ai.harness).is_empty() { return s.ask_harness(ai.harness) }
+            }
+        }
+        .UseAi => {
+            let open = s.ai_menu
+            s.ai_menu = false
+            if s.screen is .NewTask {
+                // The usual program with nothing pinned is no choice, so a later change in Settings still counts.
+                let usual = ai_filled(s, hades.core.TaskAi {})
+                if open { s.new_task.ai = if s.ai_draft == usual { hades.core.TaskAi {} } else { s.ai_draft.clone() } }
+                return []
+            }
+            let .Some(t) = s.task() else { return [] }
+            if !open || !ai_can_switch(t) || s.ai_draft == ai_now(s, t) { return [] }
+            return [.ChooseAi { task: t.id.clone(), ai: s.ai_draft.clone() }]
+        }
+        _ => {}
+    }
+    []
+}
+
+priv fn ai_tick_box(mut v: ui.View<Msg>, text: str, on: bool, tick_style: ui.StyleId) {
+    v.text_box("tick", if on { text } else { "" }, .Fixed { pt: 16.0 }, .Hug, tick_style)
+}
+
+/// The mark of the program that runs agents. Its first letter stands in while there is no picture.
+pub fn harness_mark(s: State, harness: str, size: f32, mut v: ui.View<Msg>) needs { Skin } {
+    let image = ui.ImageId.none()
+    for i in 0..s.harness_marks.len() {
+        if i < hades.core.HARNESSES.len() && hades.core.HARNESSES[i] == harness { image = s.harness_marks[i] }
+    }
+    if image.is_none() { avatar(mut v, "mark", ai_harness_label(harness), 0, size) }
+    else {
+        v.image("mark", ui.Size { w: size, h: size }, image)
+        v.decorative()
+    }
+}
+
+priv fn draw_engine_tile(s: State, current: bool, i: u64, harness: str, mut v: ui.View<Msg>) needs { Skin } {
+    let label = ai_harness_label(harness)
+    let note = ai_harness_note(harness)
+    // Going back to what the task runs with brings its model and effort back too.
+    let was = ai_subject(s) ?? hades.core.TaskAi {}
+    let msg = Msg.DraftAi { ai: if current { s.ai_draft.clone() } else if was.harness == harness { was } else { hades.core.TaskAi { harness: harness.clone() } } }
+    let hit = v.style(ui.Style {
+        bg: .Some(if current { raised() } else { raised().with_alpha(0.0) }), hover_bg: .Some(raised()), pressed_bg: .Some(raised().with_alpha(0.7))
+        border_w: 1.0, border: .Some(if current { text() } else { edge() })
+        radius: 9.0, font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero()
+    })
+    let over = v.style(ui.Style { blocks_input: false })
+    let name = ink(mut v, if current { text() } else { muted() }, 11.0, if current { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+    v.stack_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: AI_TILE_H } }) { mut v =>
+        v.button_box("pick", "Run agents with ${label}. ${note}", .Fill, .Fill, hit, msg)
+        v.describe(if current { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, note)
+        v.col("face", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center, style: over }) { mut v =>
+            v.decorative()
+            harness_mark(s, harness, 28.0, mut v)
+            v.text("name", std.text.replace(label, " CLI", ""), name)
+        }
+    }
+}
+
+/// One line of the model list. Choosing the line that is on changes nothing.
+priv fn draw_model_row(key: str, label: str, note: str, current: bool, ai: hades.core.TaskAi, mut v: ui.View<Msg>) needs { Skin } {
+    let hit = v.style(ui.Style {
+        bg: .Some(raised().with_alpha(if current { 1.0 } else { 0.0 })), hover_bg: .Some(raised()), pressed_bg: .Some(raised().with_alpha(0.7))
+        radius: 7.0, font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero()
+    })
+    let over = v.style(ui.Style { blocks_input: false, pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 0.0 } })
+    let name = ink(mut v, if current { text() } else { text().with_alpha(0.85) }, 12.5, if current { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    let quiet = quiet_ink(mut v)
+    let tick = ink(mut v, text(), 12.0, ui.FACE_MEDIUM)
+    let shown = fit_title(mut v, label, AI_NAME_W, ui.Font.sized(12.5, ui.FACE_SEMIBOLD))
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: AI_MODEL_ROW_H } }) { mut v =>
+        v.button_box("pick", "$label. $note", .Fill, .Fill, hit, .DraftAi { ai: ai.clone() })
+        v.describe(if current { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, note)
+        v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, style: over }) { mut v =>
+            v.decorative()
+            ai_tick_box(mut v, "✓", current, tick)
+            v.text_box("name", shown, .Fill, .Hug, name)
+            v.text("note", note, quiet)
+        }
+    }
+}
+
+priv fn draw_ai_models(s: State, max_h: f32, mut v: ui.View<Msg>) needs { Skin } {
+    let ai = s.ai_draft
+    let c = s.saved ?? s.settings.config
+    let all = ai_models(s, ai.harness)
+    let found = ai_found(all, s.ai_search)
+    let list = s.harness_lists.find { l => l.harness == ai.harness } ?? HarnessList { harness: ai.harness.clone() }
+    let outside = hades.core.outside_harness(ai.harness)
+    v.col("models", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+        v.text("models_head", "Model", ink(mut v, muted(), 11.0, ui.FACE_MEDIUM))
+        if all.len() > AI_SEARCH_FROM {
+            entry(mut v, "search", "", "Search ${all.len()} models", s.ai_search, |move text| .SearchAi { text }, .Some(.UseAi))
+        }
+        v.scroll("list", ui.Box { w: .Fill, h: .Hug, max_h, gap: 2.0 }) { mut v =>
+            if s.ai_search.trim().is_empty() {
+                let none = hades.core.TaskAi { harness: ai.harness.clone(), effort: ai.effort.clone() }
+                draw_model_row("default", "Per-teammate", if outside { "Settings or CLI default" } else { "From Settings" }, ai.model.is_empty(), none, mut v)
+            }
+            for i in 0..std.num.min(found.len(), AI_ROWS_MAX) {
+                let m = found[i]
+                let service = if outside { m.provider.clone() } else { match (c.providers.find { p => p.id == m.provider }) { .Some(p) => service_name(p), .None => "" } }
+                let next = hades.core.TaskAi { harness: ai.harness.clone(), provider: m.provider.clone(), model: m.id.clone(), effort: ai.effort.clone() }
+                draw_model_row("model-$i", m.name, if ai.harness == "codex" { "" } else { service }, ai_same_model(m, ai), next, mut v)
+            }
+        }
+        let note = if list.loading && all.is_empty() { "Asking ${ai_harness_label(ai.harness)} for its models…" }
+            else if !list.why.is_empty() { list.why.clone() }
+            else if found.is_empty() && !all.is_empty() { "No model matches. Try a shorter word." }
+            else if found.len() > AI_ROWS_MAX { "$AI_ROWS_MAX of ${found.len()} shown. Search to see more." }
+            else { "" }
+        if !note.is_empty() { v.text_box("note", note, .Fill, .Hug, quiet_ink(mut v)) }
+    }
+}
+
+priv fn draw_ai_efforts(s: State, mut v: ui.View<Msg>) needs { Skin } {
+    let ai = s.ai_draft
+    let efforts: Vec<str> = [""]
+    for e in ai_efforts(s, ai) { efforts.push(e.clone()) }
+    // Set before, and its list is not here yet: still shown, so that it does not look lost.
+    if !(efforts.any { e => e == ai.effort }) { efforts.push(ai.effort.clone()) }
+    v.col("effort", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+        v.text("effort_head", "Effort", ink(mut v, muted(), 11.0, ui.FACE_MEDIUM))
+        if efforts.len() == 1 {
+            v.text_box("none", if ai.model.is_empty() { "Pick a model to set its effort." } else { "This model has no effort to set." }, .Fill, .Hug, quiet_ink(mut v))
+            return
+        }
+        let row: u64 = 0
+        while row * AI_EFFORTS_A_ROW < efforts.len() {
+            v.row_ix(row, ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                for i in (row * AI_EFFORTS_A_ROW)..std.num.min((row + 1) * AI_EFFORTS_A_ROW, efforts.len()) {
+                    let e = efforts[i]
+                    let on = e == ai.effort
+                    let st = v.style(ui.Style {
+                        font: ui.Font.sized(12.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), color: .Some(if on { text() } else { muted() })
+                        bg: .Some(if on { raised() } else { side() }), hover_bg: .Some(raised()), border_w: 1.0, border: .Some(if on { text() } else { edge() })
+                        radius: 7.0, pad: ui.Insets.xy(9.0, 5.0), text_align: .Some(.Center)
+                    })
+                    let key = if e.is_empty() { "default" } else { e.clone() }
+                    v.button_box(key, effort_label(e), .Hug, .Fixed { pt: 27.0 }, st, .DraftAi { ai: hades.core.TaskAi { effort: e.clone(), ..ai.clone() } })
+                    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "Effort")
+                }
+            }
+            row += 1
+        }
+    }
+}
+
+fn ai_menu_hint(t: hades.core.Task) -> str {
+    if t.status is .Running { "This step stops and starts again with the new AI." }
+    else if t.status is .Paused { "Applies when you resume or send a message." }
+    else { "For this task only. Settings has the default." }
+}
+
+pub fn ai_chip_width(s: State, t: hades.core.Task) -> f32 { if ai_chip_extra(s, t).is_empty() { AI_CHIP_MARK_W } else { AI_CHIP_W } }
+
+/// The AI chip inside the message box: the harness's mark, then the pinned model and effort when there are any.
+pub fn draw_ai_chip(s: State, t: hades.core.Task, mut v: ui.View<Msg>) needs { Skin } {
+    let can = ai_can_switch(t)
+    let harness = ai_now(s, t).harness
+    let extra = ai_chip_extra(s, t)
+    let wide = ai_chip_width(s, t)
+    let chip_st = v.style(ui.Style {
+        bg: .Some(if can { raised() } else { side() })
+        hover_bg: .Some(raised())
+        pressed_bg: .Some(raised().with_alpha(0.7))
+        border_w: 1.0
+        border: .Some(edge())
+        radius: 8.0
+        pad: ui.Insets.zero()
+        font: ui.Font.sized(0.0, 0u8)
+    })
+    let words = ink(mut v, if can { text() } else { muted() }, 12.0, ui.FACE_MEDIUM)
+    let over = v.style(ui.Style { blocks_input: false, pad: ui.Insets { left: 5.0, top: 0.0, right: 5.0, bottom: 0.0 } })
+    v.stack("ai", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 30.0 } }) { mut v =>
+        v.button_box("pick", "Switch AI for this task. ${ai_chip_text(s, t)}", .Fill, .Fill, chip_st, .OpenAiMenu)
+        if !can {
+            v.describe(ui.DISABLED, "")
+        } else {
+            v.describe(0u8, "Switch AI for this task")
+        }
+        v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 5.0, align: .Center, style: over }) { mut v =>
+            v.decorative()
+            harness_mark(s, harness, 20.0, mut v)
+            if !extra.is_empty() {
+                let shown = fit_title(mut v, extra, AI_CHIP_W - 52.0, ui.Font.sized(12.0, ui.FACE_MEDIUM))
+                v.text_box("label", shown, .Fill, .Hug, words)
+            }
+            icon(mut v, "icon", "chevron.down", 12.0, 11.0, 1u8, muted())
+        }
+    }
+}
+
+priv fn draw_ai_choices(s: State, models_h: f32, mut v: ui.View<Msg>) needs { Skin } {
+    v.col("engine", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.text("engine_head", "Run agents with", ink(mut v, muted(), 11.0, ui.FACE_MEDIUM))
+        v.row("choices", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            for i in 0..hades.core.HARNESSES.len() {
+                let h = hades.core.HARNESSES[i]
+                draw_engine_tile(s, h == s.ai_draft.harness, i, h, mut v)
+            }
+        }
+    }
+    draw_ai_models(s, models_h, mut v)
+    draw_ai_efforts(s, mut v)
+}
+
+/// The button on the new task form that says which AI will do the work, and opens the picker.
+pub fn draw_new_task_ai_button(s: State, mut v: ui.View<Msg>) needs { Skin } {
+    let ai = new_task_ai(s)
+    let model = ai_model_name(s, ai)
+    let more = if model.is_empty() { "Per-teammate models" } else { model }
+    if !ai.effort.is_empty() { more = "$more · ${effort_label(ai.effort)}" }
+    let label = ai_harness_label(ai.harness)
+    let hit = v.style(ui.Style {
+        bg: .Some(raised()), hover_bg: .Some(raised()), pressed_bg: .Some(raised().with_alpha(0.7)), border_w: 1.0, border: .Some(edge())
+        radius: 8.0, font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero()
+    })
+    let over = v.style(ui.Style { blocks_input: false, pad: ui.Insets.xy(5.0, 0.0) })
+    let shown = fit_title(mut v, "$label · $more", NEW_AI_W - 52.0, ui.Font.sized(12.0, ui.FACE_MEDIUM))
+    v.stack("ai", ui.Box { w: .Fixed { pt: NEW_AI_W }, h: .Fixed { pt: 30.0 } }) { mut v =>
+        v.button_box("pick", "Choose the AI for this task. $label, $more", .Fill, .Fill, hit, .OpenAiMenu)
+        v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 5.0, align: .Center, style: over }) { mut v =>
+            v.decorative()
+            harness_mark(s, ai.harness, 20.0, mut v)
+            v.text_box("label", shown, .Fill, .Hug, ink(mut v, text(), 12.0, ui.FACE_MEDIUM))
+            icon(mut v, "icon", "chevron.down", 12.0, 11.0, 1u8, muted())
+        }
+    }
+}
+
+/// The picker of the new task form, in a panel over the window.
+pub fn draw_new_task_ai_panel(s: State, mut v: ui.View<Msg>) needs { Skin } {
+    if s.ai_menu && s.screen is .NewTask { draw_panel_over(s, .Ai, "ai_panel", AI_MENU_W + 40.0, .CloseAiMenu, mut v) }
+}
+
+priv fn draw_new_task_ai(s: State, mut v: ui.View<Msg>) needs { Skin } {
+    let vh = v.height()
+    v.text_box("title", "Who does the work", .Fill, .Hug, title_ink(mut v, 20.0))
+    draw_ai_choices(s, std.num.max(AI_MODEL_ROW_H * 2.0, std.num.min(AI_MODELS_MAX_H, vh - AI_REST_H - 150.0)), mut v)
+    v.row("end", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("hint", "For this task only. Settings has the default.", .Fill, .Hug, quiet_ink(mut v))
+        action(mut v, "cancel", "Cancel", .Quiet, .CloseAiMenu)
+        action(mut v, "use", "Use", .Main, .UseAi)
+    }
+}
+
+/// The menu above the message box, over the whole window.
+pub fn draw_ai_menu(s: State, su: Surface, mut v: ui.View<Msg>) needs { Skin } {
+    if !s.ai_menu { return }
+    let .Some(t) = s.task() else { return }
+    if !(s.screen is .Line) || !ai_can_switch(t.clone()) { return }
+    let changed = s.ai_draft != ai_now(s, t)
+    let (vw, vh) = (v.width(), v.height())
+    let bar = std.num.max(0.0, vh - su.top - su.h)
+    let left = std.num.max(8.0, su.arranged.middle.x + PAGE_PAD)
+    let bottom = bar + 20.0 + message_height(s, su.arranged.middle.w - PAGE_PAD * 2.0, mut v) + 8.0
+    let top = su.top + 8.0
+    // The models give way first when a long message leaves little room above it.
+    let models_h = std.num.max(AI_MODEL_ROW_H * 2.0, std.num.min(AI_MODELS_MAX_H, vh - top - bottom - AI_REST_H))
+    let close = Msg.CloseAiMenu
+    v.stack("ai_menu", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.rect("backdrop", ui.Box { style: v.style(ui.Style { bg: .Some(side().with_alpha(0.0)), pad: ui.Insets.zero() }), w: .Fill, h: .Fill })
+        v.on_click(close.clone())
+        v.decorative()
+        let place_st = v.style(ui.Style { blocks_input: false, pad: ui.Insets { left, top, right: 0.0, bottom } })
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End, style: place_st }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(side()), border_w: 1.0, border: .Some(edge())
+                radius: 10.0, pad: ui.Insets.all(8.0), shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.5
+            })
+            v.col("panel", ui.Box { w: .Fixed { pt: AI_MENU_W }, h: .Hug, gap: 9.0, style: panel_st }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, close.clone())
+                draw_ai_choices(s, models_h, mut v)
+                v.row("end", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    v.text_box("hint", if changed { ai_menu_hint(t) } else { "This is what the task runs with." }, .Fill, .Hug, quiet_ink(mut v))
+                    action(mut v, "use", if changed { "Use" } else { "Done" }, if changed { .Main } else { .Plain }, .UseAi)
+                }
+            }
+        }
+    }
+}

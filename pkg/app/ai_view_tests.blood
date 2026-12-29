@@ -1,0 +1,214 @@
+/// The AI picker in the message box: what it shows, how it filters models and what it sends.
+namespace hades.app
+
+priv fn av_provider(service: hades.connect.Service) -> Provider {
+    service_provider(service, "", default_config("mac-1"))
+}
+
+priv fn av_config(harness: str) -> Config {
+    let plan = av_provider(.ChatGpt)
+    let router = av_provider(.OpenRouter)
+    let go = av_provider(.OpenCodeGo)
+    Config {
+        harness: harness.clone(),
+        providers: [plan.clone(), router.clone(), go.clone()],
+        models: [
+            PickedModel { provider: "chatgpt".clone(), id: "gpt-5".clone(), name: "GPT 5".clone() },
+            PickedModel { provider: "openrouter".clone(), id: "anthropic/opus".clone(), name: "Opus".clone() },
+            PickedModel { provider: "opencode-go".clone(), id: "glm-5.3-flash".clone(), name: "GLM".clone() },
+        ],
+        ..default_config("mac-1")
+    }
+}
+
+priv fn av_state(c: Config, t: hades.core.Task) -> State {
+    State { tasks: [t.clone()], open: "t1", saved: .Some(c.clone()), settings: draft_of(c), ..a_state() }
+}
+
+priv fn av_panel() -> ui.Id { at(["layer", "window", "ai_menu", "place", "panel"]) }
+
+priv fn av_chip() -> ui.Id { at(["main", "body", "session", "message", "tools", "ai", "pick"]) }
+
+priv fn av_show(x: Shown, mut v: ui.View<Msg>) { draw(x.s, mut v) }
+
+priv fn av_ai(harness: str, provider: str = "", model: str = "", effort: str = "") -> hades.core.TaskAi {
+    hades.core.TaskAi { harness: harness.clone(), provider: provider.clone(), model: model.clone(), effort: effort.clone() }
+}
+
+priv fn av_codex_models() -> Vec<hades.engine.HarnessModel> {
+    [
+        hades.engine.HarnessModel { provider: "chatgpt", id: "gpt-6.2-sol", name: "GPT-6.2-Sol", efforts: ["low", "high", "ultra"] },
+        hades.engine.HarnessModel { provider: "chatgpt", id: "gpt-6-luna", name: "GPT-6-Luna", efforts: ["low", "high"] },
+    ]
+}
+
+priv fn av_tile(i: u64) -> ui.Id { av_panel().child("engine").child("choices").index(i).child("pick") }
+
+priv fn av_effort(row: u64, name: str) -> ui.Id { av_panel().child("effort").index(row).child(name) }
+
+test "the AI picker follows Settings until a task chooses one, then pins it" {
+    let c = av_config("builtin")
+    let t = a_task("t1")
+    assert ai_harness_of(c, t) == "builtin"
+    assert ai_chip_text(av_state(c.clone(), t.clone()), t) == "Built in"
+    let mine = hades.core.Task { ai: av_ai("builtin", "openrouter", "anthropic/opus", "high"), ..t.clone() }
+    assert ai_chip_text(av_state(c.clone(), mine.clone()), mine) == "Built in · Opus · High"
+    // Until the program has named its models, the ID stands in for the name.
+    let codex = hades.core.Task { ai: av_ai("codex", "chatgpt", "gpt-6-luna"), ..t.clone() }
+    let s = av_state(c.clone(), codex.clone())
+    assert ai_chip_text(s, codex) == "Codex CLI · gpt-6-luna"
+    s.harness_listed("codex", av_codex_models(), "")
+    assert ai_chip_text(s, codex) == "Codex CLI · GPT-6-Luna"
+    assert ai_harness_of(Config { harness: "codex", ..c.clone() }, t) == "codex"
+    assert ai_harness_of(Config { harness: "", ..c.clone() }, t) == "builtin"
+    assert ai_choice_words(av_ai("codex", "chatgpt", "gpt-6-luna", "xhigh")) == "switched this task to Codex CLI with gpt-6-luna, effort Extra high"
+}
+
+test "every harness has its own readable mark" {
+    assert HARNESS_PICTURES.len() == hades.core.HARNESSES.len()
+    for i in 0..HARNESS_PICTURES.len() {
+        assert square_pixels(HARNESS_PICTURES[i]) is .Some(_)
+        for j in 0..i { assert HARNESS_PICTURES[i] != HARNESS_PICTURES[j] }
+    }
+}
+
+test "harness, model and effort are chosen together and used once" {
+    let t = hades.core.Task { status: .Running, ..a_task("t1") }
+    let s = av_state(av_config("builtin"), t)
+    assert press(s, av_chip()) == [Msg.OpenAiMenu]
+    assert update(mut s, .OpenAiMenu).is_empty() && s.ai_menu && s.ai_draft == av_ai("builtin")
+    // Choosing a program asks it once for its models, and changes nothing yet.
+    assert press(s, av_tile(1)) == [Msg.DraftAi { ai: av_ai("codex") }]
+    assert update(mut s, .DraftAi { ai: av_ai("codex") }) == [.ListHarness { harness: "codex" }]
+    assert update(mut s, .DraftAi { ai: av_ai("codex") }).is_empty() && s.ai_menu
+    assert says(s, av_panel().child("models").child("note")).contains("Asking Codex CLI")
+    take_news(mut s, .HarnessListed { harness: "codex", models: av_codex_models(), why: "" })
+    let row = av_panel().child("models").child("list").child("model-0").child("pick")
+    assert press(s, row) == [Msg.DraftAi { ai: av_ai("codex", "chatgpt", "gpt-6.2-sol") }]
+    assert update(mut s, .DraftAi { ai: av_ai("codex", "chatgpt", "gpt-6.2-sol") }).is_empty()
+    assert press(s, av_effort(0, "ultra")) == [Msg.DraftAi { ai: av_ai("codex", "chatgpt", "gpt-6.2-sol", "ultra") }]
+    assert update(mut s, .DraftAi { ai: av_ai("codex", "chatgpt", "gpt-6.2-sol", "ultra") }).is_empty()
+    assert says(s, av_panel().child("end").child("hint")).contains("stops and starts again")
+    assert press(s, av_panel().child("end").child("use")) == [Msg.UseAi]
+    let used = s.clone()
+    assert update(mut used, .UseAi) == [.ChooseAi { task: "t1", ai: av_ai("codex", "chatgpt", "gpt-6.2-sol", "ultra") }]
+    assert !used.ai_menu
+    // Another model without that effort goes back to its default; closing uses nothing.
+    let _ = update(mut s, .DraftAi { ai: av_ai("codex", "chatgpt", "gpt-6-luna", "ultra") })
+    assert s.ai_draft == av_ai("codex", "chatgpt", "gpt-6-luna")
+    assert update(mut s, .CloseAiMenu).is_empty() && !s.ai_menu
+    assert update(mut s, .UseAi).is_empty()
+}
+
+test "using what the task already has, or an unknown program, sends nothing" {
+    let t = hades.core.Task { status: .Paused, ai: av_ai("builtin", "openrouter", "anthropic/opus", "high"), ..a_task("t1") }
+    let s = av_state(av_config("builtin"), t)
+    let _ = update(mut s, .OpenAiMenu)
+    assert update(mut s, .DraftAi { ai: av_ai("nope") }).is_empty() && s.ai_draft == t.ai
+    // Looking at another program and coming back keeps the task's model and effort.
+    let _ = update(mut s, .DraftAi { ai: av_ai("pi") })
+    assert says(s, av_tile(3)).contains("Pi CLI")
+    assert press(s, av_tile(0)) == [Msg.DraftAi { ai: t.ai.clone() }]
+    let _ = update(mut s, .DraftAi { ai: t.ai.clone() })
+    let same = s.clone()
+    assert update(mut same, .UseAi).is_empty() && !same.ai_menu
+    let default_row = av_panel().child("models").child("list").child("default").child("pick")
+    assert press(s, default_row) == [Msg.DraftAi { ai: av_ai("builtin", "", "", "high") }]
+}
+
+test "OpenCode offers an effort only for a model, and a failed list says why and keeps the old one" {
+    let s = av_state(av_config("opencode"), a_task("t1"))
+    assert update(mut s, .OpenAiMenu) == [.ListHarness { harness: "opencode" }]
+    let glm = hades.engine.HarnessModel { provider: "opencode-go", id: "glm-5.3", name: "GLM-5.3", efforts: ["low", "max"] }
+    s.harness_listed("opencode", [glm.clone()], "")
+    assert ai_efforts(s, av_ai("opencode")).is_empty()
+    assert ai_efforts(s, av_ai("opencode", "opencode-go", "glm-5.3")) == ["low", "max"]
+    s.harness_listed("opencode", [], "OpenCode gave no models.")
+    assert ai_models(s, "opencode") == [glm]
+    assert says(s, av_panel().child("models").child("note")).contains("gave no models")
+}
+
+test "a long list can be searched by name, ID or service" {
+    let all: Vec<hades.engine.HarnessModel> = [hades.engine.HarnessModel { provider: "openrouter", id: "x/m$i", name: "Model $i" } for i in 0..100u64]
+    all.push(hades.engine.HarnessModel { provider: "opencode-go", id: "glm-5.3", name: "GLM-5.3" })
+    assert ai_found(all, "").len() == 101u64
+    let hit = ai_found(all, "go GLM")
+    assert hit.len() == 1u64 && hit[0].id == "glm-5.3"
+    let s = State { ai_menu: true, ai_draft: av_ai("pi"), ..av_state(av_config("pi"), a_task("t1")) }
+    s.harness_listed("pi", all, "")
+    assert says(s, av_panel().child("models").child("note")).contains("60 of 101")
+    let _ = update(mut s, .SearchAi { text: "nothing like it" })
+    assert says(s, av_panel().child("models").child("note")).contains("No model matches")
+}
+
+test "the picker refuses finished tasks and tasks waiting on a permission question" {
+    let c = av_config("builtin")
+    let done = hades.core.Task { status: .Merged, ..a_task("t1") }
+    let asking = hades.core.Task { station: .Build, status: .WaitingForPerson, network_asked: "npm ci", ..a_task("t1") }
+    for t in [done.clone(), asking.clone()] {
+        assert !ai_can_switch(t)
+        let s = av_state(c.clone(), t.clone())
+        assert update(mut s, .OpenAiMenu).is_empty() && !s.ai_menu
+        let late = State { ai_menu: true, ai_draft: av_ai("codex"), ..s.clone() }
+        assert update(mut late, .UseAi).is_empty()
+    }
+}
+
+test "the picker stays inside the window above the message box at both sizes" {
+    let c = av_config("builtin".clone())
+    let t = hades.core.Task { status: .Running, ..a_task("t1") }
+    let s = State { ai_menu: true, ai_draft: av_ai("codex", "chatgpt", "m0"), ..av_state(c, t) }
+    // The tallest it gets: a search field, a full list and two rows of efforts.
+    s.harness_listed("codex", [
+        hades.engine.HarnessModel { provider: "chatgpt", id: "m$i", name: "Model $i", efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] }
+        for i in 0..20u64
+    ], "")
+    let sizes: Vec<(f32, f32)> = [(1360.0, 860.0), (1080.0, 700.0)]
+    for size in sizes {
+        let vw: f32 = size.0
+        let vh: f32 = size.1
+        let x = Shown { s: s.clone() }
+        let w = ui.Scene.open<Msg>(4096, vw, vh)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(x, mut sh, ui.OutlineText {}, av_show)
+        let .Some(panel) = w.rect_of(av_panel()) else { assert false; return }
+        let .Some(chip) = w.rect_of(av_chip()) else { assert false; return }
+        let .Some(msg) = w.rect_of(at(["main", "body", "session", "message"])) else { assert false; return }
+        assert panel.w > 0.0 && panel.h > 0.0
+        assert panel.x >= 0.0 && panel.y >= 0.0 && panel.x + panel.w <= vw && panel.y + panel.h <= vh
+        assert panel.y + panel.h <= msg.y + 0.6
+        assert chip.x >= msg.x && chip.x + chip.w <= msg.x + msg.w
+    }
+}
+
+test "a new task gets its own AI, which goes with it and does not stay for the next one" {
+    let s = State { screen: .NewTask, new_task: TaskDraft { repo: "/r", title: "Add\ndocs" }, ..av_state(av_config("builtin"), a_task("t1")) }
+    let button = at(["main", "new", "form", "title", "wish", "ai", "pick"])
+    let panel = at(["ai_panel", "center", "middle", "panel"])
+    assert says(s, button).contains("Built in, Per-teammate models")
+    assert press(s, button) == [Msg.OpenAiMenu]
+    assert update(mut s, .OpenAiMenu).is_empty() && s.ai_menu
+    assert press(s, panel.child("engine").child("choices").index(1).child("pick")) == [Msg.DraftAi { ai: av_ai("codex") }]
+    assert update(mut s, .DraftAi { ai: av_ai("codex") }) == [Command.ListHarness { harness: "codex" }]
+    s.harness_listed("codex", av_codex_models(), "")
+    let chosen = av_ai("codex", "chatgpt", "gpt-6-luna", "high")
+    let _ = update(mut s, .DraftAi { ai: chosen.clone() })
+    assert press(s, panel.child("end").child("use")) == [Msg.UseAi]
+    // The open task behind the form is not touched.
+    assert update(mut s, .UseAi).is_empty() && !s.ai_menu && s.new_task.ai == chosen
+    assert says(s, button).contains("Codex CLI, GPT-6-Luna") && says(s, button).contains("High")
+    let sent = update(mut s, .CreateTask)
+    assert sent.len() == 1 && sent[0] is .Create { title, ai, .. } && ai == chosen && title == "Add docs"
+    take_news(mut s, .Created { task: "t9" })
+    assert s.new_task.ai == (hades.core.TaskAi {})
+}
+
+test "the usual program on a new task is no choice, and leaving the form closes the picker" {
+    let s = State { screen: .NewTask, ..av_state(av_config("codex"), a_task("t1")) }
+    let _ = update(mut s, .OpenAiMenu)
+    let _ = update(mut s, .UseAi)
+    assert s.new_task.ai == (hades.core.TaskAi {})
+    let _ = update(mut s, .OpenAiMenu)
+    let _ = update(mut s, .ShowSettings)
+    assert !s.ai_menu
+}

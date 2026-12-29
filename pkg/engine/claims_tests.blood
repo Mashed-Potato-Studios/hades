@@ -1,0 +1,125 @@
+/// The project board: files taken before a build, tasks that wait and go on, surprises, and what planners are told.
+namespace hades.engine
+
+/// A second task in the rig's project, at Build with one file in its plan.
+priv fn cl_second(r: Rig, id: str, file: str) -> hades.core.Task needs { sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError } {
+    let pat = hades.core.person("pat")
+    let planner = hades.core.agent("planner")
+    let made = append("dev", id, pat, .TaskCreated { title: "Second", repo: r.lab.repo.clone(), base_branch: "main", base_commit: r.t.base_commit.clone(), local_network: false })?
+    let t = record("dev", hades.core.apply(.None, made)?, planner, .SpecSubmitted { goal: "g", criteria: ["c"], test_command: "true" })?
+    let t = record("dev", t, pat, .Approved { station: .Spec, commit: "" })?
+    record("dev", t, planner, .PlanSubmitted([hades.core.PlanStep { text: "s", files: [file.clone()], meets: [0] }]))?
+}
+
+priv fn cl_states(board: Vec<FileClaim>) -> Vec<str> { ["${c.task_id} ${c.state} ${c.path}" for c in board] }
+
+test "a task waits for a file another one has, costs nothing meanwhile, and builds on the merged version" {
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-claims")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let pat = hades.core.person("pat")
+        let t1 = drive("dev", r.w, r.t, staff("worker"), { _ => () })?.task
+        assert t1.station is .Merge && cl_states(file_board()?) == ["t1 held b.txt", "t1 held docs.txt"]
+
+        let t2 = cl_second(r, "t2", "./b.txt (new)")?
+        let w2 = open_workspace(r.lab.data, t2)?
+        let held = drive("dev", w2, t2, staff("quiet"), { _ => () })?
+        assert held.task.status is .Queued && held.task.tokens == 0u64 && held.task.events == t2.events + 1
+        // Asked again, it says so again, and the log and the test report count one wait.
+        assert drive("dev", w2, held.task, staff("quiet"), { _ => () })?.task.events == held.task.events
+        assert test_report()?.contains("Waited for a file: 1.")
+        assert held.waiting.contains("b.txt") && held.waiting.contains("Try it")
+        assert cl_states(file_board()?) == ["t1 held b.txt", "t2 wants b.txt", "t1 held docs.txt"] && files_came_free(file_board()?).is_empty()
+
+        // A planner of a third task hears about the file, and the task itself does not.
+        assert board_words(t2)?.contains("b.txt: being changed by the task") && board_words(t1)?.is_empty()
+
+        let _ = drive("dev", r.w, record("dev", t1, pat, .Approved { station: .Merge, commit: t1.head.clone() })?, staff("worker"), { _ => () })?
+        assert files_came_free(file_board()?) == ["t2"] && board_words(t2)?.contains("merged lately")
+        let went = drive("dev", w2, held.task, staff("quiet"), { _ => () })?.task
+        assert went.tokens > 0u64 && went.last_reason.contains("declined") && std.sys.Fs.exists("${w2.worktree}/b.txt")?
+        assert cl_states(file_board()?) == ["t2 held b.txt", "t1 merged b.txt", "t1 merged docs.txt"]
+        // What came with the base branch is not the task's own work.
+        assert commit_work(w2, work_since(w2, went)?, "none", builder())? is .None
+
+        let _ = record("dev", went, pat, .Cancelled("no"))?
+        assert cl_states(file_board()?) == ["t1 merged b.txt", "t1 merged docs.txt"]
+    }
+}
+
+test "an agent that turns to a taken file stops before it writes, and a person can let it build anyway" {
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-claims")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        assert claim_files(r.t, ["b.txt"])?.is_empty()
+        let t2 = cl_second(r, "t2", "other.txt")?
+        let w2 = open_workspace(r.lab.data, t2)?
+        let held = drive("dev", w2, t2, staff("worker"), { _ => () })?
+        assert held.task.status is .Queued && held.waiting.contains("b.txt") && !std.sys.Fs.exists("${w2.worktree}/b.txt")?
+        assert load("t2")?.any { e => e.body is .FilesAwaited { .. } }
+        // Asking again changes nothing and asks no model.
+        let again = drive("dev", w2, held.task, staff("worker"), { _ => () })?.task
+        assert again.tokens == held.task.tokens
+        build_anyway(again)?
+        assert drive("dev", w2, again, staff("worker"), { _ => () })?.task.station is .Merge
+    }
+}
+
+test "files are taken all or none, a circle of waiting tasks breaks, and patterns claim nothing" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        open_store()?
+        let a = hades.core.Task { id: "a", title: "A", repo: "/r", base_branch: "main", base_commit: "b0" }
+        let b = hades.core.Task { id: "b", ..a.clone() }
+        let far = hades.core.Task { id: "far", repo: "/other", ..a.clone() }
+        assert claim_files(a, ["x", "`x`", "src/", "*.ts", ""])?.is_empty()
+        assert cl_states(claim_files(b, ["y", "x"])?) == ["a held x"]
+        assert cl_states(file_board()?) == ["a held x", "b wants x"]
+        assert claim_files(far, ["x"])?.is_empty()
+        // Now b has y and waits for x. Were a to wait for y as well, neither would ever go on.
+        assert claim_files(b, ["y"])?.is_empty() && claim_files(b, ["x"])?.len() == 1u64
+        assert claim_files(a, ["y"])?.is_empty()
+    }
+}
+
+priv const CL_SURPRISE: str = r#"#!/bin/sh
+printf 'mine\n' > b.txt
+sleep 20
+"#
+
+test "a program that edits on its own is stopped soon after it changes a taken file" {
+    provide { OpenCodeLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-claims")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        let r = make_rig(root.clone(), "true")?
+        assert claim_files(r.t, ["b.txt"])?.is_empty()
+        let t2 = cl_second(r, "t2", "other.txt")?
+        let w2 = open_workspace(r.lab.data, t2)?
+        let fake = opencode_script(root.clone(), "surprise.sh", CL_SURPRISE, "$root/args".clone())?
+        let cfg = Settings {
+            agents: [Agent { id: "builder".clone(), model: ModelRef { api: .Responses, base_url: "".clone(), model: "m".clone(), key: "".clone() } }],
+            harness: "opencode".clone(), opencode_path: fake
+        }
+        let from = std.sys.Clock.now()
+        let held = drive("dev", w2, t2, cfg, { _ => () })?
+        assert std.sys.Clock.now() - from < 15_000_000_000u64
+        assert held.task.status is .Queued && held.waiting.contains("b.txt")
+    }
+}
+
+@target(os: "macos")
+test "a command keeps downloads in the project's shared folder, but never a .git there" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        for d in ["wt", "home", "store"] { std.sys.Fs.make_dir_all("$root/$d")? }
+        let p = SandboxPolicy { worktree: "$root/wt", private_dir: "$root/home", store_dir: "$root/store" }
+        let end = run_sandboxed(p, "mkdir -p \"$$PNPM_HOME\" && echo x > \"$$PNPM_HOME/a\" && test -n \"$$npm_config_cache\" && ! mkdir $root/store/.git && ! touch $root/other", 20_000_000_000u64, { _ => true })?
+        assert end == .Exited(0) && std.sys.Fs.exists("$root/store/pnpm/a")?
+    }
+}

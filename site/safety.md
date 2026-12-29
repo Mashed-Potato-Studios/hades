@@ -7,7 +7,7 @@ Hades lets AI agents run commands on your computer. This page says what holds th
 ## What an agent cannot do
 
 - **Merge.** Only a person can. An agent cannot approve its own work either, and the tests are run by Hades, not by an agent.
-- **Change files outside its folder.** Each task has its own copy of the project and a private folder for temporary files. An agent that only plans or reviews cannot change the copy.
+- **Change files outside its folder.** Each task has its own copy of the project and a private folder for temporary files. On Mac and Linux the tasks of one project also share a folder for downloaded packages, so a command of one task could change a package that another task of the same project uses. An agent that only plans or reviews cannot change the copy.
 - **Read your files elsewhere.** Your home folder, your documents and your SSH keys stay closed.
 - **Use the internet by itself.** It asks. You see the exact command and allow it once, or refuse.
 - **Get your keys from Hades.** Keys stay in your computer's key storage. They are not passed to an agent's commands, and Hades removes them from its logs.
@@ -15,7 +15,7 @@ Hades lets AI agents run commands on your computer. This page says what holds th
 
 Your system enforces the rules about files and network, not the agent's good will. On a Mac it is Apple's sandbox, on Linux it is bubblewrap, and on Windows it is an AppContainer. If that cannot start, the command does not run.
 
-This applies to the built-in harness. The optional Codex CLI and OpenCode CLI harnesses are different: they run outside Hades's command sandbox, so Hades's file, network and approval rules do not wrap the CLI process. Codex applies its own `read-only` or `workspace-write` sandbox; OpenCode runs with `--auto` and its own permissions. Each gets a temporary copy of its own login record with user config, plugins and hooks left out, but it can still read files your account can read. Use them only when you accept that boundary; the built-in harness remains the default.
+This applies to the built-in harness. The optional Codex CLI, OpenCode CLI and Pi CLI harnesses are different: whether chosen as the default in Settings or picked from a task's message box, they run outside Hades's command sandbox, so Hades's file, network and approval rules do not wrap the CLI process. Codex applies its own `read-only` or `workspace-write` sandbox; OpenCode runs with `--auto` and its own permissions. Pi has no sandbox at all: it gets no shell and no way to change files except at Build, where its commands can reach anything your account can. Codex and OpenCode each get a temporary copy of their own login record; Pi uses its login in place. User plugins and hooks are left out, but each can still read files your account can read. Use them only when you accept that boundary; the built-in harness remains the default.
 
 ## What it still can do
 

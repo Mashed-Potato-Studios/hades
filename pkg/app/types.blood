@@ -49,24 +49,27 @@ pub struct Config {
     pub designer: Option<RoleModel> = .None
     /// How many tasks may run at once. 0 is no limit, here and in the next one and in `tokens`.
     pub at_once: u64 = 0
-    /// The most tokens the whole team may use in a day. At the limit nothing new starts; work
-    /// that has begun is finished.
+    /// The most tokens the whole team may use in a day. At the limit every task pauses.
     pub day_tokens: u64 = 0
-    /// Which program runs agents' turns: `builtin`, `codex` or `opencode`.
+    /// Which program runs agents' turns: `builtin`, `codex`, `opencode` or `pi`.
     pub harness: str = "builtin"
     /// A Codex CLI path override, or empty to find the bundled Mac app or `codex` on PATH.
     pub codex_path: str = ""
     /// An OpenCode CLI path override, or empty to find the user install or `opencode` on PATH.
     pub opencode_path: str = ""
+    /// A Pi CLI path override, or empty to find the user install or `pi` on PATH.
+    pub pi_path: str = ""
     /// Whether the limits are the person's own. Until version 0.1.7 Hades set some by itself.
     pub own_limits: bool = false
+    /// Whether the safe limits were filled in once. An empty limit after that is the person's own choice.
+    pub safe_limits: bool = false
     /// The account server older versions let people type in Settings. Kept only so old settings files still read.
     pub server: str = ""
     /// Which new versions this Hades takes: `preview`, or `nightly` with an invite for them.
     pub channel: str = "preview"
     /// The window's palette: system, dark, light, oled, nord, dracula, gruvbox or tokyo.
     pub theme: str = "dark"
-    /// Whether Hades looks for a new version by itself, once a day.
+    /// Whether Hades looks for a new version by itself, every hour.
     pub look_for_versions: bool = true
     /// Setup asked for an invite link until version 0.1.8. Kept so that saved settings still read.
     pub skip_link: bool = false
@@ -138,16 +141,24 @@ pub enum Ask {
 pub enum Command {
     /// Show this task: its log, then its change.
     Open { task: str }
-    Create { repo: str, title: str, branch: str, local_network: bool, permits: hades.core.Permits = hades.core.Permits {}, may_split: bool = false }
+    Create { repo: str, title: str, branch: str, local_network: bool, permits: hades.core.Permits = hades.core.Permits {}, may_split: bool = false, ai: hades.core.TaskAi = hades.core.TaskAi {} }
     Approve { task: str, station: hades.core.Station, commit: str }
     Reject { task: str, station: hades.core.Station, reason: str }
     /// The person asked the agent to say something, and may have pointed at an element.
     Say { task: str, text: str, picked: Option<Picked> = .None }
+    /// The person chose the AI run option for one task from its message box.
+    ChooseAi { task: str, ai: hades.core.TaskAi }
+    /// The AI picker wants to know which models a program outside Hades can run.
+    ListHarness { harness: str }
+    /// Writes the test report for the window.
+    MakeReport
     Pause { task: str }
     Resume { task: str }
     /// The worktree is kept if it holds changes, and the desk answers `AskRemove`.
     Cancel { task: str }
     RemoveWorktree { task: str }
+    /// The task builds without waiting for the files another one has.
+    BuildAnyway { task: str }
     /// Makes the person, or the usual agent, the owner of the task's station.
     TakeOver { task: str }
     HandBack { task: str }
@@ -223,7 +234,7 @@ pub enum Command {
     /// The task whose uncommitted work is on screen, or empty when none is.
     WatchWork { task: str }
     /// Starts a goal. Its planner answers with parts, and nothing else starts before the person approves them.
-    CreateGoal { repo: str, title: str, branch: str, local_network: bool, permits: hades.core.Permits = hades.core.Permits {} }
+    CreateGoal { repo: str, title: str, branch: str, local_network: bool, permits: hades.core.Permits = hades.core.Permits {}, ai: hades.core.TaskAi = hades.core.TaskAi {} }
     /// The person's own version of a goal's parts, while the list waits for them.
     SubmitParts { task: str, parts: Vec<hades.core.Part> }
     /// Approves the specs of several parts of one goal, each only if it is still what the person saw.
@@ -256,6 +267,8 @@ pub enum News {
     Listed { provider: str, models: Vec<hades.connect.Listed>, why: str }
     /// A role's model was tried. Empty `why` means that it works.
     Checked { role: Role, why: str }
+    /// What an outside program can run. `why` says why there is nothing.
+    HarnessListed { harness: str, models: Vec<hades.engine.HarnessModel>, why: str }
     /// The new task is in the log.
     Created { task: str }
     /// `added` holds only the events recorded since the last news of this task.
@@ -285,6 +298,10 @@ pub enum News {
     /// Why a task cannot go on until the person does something outside Hades. Empty clears it.
     Waiting { task: str, text: str }
     AskRemove { task: str }
+    /// Which task has or wants which file, in every project.
+    Board { files: Vec<hades.engine.FileClaim> }
+    /// The test report the window asked for.
+    Report { text: str }
     /// The projects and the one on show.
     Places { places: Workspaces }
     /// Everything saved has been sent.
@@ -317,10 +334,16 @@ pub enum News {
 /// Work for the errands thread, which does one job at a time. Tasks go over the floor instead.
 @derive(Eq, Show)
 pub enum Job {
-    /// Removes a cancelled task's worktree. Without `force`, only if it holds no changes.
+    /// Removes a cancelled or merged task's worktree and private folder. Without `force`, a cancelled
+    /// one's only if it holds no changes.
     Clean { task: str, force: bool }
     Check { role: Role }
+    ListModels { harness: str }
 }
+
+/// The models an outside program offers. The old ones stay on show while it is asked again.
+@derive(Eq, Show)
+pub struct HarnessList { pub harness: str, pub models: Vec<hades.engine.HarnessModel> = [], pub why: str = "", pub loading: bool = false }
 
 @derive(Copy, Eq, Show)
 pub enum Screen { Splash, Setup, Stopped, Line, NewTask, Settings, Notebook }
@@ -357,7 +380,7 @@ pub struct Stopped { pub why: str = "", pub file: str = "" }
 pub enum WishKind { Open, One, Goal }
 
 @derive(Eq, Show)
-pub struct TaskDraft { pub repo: str = "", pub title: str = "", pub branch: str = "main", pub local_network: bool = false, pub kind: WishKind = .Open, pub level: Option<Level> = .None }
+pub struct TaskDraft { pub repo: str = "", pub title: str = "", pub branch: str = "main", pub local_network: bool = false, pub kind: WishKind = .Open, pub level: Option<Level> = .None, pub ai: hades.core.TaskAi = hades.core.TaskAi {} }
 
 /// One step of a plan a person writes. `files` and `meets` are lists with commas; criteria count from 1.
 @derive(Eq, Show)
@@ -456,6 +479,12 @@ pub struct State {
     /// The agent whose model menu is open, and the row the arrow keys are on.
     pub menu: Option<Role> = .None
     pub menu_at: u64 = 0
+    /// Whether the AI picker in the message box is open.
+    pub ai_menu: bool = false
+    /// What is chosen in the picker but not used yet, and what its search field holds.
+    pub ai_draft: hades.core.TaskAi = hades.core.TaskAi {}
+    pub ai_search: str = ""
+    pub harness_lists: Vec<HarnessList> = []
     /// The agent whose face choices are open.
     pub face_menu: Option<Role> = .None
     /// Who-builds menu under the Build station: open with the arrow keys' row.
@@ -464,6 +493,13 @@ pub struct State {
     pub spot: Option<Spot> = .None
     /// The teammate whose card is open, and the task it was pressed at.
     pub peek: Option<Peek> = .None
+    /// The project board, and the file its panel was opened at. Empty is the board itself.
+    pub board: Vec<hades.engine.FileClaim> = []
+    pub board_open: Option<str> = .None
+    pub report: Report = Report {}
+    /// The fields behind `drafts.message` and `new_task.title`: their caret and what can be undone.
+    pub say: Option<WordsField> = .None
+    pub wish: Option<WordsField> = .None
     /// The provider whose disconnecting has to be confirmed.
     pub ask_disconnect: str = ""
     /// Who is signed in to ChatGPT, or empty.
@@ -483,6 +519,8 @@ pub struct State {
     pub photos: Vec<PersonPhoto> = []
     /// The teammates' portraits, by face from 1.
     pub faces: Vec<ui.ImageId> = []
+    /// The marks of the programs that run agents, in the order of `hades.core.HARNESSES`.
+    pub harness_marks: Vec<ui.ImageId> = []
     /// What the panels and tabs are doing right now.
     pub window: Panes = Panes {}
     /// Whether the person chose the open dock tool for this task.
@@ -578,6 +616,13 @@ pub enum Msg {
     // Centre pane. All of these are about the open task.
     DraftMessage { text: str }
     SendMessage
+    /// Opens or closes the AI picker beside the message box.
+    OpenAiMenu
+    CloseAiMenu
+    /// Chooses a program, a model or an effort in the picker. The task changes only with `UseAi`.
+    DraftAi { ai: hades.core.TaskAi }
+    SearchAi { text: str }
+    UseAi
     /// Opens or closes one criterion's card in the live spec.
     ToggleSpecItem { at: u64 }
     /// Puts a failed tool step into the message box so the person can send it.
@@ -602,6 +647,11 @@ pub enum Msg {
     /// Shows what a teammate is doing. `who` is its ID.
     Peek { task: str, who: str }
     ClosePeek
+    /// Opens the project board, at one file or at none.
+    ShowBoard { path: str }
+    CloseBoard
+    Report(ReportMsg)
+    BuildAnyway { task: str }
     /// Opens the task of the card and puts the caret into the message box.
     MessageMate
     FinishBuild

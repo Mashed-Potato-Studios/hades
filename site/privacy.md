@@ -14,13 +14,15 @@ Short version: Hades works on your computer. It sends your code to the model ser
 | You put a project or a task on GitHub | GitHub | The commits and the text you saw before you pressed |
 | You look at a pull request | GitHub | A request for its content and for the pictures of the people in it |
 | You copy a project from the internet | The address you gave | What Git sends to fetch it |
-| Hades checks for preview updates once a day | This site | A request for the version list. Older versions and invited nightly builds may also send your invite link. |
+| Hades checks for preview updates every hour | This site | A request for the version list. Older versions and invited nightly builds may also send your invite link. |
 | You open a page in the Browser tool | That page | What every browser sends |
 | You allow a command to use the internet | Wherever the command goes | Whatever the command sends |
 
 Requests to a model say that they come from Hades. What a service keeps, and whether it learns from it, is up to that service. Read its terms, above all for free models.
 
 Hades has no counting, no advertising and no reports that send themselves.
+
+**Settings → More → Test report** shows counts, times and tokens of your tasks, the names of the models you switched to, and how often Hades ended unexpectedly. It has no code, file names, project names, messages or keys. Hades never sends it: you copy it and send it yourself, if you want to. After a week Hades reminds you once that it is there.
 
 ## Accounts and GitHub
 

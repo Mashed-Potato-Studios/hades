@@ -1,0 +1,112 @@
+/// The project board in the sidebar and its panel, and the sidebar's stations.
+namespace hades.app
+
+priv fn bd_state() -> State {
+    let one = hades.core.Task { title: "Weather API", station: .Build, status: .Running, ..a_task("t1") }
+    let two = hades.core.Task { title: "Dark map", station: .Build, status: .Queued, owners: [hades.core.StationOwner { station: .Build, owner: hades.core.agent("back_end") }], ..a_task("t2") }
+    let old = hades.core.Task { title: "Tide cache", station: .Merge, status: .Merged, ..a_task("t3") }
+    let c = hades.engine.FileClaim { repo: "/r", path: "src/config.ts", task_id: "t1", state: "held", at_ms: 1 }
+    State {
+        tasks: [one, two, old], open: "t1"
+        board: [
+            hades.engine.FileClaim { path: "src/app.ts", ..c.clone() }, c.clone(), hades.engine.FileClaim { task_id: "t2", state: "wants", ..c.clone() },
+            hades.engine.FileClaim { path: "src/tide.ts", task_id: "t3", state: "merged", ..c.clone() },
+        ]
+        ..a_state()
+    }
+}
+
+test "the board names who has a file, who waits for it and what is free, waiting ones first" {
+    let s = bd_state()
+    let rows = board_rows(s)
+    assert [r.path.clone() for r in rows] == ["src/config.ts", "src/app.ts", "src/tide.ts"]
+    let team = s.team()
+    let (has, waits) = (team.name(hades.core.agent("builder")), team.name(hades.core.agent("back_end")))
+    assert rows[0].short == "$waits waits for $has" && rows[0].waiter == "t2" && rows[0].next.contains("Dark map")
+    assert rows[1].short == "$has is working on it" && rows[1].about.contains("Weather API")
+    assert rows[2].merged && rows[2].short == "Merged, free to use"
+    assert board_counts(rows) == "2 in use, 1 waiting"
+    assert says(s, at(["tasks", "list"]).index(2).index(1).child("open")).contains("Waiting for a file")
+}
+
+test "the sidebar shows the board only while somebody works, and a press opens and closes its panel" {
+    let s = bd_state()
+    let row = at(["tasks", "board"]).index(0).child("open")
+    assert press(s, row) == [Msg.ShowBoard { path: "src/config.ts" }]
+    assert press(s, at(["tasks", "board", "head", "open"])) == [Msg.ShowBoard { path: "" }]
+    let quiet = State { board: [s.board[3].clone()], ..s.clone() }
+    assert says(quiet, at(["tasks", "board", "head", "open"])) == ""
+    let panel: Vec<str> = ["board_panel", "center", "middle", "panel"]
+    let closed = at(panel)
+    assert says(s, closed.child("title")) == ""
+    assert s.board_msg(.ShowBoard { path: "src/config.ts" }).is_empty() && s.board_open == .Some("src/config.ts")
+    assert press(s, closed.child("buttons").child("close")) == [Msg.CloseBoard]
+    assert press(s, closed.child("list").index(0).child("line").child("words").child("anyway")) == [Msg.BuildAnyway { task: "t2" }]
+    assert s.board_msg(.BuildAnyway { task: "t2" }) == [Command.BuildAnyway { task: "t2" }]
+    let _ = s.board_msg(.CloseBoard)
+    assert s.board_open is .None
+}
+
+test "a merged task leaves no worktree and no private folder, and its branch stays" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let events = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move events)
+        let go = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move go)
+        let (repo, dir, base) = lt_setup(tmp.path(), "worker", 2u64, 0u64)?
+        let _ = lt_at_build(lt_add(repo, base, "m1", "One", "")?)?
+        let w = new_wires()
+        scope {
+            let desk = fork { desk_part(dir, w) ?? false }
+            let job = fork { lt_worker(dir, w, events, go) ?? false }
+            let errands = fork { lt_errands(dir, w, events, go) ?? false }
+            assert lt_wait("m1", .Merge, .WaitingForPerson, 8_000u64)
+            let _ = w.commands.try_send(.Approve { task: "m1", station: .Merge, commit: lt_task("m1").head.clone() })
+            assert lt_wait("m1", .Merge, .Merged, 8_000u64)
+            let end = std.sys.Clock.now() + 8_000_000_000u64
+            while (std.sys.Fs.exists("$dir/private/m1") ?? false) && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(20)) }
+            assert !(std.sys.Fs.exists("$dir/worktrees/m1") ?? false) && !(std.sys.Fs.exists("$dir/private/m1") ?? false)
+            assert hades.engine.git_asks(hades.engine.repo_place(repo), ["show-ref", "--verify", "--quiet", "refs/heads/hades/m1"]) ?? false
+            let _ = w.commands.try_send(.Quit)
+            w.news.close()
+            assert desk.join_ok()
+            assert job.join_ok()
+            assert errands.join_ok()
+        }
+        drop_wires(move w)
+    }
+}
+
+test "a task that waited for a file goes on by itself once the other one is merged" {
+    provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let events = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move events)
+        let go = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move go)
+        let (repo, dir, base) = lt_setup(tmp.path(), "worker", 2u64, 0u64)?
+        let _ = lt_at_build(lt_add(repo, base, "m1", "A", "")?)?
+        let _ = lt_at_build(lt_add(repo, base, "m2", "B", "")?)?
+        let w = new_wires()
+        scope {
+            let desk = fork { desk_part(dir, w) ?? false }
+            let job = fork { lt_worker(dir, w, events, go) ?? false }
+            let errands = fork { lt_errands(dir, w, events, go) ?? false }
+            assert lt_wait("m1", .Merge, .WaitingForPerson, 8_000u64)
+            assert lt_task("m2").status is .Queued && lt_task("m2").tokens == 0u64
+            let _ = w.commands.try_send(.Approve { task: "m1", station: .Merge, commit: lt_task("m1").head.clone() })
+            assert lt_wait("m1", .Merge, .Merged, 8_000u64)
+            assert lt_wait("m2", .Merge, .WaitingForPerson, 8_000u64)
+            assert std.sys.Fs.exists("$dir/worktrees/m2/a.txt") ?? false
+            let _ = w.commands.try_send(.Quit)
+            w.news.close()
+            assert desk.join_ok()
+            assert job.join_ok()
+            assert errands.join_ok()
+        }
+        drop_wires(move w)
+    }
+}

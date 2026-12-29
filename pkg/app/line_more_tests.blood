@@ -1,7 +1,7 @@
 /// More line thread tests: closing, the daily limit, Clean, recovery and several writers.
 namespace hades.app
 
-test "Hades closes while two tasks work, and both are paused" {
+test "Hades closes while two tasks work and one waits, and all are paused" {
     provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -12,6 +12,7 @@ test "Hades closes while two tasks work, and both are paused" {
         let (repo, dir, base) = lt_setup(tmp.path(), "slow", 2u64, 5_000_000u64)?
         let _ = lt_add(repo, base, "p1", "One", "planner")?
         let _ = lt_add(repo, base, "p2", "Two", "back_end")?
+        let _ = lt_add(repo, base, "p3", "Three", "designer")?
         let w = new_wires()
         scope {
             let desk = fork { desk_part(dir, w) ?? false }
@@ -20,19 +21,20 @@ test "Hades closes while two tasks work, and both are paused" {
             jobs.push_linear(fork { lt_errands(dir, w, events, go) ?? false })
             assert lt_wait("p1", .Spec, .Running, 8_000u64)
             assert lt_wait("p2", .Spec, .Running, 8_000u64)
+            assert lt_task("p3").status is .Queued
             let _ = w.commands.try_send(.Quit)
             assert desk.join_ok()
             for j in move jobs { assert std.tasks.Task.join_ok<bool>(move j) }
         }
         drop_wires(move w)
-        for id in ["p1", "p2"] {
+        for id in ["p1", "p2", "p3"] {
             let t = lt_task(id)
             assert t.status is .Paused && t.last_reason == "Hades was closed."
         }
     }
 }
 
-test "the daily limit lets tasks at work finish and pauses a new one before it asks" {
+test "the daily limit pauses tasks at work and a new one before it asks" {
     provide { Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -42,11 +44,14 @@ test "the daily limit lets tasks at work finish and pauses a new one before it a
         defer std.sync.Channel.release(move go)
         let (repo, dir, base) = lt_setup(tmp.path(), "worker", 2u64, 1000u64)?
         let l1 = lt_at_build(lt_add(repo, base, "l1", "One", "")?)?
-        let l2 = lt_at_build(lt_add(repo, base, "l2", "Two", "")?)?
+        let l2 = lt_at_build(lt_add(repo, base, "l2", "Two", "")?, "b.txt")?
         let _ = lt_add(repo, base, "l3", "Three", "")?
         let pat = hades.core.person("dev")
         let _ = hades.engine.record("dev", l1, pat, .OwnerChanged { station: .Build, owner: hades.core.agent("builder") })?
         let _ = hades.engine.record("dev", l2, pat, .OwnerChanged { station: .Build, owner: hades.core.agent("back_end") })?
+        // Both write the same file, and this test is about two at work at the same time.
+        hades.engine.build_anyway(l1)?
+        hades.engine.build_anyway(l2)?
         // Almost at the daily limit, so the first two replies cross it.
         let seed = hades.engine.record("dev", lt_at_build(lt_add(repo, base, "seed", "Seed", "")?)?, hades.core.agent("builder"), .StationStarted(.Build))?
         let used = hades.engine.record("dev", seed, hades.core.agent("builder"), .TokensUsed { input: 989, output: 1 })?
@@ -57,11 +62,11 @@ test "the daily limit lets tasks at work finish and pauses a new one before it a
             let jobs: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
             for _ in 0..hades.core.MAX_AT_ONCE { jobs.push_linear(fork { lt_worker(dir, w, events, go) ?? false }) }
             jobs.push_linear(fork { lt_errands(dir, w, events, go) ?? false })
-            assert lt_wait("l1", .Merge, .WaitingForPerson, 8_000u64)
-            assert lt_wait("l2", .Merge, .WaitingForPerson, 8_000u64)
-            assert !lt_has_paused("l1") && !lt_has_paused("l2")
+            assert lt_wait("l1", .Build, .Paused, 8_000u64)
+            assert lt_wait("l2", .Build, .Paused, 8_000u64)
             assert lt_wait("l3", .Spec, .Paused, 8_000u64)
-            let sentence = "The team used today's limit of 1,000 tokens, so nothing new starts. Resume to start this anyway, or resume it tomorrow."
+            let sentence = "The team used today's limit of 1,000 tokens, so work stops here. Resume to let this task go on anyway, or resume it tomorrow."
+            for id in ["l1", "l2"] { assert lt_task(id).last_reason == sentence }
             assert lt_task("l3").last_reason == sentence && lt_task("l3").tokens == 0u64
             let _ = w.commands.try_send(.Resume { task: "l3" })
             assert lt_wait("l3", .Spec, .WaitingForPerson, 8_000u64)

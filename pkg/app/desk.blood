@@ -43,6 +43,9 @@ struct Desk {
     base_moved: bool
     /// What the window was last sent of the notebook.
     notebook_mark: str = ""
+    /// The files last sent to the window, and when the board was last read.
+    board: Vec<hades.engine.FileClaim> = []
+    board_asked: u64 = 0
 }
 
 pub struct Wires {
@@ -142,7 +145,7 @@ priv fn Desk.find(d: Desk, id: str) -> hades.core.Task fails { hades.core.RuleEr
     fail .NotCreated
 }
 
-priv fn Desk.me(d: Desk) -> hades.core.Actor { hades.core.person(d.config.device) }
+fn Desk.me(d: Desk) -> hades.core.Actor { hades.core.person(d.config.device) }
 
 priv fn Desk.note(d: Desk, id: str, body: hades.core.Body) needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
     let _ = hades.engine.record(d.config.device, d.find(id)?, d.me(), body)?
@@ -164,7 +167,7 @@ fn Desk.tell_open(d: Desk, w: Wires) {
 }
 
 /// Creates a task or a goal, opens it, and puts its planner on the floor.
-priv fn Desk.create(mut d: Desk, w: Wires, repo: str, title: str, branch: str, local_network: bool, kind: WishKind, permits: hades.core.Permits) needs { Desking } fails { sql.Error, std.sys.IoError, hades.engine.GitError, hades.engine.StoreError, hades.core.RuleError } {
+priv fn Desk.create(mut d: Desk, w: Wires, repo: str, title: str, branch: str, local_network: bool, kind: WishKind, permits: hades.core.Permits, ai: hades.core.TaskAi) needs { Desking } fails { sql.Error, std.sys.IoError, hades.engine.GitError, hades.engine.StoreError, hades.core.RuleError } {
     let real = hades.engine.find_repo(repo)?
     let place = hades.engine.repo_place(real)
     if !hades.engine.git_asks(place, ["rev-parse", "--verify", "--quiet", "HEAD"])? {
@@ -188,6 +191,7 @@ priv fn Desk.create(mut d: Desk, w: Wires, repo: str, title: str, branch: str, l
     let made = hades.engine.append(d.config.device, id, d.me(), body)?
     let t = desk_permit(d, hades.core.apply(.None, made)?, permits)?
     if kind is .Open { t = hades.engine.record(d.config.device, t, d.me(), .SplitAllowed(true))? }
+    if ai != (hades.core.TaskAi {}) { t = hades.engine.record(d.config.device, t, d.me(), .AiChosen { ai: ai.clone() })? }
     d.open = id.clone()
     d.shown = ""
     d.tell_open(w)
@@ -228,7 +232,7 @@ priv fn Desk.finish_build(d: Desk, w: Wires, id: str) needs { Desking } fails { 
     let t = d.find(id)?
     hades.core.require(t.station is .Build && is_mine(t), .WrongActor)?
     let place = hades.engine.open_workspace(d.dir, t)?
-    let since = if t.head.is_empty() { t.base_commit.clone() } else { t.head.clone() }
+    let since = hades.engine.work_since(place, t)?
     match hades.engine.commit_work(place, since, t.title, d.me())? {
         .Some(c) => d.decide(w, id, .Committed(c.clone()))?
         .None => tell(w, .Problem("Nothing in the worktree has changed yet: ${place.worktree}"))
@@ -486,7 +490,7 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
             let repo = [t.repo.clone() for t in d.tasks if t.id == task]
             if repo.len() > 0 { d.visit(w, repo[0], "", task)? }
         }
-        .Create { repo, title, branch, local_network, permits, may_split } => d.create(w, repo, title, branch, local_network, if may_split { .Open } else { .One }, permits)?
+        .Create { repo, title, branch, local_network, permits, may_split, ai } => d.create(w, repo, title, branch, local_network, if may_split { .Open } else { .One }, permits, ai)?
         .Approve { task, station, commit } => d.decide(w, task, .Approved { station, commit: commit.clone() })?
         .Reject { task, station, reason } => d.decide(w, task, .Rejected { station, reason: reason.clone() })?
         .Say { task, text, picked } => {
@@ -502,11 +506,22 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
                 if t.status is .Paused { d.decide(w, task, .Resumed(""))? }
             }
         }
+        .ChooseAi { task, ai } => {
+            let t = d.find(task)?
+            let next = hades.engine.record(d.config.device, t, d.me(), .AiChosen { ai: ai.clone() })?
+            // A running station became queued when the choice changed; let the line start it with the new AI.
+            if next.status is .Queued { go_on(w, next) }
+        }
         .Pause { task } => d.note(task, .Paused("Stopped by you."))?
         .Resume { task } => d.decide(w, task, .Resumed(""))?
         .Cancel { task } => {
             d.note(task, .Cancelled("Cancelled by you."))?
             give(w, .Clean { task: task.clone(), force: false })
+        }
+        .BuildAnyway { task } => {
+            let t = d.find(task)?
+            hades.engine.build_anyway(t)?
+            if t.status is .Queued { go_on(w, t) }
         }
         .RemoveWorktree { task } => give(w, .Clean { task: task.clone(), force: true })
         .TakeOver { task } => d.note(task, .OwnerChanged { station: d.find(task)?.station, owner: d.me() })?
@@ -554,6 +569,8 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
             tell(w, .Notice("Settings saved."))
         }
         .CheckRole { role } => give(w, .Check { role })
+        .MakeReport => tell(w, .Report { text: make_report(d.dir, d.config)? })
+        .ListHarness { harness } => give(w, .ListModels { harness: harness.clone() })
         .SetYou { name, color } => d.adopt(w, Config { name: name.clone(), color, ..d.config.clone() })?
         .KeepProjectsFolder { folder } => d.adopt(w, Config { projects_folder: folder.clone(), ..d.config.clone() })?
         .SkipStep { step } => match step {
@@ -602,7 +619,7 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
             let watch = if task == d.open { task.clone() } else { "" }
             tell_work(w, .Watch { task: watch })
         }
-        .CreateGoal { repo, title, branch, local_network, permits } => d.create(w, repo, title, branch, local_network, .Goal, permits)?
+        .CreateGoal { repo, title, branch, local_network, permits, ai } => d.create(w, repo, title, branch, local_network, .Goal, permits, ai)?
         .SubmitParts { task, parts } => desk_submit_parts(d, task, parts)?
         .ApproveSpecs { specs } => desk_approve_specs(d, w, specs)?
         .RecordPull { task, person, body, why } => d.record_pull(w, task, person, body, why)?
@@ -670,6 +687,23 @@ priv fn say_notebook(mut d: Desk, w: Wires) needs { sql.Db } fails { sql.Error }
     tell(w, .Notebook { notes: hades.engine.list()? })
 }
 
+/// Tells the window which task has which file, and lets those go on whose files came free. Looks once a
+/// second at most.
+priv fn say_board(mut d: Desk, w: Wires) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.sys.Clock.now()
+    if d.board_asked > 0 && now < d.board_asked + 1_000_000_000u64 { return }
+    d.board_asked = now
+    let files = hades.engine.file_board()?
+    if files != d.board {
+        d.board = files.clone()
+        tell(w, .Board { files })
+    }
+    if d.fresh || !(d.board.any { c => c.state == "wants" }) { return }
+    for id in hades.engine.files_came_free(d.board) {
+        for t in d.tasks { if t.id == id && t.status is .Queued { go_on(w, t) } }
+    }
+}
+
 /// Tells the window the team's token count today, with each teammate's share, when it changed, never
 /// more than once a second.
 priv fn say_day(mut d: Desk, w: Wires) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
@@ -696,10 +730,13 @@ fn Desk.look(mut d: Desk, w: Wires) needs { Desking } fails { sql.Error, hades.e
         let added = hades.engine.load_after(id, since)?
         if added.len() == 0 { continue }
         changed = true
+        let was_open = known is .Some(k) && !k.is_finished()
         let tool_done = added.any { e => e.body is .ToolFinished { .. } }
         for e in added { known = .Some(hades.core.apply(known, e)?) }
         if known is .Some(t) {
             d.keep(t)
+            // The work is in the base branch now, and only takes up space here.
+            if was_open && t.status is .Merged { give(w, .Clean { task: t.id.clone(), force: false }) }
             tell(w, .TaskChanged { task: t.clone(), added })
             if t.id == d.open {
                 if tool_done { tell_work(w, .ToolDone { task: t.clone() }) }
@@ -718,6 +755,7 @@ fn Desk.look(mut d: Desk, w: Wires) needs { Desking } fails { sql.Error, hades.e
     }
     say_day(mut d, w)?
     say_notebook(mut d, w)?
+    say_board(mut d, w)?
 }
 
 priv fn Desk.keep(mut d: Desk, t: hades.core.Task) {
@@ -786,7 +824,9 @@ fn Desk.try_act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sql
 /// Stops the working agents, so nothing goes on unseen once the window is gone.
 priv fn Desk.pause_all(d: Desk) needs { sql.Db, std.sys.Clock } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
     for t in d.tasks {
-        if t.status is .Running || !t.network_asked.is_empty() || !t.permission_asked.is_empty() {
+        // One still waiting for its turn would otherwise start, and use tokens, at the next launch.
+        let waiting = t.status is .Queued && t.owner_of(t.station).kind is .Agent
+        if waiting || t.status is .Running || !t.network_asked.is_empty() || !t.permission_asked.is_empty() {
             try { d.note(t.id, .Paused("Hades was closed."))? } catch {
                 // It stopped or finished by itself just now.
                 hades.core.RuleError.TaskPaused | hades.core.RuleError.Finished => continue
@@ -807,6 +847,7 @@ pub fn run_desk(dir: str, config: Config, w: Wires) needs { Desking } fails { sq
     d.look(w)?
     d.find_places(w)
     tell(w, .Ready)
+    if report_due(dir)? { tell(w, .Notice("You have used Hades for a week. Settings, More, Test report shows what you can send us.")) }
     for t in d.tasks { if !t.is_finished() { go_on(w, t) } }
     loop {
         match w.commands.recv_timeout(LOOK_EVERY_NS) {

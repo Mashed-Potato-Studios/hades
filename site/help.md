@@ -43,7 +43,7 @@ Windows is a preview: running a project's app and looking at its pages inside Ha
 
 ## New versions
 
-Hades checks for signed preview updates once a day. If your installed version still asks for a link and you have never had one, install the current version from the [download page](/download/).
+Hades checks for signed preview updates when it starts and then every hour. When one is ready, a card at the foot of the sidebar offers it; **See what is new** lists the changes. If your installed version still asks for a link and you have never had one, install the current version from the [download page](/download/).
 
 When a version is ready, Hades says so below your tasks. **Restart to update** changes over. If agents are working, Hades waits for them first. If the new version does not start, you get the one before back, with your data as it was.
 
@@ -71,14 +71,29 @@ A Claude Pro or Max plan does not work here, because Anthropic does not allow it
 
 ### Codex CLI and OpenCode (preview)
 
-In **Settings → General → Agents run in**, you can choose **Codex CLI** or **OpenCode** instead of the built-in loop. The CLI then runs Spec, Plan, Build and Review with its own sign-in, context, tools and sandbox; Hades still owns the task, worktree, log, approvals, tests, review and merge.
+In **Settings → General → Agents run in**, you can choose **Codex CLI**, **OpenCode CLI** or **Pi CLI** as the default for new tasks instead of the built-in loop. On the new task form, the chip in the text box chooses the program, model and effort for that task; the parts of a goal use the same. For any task, the AI chip in its message box shows the logo of the program in use and switches between Built in, Codex, OpenCode, Pi and any model and effort they offer, on the fly, even mid-task; a running station stops and starts again with the new AI. The CLI runs Spec, Plan, Build and Review with its own sign-in, context and tools; Hades still owns the task, worktree, log, approvals, tests, review and merge.
 
 - The CLI must be installed and signed in. On a Mac Hades looks for the Codex CLI bundled with the ChatGPT app first; OpenCode is looked for at `~/.opencode/bin/opencode` and Homebrew locations, then PATH (`HADES_CODEX` and `HADES_OPENCODE` override either).
 - Neither CLI is inside Hades's command sandbox. Codex uses its `read-only` / `workspace-write` sandbox; OpenCode runs with `--auto`. Hades's network decisions, `.git` protection and approval popups do not wrap them. Read **Safety** before using these modes.
 - Notebook, page looks, subagents and Hades permission rules are not bridged into either CLI yet. Each station starts a fresh session.
-- Hades still enforces the task's token limit when the CLI reports usage, but a Codex turn or OpenCode step can overshoot before reporting it.
+- Hades still enforces the task's and the day's token limits when the CLI reports usage, but a Codex turn or OpenCode step can overshoot before reporting it, and each task at work can use what was left of the day when it started. A Codex run that you stop reports no usage.
 
-Agents use far more text than a chat does. Start with a small task and look at the cost at your service. In Settings you can limit the tokens for one task and for a whole day. When the day's limit is reached, nothing new starts, but work that has begun is finished.
+Agents use far more text than a chat does. Start with a small task and look at the cost at your service. Hades starts with limits: 1,000,000 tokens for one task, 2,500,000 for a whole day, and two tasks at once. You can change them in Settings; an empty field is no limit. At a limit the task pauses, also in the middle of its work, until you resume it. Resuming after the day's limit lets that task go on up to its own limit.
+
+## Several tasks in one project
+
+Each task works in its own copy of the project, so half-finished work never gets in another task's way. The **Project board** at the foot of the sidebar shows which teammate has which file. Press it for the whole list.
+
+- A task takes the files of its plan before it builds, and keeps them until it is merged or cancelled.
+- When two tasks need the same file, the second one waits without using tokens. It goes on by itself, from the merged version, when the first one is merged. **Build anyway** lets it go on at once; a clash is then sorted out at Merge.
+- When an agent turns to a file its plan did not name, Hades takes it or, if another task has it, stops the agent and lets it wait. Codex, OpenCode and Pi edit on their own, so Hades looks every few seconds and can only stop them just after.
+- Planners are told which files other tasks are changing or merged in the last day, so nobody writes the same thing twice.
+
+After a merge Hades removes the task's copy and its private folder, and keeps its branch.
+
+## Counting tokens
+
+Hades counts only its own tokens. It cannot see how much of your subscription is left or what other apps use, and text that a service remembers and reads again is not counted although it may cost a little. Set the day's limit to suit your plan.
 
 ## GitHub
 

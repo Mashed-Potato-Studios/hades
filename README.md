@@ -84,7 +84,7 @@ Agents' commands run in a Windows AppContainer with Git Bash. Running the app an
 
 Hades works without an account. GitHub sign-in is optional: **Settings → GitHub** uses GitHub's device flow with Hades' GitHub App for pull requests. See [docs/accounts.md](docs/accounts.md) and [docs/github.md](docs/github.md). Model access is separate and comes from the service you choose: OpenRouter, a ChatGPT plan, OpenCode, Claude with an API key, or your own server. You pay that service, and its key or sign-in is kept in your computer's key storage. See [docs/models.md](docs/models.md).
 
-**Codex CLI and OpenCode CLI (preview):** in **Settings → General → Agents run in** you can choose Codex CLI or OpenCode instead of the built-in loop. Hades keeps tasks, stations, rules, the log, approvals and commits, while the CLI runs each station with its own sign-in, tools and sandbox. Neither external CLI is wrapped by Hades's built-in command sandbox, and station tools such as notebook, page looks and subagents are not bridged yet. Read [docs/harnesses.md](docs/harnesses.md) before using one on work you need isolated.
+**Codex CLI, OpenCode CLI and Pi CLI (preview):** switch any task to Codex, OpenCode, Pi or a pinned model from the AI chip in its message box; **Settings → General → Agents run in** sets the default for new tasks. Hades keeps tasks, stations, rules, the log, approvals and commits, while the CLI runs each station with its own sign-in and tools. No external CLI is wrapped by Hades's built-in command sandbox, and station tools such as notebook, page looks and subagents are not bridged yet. Read [docs/harnesses.md](docs/harnesses.md) before using one on work you need isolated.
 
 `charon/` is a login kit in this repository and a workspace member. Some of its packages are used by Hades, but current Hades sign-in does not use Charon's accounts server, teams, or invites; Hades needs no accounts server. `charon/` is covered by the same MIT license for Hades-owned code. See [charon/README.md](charon/README.md), [docs/accounts.md](docs/accounts.md) and [docs/server.md](docs/server.md).
 
@@ -94,7 +94,7 @@ Hades works without an account. GitHub sign-in is optional: **Settings → GitHu
 - Read [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for the community expectations and how to report unacceptable behavior.
 - Report security problems privately as described in [SECURITY.md](SECURITY.md). Do not open a public issue for a vulnerability.
 - Maintainers preparing a public source release: see [docs/open-source-release.md](docs/open-source-release.md).
-- More documentation: [docs/agents.md](docs/agents.md) (agent profiles and permissions), [docs/harnesses.md](docs/harnesses.md) (Codex CLI and OpenCode CLI harnesses), [docs/notes.md](docs/notes.md) (Developer Notebook), [docs/skills.md](docs/skills.md) (project rules and skills).
+- More documentation: [docs/agents.md](docs/agents.md) (agent profiles and permissions), [docs/harnesses.md](docs/harnesses.md) (Codex, OpenCode and Pi CLI harnesses), [docs/notes.md](docs/notes.md) (Developer Notebook), [docs/skills.md](docs/skills.md) (project rules and skills).
 
 ## License
 

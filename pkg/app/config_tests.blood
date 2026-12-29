@@ -152,13 +152,13 @@ test "tasks at once and tokens a day for the team have their own limits" {
     }
 }
 
-test "an empty limit is no limit, and is shown as an empty field" {
+test "an empty limit is no limit and shown as an empty field, but a new install starts with limits" {
     let none = config_from(cfg_draft("60", "", "10", ""))?
     assert none.tokens == 0 && none.at_once == 0 && none.day_tokens == 0
     let shown = draft_of(none)
     assert shown.tokens == "" && shown.at_once == "" && shown.day_tokens == ""
     let fresh = default_config("mac-1")
-    assert fresh.tokens == 0 && fresh.at_once == 0 && fresh.day_tokens == 0
+    assert fresh.tokens == 1_000_000 && fresh.at_once == 2 && fresh.day_tokens == 2_500_000
 }
 
 test "check_config checks tasks at once and tokens a day" {
@@ -171,23 +171,23 @@ test "check_config checks tasks at once and tokens a day" {
     assert cfg_refused(Config { day_tokens: 1000000001, ..c.clone() }).contains("1000 to 1,000,000,000")
 }
 
-test "the limits Hades once set by itself go away, and those of the person stay" {
+test "a settings file without limits gets safe ones once, and those of the person stay" {
     provide { ConfigRig } {
         let tmp = std.r#test.TempDir.with_prefix("hades-old-limits")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let role = "{\"provider\":\"\",\"model\":\"\",\"instructions\":\"\"}"
-        let old = "{\"device\":\"mac-1\",\"providers\":[],\"planner\":$role,\"builder\":$role,\"reviewer\":$role,\"turns\":60,\"tokens\":1000000,\"command_minutes\":10,\"toolchains\":[]}"
+        let old = "{\"device\":\"mac-1\",\"providers\":[],\"planner\":$role,\"builder\":$role,\"reviewer\":$role,\"turns\":60,\"tokens\":0,\"command_minutes\":10,\"toolchains\":[],\"own_limits\":true}"
         std.sys.Fs.write_atomic(cfg_file(tmp.path()), old)?
         let c = load_config(tmp.path())?
-        assert c.tokens == 0 && c.at_once == 0 && c.day_tokens == 0 && c.own_limits
-        let saved = std.text.replace(old, "\"tokens\":1000000", "\"at_once\":2,\"day_tokens\":5000000,\"tokens\":2000000")
+        assert c.tokens == 1_000_000 && c.at_once == 2 && c.day_tokens == 2_500_000 && c.safe_limits
+        let saved = std.text.replace(old, "\"tokens\":0", "\"day_tokens\":7000,\"tokens\":2000000")
         std.sys.Fs.write_atomic(cfg_file(tmp.path()), saved)?
         let c = load_config(tmp.path())?
-        assert c.tokens == 2_000_000 && c.at_once == 0 && c.day_tokens == 0
-        // Whoever types the same numbers now means them.
-        save_config(tmp.path(), Config { tokens: 1_000_000, at_once: 2, day_tokens: 5_000_000, ..c.clone() })?
+        assert c.tokens == 2_000_000 && c.at_once == 2 && c.day_tokens == 7000
+        // Whoever empties a limit now means it.
+        save_config(tmp.path(), Config { tokens: 0, at_once: 0, day_tokens: 0, ..c.clone() })?
         let c = load_config(tmp.path())?
-        assert c.tokens == 1_000_000 && c.at_once == 2 && c.day_tokens == 5_000_000
+        assert c.tokens == 0 && c.at_once == 0 && c.day_tokens == 0
     }
 }
 
@@ -432,6 +432,14 @@ test "engine_settings leaves out roles without a key and keeps a local model wit
         assert s.agents[1].model.model == "qwen" && s.agents[1].model.key == ""
         assert s.agents[2].id == "back_end" && s.agents[2].model.model == "qwen" && s.agents[2].instructions == ""
         assert s.agents[3].id == "designer" && s.agents[3].model.model == "qwen"
+        // The full role list and every usable service travel too, so a task can switch its AI.
+        assert s.roles.len() == TEAM.len()
+        assert s.roles[0].id == "planner" && s.roles[0].provider == "p1" && s.roles[0].model == "claude-x" && s.roles[0].instructions == "Plan it."
+        assert s.roles[1].id == "builder" && s.roles[1].provider == "local" && s.roles[1].model == "qwen"
+        assert s.providers.len() == 3u64
+        assert s.providers[0].id == "p1" && s.providers[0].api is .Claude && s.providers[0].key == TEST_KEY
+        assert s.providers[1].id == "local" && s.providers[1].key == ""
+        assert s.providers[2].id == "spare" && s.providers[2].key == SPARE_KEY
     }
 }
 
@@ -573,19 +581,31 @@ test "effort is default, low, medium or high for every teammate and reaches the 
 test "Codex is a known harness and needs no API key or model to start" {
     let c = Config { harness: "codex", providers: [], ..default_config("mac-1") }
     assert cfg_refused(c.clone()) == ""
-    assert cfg_refused(Config { harness: "claude-code", ..c.clone() }).contains("builtin, codex or opencode")
+    assert cfg_refused(Config { harness: "claude-code", ..c.clone() }).contains("builtin, codex, opencode or pi")
     assert cfg_refused(Config { codex_path: "/tmp/codex\nbad", ..c.clone() }).contains("Codex CLI path")
     assert cfg_refused(Config { codex_path: "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex", ..c.clone() }) == ""
     assert role_works(c, .Planner, [])
     assert has_model(c, [])
     provide { ConfigRig } {
         let s = engine_settings(c)?
-        assert s.harness == "codex" && s.agents.len() == TEAM.len()
+        assert s.harness == "codex" && s.agents.len() == TEAM.len() && s.roles.len() == TEAM.len()
         assert s.agents[0].model.key == ""
         assert engine_settings(Config { harness: "builtin", ..default_config("mac-1") })?.agents.len() == 0
     }
 }
 
+
+test "Pi is a known harness and uses Pi's own names for services" {
+    let role = RoleModel { provider: "chatgpt", model: "gpt-6.2-sol", instructions: "" }
+    let c = Config { harness: "pi", providers: [Provider { id: "chatgpt", api: .Responses, base_url: "https://api.openai.com/v1" }], planner: role, ..default_config("mac-1") }
+    assert cfg_refused(c) == ""
+    assert cfg_refused(Config { pi_path: "/tmp/pi\nbad", ..c.clone() }).contains("Pi CLI path")
+    provide { ConfigRig } {
+        let s = engine_settings(Config { pi_path: "/opt/pi", ..c.clone() })?
+        assert s.harness == "pi" && s.pi_path == "/opt/pi" && s.agents[0].model.model == "openai-codex/gpt-6.2-sol"
+    }
+    assert has_model(c, [])
+}
 
 test "OpenCode is a known harness and maps a provider and model to provider/model" {
     let p = Provider { id: "opencode-go".clone(), api: .OpenAi, base_url: "https://opencode.ai/inference/go/openai/v1" }

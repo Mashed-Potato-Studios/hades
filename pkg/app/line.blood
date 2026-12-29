@@ -70,24 +70,30 @@ priv fn drive_task(dir: str, w: Wires, id: str, shift: ShiftLock) -> Option<hade
     .None
 }
 
-/// Removes a cancelled task's worktree once no thread is still busy with the task.
+/// Removes a cancelled or merged task's worktree and private folder once no thread is still busy with the
+/// task. The branch stays.
 priv fn clean_task(dir: str, w: Wires, id: str, force: bool, shift: ShiftLock) needs { House } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
     while shift.is_busy(id) {
         if w.chores.is_closed() { return }
         std.sys.Clock.sleep(std.time.millis(20))
     }
     let t = hades.core.replay(hades.engine.load(id)?)?
-    if !(t.status is .Cancelled) { return }
+    if !t.is_finished() || t.is_goal { return }
     try {
         // Opening a worktree makes one, so look first.
         if !std.sys.Fs.exists("$dir/worktrees/$id")? { return }
         let place = hades.engine.open_workspace(dir, t)?
-        if !force && !place.is_clean()? {
+        if t.status is .Merged {
+            // Whatever is not in the merge is kept as a commit of its own, under `refs/hades/leftovers`.
+            let _ = hades.engine.set_aside(place)?
+        } else if !force && !place.is_clean()? {
             tell(w, .AskRemove { task: id.clone() })
             return
         }
         place.remove(t.repo, force)?
-        tell(w, .Notice("The task's worktree is removed. Its branch ${place.branch} is still there."))
+        // Only downloads and caches of its commands.
+        let _ = try std.sys.Fs.remove_tree(place.private_dir)
+        if t.status is .Cancelled { tell(w, .Notice("The task's worktree is removed. Its branch ${place.branch} is still there.")) }
     } catch {
         hades.engine.GitError.Failed { command, detail } => tell(w, .Problem("The worktree could not be removed: git $command: $detail"))
         std.sys.IoError { kind, path } => tell(w, .Problem("The worktree could not be removed: $path: $kind"))
@@ -126,7 +132,7 @@ priv fn harness_check(program: str, name: str) -> str needs { std.sys.Process, s
     let path = std.sys.Env.var("PATH") ?? ""
     let path = if path.is_empty() { hades.engine.base_path() } else { path.clone() }
     let spec = hades.engine.RunSpec {
-        program: program.clone(), args: ["--version".clone()], env: hades.engine.with_windows_env(["PATH=$path"]),
+        program: program.clone(), args: ["--version".clone()], env: hades.engine.with_windows_env(["PATH=${hades.engine.path_beside(program, path)}"]),
         timeout_ns: 10_000_000_000u64, drop_stderr: false
     }
     let out = std.bytes.Bytes.new()
@@ -152,6 +158,10 @@ priv fn opencode_check(c: Config) -> str needs { std.sys.Process, std.sys.Clock,
     harness_check(hades.engine.opencode_program(c.opencode_path.clone()), "OpenCode".clone())
 }
 
+priv fn pi_check(c: Config) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    harness_check(hades.engine.pi_program(c.pi_path.clone()), "Pi".clone())
+}
+
 /// Asks the role's model to use a tool once, so a model that cannot is found now, not mid-task.
 priv fn check_role(dir: str, w: Wires, r: Role) needs { House } {
     let loaded = try { load_config(dir)? } catch { _ => default_config("device") }
@@ -163,6 +173,11 @@ priv fn check_role(dir: str, w: Wires, r: Role) needs { House } {
     }
     if loaded.harness == "opencode" {
         let why = opencode_check(loaded.clone())
+        tell(w, .Checked { role: r, why })
+        return
+    }
+    if loaded.harness == "pi" {
+        let why = pi_check(loaded.clone())
         tell(w, .Checked { role: r, why })
         return
     }
@@ -202,6 +217,13 @@ pub fn run_line(dir: str, w: Wires, shift: ShiftLock) needs { Lining } fails { s
     }
 }
 
+priv fn list_harness(dir: str, w: Wires, harness: str) needs { House } {
+    let c = try { load_config(dir)? } catch { _ => default_config("device") }
+    let set = hades.engine.Settings { agents: [], codex_path: c.codex_path.clone(), opencode_path: c.opencode_path.clone(), pi_path: c.pi_path.clone() }
+    let got = hades.engine.harness_models(harness, set, dir)
+    tell(w, .HarnessListed { harness: harness.clone(), models: got.models, why: got.why })
+}
+
 /// The errands thread: Clean and Check never wait for a place.
 pub fn run_errands(dir: str, w: Wires, shift: ShiftLock) needs { House } fails { sql.Error, hades.engine.StoreError, hades.core.RuleError } {
     loop {
@@ -211,6 +233,7 @@ pub fn run_errands(dir: str, w: Wires, shift: ShiftLock) needs { House } fails {
         match job {
             .Clean { task, force } => clean_task(dir, w, task, force, shift)?
             .Check { role } => check_role(dir, w, role)
+            .ListModels { harness } => list_harness(dir, w, harness)
         }
     }
 }

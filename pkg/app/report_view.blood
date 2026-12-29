@@ -1,0 +1,99 @@
+/// The test report: what a tester can copy and send about their use of Hades. It is shown whole, and
+/// nothing leaves the computer until the person sends it themselves.
+namespace hades.app
+
+/// Where a report goes. The same address as `contact` in `site/settings.json`.
+priv const REPORT_TO: str = "mpslabs@proton.me"
+priv const REPORT_W: f32 = 520.0
+/// When Hades reminds the person once that there is a report.
+priv const REPORT_AFTER_DAYS: i64 = 7
+
+@derive(Eq, Show)
+pub struct Report {
+    pub open: bool = false
+    /// The report as the desk wrote it, or empty while it is on its way.
+    pub text: str = ""
+    pub comment: str = ""
+    pub copied: bool = false
+}
+
+@derive(Eq, Show)
+pub enum ReportMsg { Open, Close, Comment { text: str }, Copy }
+
+/// What Copy puts on the clipboard.
+pub fn Report.whole(r: Report) -> str {
+    if r.comment.trim().is_empty() { r.text.clone() } else { "${r.text}\n\nComment: ${r.comment.trim()}" }
+}
+
+/// `main.blood` does the copying, because the clipboard belongs to the window.
+pub fn State.report_msg(mut s: State, m: ReportMsg) -> Vec<Command> {
+    match m {
+        .Open => { s.report = Report { open: true, comment: s.report.comment.clone() }; return [.MakeReport] }
+        .Close => s.report.open = false
+        .Comment { text } => { s.report.comment = text.clone(); s.report.copied = false }
+        .Copy => {}
+    }
+    []
+}
+
+priv fn report_file(dir: str, name: str) -> str { "$dir/report/$name" }
+
+/// Notes that Hades is open, and counts the last time if it ended without closing.
+pub fn note_opened(dir: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all("$dir/report")?
+        if std.sys.Fs.exists(report_file(dir, "open"))? { std.sys.write_text(report_file(dir, "unexpected"), "${sudden_ends(dir) + 1}")? }
+        std.sys.write_text(report_file(dir, "open"), "")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn note_closed(dir: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(report_file(dir, "open")) }
+
+/// How often Hades ended without closing.
+pub fn sudden_ends(dir: str) -> u64 needs { std.sys.Fs } {
+    let said = try { std.sys.Fs.read_text(report_file(dir, "unexpected"))? } catch { _ => return 0 }
+    std.text.parse_u64(said.trim()) ?? 0
+}
+
+/// Whether to remind the person now. True once, a week after the first task.
+pub fn report_due(dir: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    if (std.sys.Fs.exists(report_file(dir, "asked")) ?? true) || !hades.engine.used_for_days(REPORT_AFTER_DAYS)? { return false }
+    try { std.sys.Fs.make_dir_all("$dir/report")?; std.sys.write_text(report_file(dir, "asked"), "")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn report_limit(n: u64) -> str { if n == 0 { "no limit on" } else { "$n" } }
+
+pub fn make_report(dir: str, c: Config) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let system = match std.os.target() { .MacOs => "macOS", .Linux => "Linux", .Windows => "Windows", .Wasm => "" }
+    "Hades test report\n${version_copy_text()}, $system\nEnded unexpectedly: ${sudden_ends(dir)} times\nLimits: ${report_limit(c.tokens)} tokens per task, ${report_limit(c.day_tokens)} per day, ${report_limit(c.at_once)} tasks at once\nNew tasks run in: ${c.harness}\n\n${hades.engine.test_report()?}"
+}
+
+/// The part of Settings that opens the report.
+pub fn draw_report_section(mut v: ui.View<Msg>) needs { Skin } {
+    v.row("report", ui.Box { gap: GUTTER, align: .Start, w: .Fill, h: .Hug }) { mut v =>
+        section_head(mut v, "Test report", "Help us make Hades better.")
+        v.col("body", ui.Box { w: .Fill, max_w: BODY_MAX_W, gap: 10.0 }) { mut v =>
+            v.text_box("hint", "Counts, times and tokens of your tasks. It has no code, file names, project names or messages, and nothing is sent until you send it yourself.", .Fill, .Hug, quiet_ink(mut v))
+            action(mut v, "open", "See the report", .Plain, .Report(.Open))
+        }
+    }
+}
+
+pub fn draw_report_panel(s: State, mut v: ui.View<Msg>) needs { Skin } {
+    if s.report.open { draw_panel_over(s, .Report, "report_panel", REPORT_W, .Report(.Close), mut v) }
+}
+
+priv fn draw_report_body(s: State, mut v: ui.View<Msg>) needs { Skin } {
+    let vh = v.height()
+    v.text_box("title", "Test report", .Fill, .Hug, title_ink(mut v, 20.0))
+    v.text_box("note", "This is all of it. Copy it and send it to $REPORT_TO.", .Fill, .Hug, quiet_ink(mut v))
+    v.scroll("list", ui.Box { w: .Fill, h: .Fixed { pt: std.num.min(330.0, std.num.max(100.0, vh - 300.0)) } }) { mut v =>
+        v.text_box("text", if s.report.text.is_empty() { "Making the report." } else { s.report.text.clone() }, .Fill, .Hug, body_ink(mut v))
+    }
+    entry(mut v, "comment", "What went well, and what did not", "Optional", s.report.comment.clone(), |move text| .Report(.Comment { text }))
+    v.row("buttons", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
+        action(mut v, "close", "Close", .Quiet, .Report(.Close))
+        if !s.report.text.is_empty() { action(mut v, "copy", if s.report.copied { "Copied" } else { "Copy the report" }, .White, .Report(.Copy)) }
+    }
+}

@@ -68,33 +68,65 @@ priv fn draw_live(still: bool, working: bool, holder: str, live: str, task_id: s
 
 /// The message field of the open task, wherever the session is drawn.
 pub fn message_field_id() -> ui.Id {
-    ui.key("root").child("main").child("body").child("session").child("message").child("text")
+    ui.key("root").child("main").child("body").child("session").child("message").child("text").child("input")
 }
 
-priv fn draw_message(s: State, mut v: ui.View<Msg>) needs { Skin } {
+/// The most lines the message box grows to before it scrolls.
+priv const MESSAGE_ROWS: u64 = 8
+priv const MESSAGE_PAD: f32 = 5.0
+priv const MESSAGE_TOOLS_H: f32 = 30.0
+
+/// Whether a question or a form needs the room, so that the message box is a single row.
+priv fn message_tight(s: State) -> bool {
+    let .Some(t) = s.task() else { return false }
+    let asks = !t.network_asked.is_empty() || !t.permission_asked.is_empty()
+    asks || (is_mine(t) && (t.station is .Plan || (t.station is .Spec && t.criteria.is_empty())))
+}
+
+/// The room the words have. In a single row the AI chip and Send stand beside them.
+priv fn message_words_w(s: State, width: f32) -> f32 {
+    if !message_tight(s) { return width - MESSAGE_PAD * 2.0 }
+    let chip = match s.task() { .Some(t) => if t.is_finished() { 0.0 } else { ai_chip_width(s, t) + 8.0 }, .None => 0.0 }
+    width - MESSAGE_PAD * 2.0 - 30.0 - 8.0 - chip
+}
+
+/// The height of the message box, for what opens above it.
+pub fn message_height(s: State, width: f32, mut v: ui.View<Msg>) -> f32 {
+    let tight = message_tight(s)
+    let words = words_box_height(mut v, s.drafts.message, message_words_w(s, width), MESSAGE_ROWS, if tight { 1 } else { 2 })
+    words + if tight { MESSAGE_PAD * 2.0 } else { MESSAGE_TOOLS_H + MESSAGE_PAD * 2.0 }
+}
+
+priv fn draw_message(s: State, width: f32, mut v: ui.View<Msg>) needs { Skin } {
     draw_picked_chip(s, mut v)
-    let draft = s.drafts.message.clone()
-    let written = !draft.is_empty()
-    let clear = muted().with_alpha(0.0)
-    let field_color = if written { text() } else { muted() }
-    let field_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
-        bg: .Some(clear)
-        hover_bg: .Some(clear)
-        pressed_bg: .Some(clear)
-        color: .Some(field_color)
-        caret_ink: .Some(text())
-        border_w: 0.0
-        pad: ui.Insets.xy(0.0, 8.0)
-    })
+    let written = !s.drafts.message.is_empty()
+    let field = words_synced(s.say, s.drafts.message)
     let box_st = v.style(ui.Style {
         bg: .Some(side())
         border_w: 1.0
-        border: .Some(edge())
+        border: .Some(if field.focused { muted() } else { edge() })
         radius: 12.0
-        pad: ui.Insets { left: 14.0, right: 7.0, top: 0.0, bottom: 0.0 }
+        pad: ui.Insets.all(MESSAGE_PAD)
         animate: true
     })
+    let tight = message_tight(s)
+    let words_w = message_words_w(s, width)
+    let spec = WordsSpec { key: "text", name: "Message to the agent", width: words_w, rows_max: MESSAGE_ROWS, rows_min: if tight { 1 } else { 2 }, bare: true }
+    if tight {
+        v.row("message", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End, style: box_st }) { mut v =>
+            words_field_view(field, .Message, spec, mut v)
+            v.row("tools", ui.Box { w: .Hug, h: .Fixed { pt: MESSAGE_TOOLS_H }, gap: 8.0, align: .Center }) { mut v => draw_message_tools(s, written, false, mut v) }
+        }
+    } else {
+        v.col("message", ui.Box { w: .Fill, h: .Hug, style: box_st }) { mut v =>
+            words_field_view(field, .Message, spec, mut v)
+            v.row("tools", ui.Box { w: .Fill, h: .Fixed { pt: MESSAGE_TOOLS_H }, gap: 8.0, align: .Center }) { mut v => draw_message_tools(s, written, true, mut v) }
+        }
+    }
+}
+
+/// The AI chip and Send, apart from each other when there is room.
+priv fn draw_message_tools(s: State, written: bool, wide: bool, mut v: ui.View<Msg>) needs { Skin } {
     let bg = if written { blood() } else { edge() }
     let arrow = if written { text() } else { muted() }
     let btn_st = v.style(ui.Style {
@@ -105,17 +137,16 @@ priv fn draw_message(s: State, mut v: ui.View<Msg>) needs { Skin } {
         pad: ui.Insets.zero()
         font: ui.Font.sized(0.0, 0u8)
     })
-    v.row("message", ui.Box { h: .Fixed { pt: 44.0 }, gap: 8.0, align: .Center, style: box_st }) { mut v =>
-        v.field("text", "Message to the agent", draft.clone(), ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: field_st }) { move next =>
-            .DraftMessage { text: next }
-        }
-        v.on_key(.Enter, ui.Mods {}, .SendMessage)
-        v.stack("send", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
-            v.button_box("action", "Send", .Fill, .Fill, btn_st, .SendMessage)
-            v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                icon(mut v, "icon", "arrow.up", 16.0, 14.0, 2u8, arrow)
-                v.decorative()
-            }
+    if s.task() is .Some(t) && !t.is_finished() { draw_ai_chip(s, t, mut v) }
+    if wide {
+        v.spacer("fill", .Fill, .Fixed { pt: 0.0 })
+        if written { v.text("lines", "Shift + Return for a new line", quiet_ink(mut v)) }
+    }
+    v.stack("send", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+        v.button_box("action", "Send", .Fill, .Fill, btn_st, .SendMessage)
+        v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            icon(mut v, "icon", "arrow.up", 16.0, 14.0, 2u8, arrow)
+            v.decorative()
         }
     }
 }

@@ -1,0 +1,216 @@
+/// The project board: which teammate has which file, who waits for one, and what is free again. A short
+/// list at the foot of the sidebar, and the whole of it in a panel over the window.
+namespace hades.app
+
+/// One file on the board, in words.
+@derive(Eq, Show)
+pub struct BoardRow {
+    pub path: str
+    /// The teammate who has the file or merged it last.
+    pub who: Option<hades.core.Actor>
+    /// For the sidebar, and the two sentences of the panel.
+    pub short: str
+    pub about: str
+    pub next: str = ""
+    pub merged: bool = false
+    /// The first task that waits for the file, or empty.
+    pub waiter: str = ""
+}
+
+/// The most files in the sidebar. The panel has them all.
+priv const BOARD_SHORT: u64 = 4
+priv const BOARD_W: f32 = 460.0
+priv const BOARD_LIST_H: f32 = 340.0
+
+pub fn files_awaited_words(files: Vec<str>) -> str { "waits for ${std.text.join(files, ", ")}, which another task is working on" }
+
+priv fn State.board_task(s: State, id: str) -> Option<hades.core.Task> { s.tasks.find { t => t.id == id } }
+
+priv fn builder_name(s: State, id: str) -> str {
+    match s.board_task(id) { .Some(t) => s.team().name(t.owner_of(.Build)), .None => "A teammate" }
+}
+
+/// Whether the task waits for a file another one has.
+pub fn waits_for_file(s: State, id: str) -> bool { s.board.any { c => c.task_id == id && c.state == "wants" } }
+
+/// The open project's files: those somebody waits for first, then those in use, then the merged ones.
+pub fn board_rows(s: State) -> Vec<BoardRow> {
+    let team = s.team()
+    let waited: Vec<BoardRow> = []
+    let used: Vec<BoardRow> = []
+    let merged: Vec<BoardRow> = []
+    for c in s.board {
+        if c.state == "wants" || (s.places.now() is .Some(_) && c.repo != s.places.open) { continue }
+        let .Some(t) = s.board_task(c.task_id) else { continue }
+        let who = t.owner_of(.Build)
+        let name = team.name(who)
+        let title = cut_title(safe_text(t.title, 1000u64))
+        if c.state == "merged" {
+            if (s.board.any { o => o.repo == c.repo && o.path == c.path && o.state == "held" }) { continue }
+            merged.push(BoardRow { path: c.path.clone(), who: .Some(who), short: "Merged, free to use", about: "Nobody has it. Changed last for \"$title\", which is merged.", next: "New tasks are told about it, so nobody writes it twice.", merged: true })
+            continue
+        }
+        let doing = if t.status is .Running && t.station is .Build { "is working on it" } else if t.status is .Paused { "has it, paused" } else { "has it, at ${station_name(t.station)}" }
+        let after = [o.clone() for o in s.board if o.repo == c.repo && o.path == c.path && o.state == "wants"]
+        let row = BoardRow { path: c.path.clone(), who: .Some(who), short: "$name $doing", about: "$name $doing, for \"$title\"." }
+        if after.is_empty() { used.push(row); continue }
+        let first = after[0].task_id.clone()
+        let other = builder_name(s, first)
+        let wants = match s.board_task(first) { .Some(w) => cut_title(safe_text(w.title, 1000u64)), .None => "another task" }
+        let more = if after.len() > 1 { " ${after.len() - 1} more wait too." } else { "" }
+        row.short = "$other waits for $name"
+        row.next = "$other needs it next, for \"$wants\", and starts from the merged version.$more"
+        row.waiter = first
+        waited.push(row)
+    }
+    let out = waited
+    for r in used { out.push(r.clone()) }
+    for r in merged { out.push(r.clone()) }
+    out
+}
+
+/// Whether anybody works on or waits for a file. Merged files alone do not open the board.
+priv fn board_busy(rows: Vec<BoardRow>) -> bool { rows.any { r => !r.merged } }
+
+pub fn board_counts(rows: Vec<BoardRow>) -> str {
+    let used = rows.filter { r => !r.merged }.len()
+    let waits = rows.filter { r => !r.waiter.is_empty() }.len()
+    if waits > 0 { "$used in use, $waits waiting" } else { "$used in use" }
+}
+
+pub fn State.board_msg(mut s: State, msg: Msg) -> Vec<Command> {
+    match msg {
+        .ShowBoard { path } => { s.peek = .None; s.ai_menu = false; s.board_open = .Some(path.clone()); [] }
+        .CloseBoard => { s.board_open = .None; [] }
+        .BuildAnyway { task } => [.BuildAnyway { task: task.clone() }]
+        _ => []
+    }
+}
+
+priv fn board_color(r: BoardRow) -> ui.Color needs { Skin } { if r.merged { added() } else if !r.waiter.is_empty() { changed() } else { muted() } }
+
+priv fn board_face(s: State, r: BoardRow, mut v: ui.View<Msg>) needs { Skin } {
+    v.stack("who", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 } }) { mut v =>
+        if r.who is .Some(a) { portrait(s.team(), a, "portrait", 20.0, mut v) }
+    }
+}
+
+priv fn board_button(mut v: ui.View<Msg>, label: str, move msg: Msg) needs { Skin } {
+    let hit = v.style(ui.Style {
+        bg: .Some(raised().with_alpha(0.0)), hover_bg: .Some(raised().with_alpha(0.5)), pressed_bg: .Some(raised().with_alpha(0.7))
+        radius: 7.0, font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero(), animate: true
+    })
+    v.button_box("open", label, .Fill, .Fill, hit, move msg)
+}
+
+/// The board at the foot of the sidebar. It is there only while somebody works on a file.
+pub fn draw_board(s: State, w: f32, mut v: ui.View<Msg>) needs { Skin } {
+    let rows = board_rows(s)
+    if !board_busy(rows) { return }
+    let over = v.style(ui.Style { blocks_input: false, pad: ui.Insets.xy(8.0, 0.0) })
+    v.col("board", ui.Box { w: .Fixed { pt: w }, gap: 2.0 }) { mut v =>
+        v.rect("rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(edge()) }) })
+        v.spacer("gap", .Fill, .Fixed { pt: 6.0 })
+        v.stack("head", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 } }) { mut v =>
+            board_button(mut v, "Project board, ${board_counts(rows)}", .ShowBoard { path: "" })
+            v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, style: over }) { mut v =>
+                v.decorative()
+                v.text("title", "Project board", ink(mut v, text(), 12.0, ui.FACE_SEMIBOLD))
+                v.spacer("fill", .Fill, .Fixed { pt: 0.0 })
+                v.text("counts", board_counts(rows), quiet_ink(mut v))
+            }
+        }
+        for i in 0..std.num.min(rows.len(), BOARD_SHORT) {
+            let r = rows[i].clone()
+            let font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+            let name = fit_title(mut v, folder_name(r.path), w - 46.0, font)
+            let short = fit_title(mut v, r.short, w - 46.0, ui.Font.sized(12.0, ui.FACE_REGULAR))
+            v.stack_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: 40.0 } }) { mut v =>
+                board_button(mut v, "${r.path}. ${r.short}", .ShowBoard { path: r.path.clone() })
+                v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, style: over }) { mut v =>
+                    v.decorative()
+                    board_face(s, r, mut v)
+                    v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("file", name, ink(mut v, text(), 12.0, ui.FACE_MEDIUM))
+                        v.text("state", short, ink(mut v, board_color(r), 12.0, ui.FACE_REGULAR))
+                    }
+                }
+            }
+        }
+        if rows.len() > BOARD_SHORT { v.text("more", "  ${rows.len() - BOARD_SHORT} more", quiet_ink(mut v)) }
+    }
+}
+
+priv fn draw_board_row(s: State, r: BoardRow, chosen: bool, mut v: ui.View<Msg>) needs { Skin } {
+    let st = v.style(ui.Style { bg: .Some(if chosen { raised() } else { raised().with_alpha(0.0) }), radius: 9.0, pad: ui.Insets.all(10.0) })
+    v.row("line", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Start, style: st }) { mut v =>
+        board_face(s, r, mut v)
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            v.text_box("path", r.path.clone(), .Fill, .Hug, ink(mut v, text(), 13.0, ui.FACE_MEDIUM))
+            v.text_box("about", r.about.clone(), .Fill, .Hug, quiet_ink(mut v))
+            if !r.next.is_empty() { v.text_box("next", r.next.clone(), .Fill, .Hug, ink(mut v, board_color(r), 12.0, ui.FACE_REGULAR)) }
+            if !r.waiter.is_empty() { action(mut v, "anyway", "Build anyway", .Plain, .BuildAnyway { task: r.waiter.clone() }) }
+        }
+    }
+}
+
+priv fn draw_board_body(s: State, mut v: ui.View<Msg>) needs { Skin } {
+    let at = s.board_open.clone() ?? ""
+    let rows = board_rows(s)
+    let vh = v.height()
+    v.text_box("title", "Project board", .Fill, .Hug, title_ink(mut v, 20.0))
+    v.text_box("note", "A teammate keeps a file until the task is merged. Whoever needs it next waits, and goes on by itself.", .Fill, .Hug, quiet_ink(mut v))
+    if rows.is_empty() { v.text("none", "Nobody is working on a file now.", quiet_ink(mut v)) }
+    else {
+        // ponytail: a rough height per row, so a short board has no empty space; measure it if rows grow.
+        let full: f32 = 0.0
+        for r in rows { let h: f32 = if !r.waiter.is_empty() { 130.0 } else if r.next.is_empty() { 62.0 } else { 82.0 }
+            full += h
+        }
+        v.scroll("list", ui.Box { w: .Fill, h: .Fixed { pt: std.num.min(std.num.min(full, BOARD_LIST_H), std.num.max(80.0, vh - 220.0)) }, gap: 4.0 }) { mut v =>
+            for i in 0..rows.len() {
+                let r = rows[i].clone()
+                v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => draw_board_row(s, r, r.path == at, mut v) }
+            }
+        }
+    }
+    v.row("buttons", ui.Box { w: .Fill, justify: .End }) { mut v => action(mut v, "close", "Close", .Plain, .CloseBoard) }
+}
+
+/// The whole board, over the window.
+pub fn draw_board_panel(s: State, mut v: ui.View<Msg>) needs { Skin } {
+    if s.board_open is .Some(_) { draw_panel_over(s, .Board, "board_panel", BOARD_W, .CloseBoard, mut v) }
+}
+
+/// What a panel over the window holds.
+@derive(Copy, Eq)
+pub enum OverPanel { Board, News, Report, Ai }
+
+/// A panel in the middle of the window, over everything. Escape or a click beside it sends `close`.
+pub fn draw_panel_over(s: State, what: OverPanel, key: str, width: f32, close: Msg, mut v: ui.View<Msg>) needs { Skin } {
+    let (vw, vh) = (v.width(), v.height())
+    let scrim = scrim()
+    v.col(key, ui.Box { w: .Fixed { pt: 0.0 }, h: .Fill, align: .End, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.stack("center", ui.Box { w: .Fixed { pt: vw }, h: .Fixed { pt: vh }, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(scrim) }) }) { mut v =>
+            v.rect("backdrop", ui.Box { style: v.style(ui.Style { bg: .Some(side().with_alpha(0.0)), pad: ui.Insets.zero() }), w: .Fill, h: .Fill })
+            v.on_click(close.clone())
+            v.decorative()
+            v.row("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+                let panel = v.style(ui.Style {
+                    overlay: true, blocks_input: true, bg: .Some(pane()), border_w: 1.0, border: .Some(edge()), radius: 16.0
+                    pad: ui.Insets.all(20.0), shadow_blur: 40.0, shadow_dy: 12.0, shadow_alpha: 0.35, animate: true, fade_enter: true, enter_dy: 10.0
+                })
+                v.col("panel", ui.Box { style: panel, w: .Fixed { pt: std.num.min(width, vw - 32.0) }, h: .Hug, gap: 12.0 }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, close.clone())
+                    match what {
+                        .Board => draw_board_body(s, mut v)
+                        .News => draw_news_body(s, mut v)
+                        .Report => draw_report_body(s, mut v)
+                        .Ai => draw_new_task_ai(s, mut v)
+                    }
+                }
+            }
+        }
+    }
+}

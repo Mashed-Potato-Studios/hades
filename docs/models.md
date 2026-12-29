@@ -3,7 +3,7 @@
 An agent needs a model. A model comes from a **service**. You connect a service, add the few models you want from its
 list (**My models**), and give each agent one of them. Both are in Settings.
 
-The built-in harness uses these services and keys. The optional Codex CLI and OpenCode CLI harnesses use their own login and sandbox instead; see [harnesses.md](harnesses.md).
+The built-in harness uses these services and keys. The optional Codex CLI, OpenCode CLI and Pi CLI harnesses use their own login instead; see [harnesses.md](harnesses.md).
 
 ## Services, who pays and how to connect
 
@@ -20,6 +20,16 @@ An address starts with `https://`. Plain `http://` is only for a server on this 
 list of models, you type the name of one it has.
 
 The browser lists only models that can use tools, because an agent cannot work without them.
+
+## Switching AI during a task
+
+The AI chip at the left of the message box opens a picker for the open task. Choose **Built in**,
+**Codex**, **OpenCode** or **Pi**, then **Per-teammate** or one model for every agent of that task, and an
+effort that model takes. Built in lists My models and uses their saved service and key; the others list
+what their own sign-in can use. Press **Use** to switch. Choices are kept with
+the task in its log; Settings still sets the default harness and each teammate's model for new tasks.
+A running task stops its current station and starts it again with the new AI; a paused task picks it up
+when resumed or messaged. See [harnesses.md](harnesses.md) for the full behavior.
 
 ## Why a Claude plan does not work here
 

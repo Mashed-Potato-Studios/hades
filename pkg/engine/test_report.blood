@@ -1,0 +1,122 @@
+/// What a tester can send about their use of Hades: counts, times and tokens from the log. Never a title,
+/// a file, a path, a message or a command, because the person passes it on.
+namespace hades.engine
+
+@derive(sql.Row)
+priv struct ReportRow { task_id: str, at_ms: i64, kind: str, station: str, tokens: i64, reason: str, harness: str, model: str, code: i64 }
+
+priv struct StationUse { name: str, runs: u64, ms: i64, tokens: u64 }
+
+/// Something counted by name, in the order it first came up.
+priv struct Tally { name: str, count: u64 }
+
+priv fn tally(mut list: Vec<Tally>, name: str) {
+    for i in 0..list.len() {
+        if list[i].name == name { list[i].count += 1; return }
+    }
+    list.push(Tally { name: name.clone(), count: 1 })
+}
+
+priv fn tally_words(list: Vec<Tally>) -> str {
+    if list.is_empty() { return "none" }
+    std.text.join(["${t.name} ${t.count}" for t in list], ", ")
+}
+
+/// The kind of a pause. The reason itself can name files and commands, so it is never passed on.
+priv fn pause_kind(reason: str) -> str {
+    if reason == "Stopped by you." { return "stopped by the person" }
+    if reason == "Hades was closed." { return "Hades closed" }
+    if reason.starts_with("Interrupted when Hades stopped") { return "interrupted by a sudden end" }
+    if reason.starts_with("The team used today's limit") { return "day limit" }
+    if reason.starts_with("This task reached its limit") { return "task limit" }
+    if reason.contains("used up") || reason.contains("usage limit") { return "plan used up" }
+    if reason.contains("failed tool calls") { return "agent stuck" }
+    if reason.starts_with("No model is set up") { return "no model" }
+    if reason.contains("test command could not start") { return "test command" }
+    "other"
+}
+
+/// A model's name, unless it is a path on this computer.
+priv fn model_words(model: str) -> str {
+    if model.is_empty() { return "its own choice" }
+    if model.starts_with("/") || model.starts_with("~") || model.contains("\\") || model.contains(":/") { "a local model" } else { charon.core.one_line(model, 80u64) }
+}
+
+/// Whether a tester has used Hades for `days`, counted from the first event in the log.
+pub fn used_for_days(days: i64) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let first = sql"SELECT coalesce(min(at_ms), 0) FROM events".scalar<i64>()?
+    first > 0 && std.sys.Clock.wall().ns / 1_000_000 - first >= days * 86_400_000
+}
+
+priv fn day_words(ms: i64) -> str { "${std.time.utc(std.time.Timestamp { ns: ms * 1_000_000 }).date}" }
+
+/// The report's lines about the work, from the whole log.
+pub fn test_report() -> str needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT task_id, at_ms, kind,
+            coalesce(json_extract(payload, '$$.StationStarted.station'), '') AS station,
+            coalesce(json_extract(payload, '$$.TokensUsed.input'), 0) + coalesce(json_extract(payload, '$$.TokensUsed.output'), 0) AS tokens,
+            coalesce(json_extract(payload, '$$.Paused.reason'), '') AS reason,
+            coalesce(json_extract(payload, '$$.AiChosen.ai.harness'), '') AS harness,
+            coalesce(json_extract(payload, '$$.AiChosen.ai.model'), '') AS model,
+            coalesce(json_extract(payload, '$$.TestFinished.exit_code'), 0) AS code
+        FROM events WHERE kind NOT IN ('tool_called', 'tool_finished', 'message_sent') ORDER BY task_id, rowid".query_as<ReportRow>()?
+    if rows.is_empty() { return "No tasks yet." }
+    let stations: Vec<StationUse> = [StationUse { name: n.clone(), runs: 0, ms: 0, tokens: 0 } for n in ["Spec", "Plan", "Build", "Test", "Review", "Merge"]]
+    let (pauses, ais): (Vec<Tally>, Vec<Tally>) = ([], [])
+    let (tasks, merged, cancelled, tests, failed, back, waits) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let (first, last) = (rows[0].at_ms, rows[0].at_ms)
+    let task = ""
+    // The station at work and since when. Whatever hands in, stops or finishes ends its time.
+    let at = stations.len()
+    let since = 0i64
+    let working = false
+    for r in rows {
+        if r.at_ms < first { first = r.at_ms }
+        if r.at_ms > last { last = r.at_ms }
+        if r.task_id != task { task = r.task_id.clone(); tasks += 1; at = stations.len(); working = false }
+        if r.kind == "tokens_used" {
+            if at < stations.len() && r.tokens > 0 { stations[at].tokens += r.tokens.to_u64() }
+            continue
+        }
+        let ends: Vec<str> = ["station_started", "spec_submitted", "plan_submitted", "parts_submitted", "committed", "test_finished", "approved", "rejected", "paused", "cancelled", "merged", "files_awaited", "ai_chosen", "owner_changed", "pull_opened"]
+        if working && ends.contains(r.kind) {
+            if r.at_ms > since { stations[at].ms += r.at_ms - since }
+            working = false
+        }
+        match r.kind {
+            "station_started" => {
+                for i in 0..stations.len() {
+                    if stations[i].name == r.station { at = i; since = r.at_ms; working = true; stations[i].runs += 1 }
+                }
+            }
+            "merged" | "pull_merged" => merged += 1
+            "cancelled" => cancelled += 1
+            "test_finished" => { tests += 1; if r.code != 0 { failed += 1 } }
+            "rejected" => back += 1
+            "files_awaited" => waits += 1
+            "paused" => tally(mut pauses, pause_kind(r.reason))
+            "ai_chosen" => tally(mut ais, "${if r.harness.is_empty() { "builtin" } else { r.harness.clone() }} with ${model_words(r.model)}")
+            _ => {}
+        }
+    }
+    let calls = sql"SELECT count(*) FROM events WHERE kind = 'tool_finished'".scalar<i64>()?
+    let bad_calls = sql"SELECT count(*) FROM events WHERE kind = 'tool_finished' AND json_extract(payload, '$$.ToolFinished.failed') = 1".scalar<i64>()?
+    let anyway = sql"SELECT count(*) FROM file_claims WHERE state = 'anyway'".scalar<i64>()?
+    let out: Vec<str> = [
+        "Used from ${day_words(first)} to ${day_words(last)}"
+        "Tasks: $tasks started, $merged merged, $cancelled cancelled"
+        ""
+    ]
+    for s in stations {
+        // Hades does Merge itself, so it is only counted when an agent worked there.
+        if s.runs > 0 { out.push("${s.name}: ${s.runs} started, ${(s.ms + 30_000) / 60_000} minutes, ${s.tokens} tokens") }
+    }
+    out.push("")
+    out.push("Pauses: ${tally_words(pauses)}")
+    out.push("AI switched to: ${tally_words(ais)}")
+    out.push("Tests: $tests finished, $failed failed")
+    out.push("Work sent back: $back")
+    out.push("Failed tool calls: $bad_calls of $calls")
+    out.push("Waited for a file: $waits. Built anyway: $anyway")
+    std.text.join(out, "\n")
+}

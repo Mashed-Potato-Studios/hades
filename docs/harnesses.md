@@ -2,13 +2,39 @@
 
 Hades owns the task, worktree, stations, rules, event log, approvals and merge gate. The program that
 runs each station's model loop is a harness. The built-in harness uses the models and keys in Settings.
-The external harnesses let Codex CLI or OpenCode own the conversation loop, context and tools while
+The external harnesses let Codex CLI, OpenCode or Pi own the conversation loop, context and tools while
 Hades keeps the same control plane around them.
+
+## Switching AI from the message box
+
+Each task has an AI chip at the left of its message box. It shows the logo of the program that runs the
+task, and the model's name when one is pinned. Press it to open the picker without leaving the task or opening Settings.
+
+- The new task form has the same chip in its text box. What you choose there is recorded with the task, and the
+  parts of a goal get it too. The next new task starts from Settings again.
+- **Run agents with** shows each harness by its logo and chooses one for this task only: **Built in**,
+  **Codex**, **OpenCode** or **Pi**. Settings → General → Agents run in sets the default for new tasks.
+- **Model** chooses **Per-teammate** (the usual models from Settings) or one model that then runs every
+  agent of this task. Built in lists **My models**. For Codex, OpenCode and Pi, Hades asks the program
+  itself each time the picker opens, so the list is what your sign-in there can use. Asking runs no model
+  and costs no tokens. A long list has a search field.
+- **Effort** says how hard the model thinks. It offers only what the chosen model takes, and **Default**
+  leaves it to each teammate's setting or the program. OpenCode takes an effort only with a chosen model.
+- Nothing changes until you press **Use**, so harness, model and effort switch together and a running
+  station starts again only once. Escape or a click outside leaves the task as it was.
+- The choice is kept in the task's log, so it survives closing Hades and stays with that task. It does
+  not change another task or the saved default.
+- On a running task, using a different AI stops the current station and starts it again with the new
+  AI. On a paused task, it applies when you resume or send a message. While a permission or network
+  question is open, answer it first.
+- **Codex CLI, OpenCode CLI and Pi CLI (preview)** keep their own sign-in, tools, isolation and limits wherever
+  they are chosen. A task switched to one of them follows the same safety boundary described below.
 
 ## Codex CLI (preview)
 
-In **Settings → General → Agents run in**, choose **Codex CLI** and save. Hades then runs Spec, Plan,
-Build and Review through `codex exec --json`; Test and Merge still run in Hades as before.
+Choose **Codex CLI** from a task's message box, or set it as the default in
+**Settings → General → Agents run in**. Hades then runs Spec, Plan, Build and Review through
+`codex exec --json`; Test and Merge still run in Hades as before.
 
 - **Sign-in.** Codex uses the ChatGPT or API login kept by the Codex CLI. Hades does not store a second
   ChatGPT token and does not need a model key in Settings for Codex roles. Run `codex login` once if the
@@ -21,13 +47,14 @@ Build and Review through `codex exec --json`; Test and Merge still run in Hades 
 - **Submission.** Codex must finish with a JSON object matching the station's `submit` schema. For Spec
   with splitting allowed, an object with `parts` hands in a split instead. Build may reply with a plain
   summary if it has no structured summary. Hades validates and records the result through the same rules
-  and event log as the built-in loop. For Build, Codex edits the worktree; Hades commits it after Codex
-  finishes.
-- **Limits.** Hades passes its task token limit to Codex and stops the process when a completed turn
-  reports enough uncached input plus output to cross it. Because Codex reports usage at the end of a
+  and event log as the built-in loop, and shows it as the usual hand-in line rather than raw JSON. For
+  Build, Codex edits the worktree; Hades commits it after Codex finishes.
+- **Limits.** Hades passes what is left of the task's or the day's token limit, whichever is less, and
+  stops the process when a completed turn reports enough uncached input plus output to cross it. Because Codex reports usage at the end of a
   turn, the limit may pause the station only after that turn has already spent tokens. The station also
   has a time limit of three times **Minutes per command**. A person can pause or cancel the task while
-  Codex runs.
+  Codex runs, but then Codex reports no usage, so the tokens of that run are not counted.
+- **One agent.** Codex's own subagents and goals are switched off, so one station is one agent.
 - **Usage and errors.** Codex's input and output token counts are added to the task's token log. A
   failed turn, usage limit, non-zero exit or missing final submission pauses the task with Codex's
   message; it does not start a new run.
@@ -55,8 +82,9 @@ thread. Codex must be a current CLI that supports `exec --json`, `--sandbox`, `-
 
 ## OpenCode CLI (preview)
 
-In **Settings → General → Agents run in**, choose **OpenCode** and save. Hades runs Spec, Plan, Build and
-Review through `opencode run --standalone --format json --auto`; Test and Merge stay in Hades as before.
+Choose **OpenCode CLI** from a task's message box, or set it as the default in
+**Settings → General → Agents run in**. Hades runs Spec, Plan, Build and Review through
+`opencode run --standalone --format json --auto`; Test and Merge stay in Hades as before.
 
 - **Sign-in.** OpenCode uses the credentials in its own `auth.json`. Hades copies only that record into an
   isolated temporary data folder and writes a refreshed record back afterward.
@@ -77,11 +105,35 @@ Review through `opencode run --standalone --format json --auto`; Test and Merge 
 - **Submission.** OpenCode's final text must contain one JSON object matching the station's `submit`
   schema (or a `parts` object for a split). Build may use a plain-text summary and Hades commits the
   worktree. The same validation, event log, token counting and station transitions apply as for the
-  built-in loop.
-- **Limits.** Token counts come from OpenCode's `step_finish` events; reasoning tokens count as output and
-  cached input is removed. Hades stops the process when a completed step crosses the task's token limit,
-  so a step can overshoot before Hades sees it. The station also has a time limit of three times
+  built-in loop, and the result appears as the usual hand-in line rather than raw JSON.
+- **Limits.** Token counts come from OpenCode's `step_finish` events; reasoning tokens count as output.
+  OpenCode's `input` already leaves cached text out. Hades stops the process when a completed step crosses
+  what is left of the task's or the day's limit, whichever is less, so a step can overshoot before Hades
+  sees it. OpenCode's own subagents are denied, because it does not report their tokens. The station also has a time limit of three times
   **Minutes per command** and can be paused or cancelled by a person.
 - **Session and tools.** OpenCode runs with its own tools and shell. Hades notebook, page-look, subagent
   and Hades permission tools are not bridged, and a paused/resumed station starts a fresh OpenCode
   session.
+
+## Pi CLI (preview)
+
+Choose **Pi** from a task's message box, or set it as the default in **Settings → General → Agents run
+in**. Hades runs Spec, Plan, Build and Review through `pi --mode json --print`; Test and Merge stay in
+Hades as before.
+
+- **Sign-in.** Pi uses its own logins in `~/.pi/agent` (or `PI_CODING_AGENT_DIR`). Hades does not copy
+  them: Pi reads and renews them in place. Run `pi auth login <provider>` once for each service. API keys
+  that are only in your shell's environment are not passed on.
+- **Program lookup.** Hades checks `HADES_PI`, then the usual user folders (and Homebrew locations on
+  macOS), then `pi` on `PATH`. `settings.json` may set `pi_path`, which helps when Node comes from a
+  version manager. The folder that holds `pi` goes first on its `PATH`, so it finds its own `node`.
+- **Model.** Hades passes a role's or a pinned model as `provider/model` with Pi's names: a ChatGPT plan is
+  `openai-codex`, Claude is `anthropic`, and OpenRouter, OpenCode Go and OpenCode keep theirs. For your own
+  server, or an empty role model, Pi uses its default. The role's effort becomes `--thinking`.
+- **Isolation.** Pi has no sandbox, and Hades's command sandbox, network decisions, `.git` protection and
+  approval popups do not wrap it. Spec, Plan and Review get only `read`, `grep`, `find` and `ls`, so they
+  have no shell and cannot change files. Build also gets `bash`, `edit` and `write`, which can reach
+  anything your account can. Saved sessions, extensions, MCP servers, skills, prompt templates and project
+  files are switched off for these runs.
+- **Submission, limits and errors.** These work as for OpenCode. Cached input is not counted, and an error
+  that Pi recovers from by trying again does not stop the task.

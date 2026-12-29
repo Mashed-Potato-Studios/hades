@@ -28,6 +28,25 @@ pub struct Limits {
     pub command_ns: u64 = COMMAND_TIMEOUT_NS
 }
 
+/// A teammate's model and instructions, independent of the default harness. A task that picks
+/// another harness or pins a model is built from these.
+@derive(Eq, Show)
+pub struct RoleSetup {
+    pub id: str
+    pub instructions: str = ""
+    pub effort: str = ""
+    pub provider: str = ""
+    pub model: str = ""
+}
+
+/// A service with its key, so a task can pin one of the person's chosen models.
+pub struct ProviderSetup {
+    pub id: str
+    pub api: Api
+    pub base_url: str
+    pub key: str = ""
+}
+
 pub struct Settings {
     pub agents: Vec<Agent>
     pub toolchains: Vec<str> = []
@@ -36,17 +55,22 @@ pub struct Settings {
     pub keys: Vec<str> = []
     /// The folder for pictures of the app. Empty means that none are taken.
     pub pictures: str = ""
-    /// The most tokens the whole team may use in a day. At the limit nothing new starts; work
-    /// that has begun is finished. 0 is no limit.
+    /// The most tokens the whole team may use in a day. At the limit every task pauses. 0 is no limit.
     pub day_tokens: u64 = 0
     /// Extra instruction file paths or patterns in the project.
     pub instructions: Vec<str> = []
-    /// Which program runs agents' turns: `builtin` (or empty), `codex` or `opencode`.
+    /// Which program runs agents' turns: `builtin` (or empty), `codex`, `opencode` or `pi`.
     pub harness: str = ""
     /// A Codex CLI path override. Empty looks for the bundled Mac app or `codex` on PATH.
     pub codex_path: str = ""
     /// An OpenCode CLI path override. Empty looks for the user install or `opencode` on PATH.
     pub opencode_path: str = ""
+    /// A Pi CLI path override. Empty looks for the user install or `pi` on PATH.
+    pub pi_path: str = ""
+    /// Every teammate's model and instructions as saved in Settings.
+    pub roles: Vec<RoleSetup> = []
+    /// The services that have a usable key or run on this computer.
+    pub providers: Vec<ProviderSetup> = []
 }
 
 /// How often in the same way a tool may fail before the task waits for a person.
@@ -153,7 +177,115 @@ enum ChildNews { None, Told, Over }
 priv fn Settings.secrets(c: Settings) -> Vec<str> {
     let out: Vec<str> = [a.model.key.clone() for a in c.agents]
     for k in c.keys { out.push(k.clone()) }
+    for p in c.providers { out.push(p.key.clone()) }
     out
+}
+
+/// How OpenCode names a provider and model, from the service and model chosen in Hades.
+pub fn opencode_model(provider: str, model: str) -> str {
+    let p = provider.trim().clone()
+    let m = model.trim().clone()
+    if m.is_empty() { return "" }
+    if p.is_empty() { return m }
+    if p == "chatgpt" { return "" }
+    "$p/$m"
+}
+
+priv fn with_role_agent(base: Option<Agent>, role: RoleSetup, model: ModelRef) -> Agent {
+    match base {
+        .Some(a) => Agent {
+            id: role.id.clone(), model: model.clone(),
+            instructions: if role.instructions.is_empty() { a.instructions.clone() } else { role.instructions.clone() },
+            description: a.description.clone(), mode: a.mode, hidden: a.hidden, steps: a.steps, permissions: a.permissions.clone()
+        },
+        .None => Agent { id: role.id.clone(), model: model.clone(), instructions: role.instructions.clone() }
+    }
+}
+
+/// Applies a task's chosen harness or pinned model from its message box. A task with neither
+/// gets the saved Settings untouched, so project tests that make Settings directly keep working.
+pub fn with_task_ai(config: Settings, t: hades.core.Task) -> Settings {
+    let chosen = if !t.ai.harness.trim().is_empty() { t.ai.harness.trim().clone() } else { config.harness.trim().clone() }
+    let want = if chosen.is_empty() { "builtin".clone() } else { chosen }
+    let saved = config.harness.trim().clone()
+    let have = if saved.is_empty() { "builtin".clone() } else { saved }
+    let pinned = !t.ai.model.trim().is_empty()
+    let effort = t.ai.effort.trim().clone()
+    if want == have && !pinned && effort.is_empty() { return Settings { harness: want, ..config.clone() } }
+    let pinned_provider = t.ai.provider.trim().clone()
+    let pinned_model = t.ai.model.trim().clone()
+    let agents: Vec<Agent> = []
+    if config.roles.len() > 0u64 {
+        for r in config.roles.clone() {
+            let base = config.agents.find { a => a.id == r.id }
+            let made: Option<ModelRef> = .None
+            if want == "codex" {
+                let m = if pinned { pinned_model.clone() } else { r.model.trim().clone() }
+                made = .Some(ModelRef { api: .Responses, base_url: "", model: m, key: "", effort: r.effort.clone() })
+            } else if want == "opencode" {
+                let pid = if pinned { pinned_provider.clone() } else { r.provider.trim().clone() }
+                let mid = if pinned { pinned_model.clone() } else { r.model.trim().clone() }
+                made = .Some(ModelRef { api: .Responses, base_url: "", model: opencode_model(pid, mid), key: "", effort: "" })
+            } else if want == "pi" {
+                let pid = if pinned { pinned_provider.clone() } else { r.provider.trim().clone() }
+                let mid = if pinned { pinned_model.clone() } else { r.model.trim().clone() }
+                made = .Some(ModelRef { api: .Responses, base_url: "", model: pi_model(pid, mid, pinned), key: "", effort: r.effort.clone() })
+            } else {
+                let pid = if pinned { pinned_provider.clone() } else { r.provider.trim().clone() }
+                let mid = if pinned { pinned_model.clone() } else { r.model.trim().clone() }
+                if !mid.is_empty() {
+                    let by_id = config.providers.find { p => p.id == pid }
+                    match by_id {
+                        .Some(p) => made = .Some(ModelRef {
+                            api: p.api, base_url: p.base_url.clone(), model: mid, key: p.key.clone(), effort: r.effort.clone()
+                        })
+                        .None => if pinned && pid.is_empty() {
+                            match base {
+                                .Some(a) => made = .Some(ModelRef { model: mid, ..a.model.clone() })
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+            }
+            if made is .Some(m) { agents.push(with_role_agent(base, r, m)) }
+        }
+    } else {
+        // Settings made by hand in tests have no role setup; adjust their agents instead.
+        for a in config.agents.clone() {
+            let m = match want {
+                "codex" => if pinned {
+                    ModelRef { api: .Responses, base_url: "", model: pinned_model.clone(), key: "", effort: a.model.effort.clone() }
+                } else if want != have {
+                    ModelRef { api: .Responses, base_url: "", model: a.model.model.clone(), key: "", effort: a.model.effort.clone() }
+                } else { a.model.clone() }
+                "opencode" => if pinned {
+                    ModelRef { api: .Responses, base_url: "", model: opencode_model(pinned_provider.clone(), pinned_model.clone()), key: "", effort: "" }
+                } else if want != have {
+                    ModelRef { api: .Responses, base_url: "", model: opencode_model("".clone(), a.model.model.clone()), key: "", effort: "" }
+                } else { a.model.clone() }
+                "pi" => if pinned {
+                    ModelRef { api: .Responses, base_url: "", model: pi_model(pinned_provider.clone(), pinned_model.clone(), true), key: "", effort: a.model.effort.clone() }
+                } else if want != have {
+                    ModelRef { api: .Responses, base_url: "", model: a.model.model.clone(), key: "", effort: a.model.effort.clone() }
+                } else { a.model.clone() }
+                _ => if pinned {
+                    let found = config.providers.find { p => p.id == pinned_provider }
+                    match found {
+                        .Some(p) => ModelRef { api: p.api, base_url: p.base_url.clone(), model: pinned_model.clone(), key: p.key.clone(), effort: a.model.effort.clone() },
+                        .None => ModelRef { model: pinned_model.clone(), ..a.model.clone() }
+                    }
+                } else if want != have && a.model.base_url.is_empty() {
+                    continue
+                } else { a.model.clone() }
+            }
+            agents.push(Agent { model: m, ..a.clone() })
+        }
+    }
+    if !effort.is_empty() {
+        agents = [Agent { model: ModelRef { effort: effort.clone(), ..a.model.clone() }, ..a.clone() } for a in agents]
+    }
+    Settings { agents, harness: want, ..config.clone() }
 }
 
 pub fn without_keys(config: Settings, text: str) -> str { redact(text, config.secrets()) }
@@ -296,13 +428,13 @@ priv fn Session.submission(s: Session, config: Settings, input: str, parts: bool
                 let answers = build_answers(s.t, a.answers)?
                 let unread = unasked_documents(s.t, new_files(s.w)?)
                 if !unread.is_empty() { fail ToolError.Failed(unread) }
-                let since = if s.t.head.is_empty() { s.t.base_commit.clone() } else { s.t.head.clone() }
+                let since = work_since(s.w, s.t)?
                 let made = commit_work(s.w, since, s.t.title, s.me)?
                 let body: hades.core.Body = if made is .Some(c) { .Committed(c.clone()) } else { fail ToolError.Failed("Nothing in the worktree has changed, so there is nothing to submit.") }
                 Submitted { body, visual: [], answers }
             }
             _ => {
-                let since = if s.t.head.is_empty() { s.t.base_commit.clone() } else { s.t.head.clone() }
+                let since = work_since(s.w, s.t)?
                 let made = commit_work(s.w, since, s.t.title, s.me)?
                 let body: hades.core.Body = if made is .Some(c) { .Committed(c.clone()) } else { fail ToolError.Failed("Nothing in the worktree has changed, so there is nothing to submit.") }
                 Submitted { body, visual: [] }
@@ -475,6 +607,9 @@ priv fn Session.collect_children(mut s: Session, config: Settings) -> ChildNews 
     if told { .Told } else { .None }
 }
 
+/// Subagents one session may have at work. Their tokens are counted only when they are done.
+priv const MOST_CHILDREN: u64 = 2
+
 priv fn Session.start_subagent(mut s: Session, config: Settings, a: Agent, call: ToolCall) -> Did needs { sql.Db, Crew, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError } {
     let args = try { std.json.decode<SubagentArgs>(without_keys(config.clone(), call.input.clone()))? } catch { std.json.Bad { .. } => return .Result { output: "The input does not match the tool's schema.", failed: true } }
     let prompt = args.prompt.trim().clone()
@@ -497,6 +632,9 @@ priv fn Session.start_subagent(mut s: Session, config: Settings, a: Agent, call:
     } else {
         if !wanted_session.is_empty() { return .Result { output: "There is no subagent session named `$wanted_session`.", failed: true } }
         if chosen.is_empty() { return .Result { output: "Name a subagent to start.", failed: true } }
+    }
+    if (s.children.filter { c => c.running }).len() >= MOST_CHILDREN {
+        return .Result { output: "$MOST_CHILDREN subagents are at work already. Wait for a result before starting another.", failed: true }
     }
     let found = config.agents.clone().find { x => x.id == chosen && as_subagent(x.clone()) }
     let .Some(agent) = found else {
@@ -583,7 +721,13 @@ priv fn Session.use_tool(mut s: Session, config: Settings, a: Agent, call: ToolC
             .Err(detail) => .Result { output: detail, failed: true },
         }
     }
-    if call.name == "run_command" { return s.command(config, call)? }
+    if call.name == "run_command" {
+        let did = s.command(config, call)?
+        // A command can change files too. Its edit is kept, and Merge sorts out the clash.
+        if s.station is .Build && did is .Result { .. } && s.wait_for(touched_taken(s.w, s.t))? { return .Over }
+        return did
+    }
+    if s.station is .Build && is_change_tool(call.name) && s.wait_for(claim_files(s.t, tool_files(call))?)? { return .Over }
     if call.name == "look_at_page" {
         let looked = look_page(s.t.id, call)
         return s.with_picture(looked)
@@ -596,6 +740,22 @@ priv fn Session.use_tool(mut s: Session, config: Settings, a: Agent, call: ToolC
         ToolError.Failed(d) => .Result { output: d, failed: true }
         _ => ?
     }
+}
+
+/// The files a change tool is about to write.
+priv fn tool_files(call: ToolCall) -> Vec<str> {
+    try {
+        if call.name == "patch" { return [f.path.clone() for f in std.json.decode<PatchArgs>(call.input)?.files] }
+        if call.name == "write_file" { return [std.json.decode<WriteArgs>(call.input)?.path.clone()] }
+        [std.json.decode<EditArgs>(call.input)?.path.clone()]
+    } catch { std.json.Bad { .. } => [] }
+}
+
+/// Ends the session when another task has a file this one needs. The task goes on by itself later.
+priv fn Session.wait_for(mut s: Session, taken: Vec<FileClaim>) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError } {
+    if taken.is_empty() { return false }
+    let _ = s.log(.FilesAwaited { files: [c.path.clone() for c in taken] })?
+    true
 }
 
 priv fn is_change_tool(name: str) -> bool {
@@ -870,18 +1030,36 @@ priv fn Session.harness_contract(s: Session, config: Settings) -> str {
     "When you are finished, reply with one JSON object and nothing else, matching this schema: $schema Do not wrap it in Markdown fences, and do not call Hades tools."
 }
 
+/// Shows what an outside program says as it works, but not its final answer: that is JSON for `submit`.
+priv fn show_talk(x: LiveText, on_text: LiveText -> ()) {
+    let raw = match x { .Text(text) => text.trim().starts_with("{"), _ => false }
+    if !raw { on_text(x) }
+}
+
+priv fn task_limit_words(config: Settings) -> str { "This task reached its limit of ${config.limits.tokens} tokens. Resume to allow as many again." }
+
+/// Which token limit stops this session now, as the sentence for the person, or empty.
+priv fn Session.limit_reached(s: Session, config: Settings) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if config.limits.tokens > 0 && s.t.tokens >= config.limits.tokens { return task_limit_words(config) }
+    if day_stops(s.t.id, config.day_tokens)? { day_limit_words(config.day_tokens) } else { "" }
+}
+
 /// Runs one external CLI harness station and hands its final structured answer to the same submit
 /// path the built-in loop uses. The log, permissions, commits and station transitions stay in Hades.
 priv fn Session.run_external(mut s: Session, config: Settings, a: Agent, system: str, on_text: LiveText -> ()) needs { Working } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
     let harness = config.harness.clone()
-    let name = if harness == "codex" { "Codex".clone() } else { "OpenCode".clone() }
-    let prefix = if harness == "codex" { "codex".clone() } else { "opencode".clone() }
-    let left = if config.limits.tokens > 0 {
-        if s.t.tokens >= config.limits.tokens { 0u64 } else { config.limits.tokens - s.t.tokens }
-    } else { 0u64 }
-    if config.limits.tokens > 0 && left == 0 {
-        s.stop(config, "This task reached its limit of ${config.limits.tokens} tokens. Resume to allow as many again.")?
-        return
+    let name = match harness { "codex" => "Codex", "pi" => "Pi", _ => "OpenCode" }
+    let full = s.limit_reached(config)?
+    if !full.is_empty() { return s.stop(config, full)? }
+    // What this run may use: the task's rest or the day's rest, whichever is less. 0 is no limit.
+    // ponytail: tasks at work at the same time each get the whole rest of the day, because a program's
+    // tokens are logged when it ends. Log them step by step if that overshoot matters.
+    let left = if config.limits.tokens > 0 { config.limits.tokens - s.t.tokens } else { 0u64 }
+    let limit_words = task_limit_words(config)
+    let used = used_today()?
+    if config.day_tokens > used && (left == 0u64 || config.day_tokens - used < left) {
+        left = config.day_tokens - used
+        limit_words = day_limit_words(config.day_tokens)
     }
     let prompt = "$system
 
@@ -890,24 +1068,35 @@ ${opening(s.t.clone(), s.extra.clone())}
 ${s.harness_contract(config.clone())}"
     let now = s.t.clone()
     let next_look: u64 = 0
+    // These programs edit on their own, so Hades looks at what they changed every few seconds.
+    let place = s.w.clone()
+    let building = s.t.station is .Build
+    let next_files = std.sys.Clock.now() + FILES_LOOK_NS
+    let taken: Vec<FileClaim> = []
     let r = if harness == "codex" {
         let got = run_codex(CodexJob {
             task_id: s.t.id.clone(), station: s.t.station, worktree: s.w.worktree.clone(), private_dir: s.w.private_dir.clone(),
             prompt: prompt.clone(), model: a.model.model.clone(), effort: a.model.effort.clone(),
             read_only: !(s.t.station is .Build), codex_path: config.codex_path.clone(),
             timeout_ns: config.limits.command_ns * 3u64, token_limit: left, secrets: config.secrets(),
-        }, on_text, { => still_running(now, mut next_look) })
+        }, { x => show_talk(x, on_text) }, { => files_free(building, place, now, mut next_files, mut taken) && still_running(now, mut next_look) })
         HarnessReply {
             text: got.text, input_tokens: got.input_tokens, output_tokens: got.output_tokens, held: got.held,
             session: got.session, error: got.error, stopped: got.stopped, limit_hit: got.limit_hit
         }
+    } else if harness == "pi" {
+        run_pi(PiJob {
+            worktree: s.w.worktree.clone(), prompt: prompt.clone(), model: a.model.model.clone(), effort: a.model.effort.clone(),
+            read_only: !(s.t.station is .Build), pi_path: config.pi_path.clone(),
+            timeout_ns: config.limits.command_ns * 3u64, token_limit: left, secrets: config.secrets(),
+        }, { x => show_talk(x, on_text) }, { => files_free(building, place, now, mut next_files, mut taken) && still_running(now, mut next_look) })
     } else {
         let got = run_opencode(OpenCodeJob {
             task_id: s.t.id.clone(), station: s.t.station, worktree: s.w.worktree.clone(), private_dir: s.w.private_dir.clone(),
-            prompt: prompt.clone(), model: a.model.model.clone(), read_only: !(s.t.station is .Build),
+            prompt: prompt.clone(), model: a.model.model.clone(), effort: a.model.effort.clone(), read_only: !(s.t.station is .Build),
             opencode_path: config.opencode_path.clone(), timeout_ns: config.limits.command_ns * 3u64,
             token_limit: left, secrets: config.secrets(),
-        }, on_text, { => still_running(now, mut next_look) })
+        }, { x => show_talk(x, on_text) }, { => files_free(building, place, now, mut next_files, mut taken) && still_running(now, mut next_look) })
         HarnessReply {
             text: got.text, input_tokens: got.input_tokens, output_tokens: got.output_tokens, held: got.held,
             session: got.session, error: got.error, stopped: got.stopped, limit_hit: got.limit_hit
@@ -918,19 +1107,23 @@ ${s.harness_contract(config.clone())}"
         if !s.log(.TokensUsed { input: r.input_tokens, output: r.output_tokens })? { return }
     }
     if r.limit_hit {
-        if s.is_live() { s.stop(config, "This task reached its limit of ${config.limits.tokens} tokens. Resume to allow as many again.")? }
+        if s.is_live() { s.stop(config, limit_words)? }
         return
     }
     if !r.stopped && !r.error.is_empty() {
         if s.is_live() { s.stop(config, "${name}: ${r.error}")? }
         return
     }
-    if r.stopped { return }
-    if !(s.t.status is .Running) { return }
-    let text = r.text.trim().clone()
-    if !text.is_empty() {
-        if !s.log(.MessageSent(without_keys(config, text)))? { return }
+    if r.stopped {
+        let _ = s.wait_for(taken)?
+        return
     }
+    if !(s.t.status is .Running) { return }
+    // Done before the last look: whatever it changed and nobody has is its own.
+    if building { let _ = claim_files(s.t, touched_files(s.w) ?? [], true)? }
+    let text = r.text.trim().clone()
+    // The final answer is the station's submission, not talk. `submit` records it below and
+    // the session shows it as the usual hand-in line, so the raw JSON never enters the log.
     let input = ""
     if s.t.station is .Build {
         let obj = json_object(text)
@@ -943,7 +1136,7 @@ ${s.harness_contract(config.clone())}"
         }
     }
     let tool_name = if s.t.station is .Spec && s.t.may_split && input.contains("\"parts\"") { "split".clone() } else { "submit".clone() }
-    let call = ToolCall { id: "${prefix}-${std.sync.next_unique_id()}", name: tool_name.clone(), input: input.clone() }
+    let call = ToolCall { id: "${harness}-${std.sync.next_unique_id()}", name: tool_name.clone(), input: input.clone() }
     if !s.log(.ToolCalled { call_id: call.id.clone(), name: call.name.clone(), input: shorten(without_keys(config, call.input.clone()), CLIP_HALF) })? { return }
     match s.use_tool(config, a, call.clone())? {
         .Over => {}
@@ -963,25 +1156,26 @@ priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveTex
         let files: Vec<str> = ["- ${c.path} (${c.kind})" for c in all]
         let tests: Vec<str> = ["- ${c.path} (${c.kind})" for c in weakened_tests(all)]
         "${listed("Existing tests this change edits or deletes:", tests)}${listed("Every changed file:", files)}\n\nThe change:\n${shorten(without_keys(config, diff_text(s.w, base)?), DIFF_HALF)}${round_words(s.t)}"
-    } else { "" }
+    } else { board_words(s.t)? }
     s.extra = extra
     s.global_rules = global_rules_text()
     s.rules_text = without_keys(config.clone(), rules_bundle(s.w.clone(), s.t.clone(), config.instructions.clone()))
     s.skills = project_skills(s.w, s.t)
     s.hear(without_keys(config, opening(s.t, s.extra)))
     let designer_built = s.t.authors.any { x => x.kind is .Agent && hades.core.job_of(x.id) == DESIGNER_ID }
-    let lead = if config.harness == "codex" { CODEX_COMMON } else if config.harness == "opencode" { OPENCODE_COMMON } else { COMMON }
+    let lead = if config.harness == "codex" { CODEX_COMMON } else if config.harness == "opencode" { OPENCODE_COMMON } else if config.harness == "pi" { std.text.replace(OPENCODE_COMMON, "OpenCode", "Pi") } else { COMMON }
     let system = "$lead\n${role_text(s.t.station, a, designer_built, s.t.is_goal, s.t.may_split)}\n${environment_note(s.policy.clone())}\n${s.rules_text}\n${skills_block(s.skills.clone())}\n${a.instructions}".trim()
-    if config.harness == "codex" || config.harness == "opencode" {
+    if hades.core.outside_harness(config.harness) {
         s.run_external(config, a, system, on_text)?
         return
     }
     // A turn budget is a batch, not the end of the work. Keep starting fresh batches while the
-    // agent is still using tokens; only the token limit or a person stops it.
+    // agent is still using tokens; only a token limit or a person stops it.
     loop {
         let before = s.t.tokens
         for _ in 0..config.limits.turns {
-            if config.limits.tokens > 0 && s.t.tokens >= config.limits.tokens { return s.stop(config, "This task reached its limit of ${config.limits.tokens} tokens. Resume to allow as many again.")? }
+            let why = s.limit_reached(config)?
+            if !why.is_empty() { return s.stop(config, why)? }
             if !s.turn(config, a, system, on_text)? { return }
         }
         if s.t.tokens == before {
@@ -991,32 +1185,17 @@ priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveTex
     }
 }
 
-/// Whether a task has begun, so the daily limit lets it go on. The log is read only for a fresh
-/// task at Spec.
-priv fn has_begun(t: hades.core.Task) -> bool needs { sql.Db } fails { sql.Error, StoreError } {
-    if !(t.station is .Spec) || t.tokens > 0u64 || t.spent > 0u64 || !t.part_of.is_empty() { return true }
-    for e in load(t.id)? {
-        match e.body {
-            .Resumed { .. } | .Reopened { .. } => return true
-            _ => {}
-        }
-    }
-    false
-}
-
 /// Runs the agent that owns the task's station until it submits, is stopped, or has to pause.
 pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Settings, on_text: LiveText -> ()) -> hades.core.Task needs { Working } fails { sql.Error, StoreError, hades.core.RuleError } {
     let t = catch_up(known)?
-    let config = with_profiles(config, project_profiles(w.clone(), t.clone()))
+    let config = with_profiles(with_task_ai(config, t.clone()), project_profiles(w.clone(), t.clone()))
     let me = t.owner_of(t.station)
     if !(t.status is .Queued) || !(me.kind is .Agent) { return t }
     // An agent that joined has the model and the instructions of the teammate with that job.
     let job = hades.core.job_of(me.id)
     let found = config.agents.find { a => a.id == job }
     if found is .Some(a) {
-        if config.day_tokens > 0 && used_today()? >= config.day_tokens {
-            if !has_begun(t)? { return settle(device, t, .Paused(day_limit_words(config.day_tokens)))? }
-        }
+        if day_stops(t.id, config.day_tokens)? { return settle(device, t, .Paused(day_limit_words(config.day_tokens)))? }
         let policy = SandboxPolicy { worktree_writable: t.station is .Build, ..policy_of(w, t, config.toolchains) }
         let running = record(device, t, me, .StationStarted(t.station))?
         let start_tokens = running.tokens
@@ -1059,6 +1238,19 @@ pub fn drive_holding(
     let tried: Vec<str> = []
     loop {
         let before = t.events
+        if t.station is .Build && t.status is .Queued && t.owner_of(.Build).kind is .Agent {
+            let files = touched_files(w) ?? []
+            for x in t.steps { for f in x.files { files.push(f.clone()) } }
+            let awaited = awaited_files(t.id)?
+            for f in awaited { files.push(f.clone()) }
+            let taken = claim_files(t, files)?
+            if !taken.is_empty() {
+                // The line asks again and again while the task waits. The log says it once.
+                if awaited.is_empty() { t = record(device, t, t.owner_of(.Build), .FilesAwaited { files: [c.path.clone() for c in taken] })? }
+                let _ = hold(.None)
+                return Advanced { task: t, waiting: files_waited_words(taken) }
+            }
+        }
         let active = (t.status is .Queued) || ((t.status is .WaitingForPerson) && (t.station is .Merge))
         if active {
             let want = hades.core.claim_of(t)
@@ -1081,7 +1273,10 @@ pub fn drive_holding(
             let a = advance(device, w, t, config.toolchains, config.secrets(), config.limits.command_ns)?
             if !a.waiting.is_empty() { return a }
             t = a.task
-        } else { t = run_station(device, w, t, config, on_text)? }
+        } else {
+            if t.station is .Build && t.status is .Queued { freshen(w, t) }
+            t = run_station(device, w, t, config, on_text)?
+        }
         // Nothing moved, so the task waits. Go on alone only where the person allowed it.
         if t.events == before { t = answer_as_allowed(device, w, t) }
         if t.events == before { return Advanced { task: t } }

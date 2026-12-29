@@ -13,6 +13,8 @@ pub struct OpenCodeJob {
     pub prompt: str
     /// OpenCode's `provider/model` choice, or empty for OpenCode's own choice.
     pub model: str = ""
+    /// One of that model's variants, or empty for its own default.
+    pub effort: str = ""
     /// Read-only stations cannot change files; Build may change its worktree.
     pub read_only: bool = true
     /// An opencode program override, or empty to find the user install or `opencode` on PATH.
@@ -65,10 +67,6 @@ pub fn opencode_program(configured: str) -> str needs { std.sys.Env, std.sys.Fs 
         }
     }
     "opencode".clone()
-}
-
-priv fn opencode_exists(path: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn opencode_source_data() -> str needs { std.sys.Env } {
@@ -142,7 +140,6 @@ priv struct OpenCodeUpdate {
     session: str = ""
     text: str = ""
     input: u64 = 0
-    cached: u64 = 0
     output: u64 = 0
     held: u64 = 0
     error: str = ""
@@ -159,14 +156,15 @@ priv fn opencode_update_from(kind: str, session_id: str, part: Option<OpenCodePa
     if kind == "step_finish" {
         if part is .Some(p) {
             if p.tokens is .Some(t) {
-                let input = t.input ?? 0u64
+                // OpenCode already leaves cached text out of `input`, so nothing is taken off again.
+                let written = if t.cache is .Some(c) { c.write_tokens ?? 0u64 } else { 0u64 }
                 let read = if t.cache is .Some(c) { c.read ?? 0u64 } else { 0u64 }
+                let input = (t.input ?? 0u64) + written
                 let out = t.output ?? 0u64
                 let reasoning = t.reasoning ?? 0u64
                 u.input = input
-                u.cached = read
                 u.output = out + reasoning
-                u.held = input + out + reasoning
+                u.held = input + read + out + reasoning
             }
         }
     }
@@ -197,8 +195,7 @@ priv struct OpenCodeState {
     pending: str = ""
     last_message: str = ""
     session: str = ""
-    raw_input: u64 = 0
-    cached: u64 = 0
+    input: u64 = 0
     output: u64 = 0
     held: u64 = 0
     problem: str = ""
@@ -218,14 +215,10 @@ priv fn opencode_feed(mut st: OpenCodeState, line: str, token_limit: u64, secret
                 on_text(.Text(opencode_redact(u.text.clone(), secrets.clone())))
             }
             if u.input > 0u64 || u.output > 0u64 {
-                st.raw_input += u.input
-                st.cached += u.cached
+                st.input += u.input
                 st.output += u.output
-                if u.input + u.output > st.held { st.held = u.input + u.output }
-                if token_limit > 0u64 {
-                    let spent = if st.raw_input > st.cached { st.raw_input - st.cached } else { 0u64 } + st.output
-                    if spent >= token_limit { st.limit_hit = true }
-                }
+                st.held = std.num.max(st.held, u.held)
+                if token_limit > 0u64 && st.input + st.output >= token_limit { st.limit_hit = true }
             }
             if !u.error.is_empty() { st.problem = u.error.clone() }
         }
@@ -247,54 +240,33 @@ priv fn opencode_stream(mut st: OpenCodeState, xs: [u8], token_limit: u64, secre
     !st.limit_hit
 }
 
-/// Runs the OpenCode CLI for one station. Evidence and errors are returned as text; it does not fail
-/// because a missing program or a refused command belongs to the station, not to Hades.
-pub fn run_opencode(job: OpenCodeJob, on_text: LiveText -> (), keep_going: () -> bool) -> OpenCodeResult needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
-    let program = opencode_program(job.opencode_path.clone())
-    let run_dir = std.path.join(job.private_dir.clone(), "opencode-${std.sync.next_unique_id()}")
-    let result = OpenCodeResult { text: "" }
-    try { std.sys.Fs.make_dir_all(job.private_dir.clone())? } catch { std.sys.IoError { .. } => {} }
+/// No subagents: OpenCode reports only the main session's tokens, so theirs would escape every limit.
+priv const OPENCODE_CONFIG: str = "{\"permission\":{\"task\":\"deny\"}}\n"
+
+pub enum OpenCodeRooms { Refused { why: str } }
+
+/// Makes the private folders OpenCode runs in and copies only its own login record there. User config,
+/// plugins, MCP servers and its session database stay out. Gives the record as it was, to compare later.
+priv fn opencode_rooms(run_dir: str, source_data: str) -> str needs { std.sys.Fs } fails { OpenCodeRooms } {
     let _ = try std.sys.Fs.remove_tree(run_dir.clone())
-    let config_root = std.path.join(std.path.join(run_dir.clone(), "config"), "opencode")
-    let data_root = std.path.join(std.path.join(run_dir.clone(), "data"), "opencode")
-    for dir in [config_root.clone(), data_root.clone(), std.path.join(run_dir.clone(), "cache"), std.path.join(run_dir.clone(), "state"), std.path.join(run_dir.clone(), "home"), std.path.join(run_dir.clone(), "tmp")] {
-        let made = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
-        if !made {
-            result.error = "OpenCode could not make its private folders.".clone()
-            return result
-        }
+    let config_root = std.path.join(std.path.join(run_dir, "config"), "opencode")
+    let data_root = std.path.join(std.path.join(run_dir, "data"), "opencode")
+    let dirs: Vec<str> = [config_root.clone(), data_root.clone()]
+    for name in ["cache", "state", "home", "tmp"] { dirs.push(std.path.join(run_dir, name)) }
+    try {
+        for dir in dirs { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write(std.path.join(config_root, "opencode.json"), std.bytes.of_str(OPENCODE_CONFIG))?
+    } catch { std.sys.IoError { .. } => fail .Refused("OpenCode could not make its private folders.") }
+    if source_data.is_empty() { return "" }
+    let auth = try { std.sys.Fs.read_text(std.path.join(source_data, "auth.json"))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    if auth.is_empty() { return "" }
+    try { opencode_write_private(std.path.join(data_root, "auth.json"), auth)? } catch {
+        std.sys.IoError { .. } => fail .Refused("OpenCode could not copy its login record into its private folder.")
     }
-    let source_data = opencode_source_data()
-    let auth_before = ""
-    defer {
-        let _ = opencode_restore_auth(source_data.clone(), run_dir.clone(), auth_before.clone())
-        let _ = try std.sys.Fs.remove_tree(run_dir.clone())
-    }
-    let config_path = std.path.join(config_root.clone(), "opencode.json")
-    if (try std.sys.Fs.write(config_path, std.bytes.of_str("{}\n"))) is .Err(e) {
-        result.error = opencode_redact("OpenCode could not write its configuration: $e", job.secrets.clone())
-        return result
-    }
-    // Copy only OpenCode's own auth record into an isolated data folder. User config, plugins,
-    // MCP servers and OpenCode's session database stay out of Hades's runs.
-    if !source_data.is_empty() {
-        let auth_src = std.path.join(source_data, "auth.json")
-        if opencode_exists(auth_src.clone()) {
-            let auth = try { std.sys.Fs.read_text(auth_src)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
-            if !auth.is_empty() {
-                let auth_dst = std.path.join(data_root.clone(), "auth.json")
-                let copied = try { opencode_write_private(auth_dst, auth.clone())?; true } catch { std.sys.IoError { .. } => false }
-                if !copied {
-                    result.error = "OpenCode could not copy its login record into its private folder.".clone()
-                    return result
-                }
-                auth_before = auth.clone()
-            }
-        }
-    }
-    let args: Vec<str> = ["run".clone(), "--standalone".clone(), "--format".clone(), "json".clone(), "--auto".clone()]
-    if !job.model.trim().is_empty() { args.push("--model".clone()); args.push(job.model.trim().clone()) }
-    args.push(job.prompt.clone())
+    auth
+}
+
+priv fn opencode_env(run_dir: str) -> Vec<str> needs { std.sys.Env } {
     let path = std.sys.Env.var("PATH") ?? ""
     let path = if path.is_empty() { git_path() } else { path.clone() }
     let env: Vec<str> = [
@@ -305,7 +277,36 @@ pub fn run_opencode(job: OpenCodeJob, on_text: LiveText -> (), keep_going: () ->
         "OPENCODE_CONFIG_PROJECT_DISABLE=1", "GIT_TERMINAL_PROMPT=0",
         "LANG=C.UTF-8", "LC_ALL=C.UTF-8",
     ]
-    let env = with_windows_env(env)
+    with_windows_env(env)
+}
+
+/// Runs the OpenCode CLI for one station. Evidence and errors are returned as text; it does not fail
+/// because a missing program or a refused command belongs to the station, not to Hades.
+pub fn run_opencode(job: OpenCodeJob, on_text: LiveText -> (), keep_going: () -> bool) -> OpenCodeResult needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let program = opencode_program(job.opencode_path.clone())
+    let run_dir = std.path.join(job.private_dir.clone(), "opencode-${std.sync.next_unique_id()}")
+    let result = OpenCodeResult { text: "" }
+    let source_data = opencode_source_data()
+    let auth_before = try { opencode_rooms(run_dir, source_data)? } catch {
+        OpenCodeRooms.Refused(why) => {
+            result.error = opencode_redact(why, job.secrets.clone())
+            let _ = try std.sys.Fs.remove_tree(run_dir.clone())
+            return result
+        }
+    }
+    defer {
+        let _ = opencode_restore_auth(source_data.clone(), run_dir.clone(), auth_before.clone())
+        let _ = try std.sys.Fs.remove_tree(run_dir.clone())
+    }
+    // With a title given, OpenCode does not ask a model for one.
+    let args: Vec<str> = ["run".clone(), "--standalone".clone(), "--format".clone(), "json".clone(), "--auto".clone(), "--title".clone(), "Hades".clone()]
+    if !job.model.trim().is_empty() {
+        args.push("--model")
+        // OpenCode names an effort as a variant of the model, so there is none without a model.
+        args.push(if job.effort.trim().is_empty() { job.model.trim().clone() } else { "${job.model.trim()}#${job.effort.trim()}" })
+    }
+    args.push(job.prompt.clone())
+    let env = opencode_env(run_dir)
     let spec = RunSpec {
         program: program.clone(), args, cwd: job.worktree.clone(), env, stdin: "",
         drop_stderr: false, timeout_ns: job.timeout_ns
@@ -323,9 +324,8 @@ pub fn run_opencode(job: OpenCodeJob, on_text: LiveText -> (), keep_going: () ->
         }
     }
     if state.pending.trim().len > 0u64 { let _ = opencode_feed(mut state, state.pending.trim().clone(), job.token_limit, job.secrets.clone(), on_text) }
-    let uncached = if state.raw_input > state.cached { state.raw_input - state.cached } else { 0u64 }
     result.text = opencode_redact(state.last_message.trim().clone(), job.secrets.clone())
-    result.input_tokens = uncached
+    result.input_tokens = state.input
     result.output_tokens = state.output
     result.held = state.held
     result.session = state.session.clone()

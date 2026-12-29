@@ -1,0 +1,125 @@
+/// A task's chosen AI from its message box: which harness and pinned model the engine builds.
+namespace hades.engine
+
+priv const TA_KEY: str = "sk-test-0123456789"
+
+priv fn ta_roles() -> Vec<RoleSetup> {
+    [
+        RoleSetup { id: "planner".clone(), instructions: "Plan it.".clone(), effort: "high".clone(), provider: "openrouter".clone(), model: "a/one".clone() },
+        RoleSetup { id: "builder".clone(), instructions: "Build it.".clone(), provider: "opencode-go".clone(), model: "glm".clone() },
+        RoleSetup { id: "reviewer".clone(), instructions: "Check it.".clone(), provider: "chatgpt".clone(), model: "gpt-5".clone() },
+    ]
+}
+
+priv fn ta_providers() -> Vec<ProviderSetup> {
+    [
+        ProviderSetup { id: "openrouter".clone(), api: .OpenAi, base_url: "https://openrouter.ai/api/v1".clone(), key: TA_KEY.clone() },
+        ProviderSetup { id: "opencode-go".clone(), api: .OpenAi, base_url: "https://opencode.ai/inference/go/openai/v1".clone(), key: TA_KEY.clone() },
+        ProviderSetup { id: "chatgpt".clone(), api: .Responses, base_url: "https://api.openai.com/v1".clone(), key: "".clone() },
+    ]
+}
+
+priv fn ta_base(harness: str) -> Settings {
+    Settings { agents: [], harness: harness.clone(), roles: ta_roles(), providers: ta_providers() }
+}
+
+priv fn ta_task(ai: hades.core.TaskAi) -> hades.core.Task {
+    hades.core.Task {
+        id: "t1".clone(), title: "T".clone(), repo: "/r".clone(), base_branch: "main".clone(), base_commit: "b0".clone(), ai: ai.clone()
+    }
+}
+
+priv fn ta_agent(agents: Vec<Agent>, id: str) -> Agent {
+    agents.find { a => a.id == id } ?? Agent { id: "".clone(), model: ModelRef { api: .Claude, base_url: "".clone(), model: "".clone(), key: "".clone() } }
+}
+
+test "a task with no AI choice keeps the saved settings" {
+    let base = ta_base("builtin".clone())
+    let out = with_task_ai(base.clone(), ta_task(hades.core.TaskAi {}))
+    assert out.harness == "builtin" && out.agents.len() == 0
+    let empty = with_task_ai(base.clone(), ta_task(hades.core.TaskAi { harness: "builtin".clone(), provider: "".clone(), model: "".clone() }))
+    assert empty.harness == "builtin" && empty.agents.len() == 0
+    let codex = ta_base("codex".clone())
+    assert with_task_ai(codex.clone(), ta_task(hades.core.TaskAi {})).agents.len() == 0
+}
+
+test "a built-in task can pin one model for every agent, keeping instructions and effort" {
+    let out = with_task_ai(
+        ta_base("builtin".clone()),
+        ta_task(hades.core.TaskAi { harness: "builtin".clone(), provider: "openrouter".clone(), model: "a/two".clone() })
+    )
+    assert out.harness == "builtin" && out.agents.len() == 3
+    let p = ta_agent(out.agents.clone(), "planner")
+    assert p.instructions == "Plan it." && p.model.effort == "high"
+    assert p.model.model == "a/two" && p.model.api is .OpenAi
+    assert p.model.base_url == "https://openrouter.ai/api/v1"
+    let b = ta_agent(out.agents.clone(), "builder")
+    assert b.model.model == "a/two" && b.model.key == TA_KEY && b.instructions == "Build it."
+    let r = ta_agent(out.agents, "reviewer")
+    assert r.model.model == "a/two" && r.model.key == TA_KEY && r.instructions == "Check it."
+}
+
+test "a task can choose Codex or OpenCode without changing the saved harness" {
+    let codex = with_task_ai(
+        ta_base("builtin".clone()),
+        ta_task(hades.core.TaskAi { harness: "codex".clone(), provider: "".clone(), model: "".clone() })
+    )
+    assert codex.harness == "codex" && codex.agents.len() == 3
+    let p = ta_agent(codex.agents.clone(), "planner")
+    assert p.model.model == "a/one" && p.model.api is .Responses && p.model.base_url == "" && p.model.key == "" && p.model.effort == "high"
+    let pinned = with_task_ai(
+        ta_base("builtin".clone()),
+        ta_task(hades.core.TaskAi { harness: "codex".clone(), provider: "chatgpt".clone(), model: "gpt-x".clone() })
+    )
+    assert ta_agent(pinned.agents.clone(), "planner").model.model == "gpt-x"
+    assert ta_agent(pinned.agents, "builder").model.model == "gpt-x"
+    let opencode = with_task_ai(
+        ta_base("builtin".clone()),
+        ta_task(hades.core.TaskAi { harness: "opencode".clone(), provider: "opencode-go".clone(), model: "glm-5.3-flash".clone() })
+    )
+    assert opencode.harness == "opencode"
+    assert ta_agent(opencode.agents.clone(), "planner").model.model == "opencode-go/glm-5.3-flash"
+    assert ta_agent(opencode.agents, "reviewer").instructions == "Check it."
+    assert opencode_model("opencode-go".clone(), "glm".clone()) == "opencode-go/glm"
+    assert opencode_model("chatgpt".clone(), "gpt-5".clone()) == ""
+    assert opencode_model("".clone(), "raw".clone()) == "raw"
+    let pi = with_task_ai(ta_base("builtin"), ta_task(hades.core.TaskAi { harness: "pi", provider: "", model: "" }))
+    assert pi.harness == "pi" && ta_agent(pi.agents, "reviewer").model.model == "openai-codex/gpt-5"
+    let p = ta_agent(pi.agents, "planner").model
+    assert p.model == "openrouter/a/one" && p.effort == "high" && p.key == ""
+    assert pi_model("claude", "opus") == "anthropic/opus" && pi_model("server", "mine") == "" && pi_model("chatgpt", "") == ""
+}
+
+test "a task can go back to the built-in loop when Settings is on Codex" {
+    let out = with_task_ai(
+        ta_base("codex".clone()),
+        ta_task(hades.core.TaskAi { harness: "builtin".clone(), provider: "".clone(), model: "".clone() })
+    )
+    assert out.harness == "builtin" && out.agents.len() == 3
+    let p = ta_agent(out.agents.clone(), "planner")
+    assert p.model.model == "a/one" && p.model.base_url == "https://openrouter.ai/api/v1" && p.model.key == TA_KEY && p.model.effort == "high"
+    let b = ta_agent(out.agents.clone(), "builder")
+    assert b.model.model == "glm" && b.model.base_url == "https://opencode.ai/inference/go/openai/v1"
+    let r = ta_agent(out.agents, "reviewer")
+    assert r.model.model == "gpt-5" && r.model.api is .Responses && r.model.key == ""
+}
+
+test "a pinned model with no provider in Settings is left out instead of using another service" {
+    let base = Settings {
+        agents: [], harness: "builtin".clone(),
+        roles: [RoleSetup { id: "planner".clone(), instructions: "".clone(), provider: "missing".clone(), model: "m".clone() }],
+        providers: []
+    }
+    let out = with_task_ai(base, ta_task(hades.core.TaskAi { harness: "builtin".clone(), provider: "openrouter".clone(), model: "a/two".clone() }))
+    assert out.agents.len() == 0
+}
+
+test "a chosen effort goes to every agent, also when harness and model stay as in Settings" {
+    let out = with_task_ai(ta_base("builtin"), ta_task(hades.core.TaskAi { harness: "builtin", effort: "low" }))
+    assert out.agents.len() == 3 && out.agents.all { a => a.model.effort == "low" }
+    assert ta_agent(out.agents, "planner").model.model == "a/one"
+    let pi = with_task_ai(ta_base("pi"), ta_task(hades.core.TaskAi { harness: "pi", provider: "ollama", model: "gemma4:e2b", effort: "max" }))
+    assert pi.agents.all { a => a.model.model == "ollama/gemma4:e2b" && a.model.effort == "max" }
+    let open = with_task_ai(ta_base("opencode"), ta_task(hades.core.TaskAi { harness: "opencode", provider: "opencode-go", model: "glm-5.3", effort: "max" }))
+    assert open.agents.all { a => a.model.model == "opencode-go/glm-5.3" && a.model.effort == "max" }
+}

@@ -1,46 +1,39 @@
 /// The left pane: every task, those waiting for the person first, and the form for a new task.
 namespace hades.app
 
-/// One heading and the tasks shown under it.
-pub struct TaskGroup { pub title: str, pub tasks: Vec<hades.core.Task> }
+/// One heading and the tasks shown under it. The six stations are always there, in line order, so the
+/// sidebar and the line at the bottom of the window tell the same.
+pub struct TaskGroup { pub title: str, pub tasks: Vec<hades.core.Task>, pub station: Option<hades.core.Station> = .None }
 
-/// Groups tasks: people first, then goals whose parts are at work, then each station in line order,
-/// then finished ones.
+/// Those that wait for the person first, otherwise in the order they came.
+priv fn waiting_first(items: Vec<hades.core.Task>, tasks: Vec<hades.core.Task>) -> Vec<hades.core.Task> {
+    let out = [t.clone() for t in items if wants_person(t, tasks)]
+    for t in items { if !wants_person(t, tasks) { out.push(t.clone()) } }
+    out
+}
+
+/// Groups tasks: goals whose parts are at work, then each station in line order, then finished ones.
 pub fn task_groups(tasks: Vec<hades.core.Task>) -> Vec<TaskGroup> {
-    let top: Vec<hades.core.Task> = []
-    for t in tasks {
-        if !under_goal(t, tasks) { top.push(t.clone()) }
-    }
-    let out: Vec<TaskGroup> = []
-    let waiting: Vec<hades.core.Task> = []
+    if tasks.is_empty() { return [] }
     let going: Vec<hades.core.Task> = []
     let github: Vec<hades.core.Task> = []
     let done: Vec<hades.core.Task> = []
-    for t in top {
+    let line: Vec<hades.core.Task> = []
+    for t in tasks {
+        if under_goal(t, tasks) { continue }
         if task_finished(t, tasks) { done.push(t.clone()) }
-        else if wants_person(t, tasks) { waiting.push(t.clone()) }
         else if goal_approved(t) { going.push(t.clone()) }
         else if t.status is .OnGitHub { github.push(t.clone()) }
+        else { line.push(t.clone()) }
     }
-    if !waiting.is_empty() {
-        out.push(TaskGroup { title: "Waiting for you", tasks: with_parts(waiting, tasks) })
+    let out: Vec<TaskGroup> = []
+    if !going.is_empty() { out.push(TaskGroup { title: "Goals", tasks: with_parts(waiting_first(going, tasks), tasks) }) }
+    for st in STATIONS {
+        let here = [t.clone() for t in line if t.station == st]
+        out.push(TaskGroup { title: station_name(st), tasks: with_parts(waiting_first(here, tasks), tasks), station: .Some(st) })
     }
-    if !going.is_empty() { out.push(TaskGroup { title: "Goals", tasks: with_parts(going, tasks) }) }
-    let order: Vec<hades.core.Station> = [.Spec, .Plan, .Build, .Test, .Review, .Merge]
-    for st in order {
-        let group: Vec<hades.core.Task> = []
-        for t in top.clone() {
-            if task_finished(t, tasks) || wants_person(t, tasks) || goal_approved(t) || t.status is .OnGitHub || t.station != st { continue }
-            group.push(t.clone())
-        }
-        if !group.is_empty() {
-            out.push(TaskGroup { title: station_name(st), tasks: with_parts(group, tasks) })
-        }
-    }
-    if !github.is_empty() { out.push(TaskGroup { title: "On GitHub", tasks: with_parts(github, tasks) }) }
-    if !done.is_empty() {
-        out.push(TaskGroup { title: "Finished", tasks: with_parts(done, tasks) })
-    }
+    if !github.is_empty() { out.push(TaskGroup { title: "On GitHub", tasks: with_parts(waiting_first(github, tasks), tasks) }) }
+    if !done.is_empty() { out.push(TaskGroup { title: "Finished", tasks: with_parts(done, tasks) }) }
     out
 }
 
@@ -105,10 +98,15 @@ priv fn folder_name(repo: str) -> str {
     }
 }
 
-priv fn task_label(t: hades.core.Task) -> str {
+/// The status words, or that a file holds it up.
+priv fn queue_words(s: State, t: hades.core.Task) -> str {
+    if t.status is .Queued && waits_for_file(s, t.id) { "Waiting for a file" } else { status_words(t) }
+}
+
+priv fn task_label(s: State, t: hades.core.Task) -> str {
     let title = cut_title(safe_text(t.title, 1000u64))
     let folder = folder_name(t.repo)
-    "$title, $folder, ${station_name(t.station)}, ${status_words(t)}."
+    "$title, $folder, ${station_name(t.station)}, ${queue_words(s, t)}."
 }
 
 priv fn draw_icon_button(key: str, label: str, symbol: str, move msg: Msg, mut v: ui.View<Msg>) needs { Skin } {
@@ -174,7 +172,7 @@ priv fn draw_face(s: State, team: Team, task: hades.core.Task, still: bool, open
             .Some(line) => pull_second_line(line),
             .None => status_words(task),
         }
-    } else { status_words(task) }
+    } else { queue_words(s, task) }
     v.text("title", title, title_st)
     v.decorative()
     let worker: Option<hades.core.Actor> = if task.is_finished() { .None } else { worker_of(task) }
@@ -205,7 +203,7 @@ priv fn draw_face(s: State, team: Team, task: hades.core.Task, still: bool, open
 
 priv fn draw_task_item(s: State, index: u64, task: hades.core.Task, w: f32, team: Team, mut seen: Vec<str>, mut v: ui.View<Msg>) needs { Skin } {
     let opened = task.id == s.open && s.pulls.open is .None
-    let base_label = task_label(task)
+    let base_label = task_label(s, task)
     let label = if watch_tried(s, task) { "$base_label $WATCH_TRIED" } else if task.status is .OnGitHub && task.pull is .Some(_) {
         match pull_line_for_task(s, task) {
             .Some(line) => {
@@ -246,10 +244,19 @@ priv fn draw_task_item(s: State, index: u64, task: hades.core.Task, w: f32, team
 }
 
 priv fn draw_group(s: State, g: u64, group: TaskGroup, w: f32, team: Team, mut seen: Vec<str>, mut v: ui.View<Msg>) needs { Skin } {
-    let top: f32 = if g > 0u64 { 18.0 } else { 0.0 }
-    let heading_st = ink(mut v, if group.title == "Waiting for you" { bright() } else { muted() }, 12.0, ui.FACE_MEDIUM)
+    let top: f32 = if g > 0u64 { if group.tasks.is_empty() { 8.0 } else { 14.0 } } else { 0.0 }
+    let waiting = group.tasks.any { t => needs_person(t) }
+    let working = group.tasks.any { t => t.status is .Running }
+    let heading_st = ink(mut v, if waiting { bright() } else if group.tasks.is_empty() { muted() } else { text() }, 12.0, ui.FACE_MEDIUM)
     v.col_ix(g, ui.Box { gap: 6.0, pad: ui.Insets { left: 0.0, top: top, right: 0.0, bottom: 0.0 } }) { mut v =>
-        v.text("title", group.title.clone(), heading_st)
+        v.row("head", ui.Box { w: .Fixed { pt: w }, gap: 7.0, align: .Center }) { mut v =>
+            if group.station is .Some(st) {
+                line_ring(mut v, StationCount { station: st, tasks: [], waiting, working })
+                v.decorative()
+            }
+            v.text("title", group.title.clone(), heading_st)
+            if group.station is .Some(_) { v.text("count", "${group.tasks.len()}", ink(mut v, if waiting || working { text() } else { muted() }, 11.0, ui.FACE_SEMIBOLD)) }
+        }
         for i in 0..group.tasks.len() {
             let task = group.tasks[i].clone()
             draw_task_item(s, i, task, w, team, mut seen, mut v)
