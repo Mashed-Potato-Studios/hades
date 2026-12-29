@@ -89,5 +89,5 @@ example `docs:mcp-hello`; its body is loaded into the conversation like any othe
 skills are not fetched automatically.
 
 An agent sees only each listed skill's ID, name and description. When a skill fits the work it calls `load_skill` with
-the ID, and the skill's instructions are added to that conversation. Helpers and subagents can use the project's
-rules and skills too. Loading a skill costs tokens for its text, not for every skill in the project.
+the ID, and the skill's instructions are added to that conversation. Subagents can use the project's rules and
+skills too. Loading a skill costs tokens for its text, not for every skill in the project.

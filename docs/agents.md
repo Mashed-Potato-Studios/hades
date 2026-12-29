@@ -105,8 +105,7 @@ network except through `run_command` with explicit approval.
   `replace_all`. `write_file` creates or replaces a whole file.
 - `patch` applies `edit_file`-style fields to several files in one call, or deletes files with `delete: true`.
 - `todo_write` keeps a task list (`pending`, `in_progress`, `completed`) in the conversation.
-- `send_helpers` fans out up to four quick read-only lookups; `load_skill` loads a listed skill; `subagent`
-  starts background children.
+- `load_skill` loads a listed skill; `subagent` starts background children.
 
 ## Staying on task
 
