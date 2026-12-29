@@ -1,6 +1,6 @@
 # Contributing to Hades
 
-Hades is a desktop app written in Blood. Issues and pull requests are welcome. Keep changes focused and small enough to review.
+Hades is a desktop app written in Blood. Issues and pull requests are welcome. Keep changes focused and small enough to review. Everyone participating in issues, pull requests and other project spaces is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Issues and larger changes
 

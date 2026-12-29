@@ -89,6 +89,7 @@ Hades works without an account. GitHub sign-in is optional: **Settings → GitHu
 ## Contributing and getting help
 
 - Read [CONTRIBUTING.md](CONTRIBUTING.md) for the source map, checks and pull-request workflow.
+- Read [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for the community expectations and how to report unacceptable behavior.
 - Report security problems privately as described in [SECURITY.md](SECURITY.md). Do not open a public issue for a vulnerability.
 - Maintainers preparing a public source release: see [docs/open-source-release.md](docs/open-source-release.md).
 - More documentation: [docs/agents.md](docs/agents.md) (agent profiles and permissions), [docs/notes.md](docs/notes.md) (Developer Notebook), [docs/skills.md](docs/skills.md) (project rules and skills).
@@ -102,5 +103,7 @@ The MIT license does not relicense third-party components or assets. Existing no
 - [site/licences.md](site/licences.md) lists the third-party work that ships with Hades and its typefaces, including Blood and what Blood contains.
 - [pkg/release/linux/wgpu-licences.txt](pkg/release/linux/wgpu-licences.txt) covers wgpu-native for Linux.
 - Typeface and icon licenses: [pkg/app/fonts/Barlow-OFL.txt](pkg/app/fonts/Barlow-OFL.txt), [pkg/app/fonts/Inter-OFL.txt](pkg/app/fonts/Inter-OFL.txt), [pkg/app/fonts/JetBrainsMono-OFL.txt](pkg/app/fonts/JetBrainsMono-OFL.txt), and [pkg/app/fonts/Lucide-LICENSE.txt](pkg/app/fonts/Lucide-LICENSE.txt).
+
+Release packages include the MIT license as `LICENSE` and these third-party notices as `licences.md`. On macOS they are in `Hades.app/Contents/Resources/`; on Linux and Windows they sit beside the program, and the Linux package also includes `wgpu-licences.txt`.
 
 Before public source publication, maintainers still need to confirm rights for bundled assets, media and marks. [docs/open-source-release.md](docs/open-source-release.md) lists the remaining gates and does not mean the repository has been cleared for publication.

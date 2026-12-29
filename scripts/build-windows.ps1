@@ -62,8 +62,13 @@ try {
     $said = (& $exe --version | Select-Object -First 1)
     if ($said -ne "Hades $Version ($short, $Day)") { throw "the program says: $said" }
 
+    Copy-Item (Join-Path $root 'LICENSE') (Join-Path $stage 'LICENSE')
     Copy-Item (Join-Path $root 'site\licences.md') (Join-Path $stage 'licences.md')
     Copy-Item (Join-Path $root 'pkg\app\icon\hades-512.png') (Join-Path $stage 'hades.png')
+    foreach ($notice in @('LICENSE', 'licences.md')) {
+        $path = Join-Path $stage $notice
+        if (!(Test-Path $path) -or (Get-Item $path).Length -eq 0) { throw "the notice $notice is missing or empty" }
+    }
     [IO.File]::WriteAllText((Join-Path $stage 'version'), "$Version`n", [Text.UTF8Encoding]::new($false))
     [IO.File]::WriteAllText((Join-Path $stage 'system'), "windows-x64`n", [Text.UTF8Encoding]::new($false))
 

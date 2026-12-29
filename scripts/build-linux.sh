@@ -30,8 +30,12 @@ if ldd "$out/hades/hades" | grep -E 'wgpu|libcrypto|not found'; then echo "the p
 printf '%s\n' "$version" > "$out/hades/version"
 printf '%s\n' "$system" > "$out/hades/system"
 cp pkg/release/linux/install.sh pkg/release/linux/hades.desktop pkg/release/linux/wgpu-licences.txt "$out/hades/"
+cp LICENSE "$out/hades/LICENSE"
 cp site/licences.md "$out/hades/licences.md"
 cp pkg/app/icon/hades-512.png "$out/hades/hades.png"
+for notice in LICENSE licences.md wgpu-licences.txt; do
+    [ -s "$out/hades/$notice" ] || { echo "the notice $notice is missing or empty" >&2; exit 1; }
+done
 chmod 755 "$out/hades/hades" "$out/hades/install.sh"
 name="hades-$version-$system.tar.gz"
 tar --owner=0 --group=0 --numeric-owner --sort=name -C "$out" -czf "$out/$name" hades
