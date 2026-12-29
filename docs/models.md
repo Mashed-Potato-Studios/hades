@@ -3,6 +3,8 @@
 An agent needs a model. A model comes from a **service**. You connect a service, add the few models you want from its
 list (**My models**), and give each agent one of them. Both are in Settings.
 
+The built-in harness uses these services and keys. The optional Codex CLI harness uses Codex's own login and sandbox instead; see [harnesses.md](harnesses.md).
+
 ## Services, who pays and how to connect
 
 | Service | Who pays | How to connect |

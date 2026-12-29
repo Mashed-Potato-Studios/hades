@@ -1,0 +1,237 @@
+/// The Codex CLI harness: JSONL events, isolated config, token accounting and JSON submission extraction.
+namespace hades.engine
+
+priv const CODEX_FAKE: str = r#"#!/bin/sh
+# A stand-in for Codex's JSONL stream. It records its arguments and prompt, then writes a final message.
+printf '%s\n' "$@" > "@ARGS@"
+cat > "@PROMPT@"
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--output-last-message" ]; then out="$a"; fi
+    prev="$a"
+done
+printf '%s\n' '{"type":"thread.started","thread_id":"sess-1"}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"{\"goal\":\"g\",\"criteria\":[\"c\"],\"test_command\":\"true\"}"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":10}}'
+printf '%s' '{"goal":"g","criteria":["c"],"test_command":"true"}' > "$out"
+"#
+
+priv const CODEX_AUTH: str = r#"#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--output-last-message" ]; then out="$a"; fi
+    prev="$a"
+done
+printf '{"token":"new-token"}' > "$CODEX_HOME/auth.json"
+printf '%s\n' '{"type":"thread.started","thread_id":"auth-1"}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+printf '%s' '{"goal":"g","criteria":["c"],"test_command":"true"}' > "$out"
+"#
+
+priv const CODEX_LIMIT: str = r#"#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--output-last-message" ]; then out="$a"; fi
+    prev="$a"
+done
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":200,"output_tokens":5}}'
+printf '%s' '{"goal":"g","criteria":["c"],"test_command":"true"}' > "$out"
+sleep 5
+"#
+
+priv const CODEX_BUILD: str = r#"#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--output-last-message" ]; then out="$a"; fi
+    prev="$a"
+done
+printf 'built by codex\n' > codex-built.txt
+printf '%s\n' '{"type":"thread.started","thread_id":"build-1"}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Built it."}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30,"output_tokens":4}}'
+printf '%s' '{"summary":"Built codex-built.txt."}' > "$out"
+"#
+
+priv const CODEX_BAD: str = r#"#!/bin/sh
+printf '%s\n' '{"type":"turn.failed","error":{"message":"quota gone"}}'
+exit 1
+"#
+
+bundle CodexRig = { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live }
+
+priv layer UnusedModel: Model {
+    fn ask(_m: ModelRef, _r: Request, _on_text: LiveText -> (), _keep_going: () -> bool) -> Reply fails { ModelError } {
+        fail .BadSetup("The Codex test does not call the built-in model.")
+    }
+}
+
+bundle CodexLine = { LabHost, std.sys.Env.Test, sql.sqlite.Memory, NoPage, OneByOne, charon.crypto.System, UnusedModel }
+
+priv fn codex_script(root: str, name: str, body: str, args_file: str, prompt_file: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let path = "$root/$name"
+    let script = std.text.replace(std.text.replace(body, "@ARGS@", args_file), "@PROMPT@", prompt_file)
+    std.sys.Fs.write(path.clone(), std.bytes.of_str(script))?
+    let spec = RunSpec { program: "/bin/chmod", args: ["755", path.clone()], env: ["PATH=/usr/bin:/bin"] }
+    let _ = run_streaming(spec) { _ => true }?
+    path
+}
+
+test "Codex JSONL events give text, session and uncached token counts" {
+    provide { CodexRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-codex")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let arg_file = "$root/args"
+        let prompt_file = "$root/prompt"
+        let fake = codex_script(root.clone(), "fake-codex.sh", CODEX_FAKE, arg_file.clone(), prompt_file.clone())?
+        let job = CodexJob {
+            task_id: "t1".clone(), station: .Spec, worktree: root.clone(), private_dir: "$root/private".clone(),
+            prompt: "hello codex".clone(), model: "gpt-test".clone(), effort: "low".clone(), read_only: true,
+            codex_path: fake.clone(), timeout_ns: 10_000_000_000u64, token_limit: 0u64, secrets: []
+        }
+        let r = run_codex(job, { _ => () }, { => true })
+        assert r.error.is_empty()
+        assert r.text == "{\"goal\":\"g\",\"criteria\":[\"c\"],\"test_command\":\"true\"}"
+        assert r.input_tokens == 60u64 && r.output_tokens == 10u64 && r.session == "sess-1"
+        let args = std.sys.Fs.read_text(arg_file)?
+        assert args.contains("--sandbox\nread-only") && args.contains("--cd\n$root") && args.contains("-m\ngpt-test")
+        assert std.sys.Fs.read_text(prompt_file)? == "hello codex"
+    }
+}
+
+test "Codex stops at a task token limit before it can finish" {
+    provide { CodexRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-codex-limit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let fake = codex_script(root.clone(), "limit-codex.sh", CODEX_LIMIT, "$root/args".clone(), "$root/prompt".clone())?
+        let job = CodexJob {
+            task_id: "t1".clone(), station: .Spec, worktree: root.clone(), private_dir: "$root/private".clone(),
+            prompt: "hello".clone(), read_only: true, codex_path: fake, token_limit: 100u64, timeout_ns: 10_000_000_000u64
+        }
+        let r = run_codex(job, { _ => () }, { => true })
+        assert r.limit_hit && r.error.contains("limit")
+        assert r.input_tokens == 200u64 && r.output_tokens == 5u64
+    }
+}
+
+test "Codex reports a failed turn and a non-zero exit as an error" {
+    provide { CodexRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-codex-bad")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let fake = codex_script(root.clone(), "bad-codex.sh", CODEX_BAD, "$root/args".clone(), "$root/prompt".clone())?
+        let job = CodexJob {
+            task_id: "t1".clone(), station: .Spec, worktree: root.clone(), private_dir: "$root/private".clone(),
+            prompt: "hello".clone(), read_only: true, codex_path: fake
+        }
+        let r = run_codex(job, { _ => () }, { => true })
+        assert r.error == "quota gone"
+    }
+}
+
+test "json_object finds the first complete object through fences and strings" {
+    assert json_object("```json\n{\"a\":\"brace } in string\",\"b\":{\"c\":1}}\n```") == "{\"a\":\"brace } in string\",\"b\":{\"c\":1}}"
+    assert json_object("I am done.\n{\"ok\":true}\nThanks.") == "{\"ok\":true}"
+    assert json_object("no json here") == ""
+}
+
+
+test "a Codex station hands its structured result into the task log" {
+    provide { CodexLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-codex-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        open_store()?
+        let l = make_lab(root.clone())?
+        let base = head_of(l, "main")?
+        let pat = hades.core.person("pat")
+        let created = append("dev", "t1", pat, .TaskCreated { title: "Try it", repo: l.repo.clone(), base_branch: "main", base_commit: base, local_network: false })?
+        let t0 = hades.core.apply(.None, created)?
+        let w = open_workspace(l.data.clone(), t0.clone())?
+        let fake = codex_script(root.clone(), "line-codex.sh", CODEX_FAKE, "$root/args".clone(), "$root/prompt".clone())?
+        let cfg = Settings {
+            agents: [Agent { id: "planner".clone(), model: ModelRef { api: .Responses, base_url: "".clone(), model: "gpt-test".clone(), key: "".clone() } }],
+            harness: "codex".clone(), codex_path: fake,
+        }
+        let done = run_station("dev", w, t0, cfg, { _ => () })?
+        assert done.station is .Spec && done.status is .WaitingForPerson
+        assert done.goal == "g" && done.criteria == ["c"] && done.test_command == "true"
+        assert done.tokens == 70u64
+    }
+}
+
+
+test "a Codex build station commits the worktree through the normal submit rules" {
+    provide { CodexLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-codex-build")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let r = make_rig(root.clone(), "test -f codex-built.txt")?
+        let fake = codex_script(root.clone(), "build-codex.sh", CODEX_BUILD, "$root/args".clone(), "$root/prompt".clone())?
+        let cfg = Settings {
+            agents: [Agent { id: "builder".clone(), model: ModelRef { api: .Responses, base_url: "".clone(), model: "gpt-test".clone(), key: "".clone() } }],
+            harness: "codex".clone(), codex_path: fake,
+        }
+        let done = run_station("dev", r.w.clone(), r.t.clone(), cfg, { _ => () })?
+        assert done.head != r.t.head
+        let built = git_read(r.w.place(), ["show", "${done.head}:codex-built.txt"])?
+        assert built == "built by codex\n"
+        assert done.tokens == 34u64
+    }
+}
+
+
+test "a refreshed Codex login is put back in the person's CODEX_HOME" {
+    provide { CodexRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-codex-auth")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let home = "$root/home"
+        std.sys.Env.Test.set("HOME", home.clone())
+        std.sys.Fs.make_dir_all("$home/.codex")?
+        std.sys.Fs.write("$home/.codex/auth.json", std.bytes.of_str("{\"token\":\"old-token\"}"))?
+        let fake = codex_script(root.clone(), "auth-codex.sh", CODEX_AUTH, "$root/args".clone(), "$root/prompt".clone())?
+        let job = CodexJob {
+            task_id: "t1".clone(), station: .Spec, worktree: root.clone(), private_dir: "$root/private".clone(),
+            prompt: "hello".clone(), read_only: true, codex_path: fake
+        }
+        let r = run_codex(job, { _ => () }, { => true })
+        assert r.error.is_empty()
+        assert std.sys.Fs.read_text("$home/.codex/auth.json")? == "{\"token\":\"new-token\"}"
+    }
+}
+
+
+test "CodexProgram uses an explicit path, then HADES_CODEX, before its default" {
+    provide { CodexRig } {
+        std.sys.Env.Test.set("HADES_CODEX", "/tmp/from-env-codex".clone())
+        assert codex_program("/tmp/given-codex".clone()) == "/tmp/given-codex"
+        assert codex_program("") == "/tmp/from-env-codex"
+        std.sys.Env.Test.unset("HADES_CODEX")
+    }
+}
+
+test "a missing Codex program is reported instead of crashing the station" {
+    provide { CodexRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-codex-missing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let job = CodexJob {
+            task_id: "t1".clone(), station: .Spec, worktree: root.clone(), private_dir: "$root/private".clone(),
+            prompt: "hello".clone(), read_only: true, codex_path: "$root/no-such-codex"
+        }
+        let r = run_codex(job, { _ => () }, { => true })
+        assert r.error.contains("could not start")
+    }
+}

@@ -69,6 +69,15 @@ Hades does not run Git hooks. If your project relies on checks in hooks, put the
 
 A Claude Pro or Max plan does not work here, because Anthropic does not allow it in other apps.
 
+### Codex CLI (preview)
+
+In **Settings → General → Agents run in**, you can choose **Codex CLI** instead of the built-in loop. Codex then runs Spec, Plan, Build and Review with its own sign-in, context, tools and sandbox; Hades still owns the task, worktree, log, approvals, tests, review and merge.
+
+- The Codex CLI must be installed and signed in. On a Mac Hades looks for the Codex CLI bundled with the ChatGPT app first; elsewhere it uses `codex` on PATH (or `HADES_CODEX`).
+- Codex is not inside Hades's command sandbox. It uses Codex's `read-only` and `workspace-write` sandboxes, and Hades's network decisions, `.git` protection and approval popups do not wrap it. Read **Safety** before using this mode.
+- Notebook, page looks, subagents and Hades permission rules are not bridged into Codex yet. Each station starts a fresh Codex session.
+- Hades still enforces the task's token limit when Codex reports its usage, but Codex can overshoot within a turn before reporting it.
+
 Agents use far more text than a chat does. Start with a small task and look at the cost at your service. In Settings you can limit the tokens for one task and for a whole day. When the day's limit is reached, nothing new starts, but work that has begun is finished.
 
 ## GitHub

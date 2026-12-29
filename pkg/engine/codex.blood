@@ -1,0 +1,398 @@
+/// Runs one station through the Codex CLI harness. Codex owns its model loop, context and tools;
+/// Hades owns the task, worktree, station rules, log and approval gates.
+namespace hades.engine
+
+/// What Hades gives the Codex CLI for one station.
+pub struct CodexJob {
+    pub task_id: str
+    pub station: hades.core.Station
+    pub worktree: str
+    /// The task's private folder, where Codex's temporary config and auth copy live.
+    pub private_dir: str
+    /// The complete instruction and task opening, sent on standard input.
+    pub prompt: str
+    /// A model override for Codex, or empty for Codex's own choice.
+    pub model: str = ""
+    /// low, medium, high, or empty for Codex's own choice.
+    pub effort: str = ""
+    /// Read-only stations cannot change files; Build may change its worktree.
+    pub read_only: bool = true
+    /// A codex program override, or empty to find the bundled app or `codex` on PATH.
+    pub codex_path: str = ""
+    /// 0 means no time limit.
+    pub timeout_ns: u64 = 0
+    /// 0 means no token limit for this run.
+    pub token_limit: u64 = 0
+    /// Keys that must not appear in anything shown back to the person.
+    pub secrets: Vec<str> = []
+}
+
+/// What one Codex CLI station run came to.
+pub struct CodexResult {
+    pub text: str
+    /// Tokens the provider had not cached.
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+    /// Everything held at the end of the last turn, cached text included.
+    pub held: u64 = 0
+    pub session: str = ""
+    pub error: str = ""
+    /// The person paused or cancelled the task while Codex was running.
+    pub stopped: bool = false
+    /// The run crossed the task's token limit.
+    pub limit_hit: bool = false
+}
+
+/// The bundled Codex CLI in the macOS ChatGPT app, when it is installed.
+pub const CODEX_BUNDLED_MAC: str = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+
+pub fn codex_program(configured: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let given = configured.trim().clone()
+    if !given.is_empty() { return given }
+    let from_env = std.sys.Env.var("HADES_CODEX") ?? ""
+    if !from_env.trim().is_empty() { return from_env.trim().clone() }
+    if std.os.target() is .MacOs {
+        let there = try { std.sys.Fs.exists(CODEX_BUNDLED_MAC)? } catch { std.sys.IoError { .. } => false }
+        if there { return CODEX_BUNDLED_MAC.clone() }
+    }
+    "codex".clone()
+}
+
+priv fn codex_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn codex_source_home() -> str needs { std.sys.Env } {
+    let set = std.sys.Env.var("CODEX_HOME") ?? ""
+    if !set.trim().is_empty() { return set.trim().clone() }
+    let home = home_dir()
+    if home.is_empty() { return "" }
+    std.path.join(home, ".codex")
+}
+
+priv fn codex_write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// Puts a refreshed Codex login back into the person's own CODEX_HOME, so Hades never
+/// strands a rotated refresh token in a temporary folder.
+priv fn codex_restore_auth(source_home: str, run_dir: str, before: str) -> bool needs { std.sys.Fs } {
+    try {
+        if source_home.is_empty() || before.is_empty() { return false }
+        let dst = std.path.join(run_dir, "auth.json")
+        let after = try { std.sys.Fs.read_text(dst)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        if after.is_empty() || after == before || !after.trim().starts_with("{") { return false }
+        let src = std.path.join(source_home, "auth.json")
+        std.sys.Fs.write(src, std.bytes.of_str(after))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn codex_config(effort: str) -> str {
+    let out = "approval_policy = \"never\"\n"
+    if effort == "low" || effort == "medium" || effort == "high" {
+        out.push("model_reasoning_effort = \"$effort\"\n")
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct CodexItem {
+    id: str = ""
+    @std.Json(rename: "type") kind: str = ""
+    text: str = ""
+}
+
+@derive(std.Json)
+priv struct CodexUsage {
+    input_tokens: Option<u64> = .None
+    cached_input_tokens: Option<u64> = .None
+    output_tokens: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct CodexError { message: str = "" }
+
+@derive(std.Json)
+priv struct CodexMsg {
+    @std.Json(rename: "type") kind: str = ""
+    text: str = ""
+    message: str = ""
+    item: Option<CodexItem> = .None
+    usage: Option<CodexUsage> = .None
+    error: Option<CodexError> = .None
+    thread_id: str = ""
+}
+
+@derive(std.Json)
+priv struct CodexEvent {
+    @std.Json(rename: "type") kind: str = ""
+    thread_id: str = ""
+    item: Option<CodexItem> = .None
+    usage: Option<CodexUsage> = .None
+    error: Option<CodexError> = .None
+    message: str = ""
+    text: str = ""
+    msg: Option<CodexMsg> = .None
+}
+
+priv struct CodexUpdate {
+    session: str = ""
+    text: str = ""
+    input: u64 = 0
+    cached: u64 = 0
+    output: u64 = 0
+    held: u64 = 0
+    error: str = ""
+}
+
+priv fn codex_update_from(kind: str, item: Option<CodexItem>, usage: Option<CodexUsage>, error: Option<CodexError>, message: str, text: str, thread_id: str) -> CodexUpdate {
+    let u = CodexUpdate {}
+    if kind == "thread.started" && !thread_id.is_empty() { u.session = thread_id.clone() }
+    if kind == "item.completed" || kind == "item.updated" {
+        if item is .Some(it) {
+            if (it.kind == "agent_message" || it.kind == "assistant_message") && !it.text.is_empty() {
+                u.text = it.text.clone()
+            }
+        }
+    }
+    if kind == "turn.completed" {
+        if usage is .Some(us) {
+            let input = us.input_tokens ?? 0u64
+            let cached = us.cached_input_tokens ?? 0u64
+            let output = us.output_tokens ?? 0u64
+            u.input = input
+            u.cached = cached
+            u.output = output
+            u.held = input + output
+        }
+    }
+    if kind == "turn.failed" || kind == "error" {
+        if error is .Some(e) {
+            if !e.message.trim().is_empty() { u.error = e.message.trim().clone() }
+        }
+        if u.error.is_empty() && !message.trim().is_empty() { u.error = message.trim().clone() }
+    }
+    if kind == "turn.completed" && u.text.is_empty() && !text.trim().is_empty() { u.text = text.clone() }
+    u
+}
+
+/// Reads one line of Codex JSONL. A non-JSON line or an event Hades does not know gives `None`.
+priv fn codex_update(line: str) -> Option<CodexUpdate> {
+    let trimmed = line.trim().clone()
+    if trimmed.is_empty() || !trimmed.starts_with("{") { return .None }
+    let ev = try { std.json.decode<CodexEvent>(trimmed)? } catch { std.json.Bad { .. } => return .None }
+    if !ev.kind.is_empty() {
+        return .Some(codex_update_from(ev.kind.clone(), ev.item.clone(), ev.usage.clone(), ev.error.clone(), ev.message.clone(), ev.text.clone(), ev.thread_id.clone()))
+    }
+    match ev.msg {
+        .Some(m) => .Some(codex_update_from(m.kind.clone(), m.item.clone(), m.usage.clone(), m.error.clone(), m.message.clone(), m.text.clone(), m.thread_id.clone())),
+        .None => .None,
+    }
+}
+
+priv fn codex_redact(text: str, secrets: Vec<str>) -> str {
+    if secrets.is_empty() { return text.clone() }
+    redact(text, secrets)
+}
+
+priv struct CodexState {
+    pending: str = ""
+    last_message: str = ""
+    session: str = ""
+    raw_input: u64 = 0
+    cached: u64 = 0
+    output: u64 = 0
+    held: u64 = 0
+    problem: str = ""
+    other: str = ""
+    limit_hit: bool = false
+}
+
+priv fn codex_feed(mut st: CodexState, line: str, token_limit: u64, secrets: Vec<str>, on_text: LiveText -> ()) -> bool {
+    match codex_update(line.clone()) {
+        .None => {
+            if !line.trim().is_empty() && st.other.len() < 4096u64 { st.other.push(line.trim().clone()); st.other.push("\n") }
+        }
+        .Some(u) => {
+            if !u.session.is_empty() { st.session = u.session.clone() }
+            if !u.text.is_empty() {
+                st.last_message = u.text.clone()
+                on_text(.Text(codex_redact(u.text.clone(), secrets.clone())))
+            }
+            if u.input > 0u64 || u.output > 0u64 {
+                st.raw_input += u.input
+                st.cached += u.cached
+                st.output += u.output
+                if u.input + u.output > st.held { st.held = u.input + u.output }
+                if token_limit > 0u64 {
+                    let spent = if st.raw_input > st.cached { st.raw_input - st.cached } else { 0u64 } + st.output
+                    if spent >= token_limit { st.limit_hit = true }
+                }
+            }
+            if !u.error.is_empty() { st.problem = u.error.clone() }
+        }
+    }
+    !st.limit_hit
+}
+
+priv fn codex_stream(mut st: CodexState, xs: [u8], token_limit: u64, secrets: Vec<str>, on_text: LiveText -> ()) -> bool {
+    if xs.len() > 0u64 {
+        st.pending.push(std.text.from_utf8_lossy(xs))
+        loop {
+            let at = st.pending.find("\n") ?? st.pending.len
+            if at == st.pending.len { break }
+            let line = st.pending[0..at].trim().clone()
+            st.pending = st.pending[at + 1u64..].clone()
+            if !codex_feed(mut st, line, token_limit, secrets.clone(), on_text) { return false }
+        }
+    }
+    !st.limit_hit
+}
+
+/// Runs the Codex CLI for one station. Evidence and errors are returned as text; it does not fail
+/// because a missing program or a refused command belongs to the station, not to Hades.
+pub fn run_codex(job: CodexJob, on_text: LiveText -> (), keep_going: () -> bool) -> CodexResult needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let program = codex_program(job.codex_path.clone())
+    let run_dir = std.path.join(job.private_dir.clone(), "codex-${std.sync.next_unique_id()}")
+    let result = CodexResult { text: "" }
+    try { std.sys.Fs.make_dir_all(job.private_dir.clone())? } catch { std.sys.IoError { .. } => {} }
+    let _ = try std.sys.Fs.remove_tree(run_dir.clone())
+    if (try std.sys.Fs.make_dir_all(run_dir.clone())) is .Err(e) {
+        result.error = codex_redact("Codex could not make its private folder: $e", job.secrets.clone())
+        return result
+    }
+    let source_home = codex_source_home()
+    let auth_before = ""
+    defer {
+        let _ = codex_restore_auth(source_home.clone(), run_dir.clone(), auth_before.clone())
+        let _ = try std.sys.Fs.remove_tree(run_dir.clone())
+    }
+    let config = codex_config(job.effort.trim().clone())
+    if (try std.sys.Fs.write("$run_dir/config.toml", std.bytes.of_str(config))) is .Err(e) {
+        result.error = codex_redact("Codex could not write its configuration: $e", job.secrets.clone())
+        return result
+    }
+    // Copy only the CLI's own login record into an isolated CODEX_HOME. The person's config,
+    // plugins, hooks and MCP servers stay out of Hades's runs.
+    if !source_home.is_empty() {
+        let auth_src = std.path.join(source_home, "auth.json")
+        if codex_exists(auth_src.clone()) {
+            let auth = try { std.sys.Fs.read_text(auth_src)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+            if !auth.is_empty() {
+                let copied = try { codex_write_private("$run_dir/auth.json", auth.clone())?; true } catch { std.sys.IoError { .. } => false }
+                if !copied {
+                    result.error = "Codex could not copy its login record into its private folder.".clone()
+                    return result
+                }
+                auth_before = auth.clone()
+            }
+        }
+    }
+    let out_path = std.path.join(run_dir.clone(), "last.txt")
+    let args: Vec<str> = [
+        "exec".clone(), "--json".clone(), "--sandbox".clone(),
+        if job.read_only { "read-only".clone() } else { "workspace-write".clone() },
+        "--cd".clone(), job.worktree.clone(),
+        "--skip-git-repo-check".clone(), "--color".clone(), "never".clone(),
+        "--output-last-message".clone(), out_path.clone(),
+    ]
+    if !job.model.trim().is_empty() { args.push("-m".clone()); args.push(job.model.trim().clone()) }
+    let path = std.sys.Env.var("PATH") ?? ""
+    let path = if path.is_empty() { git_path() } else { path.clone() }
+    let env: Vec<str> = [
+        "HOME=${job.private_dir}", "USERPROFILE=${job.private_dir}", "TMPDIR=${job.private_dir}",
+        "TEMP=${job.private_dir}", "TMP=${job.private_dir}", "PATH=$path", "CODEX_HOME=$run_dir",
+        "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "GIT_TERMINAL_PROMPT=0",
+    ]
+    env = with_windows_env(env)
+    let spec = RunSpec {
+        program: program.clone(), args, cwd: job.worktree.clone(), env, stdin: job.prompt.clone(),
+        drop_stderr: false, timeout_ns: job.timeout_ns
+    }
+    let state = CodexState {}
+    let end: RunEnd = .Lost
+    let spawn_error = ""
+    try {
+        end = run_streaming(spec) { xs =>
+            codex_stream(mut state, xs, job.token_limit, job.secrets.clone(), on_text) && keep_going()
+        }?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            spawn_error = "$path: $kind"
+        }
+    }
+    if state.pending.trim().len > 0u64 { let _ = codex_feed(mut state, state.pending.trim().clone(), job.token_limit, job.secrets.clone(), on_text) }
+    let final_text = try { std.sys.Fs.read_text(out_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    let shown = if !final_text.trim().is_empty() { final_text.trim().clone() } else { state.last_message.trim().clone() }
+    let uncached = if state.raw_input > state.cached { state.raw_input - state.cached } else { 0u64 }
+    result.text = codex_redact(shown, job.secrets.clone())
+    result.input_tokens = uncached
+    result.output_tokens = state.output
+    result.held = state.held
+    result.session = state.session.clone()
+    result.limit_hit = state.limit_hit
+    if state.limit_hit {
+        result.error = "This task reached its limit of ${job.token_limit} tokens.".clone()
+        return result
+    }
+    if !spawn_error.is_empty() {
+        result.error = codex_redact("Codex could not start: $spawn_error", job.secrets.clone())
+        return result
+    }
+    if end is .Stopped {
+        result.stopped = !state.limit_hit && !keep_going()
+        return result
+    }
+    if end is .TimedOut {
+        result.error = "Codex reached the time limit for this station.".clone()
+        return result
+    }
+    if !state.problem.trim().is_empty() {
+        result.error = codex_redact(state.problem.trim().clone(), job.secrets.clone())
+        return result
+    }
+    if end is .Exited(code) {
+        if code != 0u8 {
+            let detail = if state.other.trim().is_empty() { "Codex CLI exited with code ${code}." } else { "Codex CLI exited with code ${code}: ${state.other.trim()}" }
+            result.error = codex_redact(detail, job.secrets.clone())
+            return result
+        }
+    } else {
+        result.error = "Codex did not finish cleanly.".clone()
+    }
+    result
+}
+
+/// Pulls the first complete JSON object out of a final message, ignoring Markdown fences and prose.
+pub fn json_object(text: str) -> str {
+    let t = text.trim().clone()
+    let bytes: [u8] = t
+    let started = false
+    let from = 0u64
+    let depth = 0u64
+    let in_string = false
+    let escaped = false
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if !started {
+            if b == 123u8 { started = true; from = i; depth = 1 }
+            continue
+        }
+        if in_string {
+            if escaped { escaped = false }
+            else if b == 92u8 { escaped = true }
+            else if b == 34u8 { in_string = false }
+            continue
+        }
+        if b == 34u8 { in_string = true }
+        else if b == 123u8 { depth += 1u64 }
+        else if b == 125u8 {
+            if depth > 0u64 { depth -= 1u64 }
+            if depth == 0u64 { return t[from..i + 1u64].clone() }
+        }
+    }
+    ""
+}
