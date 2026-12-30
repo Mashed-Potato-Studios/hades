@@ -96,6 +96,25 @@ layer Model.Scripted: Model {
             if s.replies == 2 { return call("run_command", r#"{"command":"mv docs/evaluation.docx docs/evaluation.md"}"#) }
             return call("submit", r#"{"summary":"done"}"#)
         }
+        // The builder of a task whose test command cannot work in the sandbox.
+        if m.model == "retests" || m.model == "computer" || m.model == "retries" {
+            if r.system.contains("the reviewer") { return say("saw ${s.first}", .Refused) }
+            if !s.first.contains("the test command and it failed") { return if s.replies == 0 { write_file("ok.txt") } else { call("submit", r#"{"summary":"done"}"#) } }
+            if !s.first.contains("no-such-tool-hades") || !r.tools.any({ t => t.schema.contains("computer_problem") }) { return say("not told why", .Refused) }
+            if m.model == "computer" { return call("submit", r#"{"summary":"","computer_problem":"The tool is missing."}"#) }
+            if m.model == "retries" { return call("submit", r#"{"summary":"again"}"#) }
+            return call("submit", r#"{"summary":"other command","test_command":"test -f ok.txt"}"#)
+        }
+        // Weakens the test command, is sent back by the reviewer, and puts a proper one in its place.
+        if m.model == "weakens" {
+            if r.system.contains("the reviewer") {
+                let weak = s.first.contains("Hades ran: true")
+                return call("submit", if weak { r#"{"approve":false,"reason":"too lax"}"# } else { r#"{"approve":true,"reason":""}"# })
+            }
+            if s.first.contains("too lax") { return call("submit", r#"{"summary":"back","test_command":"test -f ok.txt"}"#) }
+            if s.first.contains("the test command and it failed") { return call("submit", r#"{"summary":"","test_command":"true"}"#) }
+            return if s.replies == 0 { write_file("ok.txt") } else { call("submit", r#"{"summary":"done"}"#) }
+        }
         if m.model == "bad_answer" {
             if s.replies == 0 { return write_file("b.txt") }
             if s.replies == 1 { return call("submit", r#"{"summary":"done","answers":[{"item":99,"text":"x"}]}"#) }
@@ -582,6 +601,55 @@ test "an answer draft is stored after the commit, and a wrong or unanswerable nu
     }
 }
 
+test "a builder sees why the tests failed and can change the test command, which the reviewer hears" {
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-retest")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "no-such-tool-hades test")?
+        let t = drive("dev", r.w, r.t, staff("retests"), { _ => () })?.task
+        assert t.station is .Review && t.test_command == "test -f ok.txt" && t.rounds == 1
+        assert t.last_reason.contains("A person approved: no-such-tool-hades test\nHades ran: test -f ok.txt")
+        let log = load("t1")?
+        assert log.any { e => e.actor == builder() && e.body is .TestCommandChanged { .. } }
+        // Nothing had to change in the files, so the same commit was tested again.
+        assert [e.event_id.clone() for e in log if e.body is .Committed(_)].len() == 1
+        assert hades.core.replay(log)? == t
+    }
+}
+
+test "a builder can put a test command right that the reviewer turned down" {
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-retest")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "no-such-tool-hades test")?
+        let t = drive("dev", r.w, r.t, staff("weakens"), { _ => () })?.task
+        assert t.station is .Merge && t.test_command == "test -f ok.txt" && t.rounds == 2
+    }
+}
+
+test "a builder can say that the computer is at fault, and a person's new command is tested right away" {
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-retest")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "no-such-tool-hades test")?
+        let t = drive("dev", r.w, r.t, staff("computer"), { _ => () })?.task
+        assert t.station is .Build && t.status is .Paused
+        assert t.last_reason == "Tests failed because of this computer: The tool is missing. Fix it, then resume."
+        let changed = record("dev", t, hades.core.person("pat"), .TestCommandChanged { test_command: "test -f ok.txt" })?
+        assert changed.station is .Test
+    }
+}
+
+test "a builder that hands in nothing new gets one more test run, then a person is asked" {
+    provide { Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-retest")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "no-such-tool-hades test")?
+        let t = drive("dev", r.w, r.t, staff("retries"), { _ => () })?.task
+        assert t.status is .Paused && t.rounds == 2 && t.last_reason.starts_with("Tests failed twice in the same way: ")
+    }
+}
+
 test "the submit schema offers answers only for asked comments and threads" {
     let plain = hades.core.Task { id: "t", title: "T", repo: "/r", base_branch: "main", base_commit: "b" }
     let comment = hades.core.Task {
@@ -599,6 +667,8 @@ test "the submit schema offers answers only for asked comments and threads" {
     assert submit_tool(.Build, staffed, false, answerable_asked(check)).schema == old
     let with = submit_tool(.Build, staffed, false, answerable_asked(comment)).schema
     assert with != old && with.contains("\"answers\"") && with.contains("\"item\"") && with.contains("\"text\"")
+    let failed = submit_tool(.Build, staffed, false, true, true).schema
+    assert failed.contains("\"answers\"") && failed.contains(r#""summary":{"type":"string"},"test_command":{"type":"string""#)
     assert submit_tool(.Test, staffed).schema == old
     assert submit_tool(.Merge, staffed).schema == old
     assert !submit_tool(.Review, staffed).schema.contains("\"answers\"")

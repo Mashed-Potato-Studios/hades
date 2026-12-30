@@ -117,8 +117,13 @@ network except through `run_command` with explicit approval.
   progress (a file change in Build, or handing in work at Spec, Plan or Review); after 30 tool calls without a
   file change (20 after the first change, 50 in a read-only station); or after 150,000 tokens spent after the
   last file change without another change.
-- A test command that cannot start (a missing command, or a loader or interpreter error such as `dyld`) pauses
-  at Test with that reason and does not count a failed round. A paused task offers **Change test command**: it
+- When tests fail, for whatever reason, the builder is shown the command and its output, whichever program runs
+  it (built in, OpenCode, Codex or Pi). It fixes the change, hands in a better `test_command`, or names a
+  `computer_problem`, which pauses the task. A changed command needs no approval: it shows in the task, and the
+  reviewer sees it beside the approved one. Hades always runs the command itself, in its sandbox; an agent's
+  word that tests pass does not count.
+- When the same tests fail twice with the same output (times, process numbers and hashes aside), the task pauses
+  instead of using another round. A paused task offers **Change test command**: it
   saves the new command and resumes. When the diff holds only content files, it first suggests a `test -s` check
   of those files. Changing the command after failed tests runs them again on the existing commit at Test.
 - `look_at_page` is offered only when the app is running, starting or has a saved run command. A failed look tells

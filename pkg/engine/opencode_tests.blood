@@ -13,6 +13,17 @@ printf '%s\n' '{"type":"text","sessionID":"ses-build","part":{"type":"text","tex
 printf '%s\n' '{"type":"step_finish","sessionID":"ses-build","part":{"type":"step-finish","reason":"stop","tokens":{"input":30,"output":4,"reasoning":0,"cache":{"read":0,"write":0}}}}'
 "#
 
+priv const OPENCODE_RETEST: str = r#"#!/bin/sh
+printf '%s\n' "$@" > "@ARGS@"
+text='Built it.'
+if [ -f opencode-built.txt ]; then
+    text='{\"summary\":\"s\",\"test_command\":\"test -f opencode-built.txt\"}'
+    printf 'two\n' >> opencode-built.txt
+else printf 'one\n' > opencode-built.txt; fi
+printf '%s\n' '{"type":"text","sessionID":"ses-build","part":{"type":"text","text":"'"$text"'"}}'
+printf '%s\n' '{"type":"step_finish","sessionID":"ses-build","part":{"type":"step-finish","reason":"stop","tokens":{"input":30,"output":4,"reasoning":0,"cache":{"read":0,"write":0}}}}'
+"#
+
 priv const OPENCODE_LIMIT: str = r#"#!/bin/sh
 cp "$XDG_CONFIG_HOME/opencode/opencode.json" "@ARGS@"
 printf '%s\n' '{"type":"step_finish","sessionID":"ses-1","part":{"type":"step-finish","reason":"stop","tokens":{"input":150,"output":5,"reasoning":0,"cache":{"read":90000,"write":50}}}}'
@@ -307,6 +318,27 @@ test "an OpenCode build station commits the worktree through the normal submit r
         let built = git_read(r.w.place(), ["show", "${done.head}:opencode-built.txt"])?
         assert built == "built by opencode\n"
         assert done.tokens == 34u64
+    }
+}
+
+test "an OpenCode builder is shown why the tests failed and hands in another test command with its change" {
+    provide { OpenCodeLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-opencode-retest")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        let r = make_rig(root.clone(), "no-such-tool-hades test")?
+        let fake = opencode_script(root.clone(), "retest-opencode.sh", OPENCODE_RETEST, "$root/args".clone())?
+        let cfg = Settings {
+            agents: [Agent { id: "builder".clone(), model: ModelRef { api: .Responses, base_url: "".clone(), model: "opencode-go/test".clone(), key: "".clone() } }],
+            harness: "opencode".clone(), opencode_path: fake,
+        }
+        let t = drive("dev", r.w, r.t, cfg, { _ => () })?.task
+        // It goes on to Review, where this team has nobody.
+        assert t.station is .Review && t.test_command == "test -f opencode-built.txt" && t.rounds == 1
+        let told = std.sys.Fs.read_text("$root/args")?
+        assert told.contains("Hades ran the test command and it failed") && told.contains("no-such-tool-hades") && told.contains("computer_problem")
     }
 }
 

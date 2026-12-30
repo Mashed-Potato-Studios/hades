@@ -85,37 +85,32 @@ test "tests that reach the time limit pause the task and count no round" {
     }
 }
 
-test "a test command that cannot start pauses at Test without a round" {
+test "a failure goes to the builder once, and the same one again pauses instead of costing a round" {
     provide { Flow } {
         let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let r = make_rig(tmp.path(), "echo 'dyld[7]: Library not loaded: /opt/old/libfoo.dylib'; exit 134")?
-        let t = build(r, r.t, "b.txt", "b\n")?
-        let stopped = advance("dev", r.w, t, [])?.task
-        assert stopped.station is .Test && stopped.status is .Paused && stopped.rounds == t.rounds
-        assert stopped.last_reason.contains("could not start") && stopped.last_reason.contains("Library not loaded")
-        assert stopped.last_reason.contains("Change the test command")
-        assert !load("t1")?.any { e => e.body is .TestFinished }
+        // The process number and the time differ in every run.
+        let r = make_rig(tmp.path(), "echo \"ERR_PNPM_META_FETCH_FAIL pnpm_tmp_1$$$$\"; echo \"took $$$$.5ms\"; exit 1")?
+        let first = advance("dev", r.w, build(r, r.t, "b.txt", "b\n")?, [])?.task
+        assert first.station is .Build && first.status is .Queued && first.rounds == 1
+        assert failure_words(first)?.contains("ERR_PNPM_META_FETCH_FAIL")
+        let second = advance("dev", r.w, build(r, first, "c.txt", "c\n")?, [])?.task
+        assert second.station is .Build && second.status is .Paused && second.rounds == 2
+        assert second.last_reason.starts_with("Tests failed twice in the same way: ERR_PNPM_META_FETCH_FAIL")
+        // After a person resumed it, the builder gets a fresh try and still knows what failed.
+        let resumed = record("dev", second, hades.core.person("pat"), .Resumed(""))?
+        assert !failure_words(resumed)?.is_empty()
+        let third = advance("dev", r.w, build(r, resumed, "d.txt", "d\n")?, [])?.task
+        assert third.status is .Queued && third.rounds == 1
+        assert hades.core.replay(load("t1")?)? == third
     }
-    provide { Flow } {
-        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let r = make_rig(tmp.path(), "definitely_not_a_real_command_hades")?
-        let t = build(r, r.t, "b.txt", "b\n")?
-        let stopped = advance("dev", r.w, t, [])?.task
-        assert stopped.station is .Test && stopped.status is .Paused && stopped.rounds == t.rounds
-        assert stopped.last_reason.contains("not found") && stopped.last_reason.contains("Change the test command")
-    }
-    provide { Flow } {
-        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let r = make_rig(tmp.path(), "echo ' ERR_PNPM_META_FETCH_FAIL GET https://registry.npmjs.org/pnpm: getaddrinfo ENOTFOUND registry.npmjs.org'; echo 'pnpm add pnpm@11.0.9 failed'; exit 1")?
-        let t = build(r, r.t, "b.txt", "b\n")?
-        let stopped = advance("dev", r.w, t, [])?.task
-        assert stopped.station is .Test && stopped.status is .Paused && stopped.rounds == t.rounds
-        assert stopped.last_reason.contains("could not fetch its package manager")
-        assert !load("t1")?.any { e => e.body is .TestFinished }
-    }
+}
+
+test "output counts as the same only when nothing but times, numbers of processes and hashes differ" {
+    assert steady_output("tmp_18952 took 81.25ms 0123456789abcdef") == steady_output("tmp_19895 took 7ms fedcba9876543210")
+    assert steady_output("3 tests failed") != steady_output("2 tests failed")
+    assert steady_output("test1 failed") != steady_output("test2 failed")
+    assert steady_output("é ok") == "é ok"
 }
 
 test "a dirty worktree pauses instead of testing something else" {

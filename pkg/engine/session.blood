@@ -142,6 +142,8 @@ struct Session {
     /// How many tokens the model held after its last reply, and from how many on the older part is summed up.
     held: u64
     sum_from: u64
+    /// Whether the builder may also change the test command: the tests failed, or it changed the command before.
+    may_retest: bool
     /// How many of the task's notes the agent has been given.
     told: u64
     /// How many pictures this session has sent to the model.
@@ -377,7 +379,7 @@ priv fn Session.command(mut s: Session, config: Settings, call: ToolCall) -> Did
 priv struct AnswerArg { item: u64, text: str }
 
 @derive(std.Json)
-priv struct BuildArgs { summary: str = "", answers: Vec<AnswerArg> = [] }
+priv struct BuildArgs { summary: str = "", answers: Vec<AnswerArg> = [], test_command: str = "", computer_problem: str = "" }
 
 /// Checks drafted answers against the task's asked items before anything is recorded.
 priv fn build_answers(t: hades.core.Task, given: Vec<AnswerArg>) -> Vec<hades.core.Answer> fails { ToolError } {
@@ -409,7 +411,7 @@ priv fn round_words(t: hades.core.Task) -> str {
 }
 
 /// The event a submission stands for, or why it cannot be accepted.
-priv fn Session.submission(s: Session, config: Settings, input: str, parts: bool) -> Submitted needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { ToolError, std.sys.IoError } {
+priv fn Session.submission(s: Session, config: Settings, input: str, parts: bool, may_retest: bool) -> Submitted needs { std.sys.Process, std.sys.Clock, std.sys.Env } fails { ToolError, std.sys.IoError } {
     try {
         match s.t.station {
             .Spec => if parts {
@@ -425,13 +427,21 @@ priv fn Session.submission(s: Session, config: Settings, input: str, parts: bool
             }
             .Build => {
                 let a = std.json.decode<BuildArgs>(input)?
+                let problem = if may_retest { a.computer_problem.trim().clone() } else { "" }
+                if !problem.is_empty() {
+                    // Starts like any failed test, so a new test command from a person goes straight to Test.
+                    return Submitted { body: .Paused("Tests failed because of this computer: ${charon.core.one_line(problem, 600u64)} Fix it, then resume."), visual: [] }
+                }
+                let command = if may_retest { a.test_command.trim().clone() } else { "" }
                 let answers = build_answers(s.t, a.answers)?
                 let unread = unasked_documents(s.t, new_files(s.w)?)
                 if !unread.is_empty() { fail ToolError.Failed(unread) }
                 let since = work_since(s.w, s.t)?
                 let made = commit_work(s.w, since, s.t.title, s.me)?
-                let body: hades.core.Body = if made is .Some(c) { .Committed(c.clone()) } else { fail ToolError.Failed("Nothing in the worktree has changed, so there is nothing to submit.") }
-                Submitted { body, visual: [], answers }
+                let body: hades.core.Body = if made is .Some(c) { .Committed(c.clone()) }
+                    else if may_retest { .TestCommandChanged { test_command: if command.is_empty() { s.t.test_command.clone() } else { command.clone() } } }
+                    else { fail ToolError.Failed("Nothing in the worktree has changed, so there is nothing to submit.") }
+                Submitted { body, visual: [], answers, test_command: if made is .Some(_) && command != s.t.test_command { command } else { "" } }
             }
             _ => {
                 let since = work_since(s.w, s.t)?
@@ -448,13 +458,17 @@ priv fn Session.submission(s: Session, config: Settings, input: str, parts: bool
 }
 
 priv fn Session.submit(mut s: Session, config: Settings, call: ToolCall) -> Did needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError } {
-    let sub = try { s.submission(config, without_keys(config, call.input), call.name == "split" || (s.t.is_goal && !s.t.may_split))? } catch {
+    let sub = try { s.submission(config, without_keys(config, call.input), call.name == "split" || (s.t.is_goal && !s.t.may_split), s.may_retest)? } catch {
         ToolError.Failed(d) => return .Result { output: d, failed: true }
         _ => ?
     }
     let body = sub.body.clone()
     let visual = sub.visual.clone()
     let answers = sub.answers.clone()
+    if body is .Paused(reason) {
+        s.stop(config, reason)?
+        return .Over
+    }
     let why = builder_problem(sub.builder, config)
     if !why.is_empty() { return .Result { output: why, failed: true } }
     try {
@@ -471,6 +485,10 @@ priv fn Session.submit(mut s: Session, config: Settings, call: ToolCall) -> Did 
         }
         if !answers.is_empty() {
             s.t = record_answers(s.device, s.t, s.me, answers)
+        }
+        if !sub.test_command.is_empty() {
+            let base = catch_up(s.t)?
+            s.t = record_quiet(s.device, base, s.me, .TestCommandChanged { test_command: sub.test_command.clone() }) ?? catch_up(base)?
         }
         .Over
     } catch {
@@ -852,7 +870,7 @@ priv fn Session.tools(s: Session, config: Settings) -> Vec<ToolSpec> needs { Pag
         if Page.has_app(s.t.id) { tools.push(spec) }
     }
     let split = s.t.station is .Spec && s.t.may_split
-    tools.push(submit_tool(s.t.station, config, s.t.is_goal && !split, answerable_asked(s.t)))
+    tools.push(submit_tool(s.t.station, config, s.t.is_goal && !split, answerable_asked(s.t), s.may_retest))
     if split { tools.push(split_tool(config)) }
     tools
 }
@@ -1019,7 +1037,7 @@ struct HarnessReply {
 priv fn Session.harness_contract(s: Session, config: Settings) -> str {
     let can_answer = answerable_asked(s.t)
     let goal = s.t.is_goal && !s.t.may_split
-    let schema = submit_tool(s.t.station, config, goal, can_answer).schema
+    let schema = submit_tool(s.t.station, config, goal, can_answer, s.may_retest).schema
     if s.t.station is .Spec && s.t.may_split {
         let split = split_tool(config).schema
         return "When you are finished, reply with one JSON object and nothing else. If this is one task, give a spec object matching this schema: $schema If it is several tasks, give an object with parts matching this schema: $split Do not wrap it in Markdown fences, and do not call Hades tools."
@@ -1155,8 +1173,13 @@ priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveTex
         let all = changes(s.w, base.clone())?
         let files: Vec<str> = ["- ${c.path} (${c.kind})" for c in all]
         let tests: Vec<str> = ["- ${c.path} (${c.kind})" for c in weakened_tests(all)]
-        "${listed("Existing tests this change edits or deletes:", tests)}${listed("Every changed file:", files)}\n\nThe change:\n${shorten(without_keys(config, diff_text(s.w, base)?), DIFF_HALF)}${round_words(s.t)}"
-    } else { board_words(s.t)? }
+        "${listed("Existing tests this change edits or deletes:", tests)}${listed("Every changed file:", files)}\n\nThe change:\n${shorten(without_keys(config, diff_text(s.w, base)?), DIFF_HALF)}${without_keys(config, command_words(s.t)?)}${round_words(s.t)}"
+    } else {
+        let failure = if s.t.station is .Build { without_keys(config, failure_words(s.t)?) } else { "" }
+        let changed = if s.t.station is .Build { without_keys(config, command_words(s.t)?) } else { "" }
+        s.may_retest = !failure.is_empty() || !changed.is_empty()
+        "${board_words(s.t)?}$failure$changed"
+    }
     s.extra = extra
     s.global_rules = global_rules_text()
     s.rules_text = without_keys(config.clone(), rules_bundle(s.w.clone(), s.t.clone(), config.instructions.clone()))
@@ -1205,7 +1228,7 @@ pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Se
         let policy = SandboxPolicy { worktree_writable: t.station is .Build, ..policy_of(w, t, config.toolchains) }
         let running = record(device, t, me, .StationStarted(t.station))?
         let start_tokens = running.tokens
-        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, talk: [], extra: "", summary: "", held: 0, sum_from: SUMMARY_FROM, pictures: 0, failure_keys: [], failure_counts: [], changed: false, idle_calls: 0, idle_failures: 0, progress_tokens: start_tokens, no_pictures: false, rules_text: "", global_rules: "", skills: [], rules_checked: [], children: [] }
+        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, talk: [], extra: "", may_retest: false, summary: "", held: 0, sum_from: SUMMARY_FROM, pictures: 0, failure_keys: [], failure_counts: [], changed: false, idle_calls: 0, idle_failures: 0, progress_tokens: start_tokens, no_pictures: false, rules_text: "", global_rules: "", skills: [], rules_checked: [], children: [] }
         let problem = try {
             s.run(config, a, on_text)?
             ""
