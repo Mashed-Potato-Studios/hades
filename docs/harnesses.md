@@ -84,10 +84,10 @@ thread. Codex must be a current CLI that supports `exec --json`, `--sandbox`, `-
 
 Choose **OpenCode CLI** from a task's message box, or set it as the default in
 **Settings → General → Agents run in**. Hades runs Spec, Plan, Build and Review through
-`opencode run --standalone --format json --auto`; Test and Merge stay in Hades as before.
+`opencode run --standalone --format json --auto`; Spec, Plan and Review use OpenCode's read-only **plan** agent, and Build uses its default agent. Test and Merge stay in Hades as before.
 
-- **Sign-in.** OpenCode uses the credentials in its own `auth.json`. Hades copies only that record into an
-  isolated temporary data folder and writes a refreshed record back afterward.
+- **Sign-in.** OpenCode uses the credentials in its own `auth.json`, saved by `opencode auth login`. This is separate from the OpenCode Go key in Settings, which is used only by the built-in harness. Hades copies only that OpenCode record into an isolated temporary data folder and writes a refreshed record back afterward.
+- **PATH and tools.** An app opened from the Dock has a short PATH, so Hades gives OpenCode its own tool folders, the toolchain folders from Settings, Homebrew and the usual user tool folders (including `~/.vite-plus/bin`, `~/.local/bin`, `~/.bun/bin` and `~/Library/pnpm`) on PATH.
 - **Program lookup.** Hades checks `HADES_OPENCODE`, then `~/.opencode/bin/opencode` (and Homebrew
   locations on macOS), then `opencode` on `PATH`. `settings.json` may set `opencode_path`.
 - **Model.** OpenCode expects `provider/model`. Hades builds that from a role's provider and model, for
