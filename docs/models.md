@@ -25,8 +25,8 @@ The browser lists only models that can use tools, because an agent cannot work w
 
 The AI chip at the left of the message box opens a picker for the open task. Choose **Built in**,
 **Codex**, **OpenCode** or **Pi**, then **Per-teammate** or one model for every agent of that task, and an
-effort that model takes. Built in lists My models and uses their saved service and key; the others list
-what their own sign-in can use. Press **Use** to switch. Choices are kept with
+effort that model takes. Each harness lists only the models you added to **My models** that it can use
+with its own sign-in. Press **Use** to switch. Choices are kept with
 the task in its log; Settings still sets the default harness and each teammate's model for new tasks.
 A running task stops its current station and starts it again with the new AI; a paused task picks it up
 when resumed or messaged. See [harnesses.md](harnesses.md) for the full behavior.

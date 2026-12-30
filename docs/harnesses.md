@@ -93,7 +93,8 @@ Choose **OpenCode CLI** from a task's message box, or set it as the default in
 - **Model.** OpenCode expects `provider/model`. Hades builds that from a role's provider and model, for
   example `opencode-go/glm-5.3-flash` or `opencode/deepseek-v4.1-flash-free`. A ChatGPT role is left to
   OpenCode's own default instead of passing an OpenAI-style ChatGPT model ID. Empty role model also lets
-  OpenCode choose.
+  OpenCode choose. The AI picker lists only the models you added to **My models** in Settings that
+  OpenCode's own sign-in also offers; its other signed-in models stay hidden.
 - **Isolation.** Hades gives OpenCode temporary `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and
   `XDG_STATE_HOME` folders with a minimal `opencode.json`. User config, plugins, MCP servers, project
   config (`OPENCODE_CONFIG_PROJECT_DISABLE=1`) and the OpenCode session database are left out. The

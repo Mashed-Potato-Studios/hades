@@ -14,6 +14,8 @@ priv fn av_config(harness: str) -> Config {
         providers: [plan.clone(), router.clone(), go.clone()],
         models: [
             PickedModel { provider: "chatgpt".clone(), id: "gpt-5".clone(), name: "GPT 5".clone() },
+            PickedModel { provider: "chatgpt".clone(), id: "gpt-6.2-sol".clone(), name: "GPT-6.2-Sol".clone() },
+            PickedModel { provider: "chatgpt".clone(), id: "gpt-6-luna".clone(), name: "GPT-6-Luna".clone() },
             PickedModel { provider: "openrouter".clone(), id: "anthropic/opus".clone(), name: "Opus".clone() },
             PickedModel { provider: "opencode-go".clone(), id: "glm-5.3-flash".clone(), name: "GLM".clone() },
         ],
@@ -117,7 +119,10 @@ test "using what the task already has, or an unknown program, sends nothing" {
 }
 
 test "OpenCode offers an effort only for a model, and a failed list says why and keeps the old one" {
-    let s = av_state(av_config("opencode"), a_task("t1"))
+    let c = av_config("opencode")
+    let selected = PickedModel { provider: "opencode-go".clone(), id: "glm-5.3".clone(), name: "GLM-5.3".clone() }
+    let c = add_model(c, selected, [])
+    let s = av_state(c, a_task("t1"))
     assert update(mut s, .OpenAiMenu) == [.ListHarness { harness: "opencode" }]
     let glm = hades.engine.HarnessModel { provider: "opencode-go", id: "glm-5.3", name: "GLM-5.3", efforts: ["low", "max"] }
     s.harness_listed("opencode", [glm.clone()], "")
@@ -128,13 +133,57 @@ test "OpenCode offers an effort only for a model, and a failed list says why and
     assert says(s, av_panel().child("models").child("note")).contains("gave no models")
 }
 
+test "outside programs list only models chosen in Settings" {
+    let c = av_config("opencode")
+    let s = av_state(c, a_task("t1"))
+    let shown: Vec<hades.engine.HarnessModel> = [
+        hades.engine.HarnessModel { provider: "openrouter", id: "anthropic/opus", name: "Opus", efforts: ["high"] },
+        hades.engine.HarnessModel { provider: "openrouter", id: "x/not-chosen", name: "Not chosen" },
+        hades.engine.HarnessModel { provider: "opencode-go", id: "glm-5.3-flash", name: "GLM", efforts: ["max"] },
+        hades.engine.HarnessModel { provider: "opencode-go", id: "deepseek-v4.1-flash", name: "DeepSeek" },
+        hades.engine.HarnessModel { provider: "minimax", id: "m2", name: "MiniMax" },
+    ]
+    s.harness_listed("opencode", shown, "")
+    let got = ai_models(s, "opencode")
+    assert got.len() == 2u64
+    assert got[0].id == "anthropic/opus" && got[1].id == "glm-5.3-flash"
+    assert ai_efforts(s, av_ai("opencode", "opencode-go", "glm-5.3-flash")) == ["max"]
+    assert ai_efforts(s, av_ai("opencode", "minimax", "m2")).is_empty()
+    // Removing a model from Settings takes it out of the picker without asking the program again.
+    let after = remove_service(av_config("opencode"), "opencode-go")
+    let s2 = State { saved: .Some(after), ..s.clone() }
+    assert ai_models(s2, "opencode").len() == 1u64
+    // Codex and Pi compare against Settings names for their own services.
+    let codex = av_state(av_config("codex"), a_task("t1"))
+    codex.harness_listed("codex", av_codex_models(), "")
+    assert ai_models(codex, "codex").len() == 2u64
+    let pi_c = Config {
+        providers: [av_provider(.ChatGpt), av_provider(.Claude)],
+        models: [
+            PickedModel { provider: "chatgpt".clone(), id: "gpt-6.2-sol".clone(), name: "GPT".clone() },
+            PickedModel { provider: "claude".clone(), id: "claude-x".clone(), name: "Claude".clone() },
+        ],
+        ..av_config("pi")
+    }
+    let pi = av_state(pi_c, a_task("t1"))
+    pi.harness_listed("pi", [
+        hades.engine.HarnessModel { provider: "openai-codex", id: "gpt-6.2-sol", name: "GPT" },
+        hades.engine.HarnessModel { provider: "anthropic", id: "claude-x", name: "Claude" },
+        hades.engine.HarnessModel { provider: "opencode-go", id: "glm-5.3-flash", name: "GLM" },
+    ], "")
+    assert ai_models(pi, "pi").len() == 2u64
+}
+
 test "a long list can be searched by name, ID or service" {
     let all: Vec<hades.engine.HarnessModel> = [hades.engine.HarnessModel { provider: "openrouter", id: "x/m$i", name: "Model $i" } for i in 0..100u64]
     all.push(hades.engine.HarnessModel { provider: "opencode-go", id: "glm-5.3", name: "GLM-5.3" })
     assert ai_found(all, "").len() == 101u64
     let hit = ai_found(all, "go GLM")
     assert hit.len() == 1u64 && hit[0].id == "glm-5.3"
-    let s = State { ai_menu: true, ai_draft: av_ai("pi"), ..av_state(av_config("pi"), a_task("t1")) }
+    let many: Vec<PickedModel> = [PickedModel { provider: "openrouter".clone(), id: "x/m$i".clone(), name: "Model $i" } for i in 0..100u64]
+    many.push(PickedModel { provider: "opencode-go".clone(), id: "glm-5.3".clone(), name: "GLM-5.3".clone() })
+    let c = Config { models: many, ..av_config("pi") }
+    let s = State { ai_menu: true, ai_draft: av_ai("pi"), ..av_state(c, a_task("t1")) }
     s.harness_listed("pi", all, "")
     assert says(s, av_panel().child("models").child("note")).contains("60 of 101")
     let _ = update(mut s, .SearchAi { text: "nothing like it" })
@@ -157,7 +206,8 @@ test "the picker refuses finished tasks and tasks waiting on a permission questi
 test "the picker stays inside the window above the message box at both sizes" {
     let c = av_config("builtin".clone())
     let t = hades.core.Task { status: .Running, ..a_task("t1") }
-    let s = State { ai_menu: true, ai_draft: av_ai("codex", "chatgpt", "m0"), ..av_state(c, t) }
+    let chosen: Vec<PickedModel> = [PickedModel { provider: "chatgpt".clone(), id: "m$i".clone(), name: "Model $i" } for i in 0..20u64]
+    let s = State { ai_menu: true, ai_draft: av_ai("codex", "chatgpt", "m0"), ..av_state(Config { models: chosen, ..c }, t) }
     // The tallest it gets: a search field, a full list and two rows of efforts.
     s.harness_listed("codex", [
         hades.engine.HarnessModel { provider: "chatgpt", id: "m$i", name: "Model $i", efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] }
