@@ -28,13 +28,14 @@ You need a system from 2024 or newer, such as Fedora 40, Ubuntu 24.04, Debian 13
 You need Windows 11 x64 and Git for Windows 2.98 or newer, installed for all users. The 2.98 release candidate works.
 
 1. Open the [download page](/download/) and download Hades for Windows.
-2. Unzip the file, open the `hades` folder and run `Hades.exe`. Keep `hades-sandbox.exe` beside it.
+2. Run the installer and follow its steps. It installs Hades for your account under `%LOCALAPPDATA%\Programs\Hades` and adds Start Menu and Desktop shortcuts.
 3. In Settings, add folders with the tools your projects use under **Toolchain folders**, for example `C:\Program Files\nodejs, C:\Python314`. Agents can read these folders and run their programs inside the sandbox.
 
 Agents' commands run in a Windows AppContainer with Git Bash. Without Git for Windows 2.98 or newer, or if `hades-sandbox.exe` is missing, agents cannot run commands.
 
-If a task should reach servers on this computer, such as a local database, run this once from an administrator PowerShell in the `hades` folder:
+If a task should reach servers on this computer, such as a local database, run this once from an administrator PowerShell in the installed folder:
 
+    cd "$env:LOCALAPPDATA\Programs\Hades"
     .\hades-sandbox.exe --setup-local
 
 That adds the local sandbox to Windows' loopback exemption list. Ordinary commands and tests need no administrator.
@@ -134,7 +135,7 @@ You can also send a message while an agent works, or press **Take over** and do 
 
 **"Agents cannot run commands, because Git Bash could not start inside the Windows sandbox."** Install Git for Windows 2.98 or newer for all users, then try again. Hades does not need a restart.
 
-**"Agents cannot run commands, because Hades is missing its Windows sandbox program."** Unzip the whole archive again and keep `hades-sandbox.exe` beside `Hades.exe`.
+**"Agents cannot run commands, because Hades is missing its Windows sandbox program."** Run the installer again to put `hades-sandbox.exe` back beside `hades.exe`.
 
 **"Agents cannot run commands, because Hades could not give its sandbox access to ..."** Install that program for all users, or move the folder somewhere your account can read, or add the folder in Settings under Toolchain folders.
 
@@ -156,7 +157,7 @@ It holds the settings, the log of every task and the agents' copies of your proj
 
 1. In Settings, disconnect every service and GitHub. That removes their keys and sign-ins from this computer.
 2. Close Hades.
-3. On a Mac, move Hades from Applications to the Trash. On Linux, run `./install.sh remove` in the folder you unpacked, or in `~/.local/share/hades-app` in the folder of your version. On Windows, close Hades and uninstall it from Settings > Apps.
+3. On a Mac, move Hades from Applications to the Trash. On Linux, run `./install.sh remove` in the folder you unpacked, or in `~/.local/share/hades-app` in the folder of your version. On Windows, uninstall Hades from **Settings > Apps**.
 4. Delete the folder named above if you want your settings and logs gone too. Work that you have not merged is in there, so look first.
 
 Branches that begin with `hades/` stay in your projects. Delete them with Git if you do not need them.

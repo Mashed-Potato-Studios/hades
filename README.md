@@ -4,9 +4,23 @@ Hades is a desktop preview for working on Git projects with AI agents, with a pe
 
 Hades runs on macOS (Apple chip, macOS 15 or newer), Linux (x64 or ARM64), and as a preview on Windows 11 x64. It is a preview, and nobody outside the team has checked its protection yet. Read [Safety](https://hades-mps.vercel.app/safety/) before using it on a project whose loss or leak you could not live with.
 
+## Screenshots
+
+![The Hades window with tasks on the left, the line and conversation in the middle, and the change with its Merge button on the right](docs/screenshots/hades-window.png)
+
+*The whole line in one window: tasks on the left, the conversation and the change with its Merge button on the right.*
+
+![The page of a project with its latest work and what Hades found in it](docs/screenshots/hades-project.png)
+
+*Start with what you have, or with nothing: Hades shows a project's latest work, its languages, and how to test and run it.*
+
+![A pull request in Hades with a failed check and a comment ticked](docs/screenshots/hades-github.png)
+
+*Pull requests, there and back: send a finished task to GitHub, and tick a failed check or a comment to send it back to the team.*
+
 ## Download Hades
 
-The newest preview can be downloaded for Mac, Windows and Linux. No invite is required. On Windows, unzip it, keep `hades-sandbox.exe` beside `Hades.exe`, and install Git for Windows 2.98 or newer for all users. Windows does not yet show a running project's pages inside Hades or change over to a new version by itself; [Help](https://hades-mps.vercel.app/help/) lists the limits and the one-time administrator step for local-network tasks.
+The newest preview can be downloaded for Mac, Windows and Linux. No invite is required. On Windows, run the installer; keep Git for Windows 2.98 or newer installed for all users. Windows does not yet show a running project's pages inside Hades or change over to a new version by itself; a new installer replaces the old version. [Help](https://hades-mps.vercel.app/help/) lists the limits and the one-time administrator step for local-network tasks.
 
 - **Download:** https://hades-mps.vercel.app/download/
 - **Help, install steps, requirements and removing Hades:** https://hades-mps.vercel.app/help/ (source: [site/help.md](site/help.md))
@@ -65,11 +79,11 @@ Install Git for Windows 2.98 or newer for all users (the 2.98 release candidate 
     blood pkg fetch
     powershell -ExecutionPolicy Bypass -File scripts\run-app-windows.ps1
 
-To build and pack a release zip by hand, from a checkout at the exact commit:
+To build and make the release installer by hand, from a checkout at the exact commit, with NSIS (`makensis` on `PATH`) installed:
 
     powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1 VERSION COMMIT DAY OUT
 
-It writes `OUT\hades-VERSION-windows-x64.zip` with `hades.exe`, `hades-sandbox.exe` and the notices. Local-network tasks on Windows need one administrator step per account, from a PowerShell in the `hades` folder:
+It writes `OUT\hades-VERSION-windows-x64-setup.exe`, which installs Hades under `%LOCALAPPDATA%\Programs\Hades` with shortcuts and an uninstaller, with `hades.exe`, `hades-sandbox.exe`, the icon and the notices inside. Local-network tasks on Windows need one administrator step per account, from a PowerShell in the `hades` folder:
 
     .\hades-sandbox.exe --setup-local
 
@@ -108,4 +122,4 @@ The MIT license does not relicense third-party components or assets. Existing no
 
 Release packages include the MIT license as `LICENSE` and these third-party notices as `licences.md`. On macOS they are in `Hades.app/Contents/Resources/`; on Linux and Windows they sit beside the program, and the Linux package also includes `wgpu-licences.txt`.
 
-Before public source publication, maintainers still need to confirm rights for bundled assets, media and marks. [docs/open-source-release.md](docs/open-source-release.md) lists the remaining gates and does not mean the repository has been cleared for publication.
+The open-source preparation, owner confirmations for bundled assets and marks, release and history checks are recorded in [docs/open-source-release.md](docs/open-source-release.md). The repository becomes public when its owner switches its visibility.
