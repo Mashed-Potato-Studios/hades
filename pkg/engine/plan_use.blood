@@ -1,0 +1,113 @@
+/// How much of a subscription is used: what every plan answers in one shape, and Codex's own answer.
+namespace hades.engine
+
+/// One limit of a plan. `used` is in percent, from 0 to 100. `resets_s` is 0 when the plan does not say.
+@derive(Eq, Show)
+pub struct PlanLimit { pub name: str, pub used: u64, pub resets_s: u64 = 0 }
+
+/// One subscription. `why` says why its limits are missing or old. `absent` means the person does not use it here.
+@derive(Eq, Show)
+pub struct PlanUse { pub id: str, pub name: str, pub tier: str = "", pub limits: Vec<PlanLimit> = [], pub why: str = "", pub absent: bool = false }
+
+pub const CODEX_PLAN: str = "codex"
+pub const GO_PLAN: str = "opencode-go"
+
+priv const ASK_CODEX_NS: u64 = 15_000_000_000
+priv const CODEX_ANSWER_BYTES: u64 = 1_000_000
+/// Codex answers only while its input stays open, so `RunSpec.hold_stdin` goes with this.
+priv const CODEX_ASK: str = """
+    {"id":1,"method":"initialize","params":{"clientInfo":{"name":"hades","title":"Hades","version":"1"}}}
+    {"method":"initialized"}
+    {"id":2,"method":"account/rateLimits/read"}
+
+    """
+
+@derive(std.Json)
+priv struct CodexWindow {
+    @std.Json(rename: "usedPercent") used: f64 = 0.0,
+    @std.Json(rename: "windowDurationMins") minutes: Option<u64> = .None,
+    @std.Json(rename: "resetsAt") resets: Option<u64> = .None,
+}
+@derive(std.Json)
+priv struct CodexLimits {
+    primary: Option<CodexWindow> = .None,
+    secondary: Option<CodexWindow> = .None,
+    @std.Json(rename: "planType") plan: Option<str> = .None,
+}
+@derive(std.Json)
+priv struct CodexLimitsResult { @std.Json(rename: "rateLimits") limits: CodexLimits }
+@derive(std.Json)
+priv struct CodexAnswer { id: Option<u64> = .None, result: Option<CodexLimitsResult> = .None }
+@derive(std.Json)
+priv struct CodexAnswerId { id: Option<u64> = .None }
+
+/// A whole percent from 0 to 100.
+pub fn whole_percent(x: f64) -> u64 {
+    if !(x > 0.0) { return 0 }
+    if x >= 100.0 { 100 } else { (x + 0.5).to_u64() }
+}
+
+/// "5 hours", "Week" or "Month" for a limit's length.
+pub fn limit_name(minutes: u64) -> str {
+    match minutes {
+        0 => "Limit"
+        10_080 => "Week"
+        40_320 | 41_760 | 43_200 | 44_640 => "Month"
+        _ => if minutes % 1_440 == 0 { if minutes == 1_440 { "Day" } else { "${minutes / 1_440} days" } }
+            else if minutes % 60 == 0 { if minutes == 60 { "1 hour" } else { "${minutes / 60} hours" } }
+            else { "$minutes minutes" }
+    }
+}
+
+/// The line that answers the question about limits, once it is whole.
+priv fn codex_answer_line(said: str) -> Option<str> {
+    let whole = said.rfind("\n") ?? return .None
+    let done = said[0..whole].clone()
+    for line in done.split("\n") {
+        let id = try { std.json.decode<CodexAnswerId>(line.trim().clone())?.id } catch { std.json.Bad { .. } => .None }
+        if id == .Some(2) { return .Some(line.trim().clone()) }
+    }
+    .None
+}
+
+/// Codex's limits from everything it said.
+pub fn codex_plan_from(said: str) -> PlanUse {
+    let none = PlanUse { id: CODEX_PLAN.clone(), name: "Codex", why: "Codex did not tell its limits. Check that it is installed, up to date and signed in." }
+    let .Some(line) = codex_answer_line(said) else { return none }
+    let got = try { std.json.decode<CodexAnswer>(line)?.result } catch { std.json.Bad { .. } => .None }
+    let .Some(r) = got else { return none }
+    let limits: Vec<PlanLimit> = []
+    for w in [r.limits.primary.clone(), r.limits.secondary.clone()] {
+        if w is .Some(x) { limits.push(PlanLimit { name: limit_name(x.minutes ?? 0), used: whole_percent(x.used), resets_s: x.resets ?? 0 }) }
+    }
+    let tier = r.limits.plan ?? ""
+    let tier = if tier.is_empty() || tier == "unknown" { "" } else { "${std.text.upper(tier[0..1])}${tier[1..]}" }
+    let why = if limits.is_empty() { "Codex names no limits for this sign-in." } else { "" }
+    PlanUse { tier, limits, why, ..none }
+}
+
+/// Asks the person's own Codex what is left of its plan. No model runs for this, so it costs no tokens.
+pub fn codex_plan(configured: str) -> PlanUse needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !codex_exists(std.path.join(codex_source_home(), "auth.json")) {
+        return PlanUse { id: CODEX_PLAN.clone(), name: "Codex", absent: true, why: "Codex is not signed in on this computer." }
+    }
+    let program = codex_program(configured)
+    let said = std.bytes.Bytes.new()
+    let spec = RunSpec {
+        program: program.clone(), args: ["app-server"], env: own_env(program, ["CODEX_HOME"]), stdin: CODEX_ASK.clone(), hold_stdin: true,
+        drop_stderr: true, timeout_ns: ASK_CODEX_NS
+    }
+    let _ = try run_streaming(spec) { xs =>
+        said.push_bytes(xs)
+        said.len() < CODEX_ANSWER_BYTES && codex_answer_line(std.text.from_utf8_lossy(said.view_of())) is .None
+    }
+    codex_plan_from(std.text.from_utf8_lossy(said.view_of()))
+}
+
+/// The key OpenCode's own sign-in keeps for its Go plan, or nothing.
+pub fn opencode_go_key() -> str needs { std.sys.Env, std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(std.path.join(opencode_source_data(), "auth.json"))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return "" }
+    if v.get_view(GO_PLAN) is .Some(go) { if go.get_view("key") is .Some(k) { return k.as_str() ?? "" } }
+    ""
+}

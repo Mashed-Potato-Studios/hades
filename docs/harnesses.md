@@ -30,6 +30,25 @@ task, and the model's name when one is pinned. Press it to open the picker witho
 - **Codex CLI, OpenCode CLI and Pi CLI (preview)** keep their own sign-in, tools, isolation and limits wherever
   they are chosen. A task switched to one of them follows the same safety boundary described below.
 
+## What is left of your plans
+
+The line at the bottom of the window says how much is left of your Codex and OpenCode Go plans, such as
+**Codex 71% left**, with each plan's own mark beside it. A plan has several limits, and the line shows the
+one that runs out first. Press it to see every limit, under the same marks, with what is used, what is left
+and when it resets.
+
+- Hades asks every five minutes, and every minute while the panel is open. Asking runs no model and costs no tokens.
+- Codex is asked through your own Codex CLI and its sign-in.
+- OpenCode Go is asked at the address [OpenCode documents](https://opencode.ai/v2/docs/console/go), with the Go key
+  from Settings, or else the one from OpenCode's own sign-in.
+- A plan that does not answer keeps its last numbers, and the panel says that they are old.
+
+## When Hades refuses an answer
+
+Hades checks what Codex, OpenCode or Pi hands in. An answer that breaks a rule goes back to the program with the
+reason and the refused answer, up to two times, before the task is paused. Each correction is a new run of the
+program and counts toward the same token limits.
+
 ## Codex CLI (preview)
 
 Choose **Codex CLI** from a task's message box, or set it as the default in
@@ -103,6 +122,9 @@ Choose **OpenCode CLI** from a task's message box, or set it as the default in
   explicitly denied by OpenCode's own configuration. Hades's approval popups, network decisions, `.git`
   protection and project profile rules do not wrap OpenCode. OpenCode is not inside Hades's built-in
   command sandbox.
+- **Web search.** OpenCode normally asks once which search service to use, and nobody can answer that during a
+  station. Hades therefore lets OpenCode pick any search service it can reach (`websearch.provider` is `random`), so a
+  choice made in your own OpenCode is not used here.
 - **Submission.** OpenCode's final text must contain one JSON object matching the station's `submit`
   schema (or a `parts` object for a split). Build may use a plain-text summary and Hades commits the
   worktree. The same validation, event log, token counting and station transitions apply as for the

@@ -1,0 +1,39 @@
+/// What is left of an OpenCode Go plan, from the address OpenCode documents for this.
+namespace hades.connect
+
+priv const GO_USAGE: str = "https://opencode.ai/inference/go/v1/usage"
+
+@derive(std.Json)
+priv struct GoMeter { percent: f64 = 0.0, @std.Json(rename: "resetsAt") resets: Option<str> = .None }
+@derive(std.Json)
+priv struct GoMeters { rolling: Option<GoMeter> = .None, weekly: Option<GoMeter> = .None, monthly: Option<GoMeter> = .None }
+@derive(std.Json)
+priv struct GoUsage { usage: GoMeters }
+
+priv fn go_reset(at: Option<str>) -> u64 {
+    let text = at ?? return 0
+    let ts = try { std.time.parse_rfc3339(text)? } catch { std.Malformed { .. } => return 0 }
+    if ts.ns > 0 { (ts.ns / 1_000_000_000).to_u64() } else { 0 }
+}
+
+/// Reads the three meters: five hours, week and month.
+pub fn read_go_plan(body: str) -> Vec<hades.engine.PlanLimit> fails { ListError } {
+    let got = try { std.json.decode<GoUsage>(body)?.usage } catch { std.json.Bad { .. } => fail .Unreadable }
+    let out: Vec<hades.engine.PlanLimit> = []
+    for (name, meter) in [("5 hours", got.rolling.clone()), ("Week", got.weekly.clone()), ("Month", got.monthly.clone())] {
+        if meter is .Some(m) { out.push(hades.engine.PlanLimit { name: name.clone(), used: hades.engine.whole_percent(m.percent), resets_s: go_reset(m.resets) }) }
+    }
+    if out.is_empty() { fail .Unreadable }
+    out
+}
+
+/// Asks OpenCode with the person's Go key.
+pub fn fetch_go_plan(key: str) -> Vec<hades.engine.PlanLimit> needs { http.Call } fails { ListError } {
+    let req = try { base_request(GO_USAGE)?.with_bearer(key)? } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail .NoAnswer { detail: "The request cannot be sent." }
+    }
+    let answer = send(req)?
+    let body = std.text.from_utf8_lossy(answer.body.view_of())
+    if answer.status != 200 { fail .Refused { status: answer.status.to_u64(), detail: refusal_detail(body, key) } }
+    read_go_plan(body)?
+}

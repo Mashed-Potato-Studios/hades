@@ -1,0 +1,117 @@
+/// What is left of the plans: when it is asked, what the bottom line says and what its panel shows.
+namespace hades.app
+
+priv const PL_NOW: u64 = 1_766_570_000
+
+priv fn pl_codex() -> hades.engine.PlanUse {
+    hades.engine.PlanUse { id: "codex", name: "Codex", tier: "Plus", limits: [
+        hades.engine.PlanLimit { name: "5 hours", used: 29, resets_s: PL_NOW + 7_800 }, hades.engine.PlanLimit { name: "Week", used: 5, resets_s: PL_NOW + 400_000 }] }
+}
+
+priv fn pl_go(month: u64) -> hades.engine.PlanUse {
+    hades.engine.PlanUse { id: "opencode-go", name: "OpenCode Go", limits: [
+        hades.engine.PlanLimit { name: "5 hours", used: 1, resets_s: PL_NOW + 60 }, hades.engine.PlanLimit { name: "Month", used: month, resets_s: PL_NOW + 950_000 }] }
+}
+
+priv fn plans_state(plans: Vec<hades.engine.PlanUse>, open: bool) -> State {
+    let base = bl_base()
+    State {
+        ready: true, plans: PlansState { list: plans.clone(), looked_s: PL_NOW - 120, asked_s: PL_NOW - 120 }, hub: Hub { now_s: PL_NOW, ..base.hub.clone() },
+        project: ProjectState { panel: if open { .Some(.Plans) } else { .None }, entries: [bl_entry(bl_now(bl_head(), "main"))], open: bl_repo() }, ..base.clone()
+    }
+}
+
+test "the plans are asked at the start, every five minutes, and each minute while their panel is open" {
+    let s = State { plans: PlansState {}, ..plans_state([], false) }
+    let early = State { ready: false, ..s.clone() }
+    assert early.want_plans().is_empty()
+    assert s.want_plans() == [.LookAtPlans] && s.want_plans().is_empty()
+    s.hub.now_s += 299
+    assert s.want_plans().is_empty()
+    s.hub.now_s += 1
+    assert s.want_plans() == [.LookAtPlans]
+    s.take_plans([pl_codex()])
+    s.hub.now_s += 30
+    let _ = update(mut s, .Project(.ShowPanel(.Plans)))
+    assert s.want_plans() == [.LookAtPlans] && s.want_plans().is_empty()
+    s.hub.now_s += 60
+    assert s.want_plans() == [.LookAtPlans]
+    // The clock was put back.
+    s.hub.now_s -= 5_000
+    assert s.want_plans() == [.LookAtPlans]
+    let away = State { screen: .Settings, plans: PlansState {}, ..s.clone() }
+    assert away.want_plans().is_empty()
+}
+
+test "a plan that gives no answer keeps its old numbers and says so once" {
+    let s = plans_state([pl_codex(), pl_go(66)], false)
+    let silent = hades.engine.PlanUse { id: "codex", name: "Codex", why: "No answer." }
+    s.take_plans([silent.clone(), pl_go(67)])
+    s.take_plans([silent.clone(), pl_go(68)])
+    assert s.plans.list[0].limits == pl_codex().limits && s.plans.list[0].why == "These numbers are old. No answer."
+    assert plan_left(s.plans.list[1]) == .Some(32)
+    // Signing out takes them away.
+    s.take_plans([hades.engine.PlanUse { absent: true, ..silent.clone() }, pl_go(68)])
+    assert s.plans.list[0].limits.is_empty()
+}
+
+test "the bottom line says what is left before the first limit, shorter when there is less room, and opens the panel" {
+    let id = line_part_id(.Plans)
+    let s = plans_state([pl_codex(), pl_go(66)], false)
+    let (x, w) = bl_open(s, 1700.0, 860.0)
+    assert bl_says_any(w, "Codex 71% left") && bl_says_any(w, "OpenCode Go 34% left")
+    assert w.a11y.speak(id).contains("Codex, 71 percent left. OpenCode Go, 34 percent left")
+    assert bl_click_id(mut x, mut w, id) && x.s.project.panel == .Some(.Plans)
+    bl_redraw(x, mut w)
+    assert bl_click_id(mut x, mut w, id) && x.s.project.panel is .None
+    let (_, less) = bl_open(s, 1360.0, 860.0)
+    assert bl_says_any(less, "Codex 71%") && bl_says_any(less, "Go 34%")
+    // No plan, no words and nothing to press.
+    let none = hades.engine.PlanUse { id: "codex", name: "Codex", absent: true, why: "Codex is not signed in on this computer." }
+    let (_, empty) = bl_open(plans_state([none], false), 1700.0, 860.0)
+    assert empty.rect_of(id) is .None
+    for vw in [600.0f32, 760.0, 900.0, 1080.0, 1360.0, 1700.0] {
+        let (_, at) = bl_open(s, vw, 700.0)
+        let tokens = bl_rect(at, bl_tokens_btn())
+        assert tokens.x + tokens.w <= vw + 0.05
+        if at.rect_of(id) is .Some(r) { assert r.x + r.w <= tokens.x + 0.05 && r.x >= bl_rect(at, bl_station_btn(.Merge)).x }
+    }
+}
+
+test "each plan shows its own mark in the bottom line and its panel" {
+    let marks: Vec<ui.ImageId> = [
+        ui.ImageId { raw: 1u32 }, ui.ImageId { raw: 2u32 }, ui.ImageId { raw: 3u32 }, ui.ImageId { raw: 4u32 }
+    ]
+    let s = State { harness_marks: marks, ..plans_state([pl_codex(), pl_go(66)], true) }
+    let (_, w) = bl_open(s, 1700.0, 860.0)
+    let bar = at(["layer", "window", "bottom", "line", "bar", "plans", "face"])
+    assert w.rect_of(bar.child("plan_codex").child("mark")) is .Some(_)
+    assert w.rect_of(bar.child("plan_codex").child("mark").child("letter")) is .None
+    assert w.rect_of(bar.child("plan_opencode-go").child("mark")) is .Some(_)
+    let panel = bl_panel().child("scroll").child("plans")
+    assert w.rect_of(panel.child("plan_codex").child("head").child("mark")) is .Some(_)
+    assert w.rect_of(panel.child("plan_opencode-go").child("head").child("mark")) is .Some(_)
+    // Without the pictures the first letter stands in.
+    let (_, plain) = bl_open(plans_state([pl_codex(), pl_go(66)], true), 1700.0, 860.0)
+    assert plain.rect_of(bar.child("plan_codex").child("mark").child("letter")) is .Some(_)
+    assert plain.rect_of(panel.child("plan_opencode-go").child("head").child("mark").child("letter")) is .Some(_)
+}
+
+test "the panel shows each limit with what is used, what is left and when it starts again" {
+    let s = plans_state([pl_codex(), pl_go(100)], true)
+    let (_, w) = bl_open(s, 1360.0, 860.0)
+    for words in ["Codex", "Plus", "OpenCode Go", "5 hours", "Week", "Month", "29% used", "71% left", "95% left", "100% used", "Used up", "Resets in 2 hours 10 minutes", "Resets in 4 days 15 hours", "Resets in 1 minute", "Checked: 2 minutes ago"] {
+        assert bl_says_any(w, words)
+    }
+    let panel = bl_rect(w, bl_panel())
+    assert panel.w <= 320.5 && panel.h <= 360.5 && panel.x + panel.w <= 1360.05
+    let why = hades.engine.PlanUse { id: "codex", name: "Codex", absent: true, why: "Codex is not signed in on this computer." }
+    let (_, off) = bl_open(plans_state([why, pl_go(1)], true), 1360.0, 860.0)
+    assert bl_says_any(off, "Codex is not signed in on this computer.")
+}
+
+test "the time until a limit starts again is said in at most two parts" {
+    assert resets_words(100, 0) == "" && resets_words(100, 100) == "Resets now"
+    assert resets_words(0, 1) == "Resets in 1 minute" && resets_words(0, 3_600) == "Resets in 1 hour"
+    assert resets_words(0, 86_400) == "Resets in 1 day" && resets_words(0, 90_000) == "Resets in 1 day 1 hour"
+}

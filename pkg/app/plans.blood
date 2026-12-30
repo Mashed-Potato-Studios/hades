@@ -1,0 +1,200 @@
+/// What is used and left of the person's subscriptions: asked now and then, shown in the bottom line and its panel.
+namespace hades.app
+
+/// How often the plans are asked, and how often while their panel is open.
+priv const PLANS_EVERY_S: u64 = 300
+priv const PLANS_OPEN_EVERY_S: u64 = 60
+/// Under this much left the bottom line's words get brighter.
+priv const PLANS_LOW: u64 = 15
+/// What the bottom line keeps free for the red button to what waits for the person.
+priv const PLANS_KEEP_FREE: f32 = 100.0
+/// A plan's own mark in the bottom line, the gap after it, and between two plans.
+priv const PLAN_MARK: f32 = 15.0
+priv const PLAN_MARK_GAP: f32 = 4.0
+priv const PLAN_GAP: f32 = 10.0
+/// The size of a plan's mark in its panel.
+priv const PLAN_PANEL_MARK: f32 = 18.0
+
+@derive(Eq, Show)
+pub struct PlansState {
+    pub list: Vec<hades.engine.PlanUse> = []
+    /// When the plans last answered and were last asked, in seconds. 0 is never.
+    pub looked_s: u64 = 0
+    pub asked_s: u64 = 0
+}
+
+/// The question to the errands thread, when it is time for one.
+pub fn State.want_plans(mut s: State) -> Vec<Command> {
+    let now = s.hub.now_s
+    if !s.ready || now == 0 || !bottom_line_shown(s) { return [] }
+    let every = if s.project.panel == .Some(.Plans) { PLANS_OPEN_EVERY_S } else { PLANS_EVERY_S }
+    // A clock that was put back must not end the looking.
+    if s.plans.asked_s > 0 && now >= s.plans.asked_s && now < s.plans.asked_s + every { return [] }
+    s.plans.asked_s = now
+    [.LookAtPlans]
+}
+
+/// The panel was opened: numbers older than a moment are asked for again.
+pub fn State.plans_opened(mut s: State) {
+    if s.hub.now_s >= s.plans.looked_s + 20 { s.plans.asked_s = 0 }
+}
+
+/// Takes the answers. A plan that gave none keeps its last numbers, and says so.
+pub fn State.take_plans(mut s: State, plans: Vec<hades.engine.PlanUse>) {
+    let next: Vec<hades.engine.PlanUse> = []
+    for p in plans {
+        let before = s.plans.list.find { b => b.id == p.id }
+        let kept = match before {
+            .Some(b) => if p.limits.is_empty() && !p.absent && !b.limits.is_empty() { hades.engine.PlanUse { why: "These numbers are old. ${p.why}", ..b.clone() } } else { p.clone() },
+            .None => p.clone(),
+        }
+        next.push(kept)
+    }
+    s.plans.list = next
+    s.plans.looked_s = s.hub.now_s
+}
+
+/// Whether the words about time in the open panel differ between two clock readings.
+pub fn plans_aged(s: State, before: u64, after: u64) -> bool {
+    s.project.panel == .Some(.Plans) && before / 60 != after / 60
+}
+
+/// How much of a plan is left before the first of its limits stops it.
+pub fn plan_left(p: hades.engine.PlanUse) -> Option<u64> {
+    let least: Option<u64> = .None
+    for l in p.limits {
+        let left = 100 - std.num.min(l.used, 100)
+        if least is .None || left < (least ?? 100) { least = .Some(left) }
+    }
+    least
+}
+
+/// Which program's mark stands for a plan.
+priv fn plan_harness(p: hades.engine.PlanUse) -> str {
+    if p.id == hades.engine.CODEX_PLAN { "codex" }
+    else if p.id == hades.engine.GO_PLAN { "opencode" }
+    else { "" }
+}
+
+/// One plan as the bottom line shows it: its mark, its words, and whether it is running low.
+priv struct PlanBit { pub id: str, pub harness: str, pub words: str, pub low: bool }
+
+/// The plans that fit in the bottom line's room, with the width their marks, words and gaps take.
+priv struct PlanStrip { pub bits: Vec<PlanBit> = [], pub w: f32 = 0.0 }
+
+priv fn plan_strip(s: State, short: bool, room: f32, mut v: ui.View<Msg>) -> PlanStrip {
+    let bits: Vec<PlanBit> = []
+    let font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let plans_w: f32 = 0.0
+    for p in s.plans.list {
+        if plan_left(p) is .Some(left) {
+            let words = if short {
+                let name = if p.id == hades.engine.GO_PLAN { "Go" } else { p.name.clone() }
+                "$name $left%"
+            } else {
+                "${p.name} $left% left"
+            }
+            plans_w += PLAN_MARK + PLAN_MARK_GAP + v.measure_text(words.clone(), font)
+            bits.push(PlanBit { id: p.id.clone(), harness: plan_harness(p), words, low: left < PLANS_LOW })
+        }
+    }
+    if bits.is_empty() { return PlanStrip {} }
+    let w = plans_w + PLAN_GAP * (bits.len() - 1u64).to_f32()
+    if w + PLANS_KEEP_FREE <= room { PlanStrip { bits, w } } else { PlanStrip {} }
+}
+
+/// The plans in the bottom line: whole, short, or none, whichever leaves enough of `room`.
+priv fn plans_strip(s: State, room: f32, mut v: ui.View<Msg>) -> PlanStrip {
+    let whole = plan_strip(s, false, room, mut v)
+    if !whole.bits.is_empty() { return whole }
+    plan_strip(s, true, room, mut v)
+}
+
+/// The same for a screen reader.
+priv fn plans_label(s: State) -> str {
+    let words: Vec<str> = []
+    for p in s.plans.list { if plan_left(p) is .Some(left) { words.push("${p.name}, $left percent left") } }
+    std.text.join(words, ". ")
+}
+
+priv fn counted(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+/// "Resets in 2 hours 10 minutes", from the clock the window already has.
+pub fn resets_words(now_s: u64, at_s: u64) -> str {
+    if at_s == 0 { return "" }
+    if at_s <= now_s { return "Resets now" }
+    let minutes = (at_s - now_s + 59) / 60
+    let (days, hours) = (minutes / 1_440, minutes / 60 % 24)
+    let first = if days > 0 { counted(days, "day") } else if hours > 0 { counted(hours, "hour") } else { counted(minutes, "minute") }
+    let second = if days > 0 { if hours > 0 { " ${counted(hours, "hour")}" } else { "" } }
+        else if hours > 0 && minutes % 60 > 0 { " ${counted(minutes % 60, "minute")}" } else { "" }
+    "Resets in $first$second"
+}
+
+priv fn draw_plan_limit(s: State, l: hades.engine.PlanLimit, i: u64, width: f32, mut v: ui.View<Msg>) needs { Skin } {
+    let left = 100 - std.num.min(l.used, 100)
+    let low = left < PLANS_LOW
+    v.col("limit_$i", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+        v.row("words", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("name", l.name.clone(), ink(mut v, text(), 12.0, ui.FACE_REGULAR))
+            v.spacer("gap", .Fill, .Fixed { pt: 0.0 })
+            v.text("used", "${l.used}% used", quiet_ink(mut v))
+            v.text("left", if left == 0 { "Used up" } else { "$left% left" }, ink(mut v, if low { bright() } else { text() }, 12.0, ui.FACE_MEDIUM))
+        }
+        let track = v.style(ui.Style { bg: .Some(edge()), corners: .Capsule })
+        let fill = v.style(ui.Style { bg: .Some(if low { bright() } else { muted() }), corners: .Capsule })
+        v.stack("meter", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 } }) { mut v =>
+            v.rect("track", ui.Box { w: .Fill, h: .Fill, style: track })
+            v.decorative()
+            if l.used > 0 {
+                v.rect("fill", ui.Box { w: .Fixed { pt: std.num.max(4.0, width * std.num.min(l.used, 100).to_f32() / 100.0) }, h: .Fill, style: fill })
+                v.decorative()
+            }
+        }
+        let resets = resets_words(s.hub.now_s, l.resets_s)
+        if !resets.is_empty() { v.text("resets", resets, quiet_ink(mut v)) }
+    }
+}
+
+/// Every plan with its limits: what is used, what is left and when it starts again.
+priv fn draw_plans_panel(s: State, width: f32, mut v: ui.View<Msg>) needs { Skin } {
+    v.col("plans", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+        for p in s.plans.list {
+            v.col("plan_${p.id}", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    harness_mark(s, plan_harness(p.clone()), PLAN_PANEL_MARK, mut v)
+                    v.text("name", p.name.clone(), ink(mut v, text(), 13.0, ui.FACE_SEMIBOLD))
+                    if !p.tier.is_empty() { v.text("tier", p.tier.clone(), quiet_ink(mut v)) }
+                }
+                for i in 0..p.limits.len() { draw_plan_limit(s, p.limits[i].clone(), i, width, mut v) }
+                if !p.why.is_empty() { v.text_box("why", p.why.clone(), .Fill, .Hug, quiet_ink(mut v)) }
+            }
+        }
+        if s.plans.looked_s > 0 { v.text("looked", "Checked: ${std.text.lower(ago_words(s.hub.now_s, s.plans.looked_s))}", quiet_ink(mut v)) }
+    }
+}
+
+/// The key of the Go plan: the one Hades keeps, or else the one of OpenCode's own sign-in.
+priv fn go_plan_key(c: Config) -> str needs { ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs } {
+    for p in c.providers {
+        if !(service_of(p) is .OpenCodeGo) { continue }
+        if (try cfg_key_for(p)) is .Ok(.Some(key)) { if !key.is_empty() { return key.clone() } }
+    }
+    hades.engine.opencode_go_key()
+}
+
+priv fn go_plan(c: Config) -> hades.engine.PlanUse needs { http.Call, ui.desktop.CredentialHost, std.sys.Env, std.sys.Fs } {
+    let none = hades.engine.PlanUse { id: hades.engine.GO_PLAN.clone(), name: "OpenCode Go" }
+    let key = go_plan_key(c)
+    if key.is_empty() { return hades.engine.PlanUse { absent: true, why: "No OpenCode Go key on this computer.", ..none } }
+    match try hades.connect.fetch_go_plan(key) {
+        .Ok(limits) => hades.engine.PlanUse { limits, ..none }
+        .Err(e) => hades.engine.PlanUse { why: list_words(e, "OpenCode"), ..none }
+    }
+}
+
+/// Asks both plans and tells the window.
+priv fn look_at_plans(dir: str, w: Wires) needs { House, http.Call } {
+    let c = try { load_config(dir)? } catch { std.sys.IoError { .. } | BadConfig.Field(_) => default_config("device") }
+    tell(w, .Plans { plans: [hades.engine.codex_plan(c.codex_path), go_plan(c)] })
+}

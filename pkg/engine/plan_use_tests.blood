@@ -1,0 +1,71 @@
+/// What Codex says about its plan, in the shape it gave on 2026-12-30.
+namespace hades.engine
+
+priv const PLAN_ANSWER: str = r#"{"id":1,"result":{"userAgent":"x"}}
+{"method":"other","params":{"id":2}}
+{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"limitId":"codex","primary":{"usedPercent":29,"windowDurationMins":300,"resetsAt":1798655492},"secondary":{"usedPercent":4.6,"windowDurationMins":10080,"resetsAt":1799204294},"credits":{"balance":"0"},"planType":"plus"}}}
+"#
+
+test "Codex's limits are read from its answer and nothing else" {
+    let p = codex_plan_from(PLAN_ANSWER)
+    assert p.name == "Codex" && p.tier == "Plus" && p.why.is_empty() && !p.absent
+    assert p.limits == [
+        PlanLimit { name: "5 hours", used: 29, resets_s: 1_798_655_492 },
+        PlanLimit { name: "Week", used: 5, resets_s: 1_799_204_294 },
+    ]
+    let none = codex_plan_from("{\"id\":2,\"result\":{\"rateLimits\":{\"primary\":null,\"secondary\":null,\"planType\":null}}}\n")
+    assert none.limits.is_empty() && none.tier.is_empty() && none.why.contains("names no limits")
+    for bad in ["", "nonsense\n", "{\"id\":2,\"error\":{\"message\":\"sign in\"}}\n", "{\"id\":2,\"result\":{\"rateLimits\":"] {
+        assert codex_plan_from(bad).limits.is_empty() && codex_plan_from(bad).why.contains("signed in")
+    }
+}
+
+test "Codex is asked with its input kept open, and stopped once it has answered" {
+    provide { OpenCodeRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-plan")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        std.sys.Env.Test.set("CODEX_HOME", "$root/codex")
+        assert codex_plan("$root/none").absent
+        std.sys.Fs.make_dir_all("$root/codex")?
+        std.sys.write_text("$root/codex/auth.json", "{}")?
+        assert codex_plan("$root/none").why.contains("installed")
+        let slow = opencode_script(root, "codex.sh", std.text.replace(PLAN_SCRIPT, "ANSWER", PLAN_ANSWER), "")?
+        let started = std.sys.Clock.now()
+        assert codex_plan(slow).limits.len() == 2
+        assert std.sys.Clock.now() - started < 10_000_000_000
+    }
+}
+
+// `cat` ends at once when the input is closed, and this script then leaves without an answer.
+priv const PLAN_SCRIPT: str = r#"#!/bin/sh
+( sleep 0.5; cat <<'END'
+ANSWER
+END
+) &
+answer=$!
+cat >/dev/null
+kill $answer 2>/dev/null
+"#
+
+test "a limit is named by its length" {
+    assert limit_name(300) == "5 hours" && limit_name(60) == "1 hour" && limit_name(10_080) == "Week" && limit_name(43_200) == "Month"
+    assert limit_name(1_440) == "Day" && limit_name(4_320) == "3 days" && limit_name(90) == "90 minutes" && limit_name(0) == "Limit"
+    assert whole_percent(-1.0) == 0 && whole_percent(0.4) == 0 && whole_percent(99.6) == 100 && whole_percent(250.0) == 100
+}
+
+test "the Go key comes from OpenCode's own sign-in" {
+    provide { OpenCodeRig } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-go")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("XDG_DATA_HOME", root)
+        assert opencode_go_key() == ""
+        std.sys.Fs.make_dir_all("$root/opencode")?
+        std.sys.write_text("$root/opencode/auth.json", r#"{"opencode":{"type":"api","key":"other"},"opencode-go":{"type":"api","key":"go-key"}}"#)?
+        assert opencode_go_key() == "go-key"
+        std.sys.write_text("$root/opencode/auth.json", r#"{"opencode-go":{"type":"oauth"}}"#)?
+        assert opencode_go_key() == ""
+    }
+}
