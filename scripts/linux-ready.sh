@@ -6,13 +6,13 @@ set -eu
 [ $# = 1 ] || { echo "use: $0 FOLDER" >&2; exit 64; }
 mkdir -p "$1"
 to=$(cd "$1" && pwd -P)
-blood=0.0.21
+blood=0.0.28
 wgpu=v29.0.1.1
 case "$(uname -m)" in
     x86_64) blood_file=blood-$blood-linux-x86_64.tar.gz; wgpu_file=wgpu-linux-x86_64-release.zip
-        wgpu_sha=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a; passt_arch=amd64; passt_sha=dfbca023b20c84a3345e36bbbe182c18bf262583d31386fc7e3050a708850f0d; blood_sha=d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c ;;
+        wgpu_sha=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a; passt_arch=amd64; passt_sha=dfbca023b20c84a3345e36bbbe182c18bf262583d31386fc7e3050a708850f0d; blood_sha=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;;
     aarch64) blood_file=blood-$blood-linux-arm64.tar.gz; wgpu_file=wgpu-linux-aarch64-release.zip
-        wgpu_sha=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a; passt_arch=arm64; passt_sha=0135054dc9ce4509553f25d6dfb8121679b5476a825be5bad0f296bfc092ce87; blood_sha=6b64e1616218c160e4d42788cf559bff881f454b457e60e7df96f60ffa298870 ;;
+        wgpu_sha=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a; passt_arch=arm64; passt_sha=0135054dc9ce4509553f25d6dfb8121679b5476a825be5bad0f296bfc092ce87; blood_sha=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce ;;
     *) echo "no build for $(uname -m)" >&2; exit 1 ;;
 esac
 

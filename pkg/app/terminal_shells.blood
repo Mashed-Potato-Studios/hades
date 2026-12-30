@@ -10,7 +10,6 @@ pub struct FakeSession {
     pub sent: Vec<u8> = []
     pub killed: bool = false
     pub exited: bool = false
-    pub pid: i32 = 4242
     pub foreground: bool = false
 }
 
@@ -68,13 +67,6 @@ pub fn ShellIo.fd(io: ShellIo) -> Option<i32> {
     }
 }
 
-pub fn ShellIo.pid(io: ShellIo) -> i32 {
-    match io {
-        .Real(s) => s.handle.process_id().raw().to_i32()
-        .Fake(f) => f.pid
-    }
-}
-
 pub fn ShellIo.has_pending_tx(io: ShellIo) -> bool {
     match io {
         .Real(s) => s.has_pending_tx()
@@ -89,18 +81,20 @@ pub fn ShellIo.foreground(io: ShellIo) -> bool needs { std.os.Libc } {
     }
 }
 
+/// Whether another program than the shell is in front: the terminal's front group against the shell that owns it.
 priv fn real_foreground(s: ui.terminal.LocalSession) -> bool needs { std.os.Libc } {
     if !(std.os.target() is .Linux) && !(std.os.target() is .MacOs) { return false }
     let .Some(fd) = s.wait_handle().as_raw_fd() else { return false }
-    let req: u64 = if std.os.linux() { 0x540Fu64 } else { 0x40047477u64 }
+    let front = tty_number(fd, if std.os.linux() { 0x540Fu64 } else { 0x40047477u64 })
+    let shell = tty_number(fd, if std.os.linux() { 0x5429u64 } else { 0x40047463u64 })
+    front != 0u32 && shell != 0u32 && front != shell
+}
+
+/// The process number that `request` asks a terminal for, or 0.
+priv fn tty_number(fd: i32, request: u64) -> u32 needs { std.os.Libc } {
     let val = std.os.SockValue { bytes: [0u8; 128] }
-    let ok = (try std.os.Libc.ioctl(fd, req, mut val)).is_ok()
-    if !ok { return false }
-    let raw = std.os.SockValue.load_u32_le(val, 0u64)
-    if raw == 0u32 { return false }
-    let fg = raw.to_i32()
-    let shell = s.handle.process_id().raw().to_i32()
-    fg > 0i32 && fg != shell
+    if (try std.os.Libc.ioctl(fd, request, mut val)).is_err() { return 0u32 }
+    std.os.SockValue.load_u32_le(val, 0u64)
 }
 
 priv fn io_send(move io: ShellIo, bytes: [u8]) -> ShellIo needs { pty.PtySys, std.os.Libc } {

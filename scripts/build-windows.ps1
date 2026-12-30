@@ -1,6 +1,6 @@
 # Builds Hades on Windows and makes its installer: build-windows.ps1 VERSION COMMIT DAY OUT
 # Run it in a checkout made for this, because it writes the version into pkg\app\version.blood.
-# Needs Blood 0.0.21, clang and NSIS (makensis.exe on PATH).
+# Needs Blood 0.0.28, clang and NSIS (makensis.exe on PATH).
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [Parameter(Mandatory = $true)][string]$Commit,
@@ -26,7 +26,7 @@ $head = (& $git rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or $head -ne $Commit) { throw "this checkout is not at $Commit" }
 
 $blood = (Get-Command blood -ErrorAction SilentlyContinue).Source
-if (!$blood) { throw 'blood 0.0.21 must be on PATH.' }
+if (!$blood) { throw 'blood 0.0.28 must be on PATH.' }
 $clang = $env:BLOOD_CC
 if (!$clang -or !(Test-Path $clang)) {
     $found = Get-Command clang -ErrorAction SilentlyContinue

@@ -7,7 +7,7 @@ $ProgressPreference = 'SilentlyContinue'
 Set-Location (Join-Path $PSScriptRoot '..')
 
 $blood = (Get-Command blood -ErrorAction SilentlyContinue).Source
-if (!$blood) { throw 'blood 0.0.21 must be on PATH.' }
+if (!$blood) { throw 'blood 0.0.28 must be on PATH.' }
 $clang = $env:BLOOD_CC
 if (!$clang -or !(Test-Path $clang)) {
     $found = Get-Command clang -ErrorAction SilentlyContinue

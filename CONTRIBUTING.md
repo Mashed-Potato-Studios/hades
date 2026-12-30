@@ -26,7 +26,7 @@ Hades is a desktop app written in Blood. Issues and pull requests are welcome. K
 
 ## Development checks
 
-Set up Blood 0.0.21 and fetch the locked packages first; [README.md](README.md) gives the macOS and Ubuntu 24.04 steps. At minimum, run:
+Set up Blood 0.0.28 and fetch the locked packages first; [README.md](README.md) gives the macOS and Ubuntu 24.04 steps. At minimum, run:
 
     blood pkg fetch
     blood check

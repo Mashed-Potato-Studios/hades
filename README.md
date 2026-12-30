@@ -31,14 +31,14 @@ The newest preview can be downloaded for Mac, Windows and Linux. No invite is re
 
 ## Build from a checkout
 
-You need Git, network access for fetching dependencies, and the Blood toolchain pinned in [workspace.blood](workspace.blood): **Blood 0.0.21**. Put `blood` on your `PATH` so that `blood --version` prints `0.0.21`. Blood's releases are at https://github.com/anomalyco/blood/releases.
+You need Git, network access for fetching dependencies, and the Blood toolchain pinned in [workspace.blood](workspace.blood): **Blood 0.0.28**. Put `blood` on your `PATH` so that `blood --version` prints `0.0.28`. Blood's releases are at https://github.com/anomalyco/blood/releases.
 
 ### macOS (Apple chip, macOS 15 or newer)
 
-Install Apple's command-line developer tools and Blood 0.0.21 first:
+Install Apple's command-line developer tools and Blood 0.0.28 first:
 
     xcode-select --install
-    # Install Blood 0.0.21 from https://github.com/anomalyco/blood/releases/tag/v0.0.21
+    # Install Blood 0.0.28 from https://github.com/anomalyco/blood/releases/tag/v0.0.28
     blood --version
 
 Then fetch the locked dependencies and build and open Hades from the checkout:
@@ -55,9 +55,9 @@ Then fetch the locked dependencies and build and open Hades from the checkout:
 `scripts/linux-ready.sh` prepares Ubuntu 24.04. It uses `sudo` unless you are root. Before running it, note what it changes on your computer:
 
 - installs build and runtime packages with `apt-get`, including `git`, `clang-19`, `lld-19`, `sqlite3`, `openssl`, `python3`, Wayland/X11/DBus/font/SSL development packages, `bubblewrap`, `passt` and `libsecret-tools`;
-- downloads Blood 0.0.21 and wgpu-native v29.0.1.1, checks their SHA-256, and replaces Ubuntu's `passt` with a Debian 13 build;
+- downloads Blood 0.0.28 and wgpu-native v29.0.1.1, checks their SHA-256, and replaces Ubuntu's `passt` with a Debian 13 build;
 - copies wgpu headers and `libwgpu_native.a` into `/usr/local/include` and `/usr/local/lib`;
-- installs Blood under `~/.blood/toolchains/v0.0.21`, links `~/.blood/default` and `~/.blood/bin/blood`, and writes a `clang-19` wrapper (`cc`) and `env` file into the folder you pass.
+- installs Blood under `~/.blood/toolchains/v0.0.28`, links `~/.blood/default` and `~/.blood/bin/blood`, and writes a `clang-19` wrapper (`cc`) and `env` file into the folder you pass.
 
 Choose a folder for those files, then load the generated environment and run Hades:
 
@@ -66,13 +66,13 @@ Choose a folder for those files, then load the generated environment and run Had
     blood pkg fetch
     sh scripts/run-app.sh
 
-On other Linux distributions, use `scripts/linux-ready.sh` as the list of packages and steps and install Blood 0.0.21 yourself. `scripts/run-app.sh` builds a local, unsigned copy; it does not build an installable package.
+On other Linux distributions, use `scripts/linux-ready.sh` as the list of packages and steps and install Blood 0.0.28 yourself. `scripts/run-app.sh` builds a local, unsigned copy; it does not build an installable package.
 
 Ubuntu 24.04 and newer block bubblewrap user namespaces with AppArmor, so agents cannot run commands there unless that restriction is disabled. The Linux workflow disables it on its runner for tests (`sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0`); do that only if you understand the tradeoff.
 
 ### Windows (Windows 11 x64)
 
-Install Git for Windows 2.98 or newer for all users (the 2.98 release candidate works), Blood 0.0.21, and LLVM's `clang` on `PATH` (or set `BLOOD_CC` to its path). Then fetch the locked dependencies, build Hades and `hades-sandbox.exe`, and open Hades:
+Install Git for Windows 2.98 or newer for all users (the 2.98 release candidate works), Blood 0.0.28, and LLVM's `clang` on `PATH` (or set `BLOOD_CC` to its path). Then fetch the locked dependencies, build Hades and `hades-sandbox.exe`, and open Hades:
 
     git clone https://github.com/Mashed-Potato-Studios/hades.git
     cd hades
@@ -92,7 +92,7 @@ Agents' commands run in a Windows AppContainer with Git Bash. Running the app an
 ### Other build notes
 
 - Local builds are not signed, notarized, or uploaded. Official Mac signing and notarization, Linux and Windows release packages, the website and the signed update feed come from the maintainers' release process. See [docs/releases.md](docs/releases.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
-- Blood is pre-alpha. Hades pins 0.0.21; other Blood versions are not tested.
+- Blood is pre-alpha. Hades pins 0.0.28; other Blood versions are not tested.
 
 ## Sign-in, models, and Charon
 
