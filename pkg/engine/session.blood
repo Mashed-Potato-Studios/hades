@@ -1062,13 +1062,36 @@ priv fn Session.limit_reached(s: Session, config: Settings) -> str needs { sql.D
     if day_stops(s.t.id, config.day_tokens)? { day_limit_words(config.day_tokens) } else { "" }
 }
 
-/// Runs one external CLI harness station and hands its final structured answer to the same submit
-/// path the built-in loop uses. The log, permissions, commits and station transitions stay in Hades.
+/// How often an outside program may correct a hand-in that Hades refused, before the task is paused.
+priv const HAND_IN_FIXES: u64 = 2
+/// How much of each end of a refused answer the program sees again.
+priv const REFUSED_HALF: u64 = 32_768
+
+/// Why Hades did not take an outside program's answer, and the answer.
+priv struct Refusal { why: str, answer: str }
+
+priv fn harness_name(harness: str) -> str { match harness { "codex" => "Codex", "pi" => "Pi", _ => "OpenCode" } }
+
+/// Runs one station in an outside program. A refused answer goes back to it with the reason, as the built-in loop does.
 priv fn Session.run_external(mut s: Session, config: Settings, a: Agent, system: str, on_text: LiveText -> ()) needs { Working } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
+    let again = ""
+    let why = ""
+    for _ in 0..HAND_IN_FIXES + 1 {
+        let .Some(no) = s.external_try(config, a, system, again, on_text)? else { return }
+        if !s.is_live() { return }
+        why = no.why.clone()
+        again = "\n\nYou did this work before, but Hades refused your answer: $why\nYour refused answer was:\n${shorten(no.answer, REFUSED_HALF)}\n\nCorrect what was refused and reply again as described above. Keep the rest, and do not start the work over."
+    }
+    s.stop(config, "${harness_name(config.harness)} did not hand in the work: $why")?
+}
+
+/// One run of the program. Its final structured answer goes to the same submit path the built-in loop uses.
+/// The log, permissions, commits and station transitions stay in Hades. Gives a refusal the program can correct.
+priv fn Session.external_try(mut s: Session, config: Settings, a: Agent, system: str, again: str, on_text: LiveText -> ()) -> Option<Refusal> needs { Working } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
     let harness = config.harness.clone()
-    let name = match harness { "codex" => "Codex", "pi" => "Pi", _ => "OpenCode" }
+    let name = harness_name(harness)
     let full = s.limit_reached(config)?
-    if !full.is_empty() { return s.stop(config, full)? }
+    if !full.is_empty() { s.stop(config, full)?; return .None }
     // What this run may use: the task's rest or the day's rest, whichever is less. 0 is no limit.
     // ponytail: tasks at work at the same time each get the whole rest of the day, because a program's
     // tokens are logged when it ends. Log them step by step if that overshoot matters.
@@ -1083,7 +1106,7 @@ priv fn Session.run_external(mut s: Session, config: Settings, a: Agent, system:
 
 ${opening(s.t.clone(), s.extra.clone())}
 
-${s.harness_contract(config.clone())}"
+${s.harness_contract(config.clone())}$again"
     let now = s.t.clone()
     let next_look: u64 = 0
     // These programs edit on their own, so Hades looks at what they changed every few seconds.
@@ -1122,21 +1145,21 @@ ${s.harness_contract(config.clone())}"
     }
     s.t = catch_up(s.t) ?? s.t.clone()
     if r.input_tokens > 0u64 || r.output_tokens > 0u64 {
-        if !s.log(.TokensUsed { input: r.input_tokens, output: r.output_tokens })? { return }
+        if !s.log(.TokensUsed { input: r.input_tokens, output: r.output_tokens })? { return .None }
     }
     if r.limit_hit {
         if s.is_live() { s.stop(config, limit_words)? }
-        return
+        return .None
     }
     if !r.stopped && !r.error.is_empty() {
         if s.is_live() { s.stop(config, "${name}: ${r.error}")? }
-        return
+        return .None
     }
     if r.stopped {
         let _ = s.wait_for(taken)?
-        return
+        return .None
     }
-    if !(s.t.status is .Running) { return }
+    if !(s.t.status is .Running) { return .None }
     // Done before the last look: whatever it changed and nobody has is its own.
     if building { let _ = claim_files(s.t, touched_files(s.w) ?? [], true)? }
     let text = r.text.trim().clone()
@@ -1149,19 +1172,18 @@ ${s.harness_contract(config.clone())}"
     } else {
         input = json_object(text)
         if input.is_empty() {
-            s.stop(config, "${name} finished without the required JSON submission. Ask it to try again.")?
-            return
+            return .Some(Refusal { why: "The answer has no JSON object in it.", answer: without_keys(config, text) })
         }
     }
     let tool_name = if s.t.station is .Spec && s.t.may_split && input.contains("\"parts\"") { "split".clone() } else { "submit".clone() }
     let call = ToolCall { id: "${harness}-${std.sync.next_unique_id()}", name: tool_name.clone(), input: input.clone() }
-    if !s.log(.ToolCalled { call_id: call.id.clone(), name: call.name.clone(), input: shorten(without_keys(config, call.input.clone()), CLIP_HALF) })? { return }
+    if !s.log(.ToolCalled { call_id: call.id.clone(), name: call.name.clone(), input: shorten(without_keys(config, call.input.clone()), CLIP_HALF) })? { return .None }
     match s.use_tool(config, a, call.clone())? {
-        .Over => {}
+        .Over => .None
         .Result { output, failed, .. } => {
             let safe = without_keys(config, output)
             let _ = s.log(.ToolFinished { call_id: call.id.clone(), output: shorten(safe.clone(), CLIP_HALF), failed })?;
-            if s.is_live() { s.stop(config, "${name} did not hand in the work: $safe")? }
+            .Some(Refusal { why: safe, answer: without_keys(config, call.input.clone()) })
         }
     }
 }

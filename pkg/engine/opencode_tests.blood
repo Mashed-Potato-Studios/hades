@@ -24,6 +24,18 @@ printf '%s\n' '{"type":"text","sessionID":"ses-build","part":{"type":"text","tex
 printf '%s\n' '{"type":"step_finish","sessionID":"ses-build","part":{"type":"step-finish","reason":"stop","tokens":{"input":30,"output":4,"reasoning":0,"cache":{"read":0,"write":0}}}}'
 "#
 
+// Names a page that is no address, until a run is shown that answer and why it was refused.
+priv const OPENCODE_REFUSED: str = r#"#!/bin/sh
+echo run >> "@ARGS@"
+for last in "$@"; do :; done
+page='Editor sidebar'
+case "$last" in *'Hades refused your answer: The path must begin'*'Editor sidebar'*) page='FIXED' ;; esac
+say='{\"goal\":\"g\",\"criteria\":[\"c\"],\"test_command\":\"true\",\"visual\":[{\"criterion\":0,\"page\":\"'"$page"'\"}]}'
+#SAY
+printf '%s\n' '{"type":"text","sessionID":"ses-1","part":{"type":"text","text":"'"$say"'"}}'
+printf '%s\n' '{"type":"step_finish","sessionID":"ses-1","part":{"type":"step-finish","reason":"stop","tokens":{"input":100,"output":10,"reasoning":0,"cache":{"read":0,"write":0}}}}'
+"#
+
 priv const OPENCODE_LIMIT: str = r#"#!/bin/sh
 cp "$XDG_CONFIG_HOME/opencode/opencode.json" "@ARGS@"
 printf '%s\n' '{"type":"step_finish","sessionID":"ses-1","part":{"type":"step-finish","reason":"stop","tokens":{"input":150,"output":5,"reasoning":0,"cache":{"read":90000,"write":50}}}}'
@@ -173,7 +185,7 @@ test "OpenCode stops at a task token limit before it can finish" {
         assert r.limit_hit && r.error.contains("limit")
         // Cached text far above the new text must not hide the new text from the limit.
         assert r.input_tokens == 200u64 && r.output_tokens == 5u64
-        assert std.sys.Fs.read_text("$root/args")? == "{\"permission\":{\"task\":\"deny\"}}\n"
+        assert std.sys.Fs.read_text("$root/args")? == "{\"permission\":{\"task\":\"deny\"},\"websearch\":{\"provider\":\"random\"}}\n"
     }
 }
 
@@ -358,5 +370,37 @@ test "an OpenCode run stops at what is left of the day, and stopped work still c
         let paused = run_station("dev", r.w, r.t, cfg, { _ => () })?
         assert paused.status is .Paused && paused.last_reason == day_limit_words(100)
         assert paused.tokens == 205u64 && used_today()? == 205u64
+    }
+}
+
+test "a refused hand-in goes back to the program with the reason, twice at most" {
+    provide { std.sys.Random.Live, OpenCodeLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-opencode-refused")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        open_store()?
+        let l = make_lab(root.clone())?
+        let base = head_of(l, "main")?
+        // The first program corrects its answer, the second never does, the third gives no JSON, and the fourth meets the task's limit on its second run.
+        for (id, script, limit, runs, why) in [
+            ("t1", std.text.replace(OPENCODE_REFUSED, "FIXED", "/notes"), 0u64, 2u64, ""),
+            ("t2", OPENCODE_REFUSED.clone(), 0u64, 3u64, "OpenCode did not hand in the work: The path must begin with one `/` and stay on this app."),
+            ("t3", std.text.replace(OPENCODE_REFUSED, "#SAY", "say='I am done.'"), 0u64, 3u64, "OpenCode did not hand in the work: The answer has no JSON object in it."),
+            ("t4", OPENCODE_REFUSED.clone(), 150u64, 2u64, "This task reached its limit of 150 tokens. Resume to allow as many again."),
+        ] {
+            let created = append("dev", id, hades.core.person("pat"), .TaskCreated { title: "Try it", repo: l.repo.clone(), base_branch: "main", base_commit: base.clone(), local_network: false })?
+            let t0 = hades.core.apply(.None, created)?
+            let w = open_workspace(l.data.clone(), t0.clone())?
+            let fake = opencode_script(root.clone(), "$id.sh", script, "$root/$id-runs")?
+            let cfg = Settings {
+                agents: [Agent { id: "planner".clone(), model: ModelRef { api: .Responses, base_url: "".clone(), model: "opencode-go/test".clone(), key: "".clone() } }],
+                harness: "opencode".clone(), opencode_path: fake, limits: Limits { tokens: limit },
+            }
+            let done = run_station("dev", w, t0, cfg, { _ => () })?
+            assert std.sys.Fs.read_text("$root/$id-runs")?.len == runs * 4 && done.tokens == runs * 110
+            if why.is_empty() { assert done.status is .WaitingForPerson && done.goal == "g" } else { assert done.status is .Paused && done.last_reason == why }
+        }
     }
 }
