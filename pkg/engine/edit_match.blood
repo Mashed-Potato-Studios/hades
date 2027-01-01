@@ -1,0 +1,191 @@
+/// Forgiving text matching for edit_file and patch, ported from Pi's edit-diff.ts.
+/// Pi is Copyright (c) 2026 Earendil Inc. and MIT licensed; see licences/Pi-LICENSE.txt.
+namespace hades.engine
+
+priv struct EditLine { body: str, ending: str }
+
+/// Splits text into lines, keeping each line's own ending (CRLF, LF, lone CR or none).
+priv fn split_lines(text: str) -> Vec<EditLine> {
+    let out: Vec<EditLine> = []
+    let bytes: [u8] = text
+    let start = 0u64
+    let i = 0u64
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == 10u8 {
+            out.push(EditLine { body: text[start..i].clone(), ending: "\n".clone() })
+            i += 1u64
+            start = i
+        } else if b == 13u8 {
+            if i + 1u64 < bytes.len && bytes[i + 1u64] == 10u8 {
+                out.push(EditLine { body: text[start..i].clone(), ending: "\r\n".clone() })
+                i += 2u64
+            } else {
+                out.push(EditLine { body: text[start..i].clone(), ending: "\r".clone() })
+                i += 1u64
+            }
+            start = i
+        } else { i += 1u64 }
+    }
+    if start < bytes.len { out.push(EditLine { body: text[start..bytes.len].clone(), ending: "".clone() }) }
+    out
+}
+
+/// A look-alike character as the plain ASCII one Pi treats it as.
+priv fn plain_scalar(cp: u32) -> u32 {
+    // Smart single quotes.
+    if cp == 0x2018u32 || cp == 0x2019u32 || cp == 0x201Au32 || cp == 0x201Bu32 { return 0x27u32 }
+    // Smart double quotes.
+    if cp == 0x201Cu32 || cp == 0x201Du32 || cp == 0x201Eu32 || cp == 0x201Fu32 { return 0x22u32 }
+    // Dashes and hyphens.
+    if (cp >= 0x2010u32 && cp <= 0x2015u32) || cp == 0x2212u32 { return 0x2Du32 }
+    // Special spaces.
+    if cp == 0x00A0u32 || (cp >= 0x2002u32 && cp <= 0x200Au32) || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32 { return 0x20u32 }
+    cp
+}
+
+/// Text for matching built from `original`, with the original byte offset of every comparison byte boundary.
+priv struct Comparison { text: str, map: Vec<u64> }
+
+/// Builds the comparison text and its map back to `original`. With `forgiving` false only line endings are
+/// normalized; true also folds trailing spaces and look-alike punctuation. A trailing space ignored at a
+/// line's end belongs to the boundary at that line's end, so a match ending there removes it.
+priv fn compare_text(original: str, forgiving: bool) -> Comparison {
+    let out = ""
+    let map: Vec<u64> = [0u64]
+    let cursor = 0u64
+    for line in split_lines(original) {
+        let body_start = cursor
+        let body_end = body_start + line.body.len
+        let line_end = body_end + line.ending.len
+        let line_out = ""
+        let line_map: Vec<u64> = [body_start]
+        let body_bytes: [u8] = line.body
+        let at = 0u64
+        while at < body_bytes.len {
+            let dec = std.text.decode_char(line.body.clone(), at)
+            let cp: u32 = dec.c
+            let mapped = if forgiving { plain_scalar(cp) } else { cp }
+            let piece = std.text.from_scalar(mapped)
+            let piece_len = piece.len
+            line_out.push(piece.clone())
+            for k in 0..piece_len {
+                let boundary = if piece_len == dec.len { body_start + at + k + 1u64 } else { body_start + at + dec.len }
+                line_map.push(boundary)
+            }
+            at += dec.len
+        }
+        let keep = if forgiving { std.text.trim_end(line_out.clone()).len } else { line_out.len }
+        line_map[keep] = body_end
+        out.push(line_out[0..keep].clone())
+        if keep > 0u64 {
+            for k in 1u64..=keep {
+                map.push(line_map[k])
+            }
+        }
+        if !line.ending.is_empty() {
+            out.push("\n")
+            map.push(line_end)
+        }
+        cursor = line_end
+    }
+    Comparison { text: out, map }
+}
+
+/// Text for forgiving matching: LF line endings, no trailing whitespace, plain quotes, dashes and spaces.
+pub fn normalize_for_match(text: str) -> str { compare_text(text, true).text }
+
+/// Text with CRLF and lone CR turned into LF.
+priv fn to_lf(text: str) -> str {
+    std.text.replace(std.text.replace(text, "\r\n", "\n"), "\r", "\n")
+}
+
+/// `text` with LF line breaks replaced by `ending`.
+priv fn with_ending(text: str, ending: str) -> str {
+    let lf = to_lf(text)
+    if ending == "\n" { lf } else { std.text.replace(lf, "\n", ending) }
+}
+
+/// The line ending of the line at or before `at`, as Pi gives inserted lines.
+priv fn line_ending_at(content: str, at: u64) -> str {
+    let bytes: [u8] = content
+    let i = at
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == 10u8 {
+            if i > 0u64 && bytes[i - 1u64] == 13u8 { return "\r\n".clone() }
+            return "\n".clone()
+        }
+        if b == 13u8 {
+            if i + 1u64 < bytes.len && bytes[i + 1u64] == 10u8 { return "\r\n".clone() }
+            return "\r".clone()
+        }
+        i += 1u64
+    }
+    let k = at
+    while k > 0u64 {
+        k -= 1u64
+        if bytes[k] == 10u8 {
+            if k > 0u64 && bytes[k - 1u64] == 13u8 { return "\r\n".clone() }
+            return "\n".clone()
+        }
+        if bytes[k] == 13u8 {
+            if k + 1u64 < bytes.len && bytes[k + 1u64] == 10u8 { return "\r\n".clone() }
+            return "\r".clone()
+        }
+    }
+    "\n".clone()
+}
+
+/// Every non-overlapping place `needle` starts in `hay`.
+priv fn occurrences(hay: str, needle: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if hay.is_empty() || needle.is_empty() { return out }
+    let at = 0u64
+    while at < hay.len {
+        let found_at: Option<u64> = try { .Some(std.text.find_from(hay, needle, at)?) } catch { std.NotFound { .. } => .None }
+        let found = match found_at { .Some(x) => x, .None => break }
+        out.push(found)
+        at = found + needle.len
+    }
+    out
+}
+
+/// Replaces matched spans in the comparison text by mapping them back into `text` and splicing `new` there.
+/// Bytes outside the matched spans stay as they were, and inserted line breaks take the local line ending.
+priv fn replace_in_comparison(
+    path: str, which: str, text: str, old: str, new: str, replace_all: bool, comp: Comparison,
+) -> std.Result<str, str> {
+    let spots = occurrences(comp.text.clone(), old.clone())
+    if spots.is_empty() { return .Err("$which appears 0 times in `$path`. Nothing was changed.") }
+    if !replace_all && spots.len() != 1 {
+        return .Err("$which appears ${spots.len()} times in `$path`. It must appear exactly once. Nothing was changed.")
+    }
+    let out = ""
+    let pos = 0u64
+    for at in spots {
+        let start = comp.map[at]
+        let end = comp.map[at + old.len]
+        if start < pos || end < start { return .Err("$which could not be matched safely in `$path`. Nothing was changed.") }
+        out.push(text[pos..start].clone())
+        let ending = line_ending_at(text.clone(), start)
+        out.push(with_ending(new.clone(), ending))
+        pos = end
+    }
+    out.push(text[pos..text.len].clone())
+    .Ok(out)
+}
+
+/// One change: exact text first (line endings treated alike), then the forgiving match. `which` names the change in an error.
+pub fn apply_change(path: str, which: str, before: str, old: str, new: str, replace_all: bool) -> std.Result<str, str> {
+    let exact_old = to_lf(old.clone())
+    if !exact_old.is_empty() {
+        let exact = compare_text(before.clone(), false)
+        if !occurrences(exact.text.clone(), exact_old.clone()).is_empty() {
+            return replace_in_comparison(path, which, before, exact_old, new, replace_all, exact)
+        }
+    }
+    let loose = compare_text(before.clone(), true)
+    let loose_old = normalize_for_match(old)
+    replace_in_comparison(path, which, before, loose_old, new, replace_all, loose)
+}

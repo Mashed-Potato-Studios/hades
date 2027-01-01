@@ -32,6 +32,13 @@ class H(http.server.BaseHTTPRequestHandler):
         if kind == "resp": return self.out(200, responses)
         if kind == "spent": return self.out(429, spent, ("Retry-After", "0"))
         if kind == "spentlate": return self.out(200, b'data: {"type":"response.failed","response":' + spent + b'}\n\n')
+        if kind == "go": return self.out(429, b'{"error":{"type":"GoUsageLimitError","message":"Monthly usage limit reached. Enable available balance."}}', ("Retry-After", "0"))
+        if kind == "free": return self.out(429, b'{"error":{"type":"FreeUsageLimitError","message":"Free tier limit reached."}}', ("Retry-After", "0"))
+        if kind == "quota": return self.out(429, b'{"error":{"code":"insufficient_quota","message":"You exceeded your current quota."}}', ("Retry-After", "0"))
+        if kind == "billing": return self.out(429, b'{"error":{"message":"Your billing limit is reached."}}', ("Retry-After", "0"))
+        if kind == "zhipu": return self.out(429, b'{"code":"1308","message":"The plan usage limit is reached."}', ("Retry-After", "0"))
+        if kind == "workplace": return self.out(429, b'{"error":{"code":"subscription_sharing_workplace_individual_usage_limit_exceeded","message":"Workspace limit reached."}}', ("Retry-After", "0"))
+        if kind == "future": return self.out(429, b'{"error":{"message":"reached your monthly token allowance"}}', ("Retry-After", "0"))
         if kind == "region": return self.out(403, b'{"detail":"Not in your region."}')
         if kind == "echoes": return self.out(401, b'{"error":{"message":"bad sk-pass-token-1"}}')
         if kind == "slow":
@@ -188,6 +195,33 @@ test "the key is asked for once for each request, and a plan's limit is not trie
 }
 
 priv fn at_url(url: str) -> ModelRef { ModelRef { api: .OpenAi, base_url: url.clone(), model: "m", key: "k" } }
+
+test "a plan or billing limit keeps the provider's own words and is not tried again" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-curl")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.resolve(tmp.path())?
+        let base = start_server(dir)?
+        provide { StoredPass, Model.Curl("$dir/requests") } {
+            let go = error_of(planned(base, "go"))?
+            assert go.starts_with("rejected 429 ") && go.contains("Monthly usage limit reached") && !go.contains("busy")
+            let free = error_of(planned(base, "free"))?
+            assert free.starts_with("rejected 429 ") && free.contains("Free tier limit reached")
+            let quota = error_of(planned(base, "quota"))?
+            assert quota.starts_with("rejected 429 ") && quota.contains("You exceeded your current quota")
+            let billing = error_of(planned(base, "billing"))?
+            assert billing.starts_with("rejected 429 ") && billing.contains("Your billing limit is reached")
+            let zhipu = error_of(planned(base, "zhipu"))?
+            assert zhipu.starts_with("rejected 429 ") && zhipu.contains("The plan usage limit is reached")
+            let workplace = error_of(planned(base, "workplace"))?
+            assert workplace.starts_with("rejected 429 ") && workplace.contains("Workspace limit reached") && !workplace.contains("Your ChatGPT plan")
+            let future = error_of(planned(base, "future"))?
+            assert future.starts_with("rejected 429 ") && future.contains("reached your monthly token allowance")
+            // None of them was tried a second time.
+            assert std.sys.Fs.read_text("$dir/seen")? == "go\nfree\nquota\nbilling\nzhipu\nworkplace\nfuture\n"
+        }
+    }
+}
 
 test "only OpenCode is told which session a request belongs to" {
     assert curl_config(at_url("https://opencode.ai/inference/openai/v1"), "/b", "s9").contains("header = \"x-opencode-session: s9\"")

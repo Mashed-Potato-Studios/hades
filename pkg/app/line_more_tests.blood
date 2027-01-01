@@ -34,7 +34,7 @@ test "Hades closes while two tasks work and one waits, and all are paused" {
     }
 }
 
-test "the daily limit pauses tasks at work and a new one before it asks" {
+test "the daily limit holds back a new task while tasks already begun finish" {
     provide { std.sys.Random.Live, Rig, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("hades-lines")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -52,7 +52,7 @@ test "the daily limit pauses tasks at work and a new one before it asks" {
         // Both write the same file, and this test is about two at work at the same time.
         hades.engine.build_anyway(l1)?
         hades.engine.build_anyway(l2)?
-        // Almost at the daily limit, so the first two replies cross it.
+        // Almost at the daily limit, so the first replies cross it.
         let seed = hades.engine.record("dev", lt_at_build(lt_add(repo, base, "seed", "Seed", "")?)?, hades.core.agent("builder"), .StationStarted(.Build))?
         let used = hades.engine.record("dev", seed, hades.core.agent("builder"), .TokensUsed { input: 989, output: 1 })?
         let _ = hades.engine.record("dev", used, pat, .Paused("seed"))?
@@ -62,11 +62,14 @@ test "the daily limit pauses tasks at work and a new one before it asks" {
             let jobs: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear()
             for _ in 0..hades.core.MAX_AT_ONCE { jobs.push_linear(fork { lt_worker(dir, w, events, go) ?? false }) }
             jobs.push_linear(fork { lt_errands(dir, w, events, go) ?? false })
-            assert lt_wait("l1", .Build, .Paused, 8_000u64)
-            assert lt_wait("l2", .Build, .Paused, 8_000u64)
+            assert lt_wait("l1", .Merge, .WaitingForPerson, 8_000u64)
+            assert lt_wait("l2", .Merge, .WaitingForPerson, 8_000u64)
             assert lt_wait("l3", .Spec, .Paused, 8_000u64)
-            let sentence = "The team used today's limit of 1,000 tokens, so work stops here. Resume to let this task go on anyway, or resume it tomorrow."
-            for id in ["l1", "l2"] { assert lt_task(id).last_reason == sentence }
+            for id in ["l1", "l2"] {
+                assert lt_task(id).tokens > 0u64
+                assert !lt_log(id).any { e => e.body is .Paused { reason } && reason.starts_with("The team used today's limit") }
+            }
+            let sentence = hades.engine.day_limit_words(1000u64)
             assert lt_task("l3").last_reason == sentence && lt_task("l3").tokens == 0u64
             let _ = w.commands.try_send(.Resume { task: "l3" })
             assert lt_wait("l3", .Spec, .WaitingForPerson, 8_000u64)

@@ -21,7 +21,7 @@ Each task moves through the same stations, and each station has a job:
 - **Spec** — Nadia reads the project and writes down what finished means. You approve it before anyone writes code.
 - **Plan** — Nadia splits the spec into steps. Every criterion must belong to a step, or the plan is not accepted.
 - **Build** — Theo, Ines or Kofi works in the task's own copy of the project, with your project's test command and tools.
-- **Test** — Hades runs your project's tests itself. An agent cannot say they passed. When they fail, the task goes back to Build.
+- **Test** — Hades runs your project's tests itself. An agent cannot say they passed. When they fail, the task goes back to Build. If Hades cannot run or confirm the tests for an outside program, the task goes on to Review with that said plainly and waits for you at Merge.
 - **Review** — Mira reads the change and sends it back if something is wrong. An agent never reviews its own work.
 - **Merge** — You see the change and decide. Only you press the merge button.
 
@@ -43,7 +43,7 @@ A Claude Pro or Max plan does not work in Hades because Anthropic does not allow
 
 **Codex CLI, OpenCode CLI and Pi CLI (preview)** run Spec, Plan, Build and Review with their own sign-in, context and tools. Hades still owns the task, copy, log, approvals, tests, review and merge. The CLI must be installed and signed in; Codex is looked for with the ChatGPT app first, OpenCode at `~/.opencode/bin/opencode` and Homebrew then PATH, and Pi on PATH (`HADES_CODEX`, `HADES_OPENCODE` and `HADES_PI` override). These harnesses run outside Hades's command sandbox; read [Safety](/safety/) before using them.
 
-Hades starts with a token limit of 1,000,000 for one task and 2,500,000 for a day, with two tasks at once. You can change or clear them in Settings. A limit pauses work, including work already begun; a task waiting for its turn when you close Hades stays paused until you resume it.
+Hades starts with a token limit of 1,000,000 for one task (built-in engine only) and 2,500,000 for a day, with two tasks at once. You can change or clear them in Settings. The daily limit holds back new tasks only; a task that has begun keeps going. Codex, OpenCode and Pi have no per-task token limit, though their tokens still count in the day's total. A task waiting for its turn when you close Hades stays paused until you resume it.
 
 ## Shape the team
 

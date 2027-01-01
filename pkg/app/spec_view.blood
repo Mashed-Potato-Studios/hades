@@ -27,8 +27,8 @@ pub struct SpecItem {
 @derive(Eq, Show)
 pub struct SpecVerdict { pub state: SpecState, pub words: str }
 
-@derive(Copy, Eq, Show)
-priv struct SpecTest { passed: bool }
+@derive(Eq, Show)
+priv struct SpecTest { passed: bool, unconfirmed: str = "" }
 
 priv fn spec_has(low: str, words: Vec<str>) -> bool {
     for w in words { if low.contains(w) { return true } }
@@ -75,8 +75,14 @@ priv fn spec_latest_test(head: str, log: Vec<hades.core.Event>) -> Option<SpecTe
     if head.is_empty() { return .None }
     let found: Option<SpecTest> = .None
     for e in log {
-        if e.body is .TestFinished { commit, exit_code, .. } && commit == head {
-            found = .Some(SpecTest { passed: exit_code == 0 })
+        match e.body {
+            .TestFinished { commit, exit_code, .. } => if commit == head {
+                found = .Some(SpecTest { passed: exit_code == 0, unconfirmed: "" })
+            }
+            .TestsUnconfirmed { commit, reason } => if commit == head {
+                found = .Some(SpecTest { passed: false, unconfirmed: reason.clone() })
+            }
+            _ => {}
         }
     }
     found
@@ -128,15 +134,22 @@ priv fn spec_verdict(t: hades.core.Task, log: Vec<hades.core.Event>, touched: bo
     if t.status is .Cancelled { return SpecVerdict { state: .Pending, words: "Cancelled" } }
     if t.status is .Merged { return SpecVerdict { state: .Done, words: "Merged" } }
     let run = spec_latest_test(t.head, log)
-    let passed = run is .Some(r) && r.passed
-    let stale_fail = run is .Some(r) && !r.passed
+    let unconfirmed = match run { .Some(r) => r.unconfirmed.clone(), .None => "" }
+    let passed = match run { .Some(r) => r.passed && r.unconfirmed.is_empty(), .None => false }
+    let stale_fail = match run { .Some(r) => !r.passed && r.unconfirmed.is_empty(), .None => false }
     let approved = spec_review_approved(t.head, log)
     if t.station is .Merge {
-        if approved { return SpecVerdict { state: .Done, words: if passed { "Tests passed, ready to merge" } else { "Approved, ready to merge" } } }
+        if approved {
+            let words = if !unconfirmed.is_empty() { "Hades could not confirm the tests: $unconfirmed" }
+                else if passed { "Tests passed, ready to merge" } else { "Approved, ready to merge" }
+            return SpecVerdict { state: .Done, words }
+        }
+        if !unconfirmed.is_empty() { return SpecVerdict { state: .Active, words: "Hades could not confirm the tests: $unconfirmed" } }
         return SpecVerdict { state: .Active, words: if passed { "Tests passed, waiting for review" } else { "Merging" } }
     }
     if t.station is .Review {
         if approved { return SpecVerdict { state: .Done, words: "Approved" } }
+        if !unconfirmed.is_empty() { return SpecVerdict { state: .Active, words: "Hades could not confirm the tests: $unconfirmed" } }
         return if passed { SpecVerdict { state: .Active, words: "Tests passed, in review" } } else { SpecVerdict { state: .Active, words: "In review" } }
     }
     if t.station is .Test { return SpecVerdict { state: .Active, words: "Testing" } }
@@ -334,9 +347,10 @@ priv fn spec_card(s: State, t: hades.core.Task, item: SpecItem, at: u64, open: b
 priv fn spec_progress(t: hades.core.Task, items: Vec<SpecItem>, log: Vec<hades.core.Event>) -> str {
     let done = spec_done(items)
     let total = items.len()
+    let run = spec_latest_test(t.head, log)
+    if run is .Some(r) && !r.unconfirmed.is_empty() { return "Hades could not confirm the tests: ${r.unconfirmed}" }
     if total == 0 { return "No criteria yet" }
     if done == total { return "All ${total} criteria complete" }
-    let run = spec_latest_test(t.head, log)
     if t.station is .Review && run is .Some(r) && r.passed { return "Tests pass, review is running" }
     "${done} of ${total} criteria complete"
 }

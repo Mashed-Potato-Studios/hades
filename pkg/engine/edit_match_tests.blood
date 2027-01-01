@@ -1,0 +1,94 @@
+/// Forgiving text matching for edit_file and patch: exact first, then look-alikes and line endings.
+namespace hades.engine
+
+priv fn changed(before: str, old: str, new: str, replace_all: bool = false) -> str {
+    match apply_change("f.txt".clone(), "`old`".clone(), before, old, new, replace_all) {
+        .Ok(next) => next
+        .Err(why) => "failed: $why"
+    }
+}
+
+test "an exact match is used before the forgiving one" {
+    let text = "const x = 'exact';\nconst y = 'other';\n"
+    assert changed(text.clone(), "const x = 'exact';", "const x = 'changed';") == "const x = 'changed';\nconst y = 'other';\n"
+    // Exact whitespace still wins when it is there.
+    assert changed("a  \nb  \n", "a  ", "A") == "A\nb  \n"
+}
+
+test "trailing spaces, curly quotes, dashes and special spaces are forgiven" {
+    assert changed("line one   \nline two  \nline three\n", "line one\nline two\n", "replaced\n") == "replaced\nline three\n"
+    let smart = "console.log(\u{2018}hello\u{2019});\nconst msg = \u{201C}Hello World\u{201D};\n"
+    assert changed(smart, "console.log('hello');", "console.log('world');") == "console.log('world');\nconst msg = \u{201C}Hello World\u{201D};\n"
+    assert changed("const msg = \u{201C}Hello World\u{201D};\n", "const msg = \"Hello World\";", "const msg = \"Goodbye\";") == "const msg = \"Goodbye\";\n"
+    assert changed("range: 1\u{2013}5\nbreak\u{2014}here\n", "range: 1-5\nbreak-here", "range: 10-50\nbreak--here") == "range: 10-50\nbreak--here\n"
+    assert changed("hello\u{00A0}world\n", "hello world", "hello universe") == "hello universe\n"
+    assert changed("a\u{2003}b\n", "a b", "a c") == "a c\n"
+    assert normalize_for_match("one  \r\ntwo\u{2014}three\u{00A0} \n") == "one\ntwo-three\n"
+}
+
+test "a duplicate after forgiving normalization is refused unless replace_all" {
+    let text = "hello world   \nhello world\n"
+    let refused = changed(text.clone(), "hello world", "replaced")
+    assert refused.starts_with("failed:") && refused.contains("appears 2 times") && refused.contains("Nothing was changed.")
+    // replace_all changes every normalized match even when none matches exactly.
+    let curly = "a\u{2018}x\u{2019}\na\u{2019}x\u{2019}\n"
+    assert changed(curly, "'x'", "'y'", true) == "a'y'\na'y'\n"
+}
+
+test "forgiving changes keep untouched lines and apply one after another" {
+    let text = "keep before  \nfirst target  \nfirst after\nkeep middle   \nsecond target  \nsecond after\nkeep after  \n"
+    let once = match apply_change("f.txt".clone(), "`old` of change 1".clone(), text, "first target\nfirst after".clone(), "FIRST\nFIRST2".clone(), false) {
+        .Ok(next) => next
+        .Err(why) => "failed: $why"
+    }
+    assert once == "keep before  \nFIRST\nFIRST2\nkeep middle   \nsecond target  \nsecond after\nkeep after  \n"
+    let twice = match apply_change("f.txt".clone(), "`old` of change 2".clone(), once, "second target\nsecond after".clone(), "SECOND\nSECOND2".clone(), false) {
+        .Ok(next) => next
+        .Err(why) => "failed: $why"
+    }
+    assert twice == "keep before  \nFIRST\nFIRST2\nkeep middle   \nSECOND\nSECOND2\nkeep after  \n"
+    let dup = "replace me   \nafter   \n"
+    assert changed(dup, "replace me\n", "after\n") == "after\nafter   \n"
+}
+
+test "CRLF files keep their endings and inserted lines take the local ending" {
+    assert changed("first\r\nsecond\r\nthird\r\n", "second\n", "REPLACED\n") == "first\r\nREPLACED\r\nthird\r\n"
+    assert changed("first\r\nsecond\r\nthird", "second\nthird", "2a\r\n2b\nthird!") == "first\r\n2a\r\n2b\r\nthird!"
+    assert changed("first\nsecond\nthird", "second\nthird", "2a\r\n2b\nthird!") == "first\n2a\n2b\nthird!"
+    assert changed("lf1\nlf2\ncr1\r\ncr2\r\n", "lf1\n", "A\nB\n") == "A\nB\nlf2\ncr1\r\ncr2\r\n"
+    let both = changed("a\r\nfoo   \r\nb\n", "foo\n", "FOO\n")
+    assert both == "a\r\nFOO\r\nb\n"
+    // A lone CR in an untouched line stays.
+    assert changed("a\rb\nX = 1\n", "X = 1", "X = 2") == "a\rb\nX = 2\n"
+    // Duplicates across CRLF and LF variants are still duplicates.
+    let dup = "hello\r\nworld\r\n---\r\nhello\nworld\n"
+    let refused = changed(dup, "hello\nworld\n", "replaced\n")
+    assert refused.starts_with("failed:") && refused.contains("appears 2 times")
+    // replace_all takes both line-ending forms and keeps each local ending.
+    assert changed("a\r\nb\r\n---\na\nb\n", "a\nb\n", "x\ny\n", true) == "x\r\ny\r\n---\nx\ny\n"
+}
+
+test "a missing old text still fails with the old words" {
+    let refused = changed("completely different content\n", "this does not exist", "replacement")
+    assert refused.starts_with("failed:") && refused.contains("appears 0 times") && refused.contains("Nothing was changed.")
+}
+
+test "a forgiving change leaves look-alikes outside the match byte for byte" {
+    let line = "He said \u{201C}hi\u{201D} \u{2014} see a\u{2011}b here\n"
+    assert changed(line, "a-b", "A-B") == "He said \u{201C}hi\u{201D} \u{2014} see A-B here\n"
+    // A match in the middle of a line keeps the rest, including trailing spaces later on.
+    assert changed("f\u{2011}oo bar   \n", "f-oo", "baz") == "baz bar   \n"
+    assert changed("a\u{2011}b   ", "a-b", "X") == "X"
+    // A match that runs to the line's end takes the ignored trailing spaces with it.
+    assert changed("foo b\u{2011}ar   \n", "b-ar", "qux") == "foo qux\n"
+}
+
+test "replace_all changes only each matched span on one line" {
+    let line = "a\u{2011}b = a\u{2010}b and \u{201C}a\u{2011}b\u{201D}\n"
+    assert changed(line, "a-b", "X", true) == "X = X and \u{201C}X\u{201D}\n"
+}
+
+test "a forgiving change in the middle of a CRLF line keeps the rest and the CRLF" {
+    let text = "He said \u{201C}ok\u{201D} \u{2014} a\u{2011}b here\r\nnext line\r\n"
+    assert changed(text, "a-b", "Z") == "He said \u{201C}ok\u{201D} \u{2014} Z here\r\nnext line\r\n"
+}

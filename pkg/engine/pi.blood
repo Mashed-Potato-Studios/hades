@@ -3,8 +3,8 @@
 namespace hades.engine
 
 /// Leaves out what the person set up for their own Pi sessions.
-priv const PI_ALONE: [str; 8] = [
-    "--no-session", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes",
+priv const PI_ALONE: [str; 7] = [
+    "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes",
     "--no-context-files", "--no-approve",
 ]
 
@@ -13,6 +13,14 @@ pub struct PiJob {
     pub worktree: str
     /// The complete instruction and task opening, given on standard input.
     pub prompt: str
+    /// Hades' data folder, where the kept conversation lives.
+    pub data_dir: str = ""
+    pub task_id: str = ""
+    /// The task's private folder, unused by Pi's kept folder now.
+    pub private_dir: str = ""
+    pub station: hades.core.Station = .Spec
+    /// The session ID to continue, or empty to start fresh.
+    pub resume: str = ""
     /// Pi's `provider/model` choice, or empty for Pi's own default.
     pub model: str = ""
     /// Pi's thinking level, or empty for its own default.
@@ -21,10 +29,8 @@ pub struct PiJob {
     pub read_only: bool = true
     /// A pi program override, or empty to find the user install or `pi` on PATH.
     pub pi_path: str = ""
-    /// 0 means no time limit.
+    /// 0 means no silence limit.
     pub timeout_ns: u64 = 0
-    /// 0 means no token limit for this run.
-    pub token_limit: u64 = 0
     /// Keys that must not appear in anything shown back to the person.
     pub secrets: Vec<str> = []
 }
@@ -118,20 +124,20 @@ priv struct PiState {
     other: str = ""
 }
 
-priv fn pi_feed(mut st: PiState, line: str, job: PiJob, on_text: LiveText -> ()) -> bool {
+priv fn pi_feed(mut st: PiState, line: str, job: PiJob, on_text: LiveText -> ()) {
     let line = line.trim().clone()
     // Each of these repeats the whole reply so far.
-    if line.is_empty() || line.starts_with("{\"type\":\"message_update\"") { return true }
+    if line.is_empty() || line.starts_with("{\"type\":\"message_update\"") { return }
     if !line.starts_with("{") {
         if st.other.len() < 4096u64 { st.other.push(line); st.other.push("\n") }
-        return true
+        return
     }
-    let head = try { std.json.decode<PiHead>(line.clone())? } catch { std.json.Bad { .. } => return true }
+    let head = try { std.json.decode<PiHead>(line.clone())? } catch { std.json.Bad { .. } => return }
     if head.kind == "session" { st.reply.session = head.id.clone() }
-    if head.kind != "message_end" { return true }
-    let .Some(who) = head.message else { return true }
-    if who.role != "assistant" { return true }
-    let m = try { std.json.decode<PiEvent>(line)?.message } catch { std.json.Bad { .. } => return true }
+    if head.kind != "message_end" { return }
+    let .Some(who) = head.message else { return }
+    if who.role != "assistant" { return }
+    let m = try { std.json.decode<PiEvent>(line)?.message } catch { std.json.Bad { .. } => return }
     let text = ""
     for p in m.content { if p.kind == "text" { text.push(p.text.clone()) } }
     if !text.trim().is_empty() {
@@ -146,13 +152,11 @@ priv fn pi_feed(mut st: PiState, line: str, job: PiJob, on_text: LiveText -> ())
         st.reply.input_tokens += u.input + u.cache_write
         st.reply.output_tokens += u.output
         st.reply.held = std.num.max(st.reply.held, u.input + u.cache_write + u.cache_read + u.output)
-        if job.token_limit > 0u64 && st.reply.input_tokens + st.reply.output_tokens >= job.token_limit { st.reply.limit_hit = true }
     }
-    !st.reply.limit_hit
 }
 
 /// Splits bytes, not text, into lines: a piece may end in the middle of a character.
-priv fn pi_stream(mut st: PiState, xs: [u8], job: PiJob, on_text: LiveText -> ()) -> bool {
+priv fn pi_stream(mut st: PiState, xs: [u8], job: PiJob, on_text: LiveText -> ()) {
     let from = 0u64
     for i in 0..xs.len() {
         if xs[i] != 10u8 { continue }
@@ -160,21 +164,53 @@ priv fn pi_stream(mut st: PiState, xs: [u8], job: PiJob, on_text: LiveText -> ()
         from = i + 1u64
         let line = std.text.from_utf8_lossy(st.pending.view_of())
         st.pending.clear()
-        if !pi_feed(mut st, line, job, on_text) { return false }
+        pi_feed(mut st, line, job, on_text)
     }
     st.pending.push_bytes(xs[from..xs.len()])
-    true
+}
+
+/// Whether the kept Pi session folder holds this session.
+pub fn pi_session_exists(folder: str, session: str) -> bool needs { std.sys.Fs } {
+    let dir = std.path.join(folder, "sessions")
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        if !(e.kind is .File) { continue }
+        if e.name == "${session}.jsonl" || e.name.ends_with("_${session}.jsonl") { return true }
+    }
+    false
 }
 
 /// Runs the Pi CLI for one station. Like the other harnesses it returns errors as text, because a
 /// missing program or a refused model belongs to the station, not to Hades.
 ///
 /// Pi reads its login from the person's own folder instead of a copy: it renews that login under its
-/// own lock, and its flags leave out sessions, extensions, MCP servers, skills and project files.
+/// own lock, and its flags leave out extensions, MCP servers, skills and project files. Its session
+/// lives in this task and station's kept folder, so the next run can go on with the same conversation.
 pub fn run_pi(job: PiJob, on_text: LiveText -> (), keep_going: () -> bool) -> HarnessReply needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let program = pi_program(job.pi_path.clone())
+    let folder = if job.data_dir.is_empty() || job.task_id.is_empty() { "" }
+        else { kept_folder(job.data_dir.clone(), job.task_id.clone(), job.station, "pi") }
+    let fresh = job.resume.trim().is_empty()
+    let session_id = if fresh { "hades-${std.sync.next_unique_id()}" } else { job.resume.trim().clone() }
+    if !folder.is_empty() {
+        if fresh { clear_kept_folder(folder.clone()) }
+        try {
+            ensure_kept_folder(folder.clone())?
+            ensure_kept_folder(std.path.join(folder.clone(), "sessions"))?
+        } catch { std.sys.IoError { .. } => {
+            let r = HarnessReply { text: "" }
+            r.error = "Pi could not make its private folders.".clone()
+            return r
+        } }
+    }
     let args: Vec<str> = ["--mode", "json", "--print"]
     for a in PI_ALONE { args.push(a.clone()) }
+    if folder.is_empty() {
+        args.push("--no-session")
+    } else {
+        args.push("--session-dir"); args.push(std.path.join(folder.clone(), "sessions"))
+        args.push("--session-id"); args.push(session_id)
+    }
     args.push("--tools")
     args.push(if job.read_only { "read,grep,find,ls" } else { "read,grep,find,ls,bash,edit,write" })
     if !job.model.trim().is_empty() { args.push("--model"); args.push(job.model.trim().clone()) }
@@ -192,27 +228,34 @@ pub fn run_pi(job: PiJob, on_text: LiveText -> (), keep_going: () -> bool) -> Ha
     }
     let spec = RunSpec {
         program, args, cwd: job.worktree.clone(), env: with_windows_env(env), stdin: job.prompt.clone(),
-        drop_stderr: false, timeout_ns: job.timeout_ns
+        drop_stderr: false, silence_ns: job.timeout_ns
     }
     let state = PiState { pending: std.bytes.Bytes.new(), reply: HarnessReply { text: "" } }
     let end: RunEnd = .Lost
     let spawn_error = ""
     try {
-        end = run_streaming(spec) { xs => pi_stream(mut state, xs, job, on_text) && keep_going() }?
+        end = run_streaming(spec) { xs =>
+            pi_stream(mut state, xs, job, on_text)
+            keep_going()
+        }?
     } catch {
         std.sys.IoError { kind, path } => spawn_error = "$path: $kind"
     }
     if !state.pending.is_empty() {
         let line = std.text.from_utf8_lossy(state.pending.view_of())
-        let _ = pi_feed(mut state, line, job, on_text)
+        pi_feed(mut state, line, job, on_text)
     }
     let r = state.reply.clone()
     let other = redact(state.other.trim().clone(), job.secrets.clone())
-    if r.limit_hit { return r }
     if !spawn_error.is_empty() { r.error = "Pi could not start: $spawn_error"; return r }
+    // Resuming a session Pi cannot find starts a new one with the old id and only a warning.
+    if !fresh && r.error.is_empty() && other.contains("No project session found with id") {
+        r.error = other
+        return r
+    }
     match end {
         .Stopped => { r.stopped = true; r.error = "" }
-        .TimedOut => r.error = "Pi reached the time limit for this station."
+        .TimedOut => r.error = silence_words(job.timeout_ns)
         .Exited(code) => if r.error.is_empty() {
             if code != 0u8 { r.error = if other.is_empty() { "Pi exited with code $code." } else { "Pi exited with code $code: $other" } }
             else if r.text.is_empty() { r.error = "Pi finished without a final answer." }

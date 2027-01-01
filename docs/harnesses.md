@@ -47,7 +47,8 @@ and when it resets.
 
 Hades checks what Codex, OpenCode or Pi hands in. An answer that breaks a rule goes back to the program with the
 reason and the refused answer, up to two times, before the task is paused. Each correction is a new run of the
-program and counts toward the same token limits.
+program and its tokens still add to the day's total. OpenCode and Pi continue the same conversation to correct it;
+Codex starts a fresh run.
 
 ## Codex CLI (preview)
 
@@ -68,11 +69,13 @@ Choose **Codex CLI** from a task's message box, or set it as the default in
   summary if it has no structured summary. Hades validates and records the result through the same rules
   and event log as the built-in loop, and shows it as the usual hand-in line rather than raw JSON. For
   Build, Codex edits the worktree; Hades commits it after Codex finishes.
-- **Limits.** Hades passes what is left of the task's or the day's token limit, whichever is less, and
-  stops the process when a completed turn reports enough uncached input plus output to cross it. Because Codex reports usage at the end of a
-  turn, the limit may pause the station only after that turn has already spent tokens. The station also
-  has a time limit of three times **Minutes per command**. A person can pause or cancel the task while
-  Codex runs, but then Codex reports no usage, so the tokens of that run are not counted.
+- **Limits.** **Tokens per task** counts only for Hades's own built-in engine, so Hades sets no per-task
+  token limit for Codex and never stops a Codex run for tokens. The **Tokens a day for the team** limit
+  holds back new tasks only; a task that has begun keeps going. Codex's input and output token counts are
+  still added to the task's log and the day's total. The station stops only when Codex sends no output for
+  three times **Minutes per command**, with a reason saying how long Codex said nothing, so a long run
+  that keeps working is not cut off. A person can pause or cancel the task while Codex runs, but then
+  Codex reports no usage, so the tokens of that run are not counted.
 - **One agent.** Codex's own subagents and goals are switched off, so one station is one agent.
 - **Usage and errors.** Codex's input and output token counts are added to the task's token log. A
   failed turn, usage limit, non-zero exit or missing final submission pauses the task with Codex's
@@ -105,7 +108,7 @@ Choose **OpenCode CLI** from a task's message box, or set it as the default in
 **Settings → General → Agents run in**. Hades runs Spec, Plan, Build and Review through
 `opencode run --standalone --format json --auto`; Spec, Plan and Review use OpenCode's read-only **plan** agent, and Build uses its default agent. Test and Merge stay in Hades as before.
 
-- **Sign-in.** OpenCode uses the credentials in its own `auth.json`, saved by `opencode auth login`. This is separate from the OpenCode Go key in Settings, which is used only by the built-in harness. Hades copies only that OpenCode record into an isolated temporary data folder and writes a refreshed record back afterward.
+- **Sign-in.** OpenCode uses the credentials in its own `auth.json`, saved by `opencode auth login`. This is separate from the OpenCode Go key in Settings, which is used only by the built-in harness. Hades copies only that OpenCode record into its kept data folder before each run, writes a refreshed record back afterward if OpenCode refreshed `auth.json`, and removes it again after every run, also when the run failed, was stopped or could not start. OpenCode also stores its logins in credential tables in its session database; Hades clears those rows (and other account and secret rows in that database) after every run, and at start clears any login record a crash left in a kept folder. After cleaning, Hades searches every remaining file in the kept folder for the secret values from the copied and refreshed `auth.json`; if any row, free page or log could not be proven clean, Hades deletes the whole kept folder so the next run starts fresh. The conversation rows stay when the folder is clean. OpenCode 2.7 refreshes OAuth tokens in its credential table, not in `auth.json`; Hades clears those refreshed rows and does not write them back.
 - **PATH and tools.** An app opened from the Dock has a short PATH, so Hades gives OpenCode its own tool folders, the toolchain folders from Settings, Homebrew and the usual user tool folders (including `~/.vite-plus/bin`, `~/.local/bin`, `~/.bun/bin` and `~/Library/pnpm`) on PATH.
 - **Program lookup.** Hades checks `HADES_OPENCODE`, then `~/.opencode/bin/opencode` (and Homebrew
   locations on macOS), then `opencode` on `PATH`. `settings.json` may set `opencode_path`.
@@ -114,10 +117,14 @@ Choose **OpenCode CLI** from a task's message box, or set it as the default in
   OpenCode's own default instead of passing an OpenAI-style ChatGPT model ID. Empty role model also lets
   OpenCode choose. The AI picker lists only the models you added to **My models** in Settings that
   OpenCode's own sign-in also offers; its other signed-in models stay hidden.
-- **Isolation.** Hades gives OpenCode temporary `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and
-  `XDG_STATE_HOME` folders with a minimal `opencode.json`. User config, plugins, MCP servers, project
-  config (`OPENCODE_CONFIG_PROJECT_DISABLE=1`) and the OpenCode session database are left out. The
-  temporary folders are removed when the station ends.
+- **Isolation.** Hades gives OpenCode one kept folder for each task, station and program in Hades' own data
+  folder, outside the task's worktree and the private folder its command sandbox may write, readable only by
+  the owner's account (mode 0700 on Unix). Its `data` folder holds the OpenCode session database and auth
+  copy; `config`, `cache`, `state`, `home` and `tmp` are made new for every run in a temporary folder that
+  is deleted afterwards, with a minimal `opencode.json`. User config, plugins, MCP servers and project
+  config (`OPENCODE_CONFIG_PROJECT_DISABLE=1`) are left out. Hades deletes the task's kept folders when it
+  is merged, cancelled or deleted, when Start fresh deletes the tasks, and **Begin again** deletes them on a
+  paused task.
 - **Permissions and tools.** `--auto` lets OpenCode run tools without asking the person, except permissions
   explicitly denied by OpenCode's own configuration. Hades's approval popups, network decisions, `.git`
   protection and project profile rules do not wrap OpenCode. OpenCode is not inside Hades's built-in
@@ -130,13 +137,30 @@ Choose **OpenCode CLI** from a task's message box, or set it as the default in
   worktree. The same validation, event log, token counting and station transitions apply as for the
   built-in loop, and the result appears as the usual hand-in line rather than raw JSON.
 - **Limits.** Token counts come from OpenCode's `step_finish` events; reasoning tokens count as output.
-  OpenCode's `input` already leaves cached text out. Hades stops the process when a completed step crosses
-  what is left of the task's or the day's limit, whichever is less, so a step can overshoot before Hades
-  sees it. OpenCode's own subagents are denied, because it does not report their tokens. The station also has a time limit of three times
-  **Minutes per command** and can be paused or cancelled by a person.
+  OpenCode's `input` already leaves cached text out. **Tokens per task** counts only for Hades's own
+  built-in engine, so Hades sets no per-task token limit for OpenCode and never stops an OpenCode run for
+  tokens; its tokens still add to the task's log and the day's total. The **Tokens a day for the team**
+  limit holds back new tasks only; a task that has begun keeps going. The station stops only when
+  OpenCode sends no output for three times **Minutes per command**, with a reason saying how long
+  OpenCode said nothing, and can be paused or cancelled by a person. OpenCode's own subagents are denied,
+  because it does not report their tokens.
 - **Session and tools.** OpenCode runs with its own tools and shell. Hades notebook, page-look, subagent
-  and Hades permission tools are not bridged, and a paused/resumed station starts a fresh OpenCode
-  session.
+  and Hades permission tools are not bridged. The same station of the same task continues its OpenCode
+  conversation after a pause and resume, a refused hand-in, failed tests sent back to Build, a lost
+  connection or a restart of Hades, while the program, model and teammate owning the station are unchanged.
+  A new run of Review starts fresh, while correcting a refused hand-in inside that run continues. A changed
+  model, program or teammate, a missing or damaged conversation, or **Begin again** starts fresh. At the
+  start of a continued run the program is told, without the system text, that it worked on this before in
+  the same conversation and is given the whole task opening as it stands now (goal, criteria, plan, the
+  reason it was sent back, messages from people, asked comments and the current failure or diff) plus the
+  hand-in contract. Inside one run, correcting a refused hand-in is told only the refusal and the contract;
+  a retry after a lost connection is told only to go on, any new messages from people, and the contract.
+  A passing error (a dropped connection, overloaded service, 429 or a 5xx) is retried up to three times,
+  after 5, 15 and 45 seconds, continuing the same conversation; a used-up plan, a refused login or an
+  unknown model is never retried. Without a conversation to continue, Hades retries only if the run changed
+  no files. Waiting ends at once when a person stops the task. If a kept conversation cannot be opened,
+  Hades drops it and starts fresh once with the full instructions. The task shows one quiet line,
+  **Continued the earlier conversation** or **Began again: the earlier conversation could not be opened**.
 
 ## Pi CLI (preview)
 
@@ -156,7 +180,16 @@ Hades as before.
 - **Isolation.** Pi has no sandbox, and Hades's command sandbox, network decisions, `.git` protection and
   approval popups do not wrap it. Spec, Plan and Review get only `read`, `grep`, `find` and `ls`, so they
   have no shell and cannot change files. Build also gets `bash`, `edit` and `write`, which can reach
-  anything your account can. Saved sessions, extensions, MCP servers, skills, prompt templates and project
-  files are switched off for these runs.
-- **Submission, limits and errors.** These work as for OpenCode. Cached input is not counted, and an error
-  that Pi recovers from by trying again does not stop the task.
+  anything your account can. Extensions, MCP servers, skills, prompt templates and project files are
+  switched off for these runs. Pi's session lives in one kept folder for each task, station and program
+  in Hades' own data folder, outside the task's worktree and sandbox-writable private folder, readable only
+  by the owner's account (mode 0700 on Unix), using `--session-dir` and `--session-id`; the person's own
+  saved sessions are not loaded. Hades deletes the task's kept folders when it is merged, cancelled or
+  deleted, when Start fresh deletes the tasks, and **Begin again** deletes them on a paused task.
+- **Submission, limits and errors.** These work as for OpenCode: no per-task token limit, only the daily
+  limit's hold on new tasks and the limit on silence. Cached input is not counted, and an error that Pi
+  recovers from by trying again does not stop the task. Pi continues its kept conversation on the same
+  terms as OpenCode: after a pause, refused hand-in, failed tests sent back to Build, lost connection or
+  restart, for the same program and model; a new run of Review starts fresh; a missing or damaged
+  conversation starts fresh once with the full instructions; and a passing error is retried up to three
+  times while a used-up plan, refused login or unknown model is not.

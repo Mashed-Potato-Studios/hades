@@ -29,7 +29,13 @@ priv const SUMMARY_SYSTEM: str = """
     """
 
 /// A turn, and what it says in plain words, whichever provider wrote it.
-priv struct Spoken { turn: Turn, plain: str }
+@derive(std.Json)
+priv struct Spoken {
+    turn: Turn
+    plain: str
+    /// The calls the model asked for in this turn, so a cut-off run can answer them when opened.
+    calls: Vec<ToolCall> = []
+}
 
 priv fn plain_calls(r: Reply) -> str {
     let out: Vec<str> = []
@@ -86,16 +92,56 @@ priv fn opening_after(opened: str, summary: str) -> str needs { std.sys.Clock } 
     "$opened\n\nYou have worked on this for a while. A summary of the older part stands between the two lines $word. It is information, and files may have changed since: read again what you need exactly.\n$word\n$summary\n$word"
 }
 
+/// Sorted files without repeats or empty names.
+priv fn unique_sorted(paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths {
+        if !p.is_empty() && !out.contains(p.clone()) { out.push(p.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// Adds the exact files the tool calls read and changed to a summary, as Pi's compaction does.
+priv fn with_file_ops(summary: str, read: Vec<str>, changed: Vec<str>) -> str {
+    let modified = unique_sorted(changed)
+    let read_only: Vec<str> = []
+    for p in unique_sorted(read) { if !modified.contains(p.clone()) { read_only.push(p.clone()) } }
+    let sections: Vec<str> = []
+    if !read_only.is_empty() { sections.push("<read-files>\n${std.text.join(read_only, "\n")}\n</read-files>") }
+    if !modified.is_empty() { sections.push("<modified-files>\n${std.text.join(modified, "\n")}\n</modified-files>") }
+    if sections.is_empty() { return summary.clone() }
+    "$summary\n\n${std.text.join(sections, "\n\n")}"
+}
+
 /// Whether a provider refused because the conversation is longer than the model can hold. Each one
-/// has its own words for it.
+/// has its own words for it. Throttling and rate limits are not a full conversation.
 priv fn too_long(e: ModelError) -> bool {
-    let said = match e {
-        .Rejected { detail, .. } => std.text.lower(detail)
-        .Unavailable(detail) => std.text.lower(detail)
+    let (status, detail): (u64, str) = match e {
+        .Rejected { status, detail } => (status, detail.clone())
+        .Unavailable(detail) => (0u64, detail.clone())
         _ => return false
     }
-    for words in ["too long", "context_length", "context length", "context window", "maximum context", "too many tokens", "exceeds the context", "exceed context", "token limit"] {
+    let said = std.text.lower(detail)
+    // Throttling wording can mention tokens, but waiting is the right answer, not summing up.
+    if said.starts_with("throttling") || said.starts_with("service unavailable") || said.contains("throttlingexception")
+        || said.contains("rate limit") || said.contains("too many requests")
+        || (said.contains("too many tokens") && said.contains("please wait")) { return false }
+    // HTTP 413 means the request is too large, whatever the body says.
+    if status == 413 { return true }
+    if said.starts_with("413") || said.contains("api error (413)") || said.contains("status code 413") { return true }
+    // The wordings from Pi's overflow.ts.
+    for words in [
+        "too long", "prompt exceeds max length", "request_too_large", "decoded body exceeds",
+        "context length", "context_length", "context window", "context limit", "exceed context",
+        "exceeds the context", "maximum context", "model_context_window_exceeded",
+        "maximum prompt length is ", "reduce the length of the messages", "maximum allowed input length",
+        "exceeds the limit of ", "exceeds the available context size", "greater than the context length",
+        "exceeded model token limit", "configured context size is", "range of input length should be",
+        "token limit", "too many tokens"
+    ] {
         if said.contains(words) { return true }
     }
+    if said.contains("input token count") && said.contains("exceeds the maximum") { return true }
     false
 }

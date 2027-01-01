@@ -17,6 +17,21 @@ pub struct RunSpec {
     pub drop_stderr: bool = false
     /// `0` means no limit.
     pub timeout_ns: u64 = 0
+    /// Stops the child when it has sent no output for this long. `0` means no limit.
+    pub silence_ns: u64 = 0
+}
+
+/// The sentence shown when a program was stopped for sending nothing for its silence limit.
+pub fn silence_words(ns: u64) -> str {
+    let minute = 60_000_000_000u64
+    if ns >= minute {
+        let minutes = (ns + minute - 1u64) / minute
+        if minutes == 1u64 { return "It said nothing for 1 minute, so Hades stopped it. Resume to go on." }
+        return "It said nothing for $minutes minutes, so Hades stopped it. Resume to go on."
+    }
+    let seconds = if ns < 1_000_000_000u64 { 1u64 } else { (ns + 999_999_999u64) / 1_000_000_000u64 }
+    if seconds == 1u64 { "It said nothing for 1 second, so Hades stopped it. Resume to go on." }
+    else { "It said nothing for $seconds seconds, so Hades stopped it. Resume to go on." }
 }
 
 @derive(Copy, Eq, Show)
@@ -48,7 +63,9 @@ pub fn run_streaming(spec: RunSpec, on_output: [u8] -> bool) -> RunEnd needs { s
     let opts = std.sys.SpawnOptions { stderr, ..std.sys.SpawnOptions.piped() }
     let child = std.sys.spawn_io(cmd, opts)?
     let started = std.sys.Clock.now()
+    let last_live = started
     let stopped = false
+    let timed_out = false
     let ended: Option<std.sys.Exit> = .None
     let failed: Option<std.sys.IoError> = try {
         if !spec.stdin.is_empty() {
@@ -67,22 +84,33 @@ pub fn run_streaming(spec: RunSpec, on_output: [u8] -> bool) -> RunEnd needs { s
                     .None
                 }
             }
+            if buf.len() > 0u64 { last_live = std.sys.Clock.now() }
             if n == .Some(0) { break }
+            if spec.silence_ns > 0 && std.sys.Clock.now() - last_live >= spec.silence_ns {
+                // A person's Stop still wins over the silence limit.
+                if !on_output([]) { stopped = true; break }
+                timed_out = true
+                break
+            }
             if !on_output(buf.view_of()) {
                 stopped = true
                 break
             }
         }
         // The child can close its output and still run.
-        while !stopped && ended is .None {
+        while !stopped && !timed_out && ended is .None {
+            let now = std.sys.Clock.now()
+            if spec.silence_ns > 0 && now - last_live >= spec.silence_ns { timed_out = true; break }
+            if spec.timeout_ns > 0 && now - started >= spec.timeout_ns { timed_out = true; break }
             ended = child.wait_within(POLL_NS)?
-            stopped = ended is .None && !on_output([])
+            if ended is .None && !on_output([]) { stopped = true }
         }
         .None
     } catch { e => .Some(e) }
     // Also after a normal end: whatever the command left running in its group stops with it.
     child.abort()
     if stopped { return .Stopped }
+    if timed_out { return .TimedOut }
     if failed is .Some(e) {
         if e.kind is .TimedOut { return .TimedOut }
         fail e

@@ -1,0 +1,561 @@
+/// Hades' own engine's kept conversation: saving, continuing, crash answers and cleanup.
+namespace hades.engine
+
+priv const TALK_KEY: str = "sk-talk-0123456789"
+
+priv fn t_say(text: str, stop: StopReason) -> Reply {
+    Reply { text: text.clone(), calls: [], stop, input_tokens: 10, output_tokens: 1, raw: "[]" }
+}
+
+priv fn t_call(name: str, input: str) -> Reply {
+    Reply { text: "Working", calls: [ToolCall { id: "c", name: name.clone(), input: input.clone() }], stop: .Tools, input_tokens: 10, output_tokens: 1, raw: "[]" }
+}
+
+priv fn t_write(name: str, text: str = "x\n") -> Reply {
+    t_call("write_file", std.json.encode<WriteArgs>(WriteArgs { path: name.clone(), content: text.clone() }))
+}
+
+priv struct TalkSeen { first: str, last: str, replies: u64 }
+
+priv fn talk_seen(r: Request) -> TalkSeen {
+    let out = TalkSeen { first: "", last: "", replies: 0 }
+    let start = 0u64
+    for i in 0..r.turns.len() {
+        match r.turns[i] {
+            .User(text) => {
+                let opening = (text.starts_with("Task: ") || text.starts_with(CONTINUE_SENTENCE))
+                    && !text.contains("You have worked on this for a while.")
+                if opening { start = i + 1u64; out.first = text.clone(); out.last = "" }
+            }
+            _ => {}
+        }
+    }
+    for i in start..r.turns.len() {
+        match r.turns[i] {
+            .User(text) => { if out.first.is_empty() { out.first = text.clone() } else { out.last = text.clone() } }
+            .Model(_) => out.replies += 1
+            .Results { results, note } => out.last = "${results[0].output}\n$note"
+        }
+    }
+    out
+}
+
+priv fn has_old_tool(r: Request) -> bool {
+    let model = false
+    let result = false
+    for t in r.turns {
+        match t {
+            .Model(_) => model = true
+            .Results { .. } => result = true
+            _ => {}
+        }
+    }
+    model && result
+}
+
+priv fn has_summary(r: Request) -> bool {
+    r.turns.any { t => match t { .User(text) => text.contains("SUMMARY kept") && text.contains("You have worked on this for a while."), _ => false } }
+}
+
+priv fn has_interrupted(r: Request) -> bool {
+    r.turns.any { t => match t {
+        .Results { results, .. } => results.any { x => x.output.contains(INTERRUPTED_RESULT) }
+        _ => false
+    } }
+}
+
+priv fn api_call_reply(api: Api) -> Reply {
+    let input = std.json.encode<WriteArgs>(WriteArgs { path: "api.txt", content: "x\n" })
+    let raw = match api {
+        .Claude => "[{\"type\":\"text\",\"text\":\"Working\"},{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"write_file\",\"input\":{\"path\":\"api.txt\",\"content\":\"x\\n\"}}]"
+        .OpenAi => "{\"role\":\"assistant\",\"content\":\"Working\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"api.txt\\\",\\\"content\\\":\\\"x\\\\n\\\"}\"}}]}"
+        .Responses => "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Working\"}]},{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"api.txt\\\",\\\"content\\\":\\\"x\\\\n\\\"}\"}"
+    }
+    Reply {
+        text: "Working", calls: [ToolCall { id: "c1", name: "write_file", input: input }]
+        stop: .Tools, input_tokens: 10, output_tokens: 1, raw
+    }
+}
+
+layer Model.Talk: Model {
+    fn ask(m: ModelRef, r: Request, on_text: LiveText -> (), _keep_going: () -> bool) -> Reply fails { ModelError, std.sys.IoError } {
+        let s = talk_seen(r)
+        on_text(.Text("${s.replies}"))
+        let continued = s.first.starts_with(CONTINUE_SENTENCE)
+        if m.model == "remember" {
+            if continued {
+                if has_old_tool(r) && s.first.contains("Task: Try it") { return t_call("submit", "{\"summary\":\"remembered\"}") }
+                return t_say("lost earlier turns", .Refused)
+            }
+            if s.replies == 0u64 { return t_write("fresh.txt") }
+            return t_say("paused after one", .Refused)
+        }
+        if m.model == "tests_continue" {
+            if continued {
+                let took_hand_in = r.turns.any { t => match t {
+                    .Results { results, .. } => results.any { x => x.output.contains("Hades took this hand-in. What happened since then is in the next message.") && !x.failed }
+                    _ => false
+                } }
+                if !has_old_tool(r) || !s.first.contains("Tests failed") || !took_hand_in || has_interrupted(r) {
+                    return t_say("lost failed tests", .Refused)
+                }
+                if s.replies == 0u64 { return t_write("ok.txt") }
+                return t_call("submit", "{\"summary\":\"fixed\"}")
+            }
+            if s.replies == 0u64 { return t_write("b.txt") }
+            return t_call("submit", "{\"summary\":\"first\"}")
+        }
+        if m.model == "session_name" { return t_say("session ${r.session}", .Refused) }
+        if m.model == "first_fresh" {
+            if continued { return t_say("continued", .Refused) }
+            if s.replies == 0u64 {
+                if r.turns.len() != 1u64 { return t_say("old turns", .Refused) }
+                return t_write("fresh2.txt")
+            }
+            return t_call("submit", "{\"summary\":\"fresh\"}")
+        }
+        if m.model == "fresh1" || m.model == "fresh2" {
+            if continued { return t_say("continued", .Refused) }
+            if s.replies == 0u64 { return t_write("fresh.txt") }
+            return t_call("submit", "{\"summary\":\"fresh\"}")
+        }
+        if m.model == "review_fresh" {
+            if continued { return t_say("continued", .Refused) }
+            if s.replies == 0u64 { return t_call("todo_write", "{\"todos\":[]}") }
+            return t_call("submit", "{\"approve\":false,\"reason\":\"fresh look\"}")
+        }
+        if m.model == "summary_talk" {
+            if r.tools.is_empty() { return t_say("SUMMARY kept", .Done) }
+            if continued {
+                if has_old_tool(r) && has_summary(r) { return t_call("submit", "{\"summary\":\"after summary\"}") }
+                return t_say("lost summary", .Refused)
+            }
+            if has_summary(r) { return t_say("stop after summary", .Refused) }
+            if s.replies == 0u64 { return t_write("fresh.txt") }
+            if s.replies == 1u64 { return Reply { held: 200_000u64, ..t_write("fresh2.txt") } }
+            return t_say("unexpected", .Refused)
+        }
+        if m.model == "leaky_keys" {
+            if s.replies == 0u64 { return t_call("run_command", std.json.encode<CommandArgs>(CommandArgs { command: "echo $TALK_KEY" })) }
+            return t_say("stop with key", .Refused)
+        }
+        if m.model == "appender" {
+            if continued {
+                if has_old_tool(r) && has_interrupted(r) { return t_call("submit", "{\"summary\":\"interrupted\"}") }
+                return t_say("not interrupted", .Refused)
+            }
+            if s.replies == 0u64 { return t_call("run_command", "{\"command\":\"printf 'x\\n' >> ran.txt\"}") }
+            return t_say("stop after call", .Refused)
+        }
+        if m.model == "refuse" {
+            if continued { fail .Rejected { status: 400, detail: "invalid saved turns" } }
+            if s.replies == 0u64 { return t_write("fresh.txt") }
+            return t_call("submit", "{\"summary\":\"fresh again\"}")
+        }
+        if m.model == "always400" {
+            fail .Rejected { status: 400, detail: "bad saved turn" }
+        }
+        if m.model == "api_case" {
+            if continued {
+                let turns_ok = r.turns.len() == 4u64 && r.turns[0] is .User(_) && r.turns[1] is .Model(_)
+                    && r.turns[2] is .Results { .. } && r.turns[3] is .User(_)
+                if !turns_ok { return t_say("bad turn order", .Refused) }
+                let body = match m.api {
+                    .Claude => claude_body(m, r)
+                    .OpenAi => openai_body(m, r)
+                    .Responses => responses_body(m, r)
+                }
+                let answered = match m.api {
+                    .Claude => body.contains("\"tool_use_id\":\"c1\"") && body.contains("\"id\":\"c1\"")
+                    .OpenAi => body.contains("\"tool_call_id\":\"c1\"") && body.contains("\"id\":\"c1\"")
+                    .Responses => body.contains("\"call_id\":\"c1\"") && body.contains("\"type\":\"function_call_output\"")
+                }
+                if !json_ok(body) || !answered { return t_say("bad body", .Refused) }
+                return t_say("api ok", .Refused)
+            }
+            if s.replies == 0u64 { return api_call_reply(m.api) }
+            return t_say("unexpected", .Refused)
+        }
+        fail .Rejected { status: 401, detail: "no such talk model ${m.model}" }
+    }
+}
+
+bundle TalkLine = { LabHost, std.sys.SystemEnv, sql.sqlite.Memory, Model.Talk, NoPage, OneByOne, charon.crypto.System }
+
+priv fn talk_staff(model: str, base_url: str = "https://x", tokens: u64 = 0) -> Settings {
+    let agents: Vec<Agent> = [
+        Agent { id: id.clone(), model: ModelRef { api: .Claude, base_url: base_url.clone(), model: model.clone(), key: TALK_KEY } }
+        for id in ["planner", "builder", "reviewer"]
+    ]
+    Settings { agents: move agents, limits: Limits { tokens } }
+}
+
+priv fn talk_team(model: str, base_url: str = "https://x", tokens: u64 = 0) -> Settings {
+    let agents: Vec<Agent> = [
+        Agent { id: id.clone(), model: ModelRef { api: .Claude, base_url: base_url.clone(), model: model.clone(), key: TALK_KEY } }
+        for id in ["planner", "builder", "back_end", "reviewer"]
+    ]
+    Settings { agents: move agents, limits: Limits { tokens } }
+}
+
+priv fn talk_folder(r: Rig) -> str {
+    kept_folder(r.w.data_dir.clone(), r.w.task_id.clone(), r.t.station, "hades")
+}
+
+/// A first run that writes a file and pauses at the per-task token limit after one reply.
+priv fn talk_pause_at_limit(r: Rig, model: str = "fresh1", base_url: str = "https://x", tokens: u64 = 11)
+    -> hades.core.Task needs { Working, std.r#test.Asserts } fails { sql.Error, StoreError, hades.core.RuleError } {
+    let paused = run_station("dev", r.w.clone(), r.t.clone(), talk_staff(model, base_url, tokens), { _ => () })?
+    assert paused.status is .Paused && paused.last_reason.contains("${tokens} tokens")
+    paused
+}
+
+priv fn talk_resume(device: str, t: hades.core.Task) -> hades.core.Task needs { sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError } {
+    record(device, t, hades.core.person("pat"), .Resumed(""))?
+}
+
+test "a pause and resume sends the earlier turns and the new opening" {
+    provide { std.sys.Random.Live, TalkLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-talk-pause")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let first = run_station("dev", r.w.clone(), r.t.clone(), talk_staff("remember"), { _ => () })?
+        assert first.status is .Paused && first.last_reason == "The model declined to go on: paused after one"
+        let resumed = talk_resume("dev", first)?
+        let done = run_station("dev", r.w.clone(), resumed.clone(), talk_staff("remember"), { _ => () })?
+        assert done.station is .Test && done.status is .Queued
+        let log = load("t1")?
+        assert log.any { e => e.body is .ConversationContinued }
+        assert !log.any { e => e.body is .ConversationBeganAgain }
+        assert !log.any { e => e.body is .Paused { reason } && reason.contains("lost earlier turns") }
+        let talk = std.sys.Fs.read_text("${talk_folder(r)}/talk.jsonl")?
+        assert talk.contains(CONTINUE_SENTENCE) && talk.contains("Task: Try it") && talk.contains("fresh.txt")
+    }
+}
+
+test "failed tests at Build continue the same conversation" {
+    provide { std.sys.Random.Live, TalkLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-talk-failed")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "test -f ok.txt")?
+        let first = run_station("dev", r.w.clone(), r.t.clone(), talk_staff("tests_continue"), { _ => () })?
+        assert first.station is .Test && first.status is .Queued
+        let failed = advance("dev", r.w.clone(), first, [], [], COMMAND_TIMEOUT_NS, false)?.task
+        assert failed.station is .Build && failed.status is .Queued && failed.rounds == 1u64
+        let done = run_station("dev", r.w.clone(), failed, talk_staff("tests_continue"), { _ => () })?
+        assert done.station is .Test && done.status is .Queued
+        let log = load("t1")?
+        assert log.any { e => e.body is .ConversationContinued }
+        assert !log.any { e => e.body is .Paused { reason } && reason.contains("lost failed tests") }
+        let talk = std.sys.Fs.read_text("${talk_folder(r)}/talk.jsonl")?
+        assert talk.contains("Hades took this hand-in. What happened since then is in the next message.")
+        assert !talk.contains(INTERRUPTED_RESULT)
+    }
+}
+
+test "a continued run sends the same session name, while a fresh one gets a new name" {
+    provide { std.sys.Random.Live, TalkLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-talk-session")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let first = run_station("dev", r.w.clone(), r.t.clone(), talk_staff("session_name"), { _ => () })?
+        assert first.status is .Paused && first.last_reason.starts_with("The model declined to go on: session ")
+        let rec = read_kept(talk_folder(r)) ?? KeptTalk {}
+        assert rec.session != "hades" && !rec.session.is_empty() && first.last_reason.contains(rec.session)
+        let second = run_station("dev", r.w.clone(), talk_resume("dev", first)?, talk_staff("session_name"), { _ => () })?
+        assert second.status is .Paused && second.last_reason == first.last_reason
+        assert (read_kept(talk_folder(r)) ?? KeptTalk {}).session == rec.session
+        clear_kept_task(r.w.data_dir.clone(), r.w.task_id.clone())
+        let third = run_station("dev", r.w.clone(), talk_resume("dev", second)?, talk_staff("session_name"), { _ => () })?
+        assert third.status is .Paused && third.last_reason != first.last_reason
+        assert third.last_reason.starts_with("The model declined to go on: session ")
+    }
+}
+
+test "a crash between a tool call and its result answers it as interrupted and never runs it again" {
+    provide { std.sys.Random.Live, TalkLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-talk-crash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let first = run_station("dev", r.w.clone(), r.t.clone(), talk_staff("appender"), { _ => () })?
+        assert first.status is .Paused && first.last_reason == "The model declined to go on: stop after call"
+        assert std.sys.Fs.read_text("${r.w.worktree}/ran.txt")? == "x\n"
+        // Keep only the lines before the result turn, as a crash before it was written leaves them.
+        let lines = std.sys.Fs.read_text("${talk_folder(r)}/talk.jsonl")?.split("\n")
+        let last = 0u64
+        for i in 0..lines.len() { if !lines[i].is_empty() { last = i } }
+        let keep = ""
+        for i in 0..last { keep.push("${lines[i]}\n") }
+        std.sys.Fs.write("${talk_folder(r)}/talk.jsonl", std.bytes.of_str(keep))?
+        let resumed = talk_resume("dev", first)?
+        let done = run_station("dev", r.w.clone(), resumed, talk_staff("appender"), { _ => () })?
+        assert done.station is .Test && done.status is .Queued
+        assert std.sys.Fs.read_text("${r.w.worktree}/ran.txt")? == "x\n"
+        let talk = std.sys.Fs.read_text("${talk_folder(r)}/talk.jsonl")?
+        assert talk.contains(INTERRUPTED_RESULT)
+        let log = load("t1")?
+        assert log.any { e => e.body is .ConversationContinued }
+    }
+}
+
+test "a cut-off half-written last line is ignored, while a damaged middle line begins again once" {
+    provide { std.sys.Random.Live, TalkLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-talk-cutline")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let first = run_station("dev", r.w.clone(), r.t.clone(), talk_staff("remember"), { _ => () })?
+        assert first.status is .Paused
+        let path = "${talk_folder(r)}/talk.jsonl"
+        let old = std.sys.Fs.read_text(path.clone())?
+        std.sys.Fs.write(path.clone(), std.bytes.of_str("$old{\"half"))?
+        let done = run_station("dev", r.w.clone(), talk_resume("dev", first)?, talk_staff("remember"), { _ => () })?
+        assert done.station is .Test && done.status is .Queued
+        assert !load("t1")?.any { e => e.body is .ConversationBeganAgain }
+        assert std.sys.Fs.read_text(path.clone())?.ends_with("\n")
+    }
+    provide { std.sys.Random.Live, TalkLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-talk-damaged")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let first = talk_pause_at_limit(r, "fresh1")?
+        let path = "${talk_folder(r)}/talk.jsonl"
+        let lines = std.sys.Fs.read_text(path.clone())?.split("\n")
+        let bad = ""
+        for i in 0..lines.len() {
+            if lines[i].is_empty() { continue }
+            bad.push("${lines[i]}\n")
+            if i == 0u64 { bad.push("this line is damaged\n") }
+        }
+        std.sys.Fs.write(path, std.bytes.of_str(bad))?
+        let done = run_station("dev", r.w.clone(), talk_resume("dev", first)?, talk_staff("fresh1"), { _ => () })?
+        assert done.station is .Test && done.status is .Queued
+        let log = load("t1")?
+        assert log.filter { e => e.body is .ConversationBeganAgain }.len() == 1u64
+        assert !log.any { e => e.body is .ConversationContinued }
+        assert !log.any { e => e.body is .Paused { reason } && reason.contains("continued") }
+    }
+}
+
+test "a changed model, address or teammate starts fresh, and Review always starts fresh" {
+    provide { std.sys.Random.Live, TalkLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-talk-model")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let first = talk_pause_at_limit(r, "fresh1")?
+        let done = run_station("dev", r.w.clone(), talk_resume("dev", first)?, talk_staff("fresh2"), { _ => () })?
+        assert done.station is .Test && done.status is .Queued
+        let log = load("t1")?
+        assert !log.any { e => e.body is .ConversationContinued }
+        assert !log.any { e => e.body is .Paused { reason } && reason.contains("continued") }
+        assert (read_kept(talk_folder(r)) ?? KeptTalk {}) .model == "fresh2"
+    }
+    provide { std.sys.Random.Live, TalkLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-talk-address")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let first = talk_pause_at_limit(r, "fresh1", "https://old")?
+        let done = run_station("dev", r.w.clone(), talk_resume("dev", first)?, talk_staff("fresh1", "https://new"), { _ => () })?
+        assert done.station is .Test && done.status is .Queued
+        assert !load("t1")?.any { e => e.body is .ConversationContinued }
+        let kept = read_kept(talk_folder(r)) ?? KeptTalk {}
+        assert kept.base_url == "https://new"
+    }
+    provide { std.sys.Random.Live, TalkLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-talk-agent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let first = run_station("dev", r.w.clone(), r.t.clone(), talk_team("fresh1", "https://x", 11), { _ => () })?
+        assert first.status is .Paused
+        let pat = hades.core.person("pat")
+        let given = record("dev", first, pat, .OwnerChanged { station: .Build, owner: hades.core.agent("back_end") })?
+        let done = run_station("dev", r.w.clone(), talk_resume("dev", given)?, talk_team("fresh1"), { _ => () })?
+        assert done.station is .Test && done.status is .Queued
+        assert !load("t1")?.any { e => e.body is .ConversationContinued }
+        assert (read_kept(talk_folder(r)) ?? KeptTalk {}).agent == "back_end"
+    }
+    provide { std.sys.Random.Live, TalkLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-talk-review")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let built = build(r, r.t.clone(), "b.txt", "b\n")?
+        let review = advance("dev", r.w.clone(), built, [])?.task
+        assert review.station is .Review && review.status is .Queued
+        let first = run_station("dev", r.w.clone(), review, talk_staff("review_fresh", "https://x", 11), { _ => () })?
+        assert first.status is .Paused
+        let done = run_station("dev", r.w.clone(), talk_resume("dev", first)?, talk_staff("review_fresh"), { _ => () })?
+        assert done.station is .Build && done.last_reason == "fresh look"
+        let log = load("t1")?
+        assert !log.any { e => e.body is .ConversationContinued }
+        assert !log.any { e => e.body is .Paused { reason } && reason.contains("continued") }
+    }
+}
+
+test "a provider's 400 on the first continued request starts fresh once and not in a loop" {
+    provide { std.sys.Random.Live, TalkLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-talk-400")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let first = talk_pause_at_limit(r, "refuse")?
+        let done = run_station("dev", r.w.clone(), talk_resume("dev", first)?, talk_staff("refuse"), { _ => () })?
+        assert done.station is .Test && done.status is .Queued
+        let log = load("t1")?
+        assert log.filter { e => e.body is .ConversationBeganAgain }.len() == 1u64
+        assert !log.any { e => e.body is .ConversationContinued }
+    }
+    provide { std.sys.Random.Live, TalkLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-talk-400-loop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let first = talk_pause_at_limit(r, "refuse")?
+        let folder = talk_folder(r)
+        let old = read_kept(folder.clone()) ?? KeptTalk {}
+        let _ = write_kept(folder, KeptTalk { model: "always400", ..old })
+        let done = run_station("dev", r.w.clone(), talk_resume("dev", first)?, talk_staff("always400"), { _ => () })?
+        assert done.status is .Paused && done.last_reason == "The model provider refused: bad saved turn"
+        let log = load("t1")?
+        assert log.filter { e => e.body is .ConversationBeganAgain }.len() == 1u64
+        assert !log.any { e => e.body is .ConversationContinued }
+    }
+}
+
+test "a summary is written and read back in the kept conversation" {
+    provide { std.sys.Random.Live, TalkLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-talk-summary")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let first = run_station("dev", r.w.clone(), r.t.clone(), talk_staff("summary_talk"), { _ => () })?
+        assert first.status is .Paused && first.last_reason == "The model declined to go on: stop after summary"
+        let kept = read_kept(talk_folder(r)) ?? KeptTalk {}
+        assert kept.summary.contains("SUMMARY kept")
+        assert std.sys.Fs.read_text("${talk_folder(r)}/talk.jsonl")?.contains("SUMMARY kept")
+        let done = run_station("dev", r.w.clone(), talk_resume("dev", first)?, talk_staff("summary_talk"), { _ => () })?
+        assert done.station is .Test && done.status is .Queued
+        assert load("t1")?.any { e => e.body is .ConversationContinued }
+        assert !load("t1")?.any { e => e.body is .Paused { reason } && reason.contains("lost summary") }
+        assert (read_kept(talk_folder(r)) ?? KeptTalk {}).summary.contains("SUMMARY kept")
+    }
+}
+
+test "a key in a tool result is not in the kept files, and kept files are private" {
+    provide { std.sys.Random.Live, TalkLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-talk-key")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let first = run_station("dev", r.w.clone(), r.t.clone(), talk_staff("leaky_keys"), { _ => () })?
+        assert first.status is .Paused
+        assert load("t1")?.any { e => e.body is .ToolFinished { output, .. } && output.contains("[key removed]") }
+        let folder = talk_folder(r)
+        let record = std.sys.Fs.read_text("$folder/conversation.json")?
+        let talk = std.sys.Fs.read_text("$folder/talk.jsonl")?
+        assert !record.contains(TALK_KEY) && !talk.contains(TALK_KEY)
+        assert talk.contains("[key removed]")
+        if !(std.os.target() is .Windows) {
+            let st = std.sys.Fs.stat(folder)?
+            assert (st.mode & 0o777u16) == 0o700u16
+            let rs = std.sys.Fs.stat("$folder/conversation.json")?
+            let ts = std.sys.Fs.stat("$folder/talk.jsonl")?
+            assert (rs.mode & 0o777u16) == 0o600u16
+            assert (ts.mode & 0o777u16) == 0o600u16
+        }
+    }
+}
+
+test "a picture is not stored in the kept conversation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-talk-picture")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let folder = "${tmp.path()}/kept/t1/build/hades"
+        let talk: Vec<Spoken> = [
+            Spoken { turn: .Results { results: [ToolResult { call_id: "c", output: "looked", failed: false, picture: "PICTUREBASE64DATA" }], note: "" }, plain: "looked" }
+        ]
+        assert write_talk_file(talk_staff("m"), folder.clone(), talk)
+        let text = std.sys.Fs.read_text("$folder/talk.jsonl")?
+        assert !text.contains("PICTUREBASE64DATA") && text.contains(PICTURE_GONE_NOTE)
+    }
+}
+
+priv fn api_continue_case(api: Api) -> str needs { Working, sql.sqlite.Sqlite, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed, GitError, sql.Error, StoreError, hades.core.RuleError } {
+    let tmp = std.r#test.TempDir.with_prefix("hades-talk-api")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let r = make_rig(tmp.path(), "true")?
+    let agents: Vec<Agent> = [
+        Agent { id: id.clone(), model: ModelRef { api: api, base_url: "https://x", model: "api_case", key: TALK_KEY.clone() } }
+        for id in ["planner", "builder", "reviewer"]
+    ]
+    let limited = Settings { agents: agents.clone(), limits: Limits { tokens: 11 } }
+    let first = run_station("dev", r.w.clone(), r.t.clone(), limited, { _ => () })?
+    if !(first.status is .Paused) { return "not paused" }
+    let full = Settings { agents: agents, limits: Limits {} }
+    let done = run_station("dev", r.w.clone(), talk_resume("dev", first)?, full, { _ => () })?
+    let has = std.sys.Fs.read_text("${talk_folder(r)}/talk.jsonl")?.contains("api.txt")
+    if !has { return "missing call" }
+    done.last_reason.clone()
+}
+
+test "a continued conversation makes valid request bodies for all three APIs" {
+    provide { std.sys.Random.Live, TalkLine } { assert api_continue_case(Api.Claude)? == "The model declined to go on: api ok" }
+    provide { std.sys.Random.Live, TalkLine } { assert api_continue_case(Api.OpenAi)? == "The model declined to go on: api ok" }
+    provide { std.sys.Random.Live, TalkLine } { assert api_continue_case(Api.Responses)? == "The model declined to go on: api ok" }
+}
+
+test "kept built-in conversations are deleted with the task" {
+    provide { std.sys.Random.Live, TalkLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-talk-clean")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let _ = talk_pause_at_limit(r, "fresh1")?
+        let folder = talk_folder(r)
+        assert std.sys.Fs.exists(folder.clone())?
+        assert has_kept_conversation(r.w.data_dir.clone(), r.w.task_id.clone())
+        clear_kept_task(r.w.data_dir.clone(), r.w.task_id.clone())
+        assert !std.sys.Fs.exists(folder)?
+        assert !has_kept_conversation(r.w.data_dir.clone(), r.w.task_id.clone())
+    }
+}
+
+priv const STOP_WAIT: str = r#"
+while [ ! -f "$2" ]; do sleep 0.05; done
+/usr/bin/sqlite3 -cmd '.timeout 2000' "$1" "INSERT INTO events VALUES ('phone', 1000, 't1', 'person', 'pat', 0, 'paused', 1, '$3')"
+"#
+
+priv fn bare_session(w: Workspace, t: hades.core.Task) -> Session {
+    Session {
+        device: "dev", id: "s1", w: w.clone(), me: builder(), station: .Build,
+        policy: policy_of(w.clone(), t.clone(), []), t: t.clone(), talk: [], extra: "", may_retest: false,
+        summary: "", held: 0, sum_from: SUMMARY_FROM, pictures: 0, failure_keys: [], failure_counts: [],
+        changed: false, idle_calls: 0, idle_failures: 0, progress_tokens: 0, pending_notes: [], told: t.notes.len(),
+        files_read: [], files_changed: [], no_pictures: false, rules_text: "", global_rules: "",
+        skills: [], rules_checked: [], children: [], kept_folder: "", kept_on: false,
+        continue_pending: false, continue_refused: false, talk_session: "s1"
+    }
+}
+
+test "a person's stop during the wait before a retry ends it at once" {
+    provide { std.sys.Random.Live, LabHost, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-talk-stop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.path.resolve(tmp.path())?}/hades.db"
+        provide { sql.sqlite.Open(path.clone(), .{}) } {
+            open_store()?
+            let r = make_rig(tmp.path(), "true")?
+            let running = record("dev", r.t.clone(), builder(), .StationStarted(.Build))?
+            let marker = "${tmp.path()}/go"
+            let payload = r#"{"Paused":{"reason":"Stopped by you"}}"#
+            let _ = run_streaming(RunSpec {
+                program: "/bin/sh", args: ["-c", DETACH, "sh", "/bin/sh", "-c", STOP_WAIT, "sh", path.clone(), marker.clone(), payload],
+                env: ["PATH=/usr/bin:/bin"]
+            }) { _ => true }?
+            std.sys.Env.Test.set("HADES_TEST_RETRY_S", "30")
+            defer std.sys.Env.Test.unset("HADES_TEST_RETRY_S")
+            std.sys.Fs.write(marker.clone(), std.bytes.of_str("go"))?
+            let s = bare_session(r.w.clone(), running)
+            let start = std.sys.Clock.now()
+            let next_look = 0u64
+            let keep = wait_retry(s, 0u64, mut next_look)
+            let took = std.sys.Clock.now() - start
+            assert !keep && took < 2_000_000_000u64
+            let after = catch_up(running)?
+            assert after.status is .Paused
+        }
+    }
+}

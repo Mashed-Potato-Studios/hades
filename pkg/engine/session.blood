@@ -55,7 +55,7 @@ pub struct Settings {
     pub keys: Vec<str> = []
     /// The folder for pictures of the app. Empty means that none are taken.
     pub pictures: str = ""
-    /// The most tokens the whole team may use in a day. At the limit every task pauses. 0 is no limit.
+    /// The most tokens the whole team may use in a day. At the limit new tasks wait. 0 is no limit.
     pub day_tokens: u64 = 0
     /// Extra instruction file paths or patterns in the project.
     pub instructions: Vec<str> = []
@@ -73,21 +73,26 @@ pub struct Settings {
     pub providers: Vec<ProviderSetup> = []
 }
 
-/// How often in the same way a tool may fail before the task waits for a person.
+/// How often in the same way a tool may fail before the agent is told to try something else.
 priv const SAME_FAILURES: u64 = 3
-/// How many tool calls may fail without a file change before the task waits for a person.
+/// The same call with the same input and output failing this often without a file change stops the task.
+priv const SAME_FAILURES_STOP: u64 = 10
+/// How many tool calls may fail without a file change before the agent is told to try something else.
 priv const IDLE_FAILURES: u64 = 5
-/// Tool calls without a file change before the task waits for a person. A read-only station hands in its work instead.
+/// Tool calls without a file change before the agent is told to try something else. A read-only station hands in its work instead.
 priv const IDLE_CALLS_BEFORE_CHANGE: u64 = 30
 priv const IDLE_CALLS_AFTER_CHANGE: u64 = 20
 priv const IDLE_CALLS_READ_ONLY: u64 = 50
-/// Tokens spent after the last file change, without another change, before the task waits for a person.
+/// Tokens spent after the last file change, without another change, before the agent is told to try something else.
 priv const IDLE_TOKENS_AFTER_CHANGE: u64 = 150_000
 
 /// How much of each end of a diff a reviewer sees.
 priv const DIFF_HALF: u64 = 100_000
 
-bundle Working = { sql.Db, Model, Page, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, charon.crypto.System, Crew }
+/// How much of each end of a command's output is kept, so its saved full output can hold a useful amount.
+priv const COMMAND_CLIP_HALF: u64 = 524_288
+
+bundle Working = { sql.Db, Model, Page, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, charon.crypto.System, Crew }
 
 /// What Codex is told about its place in Hades before the station role text.
 priv const CODEX_COMMON: str = """
@@ -157,6 +162,11 @@ struct Session {
     idle_failures: u64
     /// Token count at the start or at the last file change, to know what was spent without progress.
     progress_tokens: u64
+    /// Short notes to give the agent with what it hears next.
+    pending_notes: Vec<str>
+    /// Files the tool calls read and changed, collected for summaries.
+    files_read: Vec<str>
+    files_changed: Vec<str>
     /// Set after a provider refuses a picture; none is sent again in this session.
     no_pictures: bool
     /// The project's own rules from the base commit, plus global and configured instructions.
@@ -169,6 +179,14 @@ struct Session {
     rules_checked: Vec<str>
     /// Background child agents and their saved conversations.
     children: Vec<ChildState>
+    /// Where this session's own kept conversation lives, and whether turns are still saved there.
+    kept_folder: str
+    kept_on: bool
+    /// A loaded conversation waiting for its first request to be accepted, or refused as invalid.
+    continue_pending: bool
+    continue_refused: bool
+    /// The name sent with model requests, kept the same when a conversation continues.
+    talk_session: str
 }
 
 /// What using a tool led to. `Over` means the session has ended.
@@ -314,16 +332,17 @@ priv fn Session.stop(mut s: Session, config: Settings, reason: str) needs { sql.
     if s.is_live() { s.t = settle(s.device, s.t, .Paused(without_keys(config, reason)))? }
 }
 
-/// What people said since the agent last heard from them.
+/// What people said since the agent last heard from them, and any short notes for it.
 priv fn Session.news(mut s: Session) -> str {
     let fresh: Vec<str> = ["Message from a person: ${s.t.notes[i]}" for i in s.told..s.t.notes.len()]
     s.told = s.t.notes.len()
+    for note in move std.mem.take(mut s.pending_notes) { fresh.push(note.clone()) }
     std.text.join(fresh, "\n")
 }
 
 /// Asks about one command and waits for the answer, then runs it if allowed. When the person allowed
 /// it before, the engine answers, also if they do so while the question is open.
-priv fn Session.with_network(mut s: Session, config: Settings, command: str) -> Did needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
+priv fn Session.with_network(mut s: Session, config: Settings, command: str) -> Did needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
     let _ = s.log(.NetworkRequested(command.clone()))?
     while s.t.status is .WaitingForPerson {
         s.t = answer_as_allowed(s.device, s.w, s.t)
@@ -333,7 +352,7 @@ priv fn Session.with_network(mut s: Session, config: Settings, command: str) -> 
     }
     if !(s.t.status is .Running) { return .Over }
     if s.t.network_allowed != command { return .Result { output: "A person refused network access for this command.", failed: true } }
-    let out = new_clip(CLIP_HALF, config.secrets())
+    let out = new_clip(COMMAND_CLIP_HALF, config.secrets())
     let next_look: u64 = 0
     let now = s.t.clone()
     let ran = run_networked(s.device, now, s.policy, config.limits.command_ns, { b =>
@@ -344,28 +363,45 @@ priv fn Session.with_network(mut s: Session, config: Settings, command: str) -> 
     s.command_result(config, ran.end, out.text())?
 }
 
-priv fn Session.command_result(mut s: Session, config: Settings, end: RunEnd, output: str) -> Did needs { sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError } {
+/// Names the saved full output when the result the model sees leaves part of it out.
+priv fn Session.with_saved_output(s: Session, config: Settings, body: str, raw: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if shorten(body.clone(), SHOWN_HALF) == body { return body.clone() }
+    let safe = without_keys(config, raw)
+    match save_full_output(s.policy.private_dir.clone(), safe.clone()) {
+        .Some(path) => "$body\n\nFull output: $path (read parts of it with `run_command`, e.g. `grep` or `sed -n`; `read_file` cannot open it)."
+        .None => body.clone()
+    }
+}
+
+priv fn Session.command_result(mut s: Session, config: Settings, end: RunEnd, output: str) -> Did needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError } {
     match end {
         .Stopped => {
             s.t = catch_up(s.t)?
             .Over
         }
         .TimedOut => {
-            s.stop(config, "A command reached the time limit of ${config.limits.command_ns / 60_000_000_000} minutes.")?
-            .Over
+            let minutes = config.limits.command_ns / 60_000_000_000
+            let why = "The command reached the time limit of $minutes minutes."
+            let safe = without_keys(config.clone(), output)
+            let body = if safe.is_empty() { why } else { "$why\n$safe" }
+            .Result { output: s.with_saved_output(config, body, safe), failed: true }
         }
-        _ => .Result { output: "Exit code ${exit_code_of(end)}\n$output", failed: end != .Exited(0) }
+        _ => {
+            let safe = without_keys(config.clone(), output)
+            let body = "Exit code ${exit_code_of(end)}\n$safe"
+            .Result { output: s.with_saved_output(config, body, safe), failed: end != .Exited(0) }
+        }
     }
 }
 
-priv fn Session.command(mut s: Session, config: Settings, call: ToolCall) -> Did needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
+priv fn Session.command(mut s: Session, config: Settings, call: ToolCall) -> Did needs { sql.Db, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
     let a = try { std.json.decode<CommandArgs>(call.input)? } catch { std.json.Bad { .. } => return .Result { output: "The input does not match the tool's schema.", failed: true } }
     if a.command.trim().is_empty() { return .Result { output: "Give a command.", failed: true } }
     if a.network {
         if without_keys(config, a.command) != a.command { return .Result { output: "A command must not hold an API key.", failed: true } }
         return s.with_network(config, a.command)?
     }
-    let out = new_clip(CLIP_HALF, config.secrets())
+    let out = new_clip(COMMAND_CLIP_HALF, config.secrets())
     let next_look: u64 = 0
     let now = s.t.clone()
     let end = run_sandboxed(s.policy, a.command, config.limits.command_ns, { b =>
@@ -428,7 +464,8 @@ priv fn Session.submission(s: Session, config: Settings, input: str, parts: bool
             .Build => {
                 let a = std.json.decode<BuildArgs>(input)?
                 let problem = if may_retest { a.computer_problem.trim().clone() } else { "" }
-                if !problem.is_empty() {
+                let outside = hades.core.outside_harness(config.harness.clone())
+                if !problem.is_empty() && !outside {
                     // Starts like any failed test, so a new test command from a person goes straight to Test.
                     return Submitted { body: .Paused("Tests failed because of this computer: ${charon.core.one_line(problem, 600u64)} Fix it, then resume."), visual: [] }
                 }
@@ -441,7 +478,11 @@ priv fn Session.submission(s: Session, config: Settings, input: str, parts: bool
                 let body: hades.core.Body = if made is .Some(c) { .Committed(c.clone()) }
                     else if may_retest { .TestCommandChanged { test_command: if command.is_empty() { s.t.test_command.clone() } else { command.clone() } } }
                     else { fail ToolError.Failed("Nothing in the worktree has changed, so there is nothing to submit.") }
-                Submitted { body, visual: [], answers, test_command: if made is .Some(_) && command != s.t.test_command { command } else { "" } }
+                let unconfirmed = if problem.is_empty() { "" } else { "Tests failed because of this computer: ${charon.core.one_line(problem, 600u64)}" }
+                Submitted {
+                    body, visual: [], answers, unconfirmed
+                    test_command: if made is .Some(_) && command != s.t.test_command { command } else { "" }
+                }
             }
             _ => {
                 let since = work_since(s.w, s.t)?
@@ -489,6 +530,10 @@ priv fn Session.submit(mut s: Session, config: Settings, call: ToolCall) -> Did 
         if !sub.test_command.is_empty() {
             let base = catch_up(s.t)?
             s.t = record_quiet(s.device, base, s.me, .TestCommandChanged { test_command: sub.test_command.clone() }) ?? catch_up(base)?
+        }
+        if !sub.unconfirmed.is_empty() {
+            let base = catch_up(s.t)?
+            s.t = record_quiet(s.device, base.clone(), hades.core.engine(), .TestsUnconfirmed { commit: base.head.clone(), reason: sub.unconfirmed.clone() }) ?? catch_up(base)?
         }
         .Over
     } catch {
@@ -603,8 +648,7 @@ priv fn Session.apply_child_done(mut s: Session, d: ChildDone) -> bool needs { s
     true
 }
 
-priv fn Session.collect_children(mut s: Session, config: Settings) -> ChildNews needs { sql.Db, Crew, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError } {
-    let _ = config
+priv fn Session.collect_children(mut s: Session, config: Settings, a: Agent) -> ChildNews needs { sql.Db, Crew, std.sys.Clock, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError } {
     for d in Crew.take_done(s.id.clone()) {
         if !s.apply_child_done(d)? { return .Over }
     }
@@ -618,7 +662,7 @@ priv fn Session.collect_children(mut s: Session, config: Settings) -> ChildNews 
         } else { c.text.clone() }
         let desc = std.text.replace(c.description.clone(), "\"", "'")
         let msg = "<background-result kind=\"subagent\" session=\"${c.session}\" state=\"$state\" description=\"$desc\">\n$body\n</background-result>"
-        s.hear(msg)
+        s.hear(config, a, msg)
         s.children[i].noticed = true
         told = true
     }
@@ -763,9 +807,13 @@ priv fn Session.use_tool(mut s: Session, config: Settings, a: Agent, call: ToolC
 /// The files a change tool is about to write.
 priv fn tool_files(call: ToolCall) -> Vec<str> {
     try {
-        if call.name == "patch" { return [f.path.clone() for f in std.json.decode<PatchArgs>(call.input)?.files] }
+        if call.name == "patch" {
+            let a = decode_patch_args(call.input) ?? return []
+            return [f.path.clone() for f in a.files]
+        }
         if call.name == "write_file" { return [std.json.decode<WriteArgs>(call.input)?.path.clone()] }
-        [std.json.decode<EditArgs>(call.input)?.path.clone()]
+        let a = decode_edit_args(call.input) ?? return []
+        [a.path.clone()]
     } catch { std.json.Bad { .. } => [] }
 }
 
@@ -810,7 +858,21 @@ priv fn Session.idle_calls_what(s: Session) -> str {
     if s.policy.worktree_writable { "without changing any files" } else { "without handing in the work" }
 }
 
-/// Counts tool calls and failures without progress, so an agent that circles waits for a person.
+/// Adds a short note to what the agent is told next.
+priv fn Session.nudge(mut s: Session, words: str) { s.pending_notes.push(words.clone()) }
+
+priv fn Session.nudge_tail() -> str {
+    " Do something different. If it cannot be done here, go on without it, hand in with `submit` and say what could not be done."
+}
+
+/// Output without the saved-output path line, so the same failing command still counts as the same.
+priv fn without_saved_path(output: str) -> str {
+    let at = std.text.rfind(output.clone(), "\n\nFull output: ") ?? output.len
+    output[0..at].clone()
+}
+
+/// Counts tool calls and failures without progress and tells the agent what to do differently when a mark
+/// is reached, starting that count again. Stops only for the same call failing 10 times without a file change.
 /// Returns why it should stop, or empty to go on.
 priv fn Session.note_tool(mut s: Session, c: ToolCall, output: str, failed: bool) -> str {
     if !failed && is_change_tool(c.name.clone()) {
@@ -820,18 +882,54 @@ priv fn Session.note_tool(mut s: Session, c: ToolCall, output: str, failed: bool
     s.idle_calls += 1
     if failed {
         s.idle_failures += 1
-        let sig = "${c.name}\n${c.input}\n$output"
-        if s.count_failure(sig) >= SAME_FAILURES {
-            return "The ${s.me.id} tried the same thing $SAME_FAILURES times, and it failed in the same way each time. Say what to do differently, then resume."
+        let sig = "${c.name}\n${c.input}\n${without_saved_path(output)}"
+        let same = s.count_failure(sig)
+        if same >= SAME_FAILURES_STOP {
+            return "The ${s.me.id} tried the same thing $SAME_FAILURES_STOP times, and it failed in the same way each time. Say what to do differently, then resume."
+        }
+        if same >= SAME_FAILURES && same % SAME_FAILURES == 0u64 {
+            s.nudge("You tried the same thing $SAME_FAILURES times and it failed in the same way.${Session.nudge_tail()}")
         }
         if s.idle_failures >= IDLE_FAILURES {
-            return "The ${s.me.id} had $IDLE_FAILURES failed tool calls ${s.idle_calls_what()}. Say what to do differently, then resume."
+            let what = s.idle_calls_what()
+            s.idle_failures = 0u64
+            s.nudge("You have had $IDLE_FAILURES failed tool calls $what.${Session.nudge_tail()}")
         }
     }
-    if s.idle_calls >= s.idle_calls_limit() {
-        return "The ${s.me.id} made ${s.idle_calls_limit()} tool calls ${s.idle_calls_what()}. Say what to do differently, then resume."
+    let limit = s.idle_calls_limit()
+    if s.idle_calls >= limit {
+        let what = s.idle_calls_what()
+        s.idle_calls = 0u64
+        s.nudge("You have made $limit tool calls $what.${Session.nudge_tail()}")
     }
     ""
+}
+
+/// Tells the agent when the token mark after its last file change is reached, and starts counting again.
+priv fn Session.note_tokens(mut s: Session) {
+    if s.changed && s.t.tokens >= s.progress_tokens + IDLE_TOKENS_AFTER_CHANGE {
+        s.progress_tokens = s.t.tokens
+        s.nudge("You have used $IDLE_TOKENS_AFTER_CHANGE tokens after your last file change without changing any files again.${Session.nudge_tail()}")
+    }
+}
+
+/// Remembers a file a tool call read or changed, for summaries.
+priv fn Session.remember_read(mut s: Session, path: str) {
+    if !path.is_empty() && !s.files_read.contains(path.clone()) { s.files_read.push(path.clone()) }
+}
+
+priv fn Session.remember_changed(mut s: Session, path: str) {
+    if !path.is_empty() && !s.files_changed.contains(path.clone()) { s.files_changed.push(path.clone()) }
+}
+
+priv fn Session.note_call(mut s: Session, call: ToolCall) {
+    if call.name == "read_file" {
+        if tool_path(call.input.clone()) is .Some(path) { s.remember_read(path.clone()) }
+        return
+    }
+    if is_change_tool(call.name.clone()) {
+        for path in tool_files(call) { s.remember_changed(path.clone()) }
+    }
 }
 
 /// Runs the reply's tools in order. Returns `false` once the session is over.
@@ -842,20 +940,23 @@ priv fn Session.use_tools(mut s: Session, config: Settings, a: Agent, calls: Vec
         match s.use_tool(config, a, c.clone())? {
             .Over => return false
             .Result { output, failed, picture } => {
+                if !failed { s.note_call(c.clone()) }
                 let safe = without_keys(config, output)
-                if !s.log(.ToolFinished { call_id: c.id.clone(), output: shorten(safe, CLIP_HALF), failed })? { return false }
+                let shown = if c.name == "read_file" { safe.clone() } else { shorten(safe.clone(), SHOWN_HALF) }
+                if !s.log(.ToolFinished { call_id: c.id.clone(), output: shorten(safe.clone(), CLIP_HALF), failed })? { return false }
                 let stop = s.note_tool(c, output, failed)
                 if !stop.is_empty() {
                     s.stop(config, stop)?
                     return false
                 }
-                results.push(ToolResult { call_id: c.id.clone(), output: shorten(safe, SHOWN_HALF), failed, picture })
+                results.push(ToolResult { call_id: c.id.clone(), output: shown, failed, picture })
             }
         }
     }
+    s.note_tokens()
     let note = s.news()
-    let plain = plain_results(results, note)
-    s.talk.push(Spoken { turn: .Results { results: move results, note }, plain })
+    let plain = plain_results(results.clone(), note.clone())
+    add_spoken(mut s, config.clone(), a.clone(), Spoken { turn: .Results { results: move results, note }, plain })
     true
 }
 
@@ -896,9 +997,9 @@ priv fn Session.drop_pictures(mut s: Session, note: str) {
                 let had = results.any { r => !r.picture.is_empty() }
                 let clean: Vec<ToolResult> = [ToolResult { call_id: r.call_id.clone(), output: r.output.clone(), failed: r.failed, picture: "" } for r in results]
                 let merged = if had && !old.is_empty() { "${old}\n$note" } else if had { note.clone() } else { old }
-                kept.push(Spoken { turn: .Results { results: move clean, note: merged }, plain })
+                kept.push(Spoken { turn: .Results { results: move clean, note: merged }, plain, calls: x.calls.clone() })
             }
-            other => kept.push(Spoken { turn: other, plain })
+            other => kept.push(Spoken { turn: other, plain, calls: x.calls.clone() })
         }
     }
     s.talk = move kept
@@ -908,11 +1009,17 @@ priv fn Session.drop_pictures(mut s: Session, note: str) {
 priv fn Session.ask(mut s: Session, a: Agent, tools: Vec<ToolSpec>, system: str, on_text: LiveText -> ()) -> Reply needs { Model, sql.Db, std.sys.Clock } fails { ModelError, std.sys.IoError } {
     let next_look: u64 = 0
     let now = s.t.clone()
-    let first = Request { system: system.clone(), tools: tools.clone(), turns: [x.turn.clone() for x in s.talk], session: s.id.clone() }
+    let first = Request { system: system.clone(), tools: tools.clone(), turns: [x.turn.clone() for x in s.talk], session: s.talk_session.clone() }
     try {
-        Model.ask(a.model, first, on_text, { => still_running(now, mut next_look) })?
+        let r = Model.ask(a.model, first, on_text, { => still_running(now, mut next_look) })?;
+        continue_accepted(mut s);
+        r
     } catch {
         ModelError.Rejected { status, detail } => {
+            if s.continue_pending && saved_refusal(status, detail.clone()) {
+                s.continue_refused = true
+                fail .Rejected { status: status, detail: detail }
+            }
             if s.no_pictures || status < 400 || status >= 500 || !s.has_pictures() {
                 fail .Rejected { status: status, detail: detail }
             }
@@ -920,45 +1027,81 @@ priv fn Session.ask(mut s: Session, a: Agent, tools: Vec<ToolSpec>, system: str,
             s.drop_pictures(NO_PICTURES_NOTE)
             let next_retry: u64 = 0
             let again = s.t.clone()
-            let second = Request { system: system.clone(), tools: tools.clone(), turns: [x.turn.clone() for x in s.talk], session: s.id.clone() }
-            Model.ask(a.model, second, on_text, { => still_running(again, mut next_retry) })?
+            let second = Request { system: system.clone(), tools: tools.clone(), turns: [x.turn.clone() for x in s.talk], session: s.talk_session.clone() }
+            let r = Model.ask(a.model, second, on_text, { => still_running(again, mut next_retry) })?;
+            continue_accepted(mut s);
+            r
         }
         _ => ?
     }
 }
 
 /// Adds something the agent is told.
-priv fn Session.hear(mut s: Session, words: str) { s.talk.push(Spoken { turn: .User(words.clone()), plain: words.clone() }) }
+priv fn Session.hear(mut s: Session, config: Settings, a: Agent, words: str) needs { std.sys.Fs } {
+    add_spoken(mut s, config, a, Spoken { turn: .User(words.clone()), plain: words.clone() })
+}
+
+/// Whether the provider's raw turn can be sent back as it stands.
+priv fn cutoff_raw_safe(api: Api, raw: str) -> bool {
+    let text = raw.trim()
+    if text.is_empty() { return false }
+    if api is .Responses { return json_ok("[${raw}]".clone()) }
+    json_ok(raw)
+}
+
+/// Whether a cut-off reply means the conversation was too full to go on, or gave nothing at all.
+priv fn context_cutoff(r: Reply) -> bool {
+    if !(r.stop is .CutOff) { return false }
+    let why = std.text.lower(r.cut.clone())
+    if why.contains("model_context_window_exceeded") || why.contains("context_length") || why.contains("context_window") { return true }
+    if r.raw.contains("model_context_window_exceeded") { return true }
+    r.output_tokens == 0u64 && r.text.trim().is_empty() && r.calls.is_empty()
+}
+
+/// Tells the agent which cut-off calls were not run, without running any of them.
+priv fn cut_off_results(calls: Vec<ToolCall>) -> Vec<ToolResult> {
+    let results: Vec<ToolResult> = []
+    for c in calls {
+        results.push(ToolResult {
+            call_id: c.id.clone()
+            output: "Tool call `${c.name}` was not executed: the response hit the output limit, so its arguments may be incomplete; call it again with complete arguments."
+            failed: true
+        })
+    }
+    results
+}
 
 /// Turns the older part of the conversation into a summary by the same model. Returns `false` and
 /// changes nothing if there is no older part or no summary came.
-priv fn Session.sum_up(mut s: Session, config: Settings, a: Agent) -> bool needs { Model, sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError, ModelError, std.sys.IoError } {
+priv fn Session.sum_up(mut s: Session, config: Settings, a: Agent) -> bool needs { Model, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, ModelError, std.sys.IoError } {
     let from = newest_from(s.talk)
     if from == 0 { return false }
     let next_look: u64 = 0
     let now = s.t.clone()
     let r = try {
-        Model.ask(a.model, Request { system: SUMMARY_SYSTEM.clone(), tools: [], turns: [.User(older_part(s.summary, s.talk, from))], session: s.id.clone() }, { _ => () }, { => still_running(now, mut next_look) })?
+        Model.ask(a.model, Request { system: SUMMARY_SYSTEM.clone(), tools: [], turns: [.User(older_part(s.summary, s.talk, from))], session: s.talk_session.clone() }, { _ => () }, { => still_running(now, mut next_look) })?
     } catch {
         ModelError.Rejected { .. } => return false
         _ => ?
     }
     if !s.log(.TokensUsed { input: r.input_tokens, output: r.output_tokens })? { fail ModelError.Stopped }
     if !(r.stop is .Done) || r.text.trim().is_empty() { return false }
-    s.summary = without_keys(config, r.text.trim())
+    let base = without_keys(config, r.text.trim())
+    s.summary = with_file_ops(base, s.files_read.clone(), s.files_changed.clone())
     // The task's own words come from the log again, with every message from a person in full.
     s.told = s.t.notes.len()
     let first = opening_after(without_keys(config, opening(s.t, s.extra)), s.summary)
     let kept: Vec<Spoken> = [Spoken { turn: .User(first.clone()), plain: first }]
-    for i in from..s.talk.len() { kept.push(Spoken { turn: s.talk[i].turn.clone(), plain: s.talk[i].plain.clone() }) }
+    for i in from..s.talk.len() { kept.push(Spoken { turn: s.talk[i].turn.clone(), plain: s.talk[i].plain.clone(), calls: s.talk[i].calls.clone() }) }
     s.talk = move kept
     s.held = 0
+    save_all(mut s, config, a)
     true
 }
 
 /// Asks for the next reply. Sums up first when the conversation is long, and also when the model
 /// says that it cannot hold all of it.
-priv fn Session.reply(mut s: Session, config: Settings, a: Agent, tools: Vec<ToolSpec>, system: str, on_text: LiveText -> ()) -> Reply needs { Model, sql.Db, std.sys.Clock } fails { sql.Error, StoreError, hades.core.RuleError, ModelError, std.sys.IoError } {
+priv fn Session.reply(mut s: Session, config: Settings, a: Agent, tools: Vec<ToolSpec>, system: str, on_text: LiveText -> ()) -> Reply needs { Model, sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error, StoreError, hades.core.RuleError, ModelError, std.sys.IoError } {
     if s.held >= s.sum_from { s.sum_from = if s.sum_up(config, a)? { SUMMARY_FROM } else { s.held + SUMMARY_AGAIN } }
     try { s.ask(a, tools, system, on_text)? } catch {
         ModelError.Rejected { status, detail } => {
@@ -975,10 +1118,23 @@ priv fn Session.reply(mut s: Session, config: Settings, a: Agent, tools: Vec<Too
 
 /// One request and what follows from it. Returns `false` once the session is over.
 priv fn Session.turn(mut s: Session, config: Settings, a: Agent, system: str, on_text: LiveText -> ()) -> bool needs { Working } fails { sql.Error, StoreError, hades.core.RuleError, ModelError, std.sys.IoError, SandboxError } {
-    let _ = s.refresh_global_rules(config.clone())
-    if s.collect_children(config.clone())? is .Over { return false }
-    let tools = s.tools(config)
-    let r = s.reply(config, a, tools, system, on_text)?
+    let _ = s.refresh_global_rules(config.clone(), a.clone())
+    if s.collect_children(config.clone(), a.clone())? is .Over { return false }
+    let tools = s.tools(config.clone())
+    let r = try { s.reply(config.clone(), a.clone(), tools.clone(), system.clone(), on_text)? } catch {
+        ModelError.Rejected { status, detail } => {
+            if !s.continue_refused { fail ModelError.Rejected { status: status, detail: detail } }
+            begin_again_fresh(mut s, config.clone(), a.clone())
+            s.reply(config.clone(), a.clone(), tools.clone(), system.clone(), on_text)?
+        }
+        _ => ?
+    }
+    let r = if context_cutoff(r.clone()) && s.sum_up(config.clone(), a.clone())? {
+        // The conversation was full. Count this reply, sum up the older part, then ask again once.
+        if !s.log(.TokensUsed { input: r.input_tokens, output: r.output_tokens })? { return false }
+        if !r.text.trim().is_empty() && !s.log(.MessageSent(without_keys(config.clone(), r.text.clone())))? { return false }
+        s.reply(config, a, tools, system, on_text)?
+    } else { r }
     s.held = r.held
     if !s.log(.TokensUsed { input: r.input_tokens, output: r.output_tokens })? { return false }
     if !r.text.trim().is_empty() && !s.log(.MessageSent(without_keys(config, r.text)))? { return false }
@@ -987,39 +1143,53 @@ priv fn Session.turn(mut s: Session, config: Settings, a: Agent, system: str, on
             s.stop(config, "The model declined to go on: ${r.text}")?
             false
         }
-        // Its last tool call may be incomplete, so the whole reply is dropped.
         .CutOff => {
-            let words = "Your last reply was too long and was dropped. Do less in one reply.\n${s.news()}".trim()
-            s.hear(words)
+            s.note_tokens()
+            if !r.calls.is_empty() && cutoff_raw_safe(a.model.api, r.raw.clone()) {
+                // Keep the reply and answer every call with a failure. Never run a cut-off call.
+                add_spoken(mut s, config.clone(), a.clone(), Spoken { turn: .Model(r.raw.clone()), plain: plain_calls(r.clone()), calls: r.calls.clone() })
+                let results = cut_off_results(r.calls.clone())
+                let note = s.news()
+                let plain = plain_results(results.clone(), note.clone())
+                add_spoken(mut s, config.clone(), a.clone(), Spoken { turn: .Results { results, note }, plain })
+            } else if r.calls.is_empty() && !r.text.trim().is_empty() && cutoff_raw_safe(a.model.api, r.raw.clone()) {
+                add_spoken(mut s, config.clone(), a.clone(), Spoken { turn: .Model(r.raw.clone()), plain: plain_calls(r.clone()) })
+                let words = "Your last reply was too long and was cut off. Do less in one reply.\n${s.news()}".trim()
+                s.hear(config.clone(), a.clone(), words)
+            } else {
+                // No call can be matched, or the raw turn cannot be sent back safely; drop it as before.
+                let words = "Your last reply was too long and was dropped. Do less in one reply.\n${s.news()}".trim()
+                s.hear(config.clone(), a.clone(), words)
+            }
             true
         }
         .Tools => {
-            s.talk.push(Spoken { turn: .Model(r.raw.clone()), plain: plain_calls(r) })
+            let plain = plain_calls(r.clone())
+            add_spoken(mut s, config.clone(), a.clone(), Spoken { turn: .Model(r.raw.clone()), plain, calls: r.calls.clone() })
             s.use_tools(config, a, r.calls)?
         }
         .Done => {
-            if !r.text.trim().is_empty() { s.talk.push(Spoken { turn: .Model(r.raw.clone()), plain: plain_calls(r) }) }
+            if !r.text.trim().is_empty() {
+                let plain = plain_calls(r.clone())
+                add_spoken(mut s, config.clone(), a.clone(), Spoken { turn: .Model(r.raw.clone()), plain })
+            }
+            s.note_tokens()
             let news = s.news()
-            s.hear(if news.is_empty() { "Go on, or call `submit` if you are done." } else { news })
+            s.hear(config.clone(), a.clone(), if news.is_empty() { "Go on, or call `submit` if you are done." } else { news })
             true
         }
     }
-    if !keep { return false }
-    if s.changed && s.t.tokens >= s.progress_tokens + IDLE_TOKENS_AFTER_CHANGE {
-        s.stop(config, "The ${s.me.id} used $IDLE_TOKENS_AFTER_CHANGE tokens after its last file change without changing any files again. Say what to do differently, then resume.")?
-        return false
-    }
-    true
+    keep
 }
 
-priv fn Session.refresh_global_rules(mut s: Session, config: Settings) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+priv fn Session.refresh_global_rules(mut s: Session, config: Settings, a: Agent) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let now = global_rules_text()
     if now == s.global_rules { return false }
     s.global_rules = now
     let full = without_keys(config.clone(), rules_bundle(s.w.clone(), s.t.clone(), config.instructions.clone()))
     if full == s.rules_text { return false }
     s.rules_text = full.clone()
-    s.hear("Global instructions changed while this session was open. The current instructions are:\n$full")
+    s.hear(config, a, "Global instructions changed while this session was open. The current instructions are:\n$full")
     true
 }
 
@@ -1031,7 +1201,6 @@ struct HarnessReply {
     session: str = ""
     error: str = ""
     stopped: bool = false
-    limit_hit: bool = false
 }
 
 priv fn Session.harness_contract(s: Session, config: Settings) -> str {
@@ -1058,7 +1227,7 @@ priv fn task_limit_words(config: Settings) -> str { "This task reached its limit
 
 /// Which token limit stops this session now, as the sentence for the person, or empty.
 priv fn Session.limit_reached(s: Session, config: Settings) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    if config.limits.tokens > 0 && s.t.tokens >= config.limits.tokens { return task_limit_words(config) }
+    if !hades.core.outside_harness(config.harness.clone()) && config.limits.tokens > 0 && s.t.tokens >= config.limits.tokens { return task_limit_words(config) }
     if day_stops(s.t.id, config.day_tokens)? { day_limit_words(config.day_tokens) } else { "" }
 }
 
@@ -1067,10 +1236,144 @@ priv const HAND_IN_FIXES: u64 = 2
 /// How much of each end of a refused answer the program sees again.
 priv const REFUSED_HALF: u64 = 32_768
 
+/// Waits before trying again after a passing error in an outside program.
+priv const OUTSIDE_RETRY_S: [u64; 3] = [5, 15, 45]
+
 /// Why Hades did not take an outside program's answer, and the answer.
 priv struct Refusal { why: str, answer: str }
 
 priv fn harness_name(harness: str) -> str { match harness { "codex" => "Codex", "pi" => "Pi", _ => "OpenCode" } }
+
+/// Whether a token is one of the passing HTTP status codes, apart from longer numbers or words.
+priv fn has_status_code(low: str, code: str) -> bool {
+    let bytes: [u8] = low
+    let want: [u8] = code
+    if bytes.len < want.len { return false }
+    let at = 0u64
+    while at + want.len <= bytes.len {
+        let same = true
+        for j in 0..want.len {
+            if bytes[at + j] != want[j] { same = false; break }
+        }
+        if same {
+            let before = at == 0u64 || !((bytes[at - 1u64] >= 97u8 && bytes[at - 1u64] <= 122u8) || (bytes[at - 1u64] >= 48u8 && bytes[at - 1u64] <= 57u8))
+            let after_at = at + want.len
+            let after = after_at >= bytes.len || !((bytes[after_at] >= 97u8 && bytes[after_at] <= 122u8) || (bytes[after_at] >= 48u8 && bytes[after_at] <= 57u8))
+            if before && after { return true }
+        }
+        at += 1u64
+    }
+    false
+}
+
+/// A passing error: a dropped connection, an overloaded provider or a rate limit. A used-up plan, a
+/// refused login or an unknown model never passes. The list of words follows Pi's `retry.ts`.
+priv fn passing_error(error: str) -> bool {
+    let raw = error.trim().clone()
+    if raw.is_empty() || non_retryable_limit(raw.clone()) { return false }
+    let low = std.text.lower(raw)
+    for words in [
+        "overloaded", "server_busy", "servers are currently busy", "currently experiencing high demand",
+        "model is at capacity", "admission ceiling", "rate limit", "rate-limit", "rate_limit", "ratelimit",
+        "too many requests", "throttling error", "rate increased too quickly", "service unavailable",
+        "service is unavailable", "service temporarily unavailable", "service is temporarily unavailable",
+        "temporarily unavailable", "provider returned error", "provider returned an error", "provider returned an empty response",
+        "stopped before completing the response", "api_error", "exceeded request buffer limit while retrying upstream",
+        "unable to forward upstream", "upstream request failed", "upstream_stream_read_error", "stream was interrupted",
+        "http/2 stream failed", "upstream sse stream failed", "connection error", "connection_error", "connection refused",
+        "connection lost", "connection closed", "connection reset", "reset before headers",
+        "socket hang up", "socket connection was closed", "other side closed", "fetch failed", "getaddrinfo",
+        "enotfound", "eai_again", "econnreset", "econnaborted", "econnrefused", "etimedout", "epipe", "upstream connect",
+        "timed out", "timeout", "terminated", "ended without", "stream ended before", "stream closed before",
+        "stream disconnected before completion", "response before it was complete", "cut short after the reply",
+        "reported a failure while generating", "pending stream has been canceled", "retry delay", "you can retry your request",
+        "try your request again", "please retry your request", "repeat the request later", "resourceexhausted",
+        "subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable", "schema_enforcement_failed",
+        "websocket closed", "websocket error", "websocket connection limit", "http2 request did not get a response",
+        "provider finish_reason: error", "provider stopped with: error", "provider stopped with: malformed_response",
+    ] {
+        if low.contains(words) { return true }
+    }
+    for code in ["429", "500", "502", "503", "504", "520", "524", "525"] {
+        if has_status_code(low.clone(), code.clone()) { return true }
+    }
+    false
+}
+
+/// The exact unknown-session words of the two installed programs:
+/// - OpenCode 2.7.0: `Session not found: <id>` (from `opencode --standalone session export <id>`).
+///   `opencode run --session <missing>` creates a new session instead and prints no error.
+/// - Pi 1.10.0: `Warning: No project session found with id '<id>'; creating a new session with that id.`
+priv fn session_open_error(error: str) -> bool {
+    let low = std.text.lower(error)
+    low.contains("session not found") || low.contains("no project session found with id")
+}
+
+priv fn talk_exists(harness: str, folder: str, session: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if harness == "opencode" { opencode_session_exists(folder.clone(), session.clone()) }
+    else if harness == "pi" { pi_session_exists(folder.clone(), session.clone()) }
+    else { false }
+}
+
+priv fn outside_retry_seconds(attempt: u64) -> u64 needs { std.sys.Env } {
+    let given = (std.sys.Env.var("HADES_TEST_RETRY_S") ?? "").trim().clone()
+    if !given.is_empty() { return std.text.parse_u64(given) ?? 0u64 }
+    OUTSIDE_RETRY_S[attempt]
+}
+
+/// Waits before another try, still listening for a person's stop. Returns false if one came.
+priv fn wait_retry(s: Session, attempt: u64, mut next_look: u64) -> bool needs { sql.Db, std.sys.Clock, std.sys.Env } {
+    let seconds = outside_retry_seconds(attempt)
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000u64
+    while std.sys.Clock.now() < until {
+        let now = s.t.clone()
+        if !still_running(now, mut next_look) { return false }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    let now = s.t.clone()
+    still_running(now, mut next_look)
+}
+
+/// Records a quiet line from Hades during a session, without ever stopping the work.
+priv fn Session.note_conversation(mut s: Session, body: hades.core.Body) needs { sql.Db, std.sys.Clock } {
+    match record_quiet(s.device.clone(), s.t.clone(), hades.core.engine(), body) {
+        .Some(next) => s.t = next,
+        .None => {}
+    }
+}
+
+priv fn Session.full_prompt(s: Session, config: Settings, system: str, again: str) -> str needs { std.sys.Clock } {
+    "$system
+
+${opening(s.t.clone(), s.extra.clone())}
+
+${s.harness_contract(config.clone())}$again"
+}
+
+/// What a continued conversation hears at the start of a run: the task as it stands now, without the
+/// system text, and the hand-in contract.
+priv fn Session.continue_prompt(s: Session, config: Settings) -> str needs { std.sys.Clock } {
+    "$CONTINUE_SENTENCE
+
+${opening(s.t.clone(), s.extra.clone())}
+
+${s.harness_contract(config.clone())}"
+}
+
+/// Inside one run, a refused hand-in gets only the refusal and the contract.
+priv fn Session.refusal_prompt(s: Session, config: Settings, again: str) -> str {
+    "${again.trim()}\n\n${s.harness_contract(config.clone())}"
+}
+
+/// Inside one run, a retry after a lost connection gets only the go-on line, any new messages from
+/// people, and the contract.
+priv fn Session.retry_prompt(s: Session, config: Settings, notes_from: u64) -> str {
+    let parts: Vec<str> = ["Continue where you stopped and hand in your work.".clone()]
+    if notes_from < s.t.notes.len() {
+        for i in notes_from..s.t.notes.len() { parts.push("Message from a person: ${s.t.notes[i]}") }
+    }
+    "${std.text.join(parts, "\n\n")}\n\n${s.harness_contract(config.clone())}"
+}
 
 /// Runs one station in an outside program. A refused answer goes back to it with the reason, as the built-in loop does.
 priv fn Session.run_external(mut s: Session, config: Settings, a: Agent, system: str, on_text: LiveText -> ()) needs { Working } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
@@ -1089,24 +1392,13 @@ priv fn Session.run_external(mut s: Session, config: Settings, a: Agent, system:
 /// The log, permissions, commits and station transitions stay in Hades. Gives a refusal the program can correct.
 priv fn Session.external_try(mut s: Session, config: Settings, a: Agent, system: str, again: str, on_text: LiveText -> ()) -> Option<Refusal> needs { Working } fails { sql.Error, StoreError, hades.core.RuleError, std.sys.IoError, SandboxError } {
     let harness = config.harness.clone()
-    let name = harness_name(harness)
-    let full = s.limit_reached(config)?
-    if !full.is_empty() { s.stop(config, full)?; return .None }
-    // What this run may use: the task's rest or the day's rest, whichever is less. 0 is no limit.
-    // ponytail: tasks at work at the same time each get the whole rest of the day, because a program's
-    // tokens are logged when it ends. Log them step by step if that overshoot matters.
-    let left = if config.limits.tokens > 0 { config.limits.tokens - s.t.tokens } else { 0u64 }
-    let limit_words = task_limit_words(config)
-    let used = used_today()?
-    if config.day_tokens > used && (left == 0u64 || config.day_tokens - used < left) {
-        left = config.day_tokens - used
-        limit_words = day_limit_words(config.day_tokens)
-    }
-    let prompt = "$system
-
-${opening(s.t.clone(), s.extra.clone())}
-
-${s.harness_contract(config.clone())}$again"
+    let name = harness_name(harness.clone())
+    let supported = harness == "opencode" || harness == "pi"
+    let model = a.model.model.trim().clone()
+    let effort = a.model.effort.trim().clone()
+    let folder = if supported { kept_folder(s.w.data_dir.clone(), s.t.id.clone(), s.t.station, harness.clone()) } else { "" }
+    let announce = again.trim().is_empty()
+    let review_fresh = s.t.station is .Review && announce
     let now = s.t.clone()
     let next_look: u64 = 0
     // These programs edit on their own, so Hades looks at what they changed every few seconds.
@@ -1114,55 +1406,147 @@ ${s.harness_contract(config.clone())}$again"
     let building = s.t.station is .Build
     let next_files = std.sys.Clock.now() + FILES_LOOK_NS
     let taken: Vec<FileClaim> = []
-    let r = if harness == "codex" {
-        let got = run_codex(CodexJob {
-            task_id: s.t.id.clone(), station: s.t.station, worktree: s.w.worktree.clone(), private_dir: s.w.private_dir.clone(),
-            prompt: prompt.clone(), model: a.model.model.clone(), effort: a.model.effort.clone(),
-            read_only: !(s.t.station is .Build), codex_path: config.codex_path.clone(),
-            timeout_ns: config.limits.command_ns * 3u64, token_limit: left, secrets: config.secrets(),
-        }, { x => show_talk(x, on_text) }, { => files_free(building, place, now, mut next_files, mut taken) && still_running(now, mut next_look) })
-        HarnessReply {
-            text: got.text, input_tokens: got.input_tokens, output_tokens: got.output_tokens, held: got.held,
-            session: got.session, error: got.error, stopped: got.stopped, limit_hit: got.limit_hit
+    let mode_continue = false
+    let short_retry = false
+    let session_for_run = ""
+    let attempt_again = again.clone()
+    let did_fallback = false
+    let did_began_again = false
+    let logged_continued = false
+    let retries: u64 = 0
+    let notes_seen: u64 = s.t.notes.len()
+    let final_text = ""
+    if supported && !review_fresh {
+        match read_kept(folder.clone()) {
+            .Some(rec) => {
+                if rec.program == harness && rec.model == model && rec.agent == a.id && !rec.session.trim().is_empty() {
+                    if talk_exists(harness.clone(), folder.clone(), rec.session.trim().clone()) {
+                        mode_continue = true
+                        session_for_run = rec.session.trim().clone()
+                    } else {
+                        clear_kept_station(s.w.data_dir.clone(), s.t.id.clone(), s.t.station)
+                        s.note_conversation(.ConversationBeganAgain)
+                        did_began_again = true
+                        did_fallback = true
+                    }
+                } else {
+                    clear_kept_station(s.w.data_dir.clone(), s.t.id.clone(), s.t.station)
+                }
+            }
+            .None => {}
         }
-    } else if harness == "pi" {
-        run_pi(PiJob {
-            worktree: s.w.worktree.clone(), prompt: prompt.clone(), model: a.model.model.clone(), effort: a.model.effort.clone(),
-            read_only: !(s.t.station is .Build), pi_path: config.pi_path.clone(),
-            timeout_ns: config.limits.command_ns * 3u64, token_limit: left, secrets: config.secrets(),
-        }, { x => show_talk(x, on_text) }, { => files_free(building, place, now, mut next_files, mut taken) && still_running(now, mut next_look) })
-    } else {
-        let got = run_opencode(OpenCodeJob {
-            task_id: s.t.id.clone(), station: s.t.station, worktree: s.w.worktree.clone(), private_dir: s.w.private_dir.clone(),
-            prompt: prompt.clone(), model: a.model.model.clone(), effort: a.model.effort.clone(), read_only: !(s.t.station is .Build),
-            opencode_path: config.opencode_path.clone(), toolchains: config.toolchains.clone(), timeout_ns: config.limits.command_ns * 3u64,
-            token_limit: left, secrets: config.secrets(),
-        }, { x => show_talk(x, on_text) }, { => files_free(building, place, now, mut next_files, mut taken) && still_running(now, mut next_look) })
-        HarnessReply {
-            text: got.text, input_tokens: got.input_tokens, output_tokens: got.output_tokens, held: got.held,
-            session: got.session, error: got.error, stopped: got.stopped, limit_hit: got.limit_hit
+    }
+    loop {
+        if supported && !mode_continue { clear_kept_station(s.w.data_dir.clone(), s.t.id.clone(), s.t.station) }
+        let refusal_turn = !attempt_again.trim().is_empty()
+        let prompt = if !mode_continue {
+            s.full_prompt(config.clone(), system.clone(), attempt_again.clone())
+        } else if refusal_turn {
+            s.refusal_prompt(config.clone(), attempt_again.clone())
+        } else if short_retry {
+            s.retry_prompt(config.clone(), notes_seen)
+        } else {
+            s.continue_prompt(config.clone())
         }
+        if !refusal_turn { notes_seen = s.t.notes.len() }
+        let before_files = if building { touched_files(s.w) ?? [] } else { [] }
+        let r = if harness == "codex" {
+            let got = run_codex(CodexJob {
+                task_id: s.t.id.clone(), station: s.t.station, worktree: s.w.worktree.clone(), private_dir: s.w.private_dir.clone(),
+                prompt: prompt.clone(), model: a.model.model.clone(), effort: a.model.effort.clone(),
+                read_only: !(s.t.station is .Build), codex_path: config.codex_path.clone(),
+                timeout_ns: config.limits.command_ns * 3u64, secrets: config.secrets(),
+            }, { x => show_talk(x, on_text) }, { => files_free(building, place.clone(), now.clone(), mut next_files, mut taken) && still_running(now.clone(), mut next_look) })
+            HarnessReply {
+                text: got.text, input_tokens: got.input_tokens, output_tokens: got.output_tokens, held: got.held,
+                session: got.session, error: got.error, stopped: got.stopped
+            }
+        } else if harness == "pi" {
+            run_pi(PiJob {
+                data_dir: s.w.data_dir.clone(), task_id: s.t.id.clone(), private_dir: s.w.private_dir.clone(), station: s.t.station,
+                resume: if mode_continue { session_for_run.clone() } else { "".clone() },
+                worktree: s.w.worktree.clone(), prompt: prompt.clone(), model: a.model.model.clone(), effort: a.model.effort.clone(),
+                read_only: !(s.t.station is .Build), pi_path: config.pi_path.clone(),
+                timeout_ns: config.limits.command_ns * 3u64, secrets: config.secrets(),
+            }, { x => show_talk(x, on_text) }, { => files_free(building, place.clone(), now.clone(), mut next_files, mut taken) && still_running(now.clone(), mut next_look) })
+        } else {
+            let got = run_opencode(OpenCodeJob {
+                task_id: s.t.id.clone(), station: s.t.station, worktree: s.w.worktree.clone(),
+                data_dir: s.w.data_dir.clone(), private_dir: s.w.private_dir.clone(),
+                prompt: prompt.clone(), model: a.model.model.clone(), effort: a.model.effort.clone(),
+                resume: if mode_continue { session_for_run.clone() } else { "".clone() },
+                read_only: !(s.t.station is .Build),
+                opencode_path: config.opencode_path.clone(), toolchains: config.toolchains.clone(), timeout_ns: config.limits.command_ns * 3u64,
+                secrets: config.secrets(),
+            }, { x => show_talk(x, on_text) }, { => files_free(building, place.clone(), now.clone(), mut next_files, mut taken) && still_running(now.clone(), mut next_look) })
+            HarnessReply {
+                text: got.text, input_tokens: got.input_tokens, output_tokens: got.output_tokens, held: got.held,
+                session: got.session, error: got.error, stopped: got.stopped
+            }
+        }
+        final_text = r.text.trim().clone()
+        let got_session = if !r.session.trim().is_empty() {
+            r.session.trim().clone()
+        } else if mode_continue { session_for_run.clone() } else { "".clone() }
+        if supported && !got_session.is_empty() {
+            let _ = write_kept(folder.clone(), KeptTalk { program: harness.clone(), model: model.clone(), effort: effort.clone(), agent: a.id.clone(), session: got_session.clone() })
+        }
+        s.t = catch_up(s.t) ?? s.t.clone()
+        if r.input_tokens > 0u64 || r.output_tokens > 0u64 {
+            if !s.log(.TokensUsed { input: r.input_tokens, output: r.output_tokens })? { return .None }
+        }
+        if mode_continue && !r.stopped && !r.error.is_empty() && !passing_error(r.error.clone()) && session_open_error(r.error.clone()) && !did_fallback {
+            clear_kept_station(s.w.data_dir.clone(), s.t.id.clone(), s.t.station)
+            if !did_began_again { s.note_conversation(.ConversationBeganAgain); did_began_again = true }
+            did_fallback = true
+            mode_continue = false
+            short_retry = false
+            session_for_run = "".clone()
+            attempt_again = again.clone()
+            continue
+        }
+        if mode_continue && announce && !logged_continued {
+            s.note_conversation(.ConversationContinued)
+            logged_continued = true
+        }
+        if !r.stopped && !r.error.is_empty() {
+            if supported && passing_error(r.error.clone()) && retries < 3u64 {
+                let can_continue = !got_session.is_empty() && talk_exists(harness.clone(), folder.clone(), got_session.clone())
+                let after_files = if building { touched_files(s.w) ?? [] } else { [] }
+                let can_retry_fresh = !can_continue && after_files == before_files
+                if can_continue || can_retry_fresh {
+                    if !wait_retry(s.clone(), retries, mut next_look) {
+                        s.t = catch_up(s.t) ?? s.t.clone()
+                        return .None
+                    }
+                    retries += 1u64
+                    if can_continue {
+                        mode_continue = true
+                        short_retry = true
+                        session_for_run = got_session.clone()
+                        attempt_again = "".clone()
+                    } else {
+                        mode_continue = false
+                        short_retry = false
+                        session_for_run = "".clone()
+                        attempt_again = again.clone()
+                    }
+                    continue
+                }
+            }
+            if s.is_live() { s.stop(config.clone(), "${name}: ${r.error}")? }
+            return .None
+        }
+        if r.stopped {
+            let _ = s.wait_for(taken.clone())?
+            return .None
+        }
+        if !(s.t.status is .Running) { return .None }
+        break
     }
-    s.t = catch_up(s.t) ?? s.t.clone()
-    if r.input_tokens > 0u64 || r.output_tokens > 0u64 {
-        if !s.log(.TokensUsed { input: r.input_tokens, output: r.output_tokens })? { return .None }
-    }
-    if r.limit_hit {
-        if s.is_live() { s.stop(config, limit_words)? }
-        return .None
-    }
-    if !r.stopped && !r.error.is_empty() {
-        if s.is_live() { s.stop(config, "${name}: ${r.error}")? }
-        return .None
-    }
-    if r.stopped {
-        let _ = s.wait_for(taken)?
-        return .None
-    }
-    if !(s.t.status is .Running) { return .None }
     // Done before the last look: whatever it changed and nobody has is its own.
     if building { let _ = claim_files(s.t, touched_files(s.w) ?? [], true)? }
-    let text = r.text.trim().clone()
+    let text = final_text.clone()
     // The final answer is the station's submission, not talk. `submit` records it below and
     // the session shows it as the usual hand-in line, so the raw JSON never enters the log.
     let input = ""
@@ -1195,7 +1579,14 @@ priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveTex
         let all = changes(s.w, base.clone())?
         let files: Vec<str> = ["- ${c.path} (${c.kind})" for c in all]
         let tests: Vec<str> = ["- ${c.path} (${c.kind})" for c in weakened_tests(all)]
-        "${listed("Existing tests this change edits or deletes:", tests)}${listed("Every changed file:", files)}\n\nThe change:\n${shorten(without_keys(config, diff_text(s.w, base)?), DIFF_HALF)}${without_keys(config, command_words(s.t)?)}${round_words(s.t)}"
+        let unconfirmed = if s.t.unconfirmed.is_empty() { "" } else {
+            let output = match last_failure(s.t.id)? {
+                .Some(o) => without_keys(config.clone(), shorten(o, TEST_HALF))
+                .None => ""
+            }
+            unconfirmed_note(s.t.unconfirmed.clone(), output)
+        }
+        "${listed("Existing tests this change edits or deletes:", tests)}${listed("Every changed file:", files)}\n\nThe change:\n${shorten(without_keys(config, diff_text(s.w, base)?), DIFF_HALF)}${without_keys(config, command_words(s.t)?)}${round_words(s.t)}$unconfirmed"
     } else {
         let failure = if s.t.station is .Build { without_keys(config, failure_words(s.t)?) } else { "" }
         let changed = if s.t.station is .Build { without_keys(config, command_words(s.t)?) } else { "" }
@@ -1206,7 +1597,7 @@ priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveTex
     s.global_rules = global_rules_text()
     s.rules_text = without_keys(config.clone(), rules_bundle(s.w.clone(), s.t.clone(), config.instructions.clone()))
     s.skills = project_skills(s.w, s.t)
-    s.hear(without_keys(config, opening(s.t, s.extra)))
+    let opened = without_keys(config.clone(), opening(s.t.clone(), s.extra.clone()))
     let designer_built = s.t.authors.any { x => x.kind is .Agent && hades.core.job_of(x.id) == DESIGNER_ID }
     let lead = if config.harness == "codex" { CODEX_COMMON } else if config.harness == "opencode" { OPENCODE_COMMON } else if config.harness == "pi" { std.text.replace(OPENCODE_COMMON, "OpenCode", "Pi") } else { COMMON }
     let outside = hades.core.outside_harness(config.harness.clone())
@@ -1219,6 +1610,34 @@ priv fn Session.run(mut s: Session, config: Settings, a: Agent, on_text: LiveTex
     if outside {
         s.run_external(config, a, system, on_text)?
         return
+    }
+    let folder = if s.w.data_dir.trim().is_empty() { "" } else { kept_folder(s.w.data_dir.clone(), s.t.id.clone(), s.t.station, HADES_PROGRAM) }
+    let continued = false
+    if !(s.t.station is .Review) && !folder.is_empty() {
+        match load_kept_session(folder.clone(), a.clone()) {
+            .Ok(saved) => {
+                adopt_kept(mut s, config.clone(), a.clone(), folder.clone(), saved)
+                s.told = s.t.notes.len()
+                s.hear(config.clone(), a.clone(), "$CONTINUE_SENTENCE\n\n$opened")
+                continued = true
+            }
+            .Damaged => {
+                clear_kept_folder(folder.clone())
+                s.note_conversation(.ConversationBeganAgain)
+            }
+            .Mismatch => { clear_kept_folder(folder.clone()) }
+            .None => {}
+        }
+    }
+    if !continued {
+        s.kept_folder = folder.clone()
+        s.talk_session = fresh_talk_session()
+        if !folder.is_empty() {
+            clear_kept_folder(folder.clone())
+            s.kept_on = true
+        }
+        s.told = s.t.notes.len()
+        s.hear(config.clone(), a.clone(), opened)
     }
     // A turn budget is a batch, not the end of the work. Keep starting fresh batches while the
     // agent is still using tokens; only a token limit or a person stops it.
@@ -1250,7 +1669,7 @@ pub fn run_station(device: str, w: Workspace, known: hades.core.Task, config: Se
         let policy = SandboxPolicy { worktree_writable: t.station is .Build, ..policy_of(w, t, config.toolchains) }
         let running = record(device, t, me, .StationStarted(t.station))?
         let start_tokens = running.tokens
-        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, talk: [], extra: "", may_retest: false, summary: "", held: 0, sum_from: SUMMARY_FROM, pictures: 0, failure_keys: [], failure_counts: [], changed: false, idle_calls: 0, idle_failures: 0, progress_tokens: start_tokens, no_pictures: false, rules_text: "", global_rules: "", skills: [], rules_checked: [], children: [] }
+        let s = Session { device: device.clone(), id: "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}", w: w.clone(), me: me.clone(), station: t.station, policy, told: running.notes.len(), t: running, talk: [], extra: "", may_retest: false, summary: "", held: 0, sum_from: SUMMARY_FROM, pictures: 0, failure_keys: [], failure_counts: [], changed: false, idle_calls: 0, idle_failures: 0, progress_tokens: start_tokens, pending_notes: [], files_read: [], files_changed: [], no_pictures: false, rules_text: "", global_rules: "", skills: [], rules_checked: [], children: [], kept_folder: "", kept_on: false, continue_pending: false, continue_refused: false, talk_session: "" }
         let problem = try {
             s.run(config, a, on_text)?
             ""
@@ -1321,7 +1740,8 @@ pub fn drive_holding(
             continue
         }
         if t.station is .Test | .Merge {
-            let a = advance(device, w, t, config.toolchains, config.secrets(), config.limits.command_ns)?
+            let outside = hades.core.outside_harness(with_task_ai(config.clone(), t.clone()).harness)
+            let a = advance(device, w, t, config.toolchains, config.secrets(), config.limits.command_ns, outside)?
             if !a.waiting.is_empty() { return a }
             t = a.task
         } else {

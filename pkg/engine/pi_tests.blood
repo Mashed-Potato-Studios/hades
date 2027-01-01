@@ -44,8 +44,6 @@ test "Pi events give the last reply, the session and uncached token counts" {
         assert std.sys.Fs.read_text("$root/args.stdin")? == "- hello pi"
         let _ = run_pi(PiJob { read_only: false, ..job.clone() }, { _ => () }, { => true })
         assert std.sys.Fs.read_text("$root/args")?.contains("bash,edit,write")
-        let short = run_pi(PiJob { token_limit: 50u64, ..job.clone() }, { _ => () }, { => true })
-        assert short.limit_hit && short.input_tokens == 50u64
     }
 }
 
@@ -107,5 +105,178 @@ test "a Pi build station commits the worktree" {
         let done = run_station("dev", r.w, r.t, cfg, { _ => () })?
         assert done.head != r.t.head && done.tokens == 34u64
         assert git_read(r.w.place(), ["show", "${done.head}:opencode-built.txt"])? == "built by pi\n"
+    }
+}
+
+priv const PI_CONTINUE: str = r#"#!/bin/sh
+n=0
+if [ -f "@ARGS@.n" ]; then n=$(cat "@ARGS@.n"); fi
+n=$((n+1))
+echo "$n" > "@ARGS@.n"
+printf '%s\n' "$@" > "@ARGS@.$n"
+cat > "@ARGS@.$n.stdin"
+sid=""
+sdir=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--session-id" ]; then sid="$a"; fi
+    if [ "$prev" = "--session-dir" ]; then sdir="$a"; fi
+    prev="$a"
+done
+if [ -n "$sdir" ] && [ -n "$sid" ]; then
+    mkdir -p "$sdir"
+    if [ ! -f "$sdir/2027_$sid.jsonl" ]; then : > "$sdir/2027_$sid.jsonl"; fi
+fi
+if [ -f opencode-built.txt ]; then
+    printf 'second\n' >> opencode-built.txt
+    text='{\"summary\":\"Fixed.\"}'
+else
+    printf 'first\n' > opencode-built.txt
+    text='Built it.'
+fi
+printf '%s\n' '{"type":"session","version":3,"id":"'"$sid"'","cwd":"/x"}'
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"'"$text"'"}],"usage":{"input":30,"output":4,"cacheRead":0,"cacheWrite":0},"stopReason":"stop"}}'
+"#
+
+priv const PI_ERROR_THEN_OK: str = r#"#!/bin/sh
+n=0
+if [ -f "@ARGS@.n" ]; then n=$(cat "@ARGS@.n"); fi
+n=$((n+1))
+echo "$n" > "@ARGS@.n"
+printf '%s\n' "$@" > "@ARGS@.$n"
+cat > "@ARGS@.$n.stdin"
+sid=""
+sdir=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--session-id" ]; then sid="$a"; fi
+    if [ "$prev" = "--session-dir" ]; then sdir="$a"; fi
+    prev="$a"
+done
+if [ -n "$sdir" ] && [ -n "$sid" ]; then
+    mkdir -p "$sdir"
+    if [ ! -f "$sdir/2027_$sid.jsonl" ]; then : > "$sdir/2027_$sid.jsonl"; fi
+fi
+printf '%s\n' '{"type":"session","version":3,"id":"'"$sid"'","cwd":"/x"}'
+if [ "$n" = "1" ]; then
+    printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":0,"output":0},"stopReason":"error","errorMessage":"overloaded"}}'
+else
+    printf 'fixed\n' > opencode-built.txt
+    printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"summary\":\"Done.\"}"}],"usage":{"input":10,"output":2},"stopReason":"stop"}}'
+fi
+"#
+
+priv const PI_PLAN_LIMIT: str = r#"#!/bin/sh
+n=0
+if [ -f "@ARGS@.n" ]; then n=$(cat "@ARGS@.n"); fi
+n=$((n+1))
+echo "$n" > "@ARGS@.n"
+printf '%s\n' "$@" > "@ARGS@.$n"
+printf '%s\n' '{"type":"session","version":3,"id":"ses-1","cwd":"/x"}'
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":0,"output":0},"stopReason":"error","errorMessage":"GoUsageLimitError: monthly usage limit reached"}}'
+"#
+
+test "a Build run after failed tests continues its Pi conversation with the same session and a short prompt" {
+    provide { std.sys.Random.Live, OpenCodeLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pi-continue")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let r = make_rig(root.clone(), "echo test-boom-line; exit 1")?
+        let fake = opencode_script(root.clone(), "continue-pi.sh", PI_CONTINUE, "$root/runs".clone())?
+        let model = ModelRef { api: .Responses, base_url: "".clone(), model: "m".clone(), key: "".clone() }
+        let cfg = Settings { agents: [Agent { id: "builder".clone(), model: model }], harness: "pi".clone(), pi_path: fake }
+        let pat = hades.core.person("pat")
+        let t = record("dev", r.t.clone(), pat.clone(), .MessageSent { text: "old note".clone() })?
+        let first = run_station("dev", r.w.clone(), t, cfg.clone(), { _ => () })?
+        assert first.station is .Test && first.status is .Queued
+        let failed = advance("dev", r.w.clone(), first.clone(), [], [], COMMAND_TIMEOUT_NS, true)?.task
+        let failed = record("dev", failed, pat, .MessageSent { text: "new note".clone() })?
+        let done = run_station("dev", r.w.clone(), failed, cfg, { _ => () })?
+        assert done.station is .Test && done.status is .Queued
+        let folder = kept_folder(r.w.data_dir.clone(), r.w.task_id.clone(), .Build, "pi")
+        let talk = read_kept(folder.clone()) ?? KeptTalk { program: "none".clone() }
+        assert talk.program == "pi" && talk.model == "m" && !talk.session.is_empty() && talk.agent == "builder"
+        let run1 = std.sys.Fs.read_text("$root/runs.1")?
+        let run2 = std.sys.Fs.read_text("$root/runs.2")?
+        let prompt2 = std.sys.Fs.read_text("$root/runs.2.stdin")?
+        assert run1.contains("--session-dir\n$folder/sessions\n")
+        assert !run1.contains("--no-session")
+        assert run2.contains("--session-id\n${talk.session}\n")
+        assert prompt2.contains("test-boom-line") && prompt2.contains("new note") && prompt2.contains("old note")
+        assert prompt2.contains("Task: Try it") && prompt2.contains("You worked on this before in this same conversation.")
+        assert !prompt2.contains("You are the builder")
+        assert prompt2.contains("When you are finished")
+        assert load("t1")?.any { e => e.body is .ConversationContinued }
+    }
+}
+
+test "an unknown Pi session falls back to a fresh run once with the full prompt" {
+    provide { std.sys.Random.Live, OpenCodeLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pi-unknown")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        let r = make_rig(root.clone(), "echo test-boom-line; exit 1")?
+        let fake = opencode_script(root.clone(), "unknown-pi.sh", PI_CONTINUE, "$root/runs".clone())?
+        let model = ModelRef { api: .Responses, base_url: "".clone(), model: "m".clone(), key: "".clone() }
+        let cfg = Settings { agents: [Agent { id: "builder".clone(), model: model }], harness: "pi".clone(), pi_path: fake }
+        let first = run_station("dev", r.w.clone(), r.t.clone(), cfg.clone(), { _ => () })?
+        let failed = advance("dev", r.w.clone(), first, [], [], COMMAND_TIMEOUT_NS, true)?.task
+        let folder = kept_folder(r.w.data_dir.clone(), r.w.task_id.clone(), .Build, "pi")
+        let old = (read_kept(folder.clone()) ?? KeptTalk { program: "none".clone() }).session
+        assert !old.is_empty()
+        std.sys.Fs.remove_tree(std.path.join(folder.clone(), "sessions"))?
+        let done = run_station("dev", r.w.clone(), failed, cfg, { _ => () })?
+        assert done.station is .Test
+        let run2 = std.sys.Fs.read_text("$root/runs.2")?
+        let prompt2 = std.sys.Fs.read_text("$root/runs.2.stdin")?
+        assert !run2.contains("--session-id\n$old\n")
+        assert prompt2.contains("Task: Try it") && prompt2.contains("You are the builder")
+        let log = load("t1")?
+        assert log.any { e => e.body is .ConversationBeganAgain }
+        assert !log.any { e => e.body is .ConversationContinued }
+    }
+}
+
+test "a passing Pi error continues the conversation, while a plan limit is not retried" {
+    provide { std.sys.Random.Live, OpenCodeLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pi-retry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        std.sys.Env.Test.set("HADES_TEST_RETRY_S", "0".clone())
+        defer std.sys.Env.Test.unset("HADES_TEST_RETRY_S")
+        let model = ModelRef { api: .Responses, base_url: "".clone(), model: "m".clone(), key: "".clone() }
+        let r = make_rig(root.clone(), "true")?
+        let fake = opencode_script(root.clone(), "retry-pi.sh", PI_ERROR_THEN_OK, "$root/runs".clone())?
+        let cfg = Settings { agents: [Agent { id: "builder".clone(), model: model.clone() }], harness: "pi".clone(), pi_path: fake }
+        let done = run_station("dev", r.w.clone(), r.t.clone(), cfg, { _ => () })?
+        assert done.station is .Test
+        let folder = kept_folder(r.w.data_dir.clone(), r.w.task_id.clone(), .Build, "pi")
+        let sid = (read_kept(folder.clone()) ?? KeptTalk { program: "none".clone() }).session
+        let run2 = std.sys.Fs.read_text("$root/runs.2")?
+        let prompt2 = std.sys.Fs.read_text("$root/runs.2.stdin")?
+        assert !sid.is_empty() && run2.contains("--session-id\n$sid\n")
+        assert prompt2.contains("Continue where you stopped and hand in your work.")
+        assert load("t1")?.any { e => e.body is .ConversationContinued }
+    }
+}
+
+test "a used-up Pi plan is not retried" {
+    provide { std.sys.Random.Live, OpenCodeLine } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-pi-limit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        std.sys.Env.Test.set("HOME", "$root/home")
+        std.sys.Env.Test.set("HADES_TEST_RETRY_S", "0".clone())
+        defer std.sys.Env.Test.unset("HADES_TEST_RETRY_S")
+        let model = ModelRef { api: .Responses, base_url: "".clone(), model: "m".clone(), key: "".clone() }
+        let r = make_rig(root.clone(), "true")?
+        let fake = opencode_script(root.clone(), "limit-pi.sh", PI_PLAN_LIMIT, "$root/limit-runs".clone())?
+        let cfg = Settings { agents: [Agent { id: "builder".clone(), model: model }], harness: "pi".clone(), pi_path: fake }
+        let paused = run_station("dev", r.w.clone(), r.t.clone(), cfg, { _ => () })?
+        assert paused.status is .Paused && paused.last_reason.contains("GoUsageLimitError")
+        assert !std.sys.Fs.exists("$root/limit-runs.2")?
     }
 }

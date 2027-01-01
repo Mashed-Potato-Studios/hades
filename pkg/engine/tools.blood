@@ -10,6 +10,13 @@ priv const FILE_LIMIT: u64 = 16_000_000
 
 priv const LINE_LIMIT: u64 = 1_000_000_000
 
+/// How much of a read result the model sees at most, whole lines only. Room is left for the continuation note
+/// so the result stays inside what `shorten` shows whole (two halves of `SHOWN_HALF`).
+priv const READ_MAX_BYTES: u64 = 2 * SHOWN_HALF - 512
+
+/// How many saved command outputs stay in a task's private folder.
+priv const SAVED_OUTPUT_MAX: u64 = 20
+
 priv const FILE_TIMEOUT_NS: u64 = 60_000_000_000
 
 /// `detail` is written for the model.
@@ -28,6 +35,61 @@ priv struct Swap { old: str, new: str, replace_all: bool = false }
 /// One change stands in `old` and `new`, several stand in `changes`.
 @derive(std.Json)
 priv struct EditArgs { path: str, old: Option<str> = .None, new: Option<str> = .None, changes: Vec<Swap> = [], replace_all: bool = false }
+
+/// Shapes a model may send before `changes` becomes a list: absent, one object, a list, or JSON text.
+@derive(std.Json)
+priv struct RawEditArgs { path: str, old: Option<str> = .None, new: Option<str> = .None, changes: Option<std.json.Value> = .None, replace_all: bool = false }
+
+@derive(std.Json)
+priv struct RawPatchFile { path: str, old: Option<str> = .None, new: Option<str> = .None, changes: Option<std.json.Value> = .None, delete: bool = false }
+
+@derive(std.Json)
+priv struct RawPatchArgs { files: Vec<RawPatchFile> = [] }
+
+/// One change object, a list of them, or a JSON string holding either, as Pi's prepareEditArguments accepts.
+priv fn swaps_of(v: std.json.Value) -> Option<Vec<Swap>> {
+    match v.clone() {
+        .Str { value } => {
+            let inner = std.json.Value.parse(value) ?? return .None
+            swaps_of(inner)
+        }
+        .List { items } => {
+            let out: Vec<Swap> = []
+            for i in 0..items.len() {
+                let sw = try { std.json.decode<Swap>(items[i].encode())? } catch { std.json.Bad { .. } => return .None }
+                out.push(sw)
+            }
+            .Some(out)
+        }
+        .Object { .. } => {
+            let sw = try { std.json.decode<Swap>(v.encode())? } catch { std.json.Bad { .. } => return .None }
+            .Some([sw])
+        }
+        _ => .None
+    }
+}
+
+priv fn decode_edit_args(input: str) -> Option<EditArgs> {
+    let raw = try { std.json.decode<RawEditArgs>(input)? } catch { std.json.Bad { .. } => return .None }
+    let changes = match raw.changes {
+        .None => []
+        .Some(v) => match swaps_of(v) { .Some(x) => x, .None => return .None }
+    }
+    .Some(EditArgs { path: raw.path.clone(), old: raw.old.clone(), new: raw.new.clone(), changes, replace_all: raw.replace_all })
+}
+
+priv fn decode_patch_args(input: str) -> Option<PatchArgs> {
+    let raw = try { std.json.decode<RawPatchArgs>(input)? } catch { std.json.Bad { .. } => return .None }
+    let files: Vec<PatchFile> = []
+    for f in raw.files {
+        let changes = match f.changes {
+            .None => []
+            .Some(v) => match swaps_of(v) { .Some(x) => x, .None => return .None }
+        }
+        files.push(PatchFile { path: f.path.clone(), old: f.old.clone(), new: f.new.clone(), changes, delete: f.delete })
+    }
+    .Some(PatchArgs { files })
+}
 
 @derive(std.Json)
 priv struct GlobArgs { pattern: str, path: str = "", hidden: bool = false, limit: u64 = 100 }
@@ -152,11 +214,86 @@ priv fn Output.text(o: Output) -> str fails { ToolError } {
     text
 }
 
+priv fn size_words(bytes: u64) -> str {
+    if bytes < 1024u64 { return "${bytes}B" }
+    if bytes < 1_048_576u64 {
+        let tenths = (bytes * 10u64 + 512u64) / 1024u64
+        return "${tenths / 10u64}.${tenths % 10u64}KB"
+    }
+    let tenths = (bytes * 10u64 + 524_288u64) / 1_048_576u64
+    "${tenths / 10u64}.${tenths % 10u64}MB"
+}
+
+priv const READ_LINES: str = r#"[ -f "./$1" ] || { echo 'There is no such file.'; exit 1; }; sed -n "$2,$3p" "./$1""#
+
+priv const COUNT_LINES: str = r#"[ -f "./$1" ] || { echo 'There is no such file.'; exit 1; }; awk 'END { print NR }' "./$1""#
+
 priv fn read_worktree_file(w: Workspace, p: SandboxPolicy, a: ReadArgs) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { ToolError, std.sys.IoError, SandboxError } {
     let path = inside(w, a.path)?
     if a.first_line == 0 || a.line_count == 0 || a.first_line > LINE_LIMIT { fail .Failed("`first_line` and `line_count` start at 1.") }
-    let last = a.first_line + (if a.line_count > LINE_LIMIT { LINE_LIMIT } else { a.line_count }) - 1
-    file_job(p, "[ -f \"./$$1\" ] || { echo 'There is no such file.'; exit 1; }; sed -n \"$$2,$$3p\" \"./$$1\"", [path, "${a.first_line}", "$last"])?.text()?
+    let counted = file_job(p, COUNT_LINES, [path.clone()])?.text()?
+    let total = std.text.parse_u64(counted.trim()) ?? 0u64
+    if total == 0u64 {
+        if a.first_line > 1u64 { fail .Failed("`$path` has 0 lines. `first_line` ${a.first_line} is past the end.") }
+        return ""
+    }
+    if a.first_line > total {
+        fail .Failed("`$path` has $total lines. `first_line` ${a.first_line} is past the end.")
+    }
+    let want = a.first_line + (if a.line_count > LINE_LIMIT { LINE_LIMIT } else { a.line_count }) - 1u64
+    let last = if want > total { total } else { want }
+    let raw = file_job(p, READ_LINES, [path.clone(), "${a.first_line}", "$last"])?.text()?
+    let bytes: [u8] = raw
+    let kept_end = 0u64
+    let kept_lines = 0u64
+    let i = 0u64
+    while i < bytes.len {
+        let j = i
+        while j < bytes.len && bytes[j] != 10u8 { j += 1u64 }
+        let line_bytes = j - i
+        let line_end = if j < bytes.len { j + 1u64 } else { j }
+        if kept_lines == 0u64 && line_bytes > READ_MAX_BYTES {
+            let size = size_words(line_bytes)
+            let limit = size_words(READ_MAX_BYTES)
+            fail .Failed("[Line ${a.first_line} is too large: $size, exceeds the $limit limit. Use run_command: sed -n '${a.first_line}p' $path | head -c $READ_MAX_BYTES]")
+        }
+        if kept_lines > 0u64 && line_end > READ_MAX_BYTES { break }
+        kept_end = line_end
+        kept_lines += 1u64
+        i = line_end
+    }
+    let last_shown = if kept_lines == 0u64 { a.first_line - 1u64 } else { a.first_line + kept_lines - 1u64 }
+    let content = raw[0..kept_end].clone()
+    if last_shown >= total { return content }
+    let next = last_shown + 1u64
+    let sep = if content.ends_with("\n") { "\n" } else { "\n\n" }
+    "$content$sep[Lines ${a.first_line}-$last_shown of $total. Use first_line=$next to go on.]"
+}
+
+/// Saves redacted command output in the task's private folder and returns its path. Old saved outputs are removed.
+pub fn save_full_output(private_dir: str, text: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if private_dir.is_empty() { return .None }
+    try { std.sys.Fs.make_dir_all(private_dir.clone())? } catch { std.sys.IoError { .. } => return .None }
+    let prefix = "hades-output-"
+    let existing: Vec<str> = []
+    let listed = try { std.sys.Fs.list(private_dir.clone())? } catch { std.sys.IoError { .. } => [] }
+    for e in listed {
+        if e.name.starts_with(prefix) { existing.push(e.name.clone()) }
+    }
+    existing.sort()
+    let keep_old = if SAVED_OUTPUT_MAX > 1u64 { SAVED_OUTPUT_MAX - 1u64 } else { 0u64 }
+    if existing.len() >= keep_old {
+        let cut = existing.len() - keep_old
+        let n = if keep_old == 0u64 { existing.len() } else { cut }
+        for i in 0..n {
+            let full = std.path.join(private_dir.clone(), existing[i].clone())
+            let _ = try std.sys.Fs.remove(full)
+        }
+    }
+    let name = "hades-output-${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}.txt"
+    let path = std.path.join(private_dir, name)
+    try { std.sys.write_text(path.clone(), text)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(path)
 }
 
 priv const SEARCH: str = r#"
@@ -179,11 +316,10 @@ priv fn swapped(path: str, before: str, changes: Vec<Swap>) -> str fails { ToolE
         n += 1
         let which = if changes.len() == 1 { "`old`" } else { "`old` of change $n" }
         if c.old.is_empty() { fail .Failed("$which is empty, and `$path` already exists. Give the text to replace.") }
-        let parts = text.split(c.old)
-        if parts.len() == 1 { fail .Failed("$which appears 0 times in `$path`. Nothing was changed.") }
-        if !c.replace_all && parts.len() != 2 { fail .Failed("$which appears ${parts.len() - 1} times in `$path`. It must appear exactly once. Nothing was changed.") }
-        if c.replace_all { text = std.text.replace(text, c.old, c.new) }
-        else { text = "${parts[0]}${c.new}${parts[1]}" }
+        text = match apply_change(path.clone(), which.clone(), text, c.old.clone(), c.new.clone(), c.replace_all) {
+            .Ok(next) => next
+            .Err(why) => fail .Failed(why)
+        }
     }
     text
 }
@@ -301,9 +437,9 @@ pub fn use_file_tool(w: Workspace, p: SandboxPolicy, call: ToolCall) -> str need
         if call.name == "search" { return search(p, std.json.decode<SearchArgs>(call.input)?)? }
         if call.name == "glob" { return glob_files(w, p, std.json.decode<GlobArgs>(call.input)?)? }
         if call.name == "grep" { return grep_files(w, p, std.json.decode<GrepArgs>(call.input)?)? }
-        if call.name == "edit_file" && p.worktree_writable { return edit_file(w, p, std.json.decode<EditArgs>(call.input)?)? }
+        if call.name == "edit_file" && p.worktree_writable { return edit_file(w, p, decode_edit_args(call.input.clone()) ?? fail ToolError.Failed("The input does not match the tool's schema."))? }
         if call.name == "write_file" && p.worktree_writable { return write_worktree_file(w, p, std.json.decode<WriteArgs>(call.input)?)? }
-        if call.name == "patch" && p.worktree_writable { return patch_files(w, p, std.json.decode<PatchArgs>(call.input)?)? }
+        if call.name == "patch" && p.worktree_writable { return patch_files(w, p, decode_patch_args(call.input.clone()) ?? fail ToolError.Failed("The input does not match the tool's schema."))? }
     } catch {
         std.json.Bad { .. } => fail ToolError.Failed("The input does not match the tool's schema.")
         _ => ?

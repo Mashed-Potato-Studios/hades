@@ -121,6 +121,44 @@ test "a reply that breaks off is not a reply" {
     assert bad == "overloaded_error: Overloaded"
 }
 
+test "a cut-off reply's raw turn is safe to send back" {
+    // Claude partial tool JSON would make the raw turn invalid; it becomes an empty object.
+    let c = new_claude_stream()
+    let _ = c.push(r#"{"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"look"}}"#)?
+    let _ = c.push(r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"a\":"}}"#)?
+    let _ = c.push(r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#)?
+    let _ = c.push(r#"{"type":"message_stop"}"#)?
+    let cr = c.finish()?
+    assert cr.stop == .CutOff && cr.cut == "max_tokens" && cr.calls == [ToolCall { id: "t1", name: "look", input: "{\"a\":" }]
+    let _ = std.json.decode<std.json.Value>(cr.raw.clone())?
+    assert cr.raw.contains(r#""input":{}"#)
+    // The context-window stop reason is kept as the cut's reason.
+    let c2 = new_claude_stream()
+    let _ = c2.push(r#"{"type":"content_block_start","content_block":{"type":"text","text":""}}"#)?
+    let _ = c2.push(r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}"#)?
+    let _ = c2.push(r#"{"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"}}"#)?
+    let _ = c2.push(r#"{"type":"message_stop"}"#)?
+    let ct = c2.finish()?
+    assert ct.stop == .CutOff && ct.cut == "model_context_window_exceeded"
+
+    // OpenAI chat and Responses keep their JSON valid and replace broken arguments with {}.
+    let o = new_openai_stream()
+    let _ = o.push(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"look","arguments":"{\"a\":"}}]}}]}"#)?
+    let _ = o.push(r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#)?
+    let or = o.finish()?
+    assert or.stop == .CutOff && or.cut == "length"
+    let _ = std.json.decode<std.json.Value>(or.raw.clone())?
+    assert or.raw.contains(r#""arguments":"{}""#)
+
+    let s = new_responses_stream()
+    let _ = s.push(r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"c1","namespace":"hades","name":"look","arguments":"{\"a\":"}}"#)?
+    let _ = s.push(r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#)?
+    let sr = s.finish()?
+    assert sr.stop == .CutOff && sr.cut == "max_output_tokens"
+    let _ = std.json.decode<std.json.Value>("[${sr.raw}]")?
+    assert sr.raw.contains(r#""arguments":"{}""#) && sr.raw.contains(r#""namespace":"hades""#)
+}
+
 test "a request without a picture is the same bytes as before" {
     let c = claude_body(a_model(.Claude), a_request())
     assert c == r#"{"model":"m\"1","max_tokens":32000,"stream":true,"cache_control":{"type":"ephemeral"},"system":"Be \"brief\"","tools":[{"name":"look","description":"Looks","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"Hi\n"},{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"s=="}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","is_error":true,"content":"out"},{"type":"text","text":"and hurry"}]}]}"#

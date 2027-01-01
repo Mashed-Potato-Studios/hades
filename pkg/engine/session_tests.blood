@@ -14,10 +14,23 @@ priv fn write_file(name: str) -> Reply { call("edit_file", "{\"path\":\"$name\",
 /// The first message, the newest one, and how many replies came before.
 priv struct Seen { first: str, last: str, replies: u64 }
 
+/// A turned opening starts a run again: the model sees the earlier turns too, while a scripted
+/// answer still counts its replies from the newest opening.
 priv fn seen(r: Request) -> Seen {
     let out = Seen { first: "", last: "", replies: 0 }
-    for t in r.turns {
-        match t {
+    let start = 0u64
+    for i in 0..r.turns.len() {
+        match r.turns[i] {
+            .User(text) => {
+                let opening = (text.starts_with("Task: ") || text.starts_with("You worked on this before in this same conversation."))
+                    && !text.contains("You have worked on this for a while.")
+                if opening { start = i + 1u64; out.first = text.clone(); out.last = "" }
+            }
+            _ => {}
+        }
+    }
+    for i in start..r.turns.len() {
+        match r.turns[i] {
             .User(text) => { if out.first.is_empty() { out.first = text.clone() } else { out.last = text.clone() } }
             .Model(_) => out.replies += 1
             .Results { results, note } => out.last = "${results[0].output}\n$note"
@@ -75,6 +88,116 @@ layer Model.Scripted: Model {
             if s.replies == 0 { return call("write_file", r#"{"path":"b.txt","content":"x\n"}"#) }
             if s.last.contains("refused permission") { return say("refused: ${s.last}", .Refused) }
             return call("submit", r#"{"summary":"done"}"#)
+        }
+        // Fails the same way three times, is nudged, then changes course and submits.
+        if m.model == "same_then_works" {
+            if s.replies < 3u64 { return call("run_command", r#"{"command":"exit 1 # same"}"#) }
+            if s.replies == 3u64 {
+                if !s.last.contains("same thing 3 times") || !s.last.contains("Do something different") { return call("run_command", r#"{"command":"exit 1 # same"}"#) }
+                return write_file("ok.txt")
+            }
+            return call("submit", r#"{"summary":"done"}"#)
+        }
+        // Fails five different ways, is nudged, then changes course and submits.
+        if m.model == "idle_then_works" {
+            if s.replies < 5u64 { return call("run_command", "{\"command\":\"exit 1 # ${s.replies}\"}") }
+            if s.replies == 5u64 {
+                if !s.last.contains("5 failed tool calls") || !s.last.contains("Do something different") { return call("run_command", "{\"command\":\"exit 1 # ${s.replies}\"}") }
+                return write_file("ok.txt")
+            }
+            return call("submit", r#"{"summary":"done"}"#)
+        }
+        // Makes 30 calls without a change, is nudged, then changes course and submits.
+        if m.model == "drifts_then_works" {
+            if s.replies < 30u64 { return call("todo_write", "{\"todos\":[{\"text\":\"n${s.replies}\"}]}") }
+            if s.replies == 30u64 {
+                if !s.last.contains("30 tool calls") || !s.last.contains("Do something different") { return call("todo_write", r#"{"todos":[{"text":"more"}]}"#) }
+                return write_file("ok.txt")
+            }
+            return call("submit", r#"{"summary":"done"}"#)
+        }
+        // Spends 150,000 tokens after its change without another change, is nudged, then submits.
+        if m.model == "spends_then_works" {
+            if s.replies == 0u64 { return write_file("ok.txt") }
+            if s.replies < 4u64 {
+                return Reply { text: "Working", calls: [ToolCall { id: "c", name: "todo_write", input: "{\"todos\":[{\"text\":\"n${s.replies}\"}]}" }], stop: .Tools, input_tokens: 60_000, output_tokens: 1, raw: "[]" }
+            }
+            if s.replies == 4u64 {
+                if !s.last.contains("150000 tokens") || !s.last.contains("Do something different") { return say("no note", .Refused) }
+                return call("submit", r#"{"summary":"done"}"#)
+            }
+            return call("submit", r#"{"summary":"done"}"#)
+        }
+        // A command that reaches the time limit is a failed result with its output, not a pause.
+        if m.model == "slow_then_works" {
+            if s.replies == 0u64 { return call("run_command", r#"{"command":"printf 'before timeout\n'; sleep 30"}"#) }
+            if s.replies == 1u64 {
+                if !s.last.contains("time limit") || !s.last.contains("before timeout") { return say("not told", .Refused) }
+                return write_file("ok.txt")
+            }
+            return call("submit", r#"{"summary":"done"}"#)
+        }
+        // A cut-off reply with a tool call is kept, but its call is answered as not run.
+        if m.model == "cut_then_works" {
+            if s.replies == 0u64 {
+                return Reply {
+                    text: "Half done", calls: [ToolCall { id: "cut1", name: "write_file", input: r#"{"path":"cut.txt","content":"x"}"# }]
+                    stop: .CutOff, input_tokens: 10, output_tokens: 1, raw: "[]"
+                }
+            }
+            if s.replies == 1u64 {
+                if !s.last.contains("was not executed") || !s.last.contains("output limit") || !s.last.contains("call it again with complete arguments") { return say("not told", .Refused) }
+                return write_file("ok.txt")
+            }
+            return call("submit", r#"{"summary":"done"}"#)
+        }
+        // A cut-off reply with no calls keeps its text for the next request.
+        if m.model == "cut_text_then_refuse" {
+            if s.replies == 0u64 {
+                return Reply { text: "Partial words", calls: [], stop: .CutOff, input_tokens: 10, output_tokens: 1, raw: r#"{"role":"assistant","content":"Partial words"}"# }
+            }
+            let kept = r.turns.any { t => t is .Model(raw) && raw.contains("Partial words") }
+            return say(if kept { "kept" } else { "lost" }, .Refused)
+        }
+        // Prints a lot with a secret built from pieces so the command itself may hold none.
+        if m.model == "loud" {
+            if s.replies == 0u64 {
+                let cmd = "i=0; while [ $$i -lt 3000 ]; do printf 'line %s padding padding padding padding padding padding\\n' \"$$i\"; i=$$((i+1)); done; printf 'sk-test-%s\\n' '0123456789'"
+                return call("run_command", std.json.encode<CommandArgs>(CommandArgs { command: cmd }))
+            }
+            return say("saw ${s.last}", .Refused)
+        }
+        // The same failing command with too much output must still count as the same call.
+        if m.model == "loud_fail" {
+            if s.replies == 3u64 {
+                if !s.last.contains("same thing 3 times") || !s.last.contains("Do something different") { return say("no nudge", .Refused) }
+            }
+            let cmd = "i=0; while [ $$i -lt 800 ]; do printf 'line %s padding padding padding padding padding padding\\n' \"$$i\"; i=$$((i+1)); done; exit 1"
+            return call("run_command", std.json.encode<CommandArgs>(CommandArgs { command: cmd }))
+        }
+        // Reads a file, changes another, and checks Hades adds the exact tool lists to the summary.
+        if m.model == "summarizes_files" {
+            if r.tools.is_empty() { return say("SUMMARY says other.txt changed", .Done) }
+            let has = r.turns.any { t => t is .User(text) && text.contains("<modified-files>") && text.contains("seen.txt") && text.contains("<read-files>") && text.contains("a.txt") }
+            let after = r.turns.any { t => t is .User(text) && text.contains("You have worked on this for a while.") }
+            if after { return say(if has { "summed files" } else { "no files" }, .Refused) }
+            if s.replies == 0u64 { return call("read_file", r#"{"path":"a.txt"}"#) }
+            if s.replies == 1u64 { return write_file("seen.txt") }
+            return Reply { held: 200_000u64, ..call("todo_write", r#"{"todos":[]}"#) }
+        }
+        // Failed reads and edits must not reach the summary's exact file lists.
+        if m.model == "summarizes_failed_files" {
+            if r.tools.is_empty() { return say("SUMMARY lie", .Done) }
+            let has_read = r.turns.any { t => t is .User(text) && text.contains("<read-files>") && text.contains("a_test.txt") && !text.contains("missing_read.txt") }
+            let has_mod = r.turns.any { t => t is .User(text) && text.contains("<modified-files>") && text.contains("a.txt") && !text.contains("failed.txt") }
+            let after = r.turns.any { t => t is .User(text) && text.contains("You have worked on this for a while.") }
+            if after { return say(if has_read && has_mod { "summed failed files" } else { "bad files" }, .Refused) }
+            if s.replies == 0u64 { return call("read_file", r#"{"path":"missing_read.txt"}"#) }
+            if s.replies == 1u64 { return call("read_file", r#"{"path":"a_test.txt"}"#) }
+            if s.replies == 2u64 { return call("edit_file", r#"{"path":"failed.txt","old":"x","new":"y"}"#) }
+            if s.replies == 3u64 { return call("edit_file", r#"{"path":"a.txt","old":"not there","new":"x"}"#) }
+            if s.replies == 4u64 { return call("edit_file", r#"{"path":"a.txt","old":"two","new":"TWO"}"#) }
+            return Reply { held: 200_000u64, ..call("todo_write", r#"{"todos":[]}"#) }
         }
         if m.model == "blurts" { return say("the key is $KEY", .Refused) }
         if m.model == "spent" { fail .LimitReached("The plan is used up.") }
@@ -183,13 +306,13 @@ test "turn limits start another batch, while the token limit still pauses the ta
     }
 }
 
-test "an agent that fails in the same way three times waits for a person" {
+test "the same call failing 10 times without a file change stops the task after nudges" {
     provide { std.sys.Random.Live, Line } {
         let tmp = std.r#test.TempDir.with_prefix("hades-line")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let r = make_rig(tmp.path(), "true")?
         let a = run_station("dev", r.w, r.t, staff("insists"), { _ => () })?
-        assert a.status == .Paused && a.last_reason.contains("the same thing 3 times") && a.tokens == 33
+        assert a.status == .Paused && a.last_reason.contains("10 times") && a.last_reason.contains("failed in the same way") && a.tokens == 110
         assert hades.core.replay(load("t1")?)? == a
         let again = record("dev", a, hades.core.person("pat"), .Resumed(""))?
         let b = run_station("dev", r.w, again, staff("drifts", Limits { tokens: 200 }), { _ => () })?
@@ -197,27 +320,119 @@ test "an agent that fails in the same way three times waits for a person" {
     }
 }
 
-test "an agent that fails or looks around without changing files waits for a person" {
+test "an agent that is nudged goes on to submit, whatever mark it reached" {
     provide { std.sys.Random.Live, Line } {
         let tmp = std.r#test.TempDir.with_prefix("hades-line")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let r = make_rig(tmp.path(), "true")?
-        let failed = run_station("dev", r.w, r.t, staff("fails"), { _ => () })?
-        assert failed.status == .Paused && failed.last_reason.contains("5 failed tool calls without changing any files")
+        let done = run_station("dev", r.w, r.t, staff("same_then_works"), { _ => () })?
+        assert done.station is .Test && done.status is .Queued && !done.last_reason.contains("failed tool calls")
     }
     provide { std.sys.Random.Live, Line } {
         let tmp = std.r#test.TempDir.with_prefix("hades-line")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let r = make_rig(tmp.path(), "true")?
-        let around = run_station("dev", r.w, r.t, staff("drifts"), { _ => () })?
-        assert around.status == .Paused && around.last_reason.contains("30 tool calls without changing any files")
+        let done = run_station("dev", r.w, r.t, staff("idle_then_works"), { _ => () })?
+        assert done.station is .Test && done.status is .Queued
     }
     provide { std.sys.Random.Live, Line } {
         let tmp = std.r#test.TempDir.with_prefix("hades-line")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let r = make_rig(tmp.path(), "true")?
-        let changed = run_station("dev", r.w, r.t, staff("expensive"), { _ => () })?
-        assert changed.status == .Paused && changed.last_reason.contains("150000 tokens after its last file change")
+        let done = run_station("dev", r.w, r.t, staff("drifts_then_works"), { _ => () })?
+        assert done.station is .Test && done.status is .Queued
+    }
+    provide { std.sys.Random.Live, Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let done = run_station("dev", r.w, r.t, staff("spends_then_works"), { _ => () })?
+        assert done.station is .Test && done.status is .Queued
+    }
+}
+
+test "a command that reaches the time limit is a failed result, not a pause" {
+    provide { std.sys.Random.Live, Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let done = run_station("dev", r.w, r.t, staff("slow_then_works", Limits { command_ns: 500_000_000u64 }), { _ => () })?
+        assert done.station is .Test && done.status is .Queued
+        let log = load("t1")?
+        assert log.any { e => e.body is .ToolFinished { failed: true, output, .. } && output.contains("time limit") && output.contains("before timeout") }
+    }
+}
+
+test "a cut-off reply keeps its text and answers its calls as not executed" {
+    provide { std.sys.Random.Live, Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let done = run_station("dev", r.w, r.t, staff("cut_then_works"), { _ => () })?
+        assert done.station is .Test && done.status is .Queued
+        assert !std.sys.Fs.exists("${r.w.worktree}/cut.txt")?
+        assert !load("t1")?.any { e => e.body is .ToolCalled { call_id, .. } && call_id == "cut1" }
+    }
+    provide { std.sys.Random.Live, Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let t = run_station("dev", r.w, r.t, staff("cut_text_then_refuse"), { _ => () })?
+        assert t.status == .Paused && t.last_reason == "The model declined to go on: kept"
+    }
+}
+
+test "a long command output is saved redacted in the task's folder and the result names it" {
+    provide { std.sys.Random.Live, Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let t = run_station("dev", r.w, r.t, staff("loud"), { _ => () })?
+        let reason = t.last_reason.clone()
+        assert reason.contains("Full output: ") && reason.contains("read parts of it with `run_command`") && reason.contains("`read_file` cannot open it")
+        assert reason.contains("bytes left out") && reason.contains("line 0 padding") && reason.contains("line 2999 padding") && !reason.contains("line 1500 padding")
+        assert !reason.contains(KEY)
+        let path = ""
+        for line in reason.split("\n") {
+            if line.starts_with("Full output: ") {
+                let rest = line["Full output: ".len..].clone()
+                let cut = std.text.find(rest.clone(), " (read parts of it") ?? rest.len
+                path = rest[0..cut].trim().clone()
+            }
+        }
+        assert path.starts_with("${r.w.private_dir}/") && std.sys.Fs.exists(path.clone())?
+        let saved = std.sys.Fs.read_text(path.clone())?
+        assert saved.starts_with("line 0 padding") && saved.contains("line 1500 padding") && saved.contains("line 2999 padding")
+        assert !saved.starts_with("Exit code") && !saved.contains(KEY) && saved.contains("[key removed]") && saved.len > 100_000u64
+    }
+}
+
+test "summing up adds the exact files read and changed, not the model's words" {
+    provide { std.sys.Random.Live, Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let done = run_station("dev", r.w, r.t, staff("summarizes_files"), { _ => () })?
+        assert done.status == .Paused && done.last_reason == "The model declined to go on: summed files"
+        assert !done.last_reason.contains("other.txt")
+    }
+    provide { std.sys.Random.Live, Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let done = run_station("dev", r.w, r.t, staff("summarizes_failed_files"), { _ => () })?
+        assert done.status == .Paused && done.last_reason == "The model declined to go on: summed failed files"
+    }
+}
+
+test "a long failing command with the same input still gets the note at 3 and stops at 10" {
+    provide { std.sys.Random.Live, Line } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-line")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let done = run_station("dev", r.w, r.t, staff("loud_fail", Limits { tokens: 150 }), { _ => () })?
+        assert done.status == .Paused && done.last_reason.contains("10 times") && done.last_reason.contains("failed in the same way")
+        assert !done.last_reason.contains("no nudge")
     }
 }
 
@@ -262,6 +477,7 @@ test "prompts keep a simple content task small" {
     assert spec.contains("leave `visual` out for content written into an existing page")
     let build = role_text(.Build)
     assert build.contains("do not build or start the whole app") && build.contains("install tools or run unrelated checks")
+    assert build.contains("Fix what fails, and say the test command and its result in your summary.")
     let review = role_text(.Review)
     assert review.contains("the app does not have to be built or opened in a browser")
     assert COMMON.contains("Keep the work in proportion to the task") && COMMON.contains("Homebrew")
@@ -327,7 +543,7 @@ test "a cut-off, quiet or unwilling model does not hang the line" {
     }
 }
 
-test "a plan's limit pauses the task in its own words, and a session keeps one name that says nothing" {
+test "a plan's limit pauses the task in its own words, and a continued session keeps one name that says nothing" {
     provide { std.sys.Random.Live, Line } {
         let tmp = std.r#test.TempDir.with_prefix("hades-line")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -338,21 +554,20 @@ test "a plan's limit pauses the task in its own words, and a session keeps one n
         let first = run_station("dev", r.w, record("dev", spent, pat, .Resumed(""))?, staff("named"), { _ => () })?
         assert first.last_reason.contains("same ") && !first.last_reason.contains(first.title) && !first.last_reason.contains(tmp.path())
         let second = run_station("dev", r.w, record("dev", first, pat, .Resumed(""))?, staff("named"), { _ => () })?
-        assert second.last_reason.contains("same ") && second.last_reason != first.last_reason
+        assert second.last_reason.contains("same ") && second.last_reason == first.last_reason
     }
 }
 
-test "a task at work pauses when it crosses the daily limit, and goes on when a person resumes it" {
+test "a task that has begun goes on past the daily limit" {
     provide { std.sys.Random.Live, Line } {
         let tmp = std.r#test.TempDir.with_prefix("hades-line")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let r = make_rig(tmp.path(), "true")?
         let limited = Settings { day_tokens: 5, ..staff("worker") }
         let a = drive("dev", r.w, r.t, limited, { _ => () })?.task
-        assert a.status is .Paused && a.last_reason == day_limit_words(5)
+        assert a.station is .Merge && a.status is .WaitingForPerson
         assert used_today()? > 5u64
-        let b = drive("dev", r.w, record("dev", a, hades.core.person("pat"), .Resumed(""))?, limited, { _ => () })?.task
-        assert b.station is .Merge && b.status is .WaitingForPerson
+        assert !load("t1")?.any { e => e.body is .Paused { reason } && reason.starts_with("The team used today's limit") }
     }
 }
 
@@ -397,6 +612,7 @@ test "two sessions started at the same clock reading have different names" {
         let r = make_rig(tmp.path(), "true")?
         let pat = hades.core.person("pat")
         let first = run_station("dev", r.w, r.t, staff("named"), { _ => () })?
+        clear_kept_task(r.w.data_dir.clone(), r.w.task_id.clone())
         let second = run_station("dev", r.w, record("dev", first, pat, .Resumed(""))?, staff("named"), { _ => () })?
         assert first.last_reason.contains("same ") && second.last_reason.contains("same ")
         assert first.last_reason != second.last_reason && !first.last_reason.contains(tmp.path())

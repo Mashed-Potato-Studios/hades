@@ -24,7 +24,7 @@ test "files can be read, searched, changed and created" {
         let tmp = std.r#test.TempDir.with_prefix("hades-tools")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let w = tool_box(tmp.path())?
-        assert using(w, "read_file", r#"{"path":"src/a.txt","first_line":2,"line_count":1}"#)? == "two\n"
+        assert using(w, "read_file", r#"{"path":"src/a.txt","first_line":2,"line_count":1}"#)? == "two\n\n[Lines 2-2 of 3. Use first_line=3 to go on.]"
         assert using(w, "search", r#"{"text":"TWO"}"#)? == "Nothing found."
         assert using(w, "search", r#"{"text":"two"}"#)? == "./src/a.txt:2:two\n"
         assert using(w, "search", r#"{"text":"elsewhere"}"#)? == "Nothing found."
@@ -120,6 +120,77 @@ test "the sandbox itself stops a write through a link" {
         let o = file_job(p, "ln -s ../outside out && echo linked; echo x > out/new", [])?
         assert std.text.from_utf8_lossy(o.bytes.view_of()).contains("linked") && o.end != .Exited(0)
         assert !std.sys.Fs.exists("${w.worktree}/../outside/new")?
+    }
+}
+
+test "read_file cuts at whole lines, says how to go on, and handles a line too long" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-tools")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = tool_box(tmp.path())?
+        let many = ""
+        for i in 0..4000 {
+            many.push("line ${i} padding padding padding padding padding padding\n")
+        }
+        std.sys.write_text("${w.worktree}/many.txt", many)?
+        let first = using(w, "read_file", r#"{"path":"many.txt"}"#)?
+        assert first.contains("line 0 padding") && !first.contains("bytes left out")
+        assert first.ends_with("[Lines 1-694 of 4000. Use first_line=695 to go on.]")
+        assert first.len <= 2 * SHOWN_HALF
+        let next = using(w, "read_file", r#"{"path":"many.txt","first_line":695}"#)?
+        assert next.contains("line 694 padding") && next.ends_with("[Lines 695-1380 of 4000. Use first_line=1381 to go on.]")
+        // A requested line count that stops early still says how to go on.
+        assert using(w, "read_file", r#"{"path":"src/a.txt","first_line":1,"line_count":2}"#)? == "one\ntwo\n\n[Lines 1-2 of 3. Use first_line=3 to go on.]"
+        assert using(w, "read_file", r#"{"path":"src/a.txt","first_line":3,"line_count":5}"#)? == "one more\n"
+        // A first_line past the end says how many lines there are.
+        let past = using(w, "read_file", r#"{"path":"src/a.txt","first_line":9}"#)?
+        assert past.starts_with("failed:") && past.contains("3 lines") && past.contains("past the end")
+        // One line longer than the limit is not cut in the middle; it says how to read part of it.
+        std.sys.write_text("${w.worktree}/long.txt", "x".repeat(60_000u64))?
+        let long = using(w, "read_file", r#"{"path":"long.txt"}"#)?
+        assert long.contains("[Line 1") && long.contains("exceeds") && long.contains("sed -n '1p'") && long.contains("head -c")
+        assert long.len < 1000u64
+    }
+}
+
+test "edit_file accepts changes as one object or JSON text, and patch does too" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-tools")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = tool_box(tmp.path())?
+        assert using(w, "edit_file", r#"{"path":"src/a.txt","changes":{"old":"two","new":"2"}}"#)? == "Changed `src/a.txt`."
+        assert std.sys.Fs.read_text("${w.worktree}/src/a.txt")? == "one\n2\none more\n"
+        assert using(w, "edit_file", r#"{"path":"src/a.txt","changes":"{\"old\":\"2\",\"new\":\"three\"}"}"#)? == "Changed `src/a.txt`."
+        assert using(w, "edit_file", r#"{"path":"src/a.txt","changes":"[{\"old\":\"three\",\"new\":\"3\"}]"}"#)? == "Changed `src/a.txt`."
+        assert std.sys.Fs.read_text("${w.worktree}/src/a.txt")? == "one\n3\none more\n"
+        let patched = using(w, "patch", r#"{"files":[{"path":"src/a.txt","changes":{"old":"3","new":"4"}},{"path":"src/b.txt","changes":"{\"old\":\"\",\"new\":\"B\\n\"}"}]}"#)?
+        assert patched.contains("Changed `src/a.txt`.") && patched.contains("Changed `src/b.txt`.")
+        assert std.sys.Fs.read_text("${w.worktree}/src/a.txt")? == "one\n4\none more\n"
+        assert std.sys.Fs.read_text("${w.worktree}/src/b.txt")? == "B\n"
+        assert using(w, "edit_file", r#"{"path":"src/a.txt","changes":5}"#)?.contains("schema")
+        assert using(w, "edit_file", r#"{"path":"src/a.txt","changes":"not json"}"#)?.contains("schema")
+    }
+}
+
+test "saved command outputs are bounded and old ones do not pile up" {
+    provide { LabHost, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-tools")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = tool_box(tmp.path())?
+        let paths: Vec<str> = []
+        for i in 0..30 {
+            let path = save_full_output(w.private_dir.clone(), "output $i sk-test-0123456789".clone()) ?? ""
+            assert !path.is_empty() && path.starts_with("${w.private_dir}/")
+            paths.push(path.clone())
+        }
+        let count: u64 = 0u64
+        for e in std.sys.Fs.list(w.private_dir.clone())? {
+            if e.name.starts_with("hades-output-") { count += 1u64 }
+        }
+        assert count == SAVED_OUTPUT_MAX
+        assert !std.sys.Fs.exists(paths[0].clone())? && std.sys.Fs.exists(paths[29].clone())?
+        // The caller writes redacted text; the helper stores it verbatim under the private folder.
+        assert std.sys.Fs.read_text(paths[29].clone())? == "output 29 sk-test-0123456789"
     }
 }
 

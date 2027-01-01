@@ -1,0 +1,368 @@
+/// The built-in engine's kept conversation: one JSON line for each turn of its talk, beside the
+/// record that says whether the saved turns may be sent again.
+namespace hades.engine
+
+priv const HADES_PROGRAM: str = "hades"
+priv const TALK_FILE: str = "talk.jsonl"
+
+/// Shared by the outside programs and Hades' own engine, so a continued run hears it once.
+pub const CONTINUE_SENTENCE: str = "You worked on this before in this same conversation. This is the task as it stands now; go on from where you are, do not start over."
+
+/// What a call without a result is answered with when a conversation is opened again.
+pub const INTERRUPTED_RESULT: str = "Interrupted: Hades stopped before this finished. It may have taken effect. Check before you do it again."
+
+/// What an unanswered hand-in call is answered with: Hades took it before the results turn was saved.
+pub const HAND_IN_TAKEN_RESULT: str = "Hades took this hand-in. What happened since then is in the next message."
+
+/// What stands in for a picture, which saved conversations do not keep.
+pub const PICTURE_GONE_NOTE: str = "The picture that was here is no longer there: saved conversations do not keep pictures."
+
+priv struct KeptSession {
+    talk: Vec<Spoken>
+    summary: str
+    held: u64
+    files_read: Vec<str>
+    files_changed: Vec<str>
+    told: u64
+    session: str
+}
+
+priv enum KeptLoad { None, Mismatch, Damaged, Ok(KeptSession) }
+
+priv fn talk_path(folder: str) -> str { "$folder/$TALK_FILE" }
+
+priv fn file_there(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether a record belongs to Hades' own engine and may be sent to the same model again.
+priv fn kept_matches(rec: KeptTalk, a: Agent) -> bool {
+    rec.program == HADES_PROGRAM
+        && !rec.session.trim().is_empty()
+        && rec.agent == a.id
+        && rec.api == a.model.api
+        && rec.base_url == a.model.base_url
+        && rec.model == a.model.model
+}
+
+/// Reads one turn per line. A cut-off last line with no newline is ignored; any other damage
+/// means the conversation cannot be opened.
+priv fn parse_talk_text(text: str) -> Option<Vec<Spoken>> {
+    let ends_nl = text.ends_with("\n")
+    let parts = text.split("\n")
+    let total = parts.len()
+    let out: Vec<Spoken> = []
+    for i in 0..total {
+        let line = parts[i]
+        if line.is_empty() {
+            if ends_nl && i + 1u64 == total { continue }
+            return .None
+        }
+        let decoded: Option<Spoken> = try { .Some(std.json.decode<Spoken>(line.clone())?) } catch { std.json.Bad { .. } => .None }
+        match decoded {
+            .Some(sp) => out.push(sp),
+            .None => {
+                if i + 1u64 == total && !ends_nl { continue }
+                return .None
+            }
+        }
+    }
+    if out.is_empty() { return .None }
+    .Some(out)
+}
+
+/// The answer for a call left without a result: a taken hand-in is not a failed call.
+priv fn unanswered_result(c: ToolCall) -> ToolResult {
+    if c.name == "submit" || c.name == "split" {
+        ToolResult { call_id: c.id.clone(), output: HAND_IN_TAKEN_RESULT.clone(), failed: false }
+    } else {
+        ToolResult { call_id: c.id.clone(), output: INTERRUPTED_RESULT.clone(), failed: true }
+    }
+}
+
+/// Answers every call of a last model turn that has no results, then checks that every call is
+/// answered exactly once in the turn right after it.
+priv fn prepare_loaded_talk(talk: Vec<Spoken>) -> Option<Vec<Spoken>> {
+    let out = talk.clone()
+    if out.len() > 0u64 {
+        let last = out[out.len() - 1u64].clone()
+        if last.turn is .Model(_) && last.calls.len() > 0u64 {
+            let results: Vec<ToolResult> = [unanswered_result(c.clone()) for c in last.calls]
+            let plain = plain_results(results.clone(), "")
+            out.push(Spoken { turn: .Results { results, note: "" }, plain, calls: [] })
+        }
+    }
+    if out.len() > 1u64 {
+        let n = out.len()
+        let prev = out[n - 2u64].clone()
+        if prev.turn is .Model(_) && prev.calls.len() > 0u64 {
+            match out[n - 1u64].turn.clone() {
+                .Results { results, note } => {
+                    let missing = prev.calls.any { c => !results.any { r => r.call_id == c.id } }
+                    if missing {
+                        let fixed: Vec<ToolResult> = []
+                        for c in prev.calls.clone() {
+                            let found: Option<ToolResult> = .None
+                            for j in 0..results.len() { if results[j].call_id == c.id { found = .Some(results[j].clone()) } }
+                            match found {
+                                .Some(r) => fixed.push(r)
+                                .None => fixed.push(unanswered_result(c.clone()))
+                            }
+                        }
+                        let plain = plain_results(fixed.clone(), note.clone())
+                        out[n - 1u64] = Spoken { turn: .Results { results: fixed, note }, plain, calls: [] }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if out.is_empty() { return .None }
+    match out[0].turn { .User(_) => {}, _ => return .None }
+    let i = 0u64
+    while i < out.len() {
+        let sp = out[i].clone()
+        match sp.turn {
+            .Results { .. } => return .None
+            .Model(_) => if sp.calls.len() > 0u64 {
+                if i + 1u64 >= out.len() { return .None }
+                match out[i + 1u64].turn {
+                    .Results { results, .. } => {
+                        if results.len() != sp.calls.len() { return .None }
+                        for c in sp.calls {
+                            let seen = 0u64
+                            for j in 0..results.len() { if results[j].call_id == c.id { seen += 1u64 } }
+                            if seen != 1u64 { return .None }
+                        }
+                    }
+                    _ => return .None
+                }
+                i += 2u64
+                continue
+            }
+            .User(_) => {}
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn load_kept_session(folder: str, a: Agent) -> KeptLoad needs { std.sys.Fs } {
+    if folder.is_empty() { return .None }
+    let record_path = "$folder/conversation.json"
+    if !file_there(record_path) {
+        if file_there(talk_path(folder)) { return .Damaged }
+        return .None
+    }
+    let rec = match read_kept(folder.clone()) {
+        .Some(r) => r
+        .None => return .Damaged
+    }
+    if !kept_matches(rec.clone(), a) { return .Mismatch }
+    let text = try { std.sys.Fs.read_text(talk_path(folder))? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .Damaged
+    }
+    let raw = match parse_talk_text(text) {
+        .Some(t) => t
+        .None => return .Damaged
+    }
+    let talk = match prepare_loaded_talk(raw) {
+        .Some(t) => t
+        .None => return .Damaged
+    }
+    .Ok(KeptSession {
+        talk
+        summary: rec.summary
+        held: rec.held
+        files_read: rec.files_read
+        files_changed: rec.files_changed
+        told: rec.told
+        session: rec.session
+    })
+}
+
+/// A provider's refusal of the saved turns as invalid: a 400-type rejection that is not too long
+/// and not a plan or billing limit.
+priv fn saved_refusal(status: u64, detail: str) -> bool {
+    if status != 400u64 && status != 422u64 { return false }
+    if too_long(.Rejected { status, detail: detail.clone() }) { return false }
+    if non_retryable_limit(detail) { return false }
+    true
+}
+
+/// The turn as it is written: keys removed and pictures replaced by a short line.
+priv fn safe_spoken(config: Settings, sp: Spoken) -> Spoken {
+    let calls: Vec<ToolCall> = []
+    for c in sp.calls.clone() {
+        calls.push(ToolCall {
+            id: without_keys(config, c.id.clone())
+            name: without_keys(config, c.name.clone())
+            input: without_keys(config, c.input.clone())
+        })
+    }
+    let turn: Turn = match sp.turn.clone() {
+        .User(text) => .User(without_keys(config, text))
+        .Model(raw) => .Model(without_keys(config, raw))
+        .Results { results, note } => {
+            let safe_results: Vec<ToolResult> = []
+            for r in results {
+                let output = without_keys(config, r.output.clone())
+                let text = if r.picture.is_empty() { output } else if output.is_empty() { PICTURE_GONE_NOTE.clone() } else { "$output\n$PICTURE_GONE_NOTE" }
+                safe_results.push(ToolResult { call_id: without_keys(config, r.call_id.clone()), output: text, failed: r.failed, picture: "" })
+            }
+            .Results { results: safe_results, note: without_keys(config, note) }
+        }
+    }
+    Spoken { turn, plain: without_keys(config, sp.plain.clone()), calls }
+}
+
+priv fn kept_record(config: Settings, a: Agent, s: Session) -> KeptTalk {
+    KeptTalk {
+        program: HADES_PROGRAM.clone()
+        model: without_keys(config, a.model.model.clone())
+        effort: without_keys(config, a.model.effort.clone())
+        agent: a.id.clone()
+        session: without_keys(config, s.talk_session.clone())
+        api: a.model.api
+        base_url: without_keys(config, a.model.base_url.clone())
+        summary: without_keys(config, s.summary.clone())
+        held: s.held
+        files_read: [without_keys(config, p.clone()) for p in s.files_read]
+        files_changed: [without_keys(config, p.clone()) for p in s.files_changed]
+        told: s.told
+    }
+}
+
+priv fn append_private(folder: str, text: str) -> bool needs { std.sys.Fs } {
+    if folder.is_empty() { return false }
+    try {
+        ensure_kept_folder(folder)?
+        let path = talk_path(folder)
+        let fd = if std.sys.Fs.exists(path.clone())? {
+            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+        } else {
+            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn write_talk_file(config: Settings, folder: str, talk: Vec<Spoken>) -> bool needs { std.sys.Fs } {
+    if folder.is_empty() { return false }
+    let lines: Vec<str> = []
+    for x in talk {
+        let stored = safe_spoken(config, x)
+        lines.push(std.json.encode<Spoken>(stored))
+    }
+    let text = if lines.is_empty() { "" } else { "${std.text.join(lines, "\n")}\n" }
+    try {
+        ensure_kept_folder(folder)?
+        let staged = std.sys.AtomicFile.create(talk_path(folder), 0o600)?
+        let failed: Option<std.sys.IoError> = try { std.sys.AtomicFile.write_all(staged, std.bytes.of_str(text))?; .None } catch { e => .Some(e) }
+        match failed {
+            .Some(_) => { std.sys.AtomicFile.abort(staged); false }
+            .None => { std.sys.AtomicFile.commit(staged)?; true }
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// A new session name for a fresh or restarted kept conversation. It says nothing about the task.
+priv fn fresh_talk_session() -> str needs { std.sys.Clock } {
+    "s${std.sys.Clock.wall().ns}-${std.sync.next_unique_id()}"
+}
+
+priv fn log_quiet(mut s: Session, body: hades.core.Body) needs { sql.Db, std.sys.Clock } {
+    match record_quiet(s.device.clone(), s.t.clone(), hades.core.engine(), body) {
+        .Some(next) => s.t = next
+        .None => {}
+    }
+}
+
+priv fn drop_kept(mut s: Session) needs { std.sys.Fs } {
+    if !s.kept_folder.is_empty() { clear_kept_folder(s.kept_folder.clone()) }
+    s.kept_on = false
+}
+
+/// Writes the record, then appends one turn. A failure drops the kept conversation and goes on in memory.
+priv fn save_turn(mut s: Session, config: Settings, a: Agent, sp: Spoken) needs { std.sys.Fs } {
+    if !s.kept_on || s.kept_folder.is_empty() { return }
+    let rec = kept_record(config, a.clone(), s)
+    if !write_kept(s.kept_folder.clone(), rec) {
+        drop_kept(mut s)
+        return
+    }
+    let stored = safe_spoken(config, sp)
+    let line = std.json.encode<Spoken>(stored)
+    if !append_private(s.kept_folder.clone(), "$line\n") { drop_kept(mut s) }
+}
+
+priv fn add_spoken(mut s: Session, config: Settings, a: Agent, sp: Spoken) needs { std.sys.Fs } {
+    s.talk.push(sp.clone())
+    save_turn(mut s, config, a, sp)
+}
+
+/// Writes the whole kept conversation anew, atomically, after a summary replaces older turns.
+priv fn save_all(mut s: Session, config: Settings, a: Agent) needs { std.sys.Fs } {
+    if !s.kept_on || s.kept_folder.is_empty() { return }
+    if !write_talk_file(config, s.kept_folder.clone(), s.talk.clone()) {
+        drop_kept(mut s)
+        return
+    }
+    let rec = kept_record(config, a, s)
+    if !write_kept(s.kept_folder.clone(), rec) { drop_kept(mut s) }
+}
+
+/// Takes a loaded conversation into the session and writes it back clean, including any repaired
+/// interrupted results and without a cut-off last line.
+priv fn adopt_kept(mut s: Session, config: Settings, a: Agent, folder: str, saved: KeptSession) needs { std.sys.Fs } {
+    s.kept_folder = folder.clone()
+    s.kept_on = true
+    s.talk = saved.talk.clone()
+    s.summary = saved.summary.clone()
+    s.held = saved.held
+    s.files_read = saved.files_read.clone()
+    s.files_changed = saved.files_changed.clone()
+    s.told = saved.told
+    s.continue_pending = true
+    s.continue_refused = false
+    s.talk_session = saved.session.trim().clone()
+    save_all(mut s, config, a)
+}
+
+/// Logs the one quiet line for a continued conversation, once, after its first request was accepted.
+priv fn continue_accepted(mut s: Session) needs { sql.Db, std.sys.Clock } {
+    if !s.continue_pending { return }
+    s.continue_pending = false
+    log_quiet(mut s, .ConversationContinued)
+}
+
+/// Drops the kept conversation and starts fresh once with the full opening, after the provider
+/// refused its saved turns as invalid.
+priv fn begin_again_fresh(mut s: Session, config: Settings, a: Agent) needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    if !s.kept_folder.is_empty() { clear_kept_folder(s.kept_folder.clone()) }
+    log_quiet(mut s, .ConversationBeganAgain)
+    s.talk = []
+    s.summary = ""
+    s.held = 0
+    s.sum_from = SUMMARY_FROM
+    s.files_read = []
+    s.files_changed = []
+    s.told = s.t.notes.len()
+    s.failure_keys = []
+    s.failure_counts = []
+    s.changed = false
+    s.idle_calls = 0
+    s.idle_failures = 0
+    s.progress_tokens = s.t.tokens
+    s.pending_notes = []
+    s.no_pictures = false
+    s.pictures = 0
+    s.continue_pending = false
+    s.continue_refused = false
+    s.talk_session = fresh_talk_session()
+    s.kept_on = !s.kept_folder.is_empty()
+    let opened = without_keys(config, opening(s.t.clone(), s.extra.clone()))
+    add_spoken(mut s, config, a, Spoken { turn: .User(opened.clone()), plain: opened })
+}

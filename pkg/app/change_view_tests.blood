@@ -49,6 +49,7 @@ test "history_line writes every kind of event in one short UTC line" {
         .SpecSubmitted { goal: "A file", criteria: ["it exists"], test_command: "test -f a" },
         .PlanSubmitted { steps: [hades.core.PlanStep { text: "Write", files: ["a"], meets: [0] }] },
         .Committed { commit: "abcdef1234567890" }, .TestFinished { commit: "abcdef1234567890", exit_code: 0, output: "ok" },
+        .TestsUnconfirmed { commit: "abcdef1234567890", reason: "no tool" },
         .Approved { station: .Spec, commit: "" }, .Rejected { station: .Review, reason: "needs a test" },
         .Merged { commit: "abcdef1234567890" }, .Paused { reason: "Stopped by you." }, .Resumed { note: "" },
         .Cancelled { reason: "No longer needed" }, .NetworkRequested { command: "make install" },
@@ -57,7 +58,7 @@ test "history_line writes every kind of event in one short UTC line" {
         .ToolCalled { call_id: "c1", name: "read_file", input: "{}" },
         .ToolFinished { call_id: "c1", output: "text", failed: false }, .TokensUsed { input: 120, output: 30 },
     ]
-    assert bodies.len() == 22u64
+    assert bodies.len() == 23u64
     for body in bodies {
         let line = history_line(ev_of(body))
         let who = if body is .ToolFinished { "A tool that You used" } else { "You:" }
@@ -84,6 +85,24 @@ test "test_report shows the newest test run with its commit and output" {
     assert bad.starts_with("Failed with exit code 2") && bad.contains("boom")
     let empty: Vec<hades.core.Event> = []
     assert test_report(empty).is_empty()
+    let unconfirmed: Vec<hades.core.Event> = [ev_of(.TestsUnconfirmed { commit: "abcdef1234567890", reason: "no tool" })]
+    let unsure = test_report(unconfirmed)
+    assert unsure.starts_with("Hades could not confirm the tests: no tool") && unsure.contains("abcdef123456")
+    assert !unsure.contains("Passed") && !unsure.contains("Failed")
+}
+test "the tests tool shows unconfirmed tests in their own words, not as passed or failed" {
+    provide { Skin.Dark } {
+        let log: Vec<hades.core.Event> = [
+            ev_of(.TestFinished { commit: "9f3c1a77be02d4", exit_code: 1, output: "old" }),
+            ev_of(.TestsUnconfirmed { commit: "9f3c1a77be02d4", reason: "no tool" }),
+        ]
+        let s = in_tool(State { tasks: [a_task("t1")], open: "t1", log: log.clone(), ..a_state() }, .Tests)
+        let result = says(s, tests_id(["tests", "result"]))
+        assert result.starts_with("Hades could not confirm the tests: no tool")
+        assert !result.contains("passed") && !result.contains("failed")
+        assert says(s, tests_id(["tests", "detail"])).starts_with("Commit 9f3c1a77be02")
+        assert !tests_failed(State { log, ..s.clone() })
+    }
 }
 test "the decide row shows exactly when the person can decide" {
     let stations: Vec<hades.core.Station> = [.Spec, .Plan, .Build, .Test, .Review, .Merge]
@@ -108,6 +127,17 @@ test "the decide row shows exactly when the person can decide" {
     assert !shows_decide_change(in_tool(State { tasks: [net_merge], open: "t1", ..a_state() }, .Change))
     let merged = hades.core.Task { status: .Merged, ..task_in(.Merge, .WaitingForPerson, true) }
     assert !shows_decide_change(in_tool(State { tasks: [merged], open: "t1", ..a_state() }, .Change))
+}
+test "at merge the decision row says when tests are unconfirmed, whatever the permission level" {
+    let ask = hades.core.Task { station: .Merge, status: .WaitingForPerson, head: "c1", base_branch: "main", unconfirmed: "no tool", ..a_task("t1") }
+    let free = hades.core.Task { permits: hades.core.Permits { merge: true }, ..ask.clone() }
+    let asking = in_tool(State { tasks: [ask.clone()], open: "t1", diff_head: "c1", ..a_state() }, .Change)
+    assert says(asking, change_id(["decide", "unconfirmed"])).starts_with("Hades could not confirm the tests: no tool")
+    let allowed = in_tool(State { tasks: [free], open: "t1", diff_head: "c1", ..a_state() }, .Change)
+    assert says(allowed, change_id(["decide", "unconfirmed"])).starts_with("Hades could not confirm the tests: no tool")
+    let confirmed = hades.core.Task { unconfirmed: "", ..ask }
+    let yes = in_tool(State { tasks: [confirmed], open: "t1", diff_head: "c1", ..a_state() }, .Change)
+    assert says(yes, change_id(["decide", "unconfirmed"])) == ""
 }
 test "approving waits until the newest change is on screen" {
     let t = hades.core.Task { head: "c2", ..task_in(.Merge, .WaitingForPerson, true) }

@@ -46,6 +46,8 @@ struct Desk {
     /// The files last sent to the window, and when the board was last read.
     board: Vec<hades.engine.FileClaim> = []
     board_asked: u64 = 0
+    /// Tasks last sent to the window as having a kept conversation.
+    kept: Vec<str> = []
 }
 
 pub struct Wires {
@@ -514,8 +516,15 @@ priv fn Desk.act(mut d: Desk, w: Wires, c: Command) needs { Desking } fails { sq
         }
         .Pause { task } => d.note(task, .Paused("Stopped by you."))?
         .Resume { task } => d.decide(w, task, .Resumed(""))?
+        .BeginAgain { task } => {
+            hades.engine.clear_kept_task(d.dir.clone(), task.clone())
+            d.remember_kept(w, task.clone(), false)
+            d.decide(w, task, .Resumed(""))?
+        }
         .Cancel { task } => {
             d.note(task, .Cancelled("Cancelled by you."))?
+            hades.engine.clear_kept_task(d.dir.clone(), task.clone())
+            d.remember_kept(w, task.clone(), false)
             give(w, .Clean { task: task.clone(), force: false })
         }
         .BuildAnyway { task } => {
@@ -738,7 +747,10 @@ fn Desk.look(mut d: Desk, w: Wires) needs { Desking } fails { sql.Error, hades.e
             d.keep(t)
             // The work is in the base branch now, and only takes up space here.
             if was_open && t.status is .Merged { give(w, .Clean { task: t.id.clone(), force: false }) }
-            tell(w, .TaskChanged { task: t.clone(), added })
+            let kept = t.status is .Paused && hades.engine.has_kept_conversation(d.dir.clone(), t.id.clone())
+            if kept { if !d.kept.contains(t.id.clone()) { d.kept.push(t.id.clone()) } }
+            else { d.kept = d.kept.filter { x => x != t.id } }
+            tell(w, .TaskChanged { task: t.clone(), added, kept })
             if t.id == d.open {
                 if tool_done { tell_work(w, .ToolDone { task: t.clone() }) }
                 else { tell_work(w, .Task { task: t.clone() }) }
@@ -757,6 +769,19 @@ fn Desk.look(mut d: Desk, w: Wires) needs { Desking } fails { sql.Error, hades.e
     say_day(mut d, w)?
     say_notebook(mut d, w)?
     say_board(mut d, w)?
+    if !d.open.is_empty() {
+        if d.snapshot(d.open.clone()) is .Some(t) {
+            let yes = t.status is .Paused && !t.is_finished() && hades.engine.has_kept_conversation(d.dir.clone(), t.id.clone())
+            d.remember_kept(w, t.id.clone(), yes)
+        }
+    }
+}
+
+priv fn Desk.remember_kept(mut d: Desk, w: Wires, id: str, kept: bool) {
+    let had = d.kept.contains(id.clone())
+    if kept == had { return }
+    if kept { d.kept.push(id.clone()) } else { d.kept = d.kept.filter { x => x != id } }
+    tell(w, .Kept { task: id.clone(), kept })
 }
 
 priv fn Desk.keep(mut d: Desk, t: hades.core.Task) {

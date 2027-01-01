@@ -81,7 +81,72 @@ test "tests that reach the time limit pause the task and count no round" {
         let r = make_rig(tmp.path(), "sleep 30")?
         let t = build(r, r.t, "b.txt", "b\n")?
         let late = advance("dev", r.w, t, [], [], 300_000_000)?.task
-        assert late.status == .Paused && late.last_reason.contains("time limit") && late.rounds == t.rounds
+        assert late.status == .Paused && late.last_reason == "The tests reached the time limit of 0 minutes. Make them faster or raise the limit in Settings, then resume." && late.rounds == t.rounds
+    }
+}
+
+test "for an outside program a missing test command leaves the tests unconfirmed, with no round or pause" {
+    provide { std.sys.Random.Live, Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "no-such-tool-hades test")?
+        let t = build(r, r.t, "b.txt", "b\n")?
+        let out = advance("dev", r.w, t.clone(), [], [], COMMAND_TIMEOUT_NS, true)?.task
+        assert out.station is .Review && out.status is .Queued && out.rounds == t.rounds
+        assert out.unconfirmed.contains("no-such-tool-hades")
+        let log = load("t1")?
+        assert log.any { e => e.body is .TestsUnconfirmed { commit, reason } && commit == t.head && reason.contains("no-such-tool-hades") }
+        assert !log.any { e => e.body is .TestFinished { .. } || e.body is .Paused { .. } }
+        assert hades.core.replay(log)? == out
+    }
+}
+
+test "for an outside program a passing test still goes to review with no round" {
+    provide { std.sys.Random.Live, Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let t = build(r, r.t, "b.txt", "b\n")?
+        let out = advance("dev", r.w, t.clone(), [], [], COMMAND_TIMEOUT_NS, true)?.task
+        assert out.station is .Review && out.status is .Queued && out.rounds == t.rounds && out.unconfirmed.is_empty()
+        assert load("t1")?.any { e => e.body is .TestFinished { commit, exit_code, .. } && commit == t.head && exit_code == 0 }
+    }
+}
+
+test "for an outside program the same failure twice leaves the tests unconfirmed, while a new failure goes back" {
+    provide { std.sys.Random.Live, Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "echo boom; exit 1")?
+        let first = advance("dev", r.w, build(r, r.t, "b.txt", "b\n")?, [], [], COMMAND_TIMEOUT_NS, true)?.task
+        assert first.station is .Build && first.status is .Queued && first.rounds == 1
+        let second = advance("dev", r.w, build(r, first, "c.txt", "c\n")?, [], [], COMMAND_TIMEOUT_NS, true)?.task
+        assert second.station is .Review && second.status is .Queued && second.rounds == 1
+        assert second.unconfirmed == "Tests failed twice in the same way: boom"
+        assert !load("t1")?.any { e => e.body is .Paused { .. } }
+        assert hades.core.replay(load("t1")?)? == second
+    }
+}
+
+test "for an outside program a test time limit leaves the tests unconfirmed, but a dirty worktree still pauses" {
+    provide { std.sys.Random.Live, Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "sleep 30")?
+        let t = build(r, r.t, "b.txt", "b\n")?
+        let late = advance("dev", r.w, t.clone(), [], [], 300_000_000, true)?.task
+        assert late.station is .Review && late.status is .Queued && late.rounds == t.rounds
+        assert late.unconfirmed.contains("time limit")
+        assert !late.unconfirmed.contains("resume") && !load("t1")?.any { e => e.body is .Paused { .. } }
+    }
+    provide { std.sys.Random.Live, Flow } {
+        let tmp = std.r#test.TempDir.with_prefix("hades-flow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let r = make_rig(tmp.path(), "true")?
+        let t = build(r, r.t, "b.txt", "b\n")?
+        std.sys.write_text("${r.w.worktree}/b.txt", "edited\n")?
+        let paused = advance("dev", r.w, t, [], [], COMMAND_TIMEOUT_NS, true)?.task
+        assert paused.status == .Paused && paused.last_reason.contains("uncommitted changes")
     }
 }
 

@@ -19,10 +19,8 @@ pub struct CodexJob {
     pub read_only: bool = true
     /// A codex program override, or empty to find the bundled app or `codex` on PATH.
     pub codex_path: str = ""
-    /// 0 means no time limit.
+    /// 0 means no silence limit.
     pub timeout_ns: u64 = 0
-    /// 0 means no token limit for this run.
-    pub token_limit: u64 = 0
     /// Keys that must not appear in anything shown back to the person.
     pub secrets: Vec<str> = []
 }
@@ -39,8 +37,6 @@ pub struct CodexResult {
     pub error: str = ""
     /// The person paused or cancelled the task while Codex was running.
     pub stopped: bool = false
-    /// The run crossed the task's token limit.
-    pub limit_hit: bool = false
 }
 
 /// The bundled Codex CLI in the macOS ChatGPT app, when it is installed.
@@ -210,10 +206,9 @@ priv struct CodexState {
     held: u64 = 0
     problem: str = ""
     other: str = ""
-    limit_hit: bool = false
 }
 
-priv fn codex_feed(mut st: CodexState, line: str, token_limit: u64, secrets: Vec<str>, on_text: LiveText -> ()) -> bool {
+priv fn codex_feed(mut st: CodexState, line: str, secrets: Vec<str>, on_text: LiveText -> ()) {
     match codex_update(line.clone()) {
         .None => {
             if !line.trim().is_empty() && st.other.len() < 4096u64 { st.other.push(line.trim().clone()); st.other.push("\n") }
@@ -229,18 +224,13 @@ priv fn codex_feed(mut st: CodexState, line: str, token_limit: u64, secrets: Vec
                 st.cached += u.cached
                 st.output += u.output
                 if u.input + u.output > st.held { st.held = u.input + u.output }
-                if token_limit > 0u64 {
-                    let spent = if st.raw_input > st.cached { st.raw_input - st.cached } else { 0u64 } + st.output
-                    if spent >= token_limit { st.limit_hit = true }
-                }
             }
             if !u.error.is_empty() { st.problem = u.error.clone() }
         }
     }
-    !st.limit_hit
 }
 
-priv fn codex_stream(mut st: CodexState, xs: [u8], token_limit: u64, secrets: Vec<str>, on_text: LiveText -> ()) -> bool {
+priv fn codex_stream(mut st: CodexState, xs: [u8], secrets: Vec<str>, on_text: LiveText -> ()) {
     if xs.len() > 0u64 {
         st.pending.push(std.text.from_utf8_lossy(xs))
         loop {
@@ -248,10 +238,9 @@ priv fn codex_stream(mut st: CodexState, xs: [u8], token_limit: u64, secrets: Ve
             if at == st.pending.len { break }
             let line = st.pending[0..at].trim().clone()
             st.pending = st.pending[at + 1u64..].clone()
-            if !codex_feed(mut st, line, token_limit, secrets.clone(), on_text) { return false }
+            codex_feed(mut st, line, secrets.clone(), on_text)
         }
     }
-    !st.limit_hit
 }
 
 /// Runs the Codex CLI for one station. Evidence and errors are returned as text; it does not fail
@@ -312,21 +301,22 @@ pub fn run_codex(job: CodexJob, on_text: LiveText -> (), keep_going: () -> bool)
     env = with_windows_env(env)
     let spec = RunSpec {
         program: program.clone(), args, cwd: job.worktree.clone(), env, stdin: job.prompt.clone(),
-        drop_stderr: false, timeout_ns: job.timeout_ns
+        drop_stderr: false, silence_ns: job.timeout_ns
     }
     let state = CodexState {}
     let end: RunEnd = .Lost
     let spawn_error = ""
     try {
         end = run_streaming(spec) { xs =>
-            codex_stream(mut state, xs, job.token_limit, job.secrets.clone(), on_text) && keep_going()
+            codex_stream(mut state, xs, job.secrets.clone(), on_text)
+            keep_going()
         }?
     } catch {
         std.sys.IoError { kind, path } => {
             spawn_error = "$path: $kind"
         }
     }
-    if state.pending.trim().len > 0u64 { let _ = codex_feed(mut state, state.pending.trim().clone(), job.token_limit, job.secrets.clone(), on_text) }
+    if state.pending.trim().len > 0u64 { codex_feed(mut state, state.pending.trim().clone(), job.secrets.clone(), on_text) }
     let final_text = try { std.sys.Fs.read_text(out_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
     let shown = if !final_text.trim().is_empty() { final_text.trim().clone() } else { state.last_message.trim().clone() }
     let uncached = if state.raw_input > state.cached { state.raw_input - state.cached } else { 0u64 }
@@ -335,21 +325,16 @@ pub fn run_codex(job: CodexJob, on_text: LiveText -> (), keep_going: () -> bool)
     result.output_tokens = state.output
     result.held = state.held
     result.session = state.session.clone()
-    result.limit_hit = state.limit_hit
-    if state.limit_hit {
-        result.error = "This task reached its limit of ${job.token_limit} tokens.".clone()
-        return result
-    }
     if !spawn_error.is_empty() {
         result.error = codex_redact("Codex could not start: $spawn_error", job.secrets.clone())
         return result
     }
     if end is .Stopped {
-        result.stopped = !state.limit_hit && !keep_going()
+        result.stopped = !keep_going()
         return result
     }
     if end is .TimedOut {
-        result.error = "Codex reached the time limit for this station.".clone()
+        result.error = silence_words(job.timeout_ns)
         return result
     }
     if !state.problem.trim().is_empty() {

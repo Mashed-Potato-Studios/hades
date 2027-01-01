@@ -55,6 +55,8 @@ priv struct ResponsesPart { refusal: Option<str> }
 @derive(std.Json)
 priv struct ResponsesItem {
     @std.Json(rename: "type") kind: str
+    id: Option<str>
+    @std.Json(rename: "namespace") namespaced: Option<str>
     call_id: Option<str>
     name: Option<str>
     arguments: Option<str>
@@ -108,16 +110,35 @@ priv fn responses_failure(p: Option<ResponsesProblem>) -> StreamError {
     let code = found.code.clone() ?? ""
     if code == "subscription_sharing_usage_limit_exceeded" { return .LimitReached }
     let message = found.message.clone() ?? "The provider reported an error."
+    let said = if code.is_empty() { message.clone() } else { "$message ($code)" }
     // Asking again with the same conversation cannot help.
-    if code == "context_length_exceeded" { return .Refused("$message ($code)") }
-    .BrokeOff(if code.is_empty() { message } else { "$message ($code)" })
+    if code == "context_length_exceeded" { return .Refused(said) }
+    if non_retryable_limit(said.clone()) { return .Refused(said) }
+    .BrokeOff(said)
 }
 
 priv fn ResponsesStream.keep(mut s: ResponsesStream, data: str, item: ResponsesItem) fails { std.json.Bad } {
-    s.items.push(std.text.from_utf8_lossy(std.json.Cursor.new(data).field("item")?.raw()?))
+    let raw = std.text.from_utf8_lossy(std.json.Cursor.new(data).field("item")?.raw()?)
     if item.kind == "function_call" {
         let input = item.arguments.clone() ?? ""
+        // A cut-off call may hold broken JSON arguments. Some providers refuse that in history,
+        // so send the item back with empty arguments when they cannot be read.
+        if !json_object_ok(input.clone()) {
+            let parts: Vec<str> = ["\"type\":\"function_call\""]
+            if item.id is .Some(x) { parts.push("\"id\":${quote(x.clone())}") }
+            if item.namespaced is .Some(x) { parts.push("\"namespace\":${quote(x.clone())}") }
+            let call_id = item.call_id.clone() ?? ""
+            let name = item.name.clone() ?? ""
+            parts.push("\"call_id\":${quote(call_id)}")
+            parts.push("\"name\":${quote(name)}")
+            parts.push("\"arguments\":\"{}\"")
+            s.items.push("{${std.text.join(parts, ",")}}")
+        } else {
+            s.items.push(raw)
+        }
         s.calls.push(ToolCall { id: item.call_id.clone() ?? "", name: item.name.clone() ?? "", input: if input.trim().is_empty() { "{}" } else { input } })
+    } else {
+        s.items.push(raw)
     }
     for part in item.content.clone() ?? [] { s.refusal.push(part.refusal.clone() ?? "") }
 }
@@ -171,5 +192,6 @@ pub fn ResponsesStream.push(mut s: ResponsesStream, data: str) -> str fails { St
 pub fn ResponsesStream.finish(s: ResponsesStream) -> Reply fails { StreamError } {
     if !s.finished { fail .BrokeOff("The reply ended early.") }
     let stop: StopReason = if s.cut == "content_filter" || !s.refusal.is_empty() { .Refused } else if !s.cut.is_empty() { .CutOff } else if s.calls.len() > 0 { .Tools } else { .Done }
-    Reply { text: if s.text.is_empty() { s.refusal.clone() } else { s.text.clone() }, calls: s.calls.clone(), stop, input_tokens: s.input, output_tokens: s.output, raw: std.text.join(s.items, ","), held: s.held }
+    let cut_reason = if stop is .CutOff { s.cut.clone() } else { "" }
+    Reply { text: if s.text.is_empty() { s.refusal.clone() } else { s.text.clone() }, calls: s.calls.clone(), stop, input_tokens: s.input, output_tokens: s.output, raw: std.text.join(s.items, ","), held: s.held, cut: cut_reason }
 }

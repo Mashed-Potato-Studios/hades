@@ -76,10 +76,10 @@ In **Settings → General → Agents run in**, you can choose **Codex CLI**, **O
 
 - The CLI must be installed and signed in. On a Mac Hades looks for the Codex CLI bundled with the ChatGPT app first; OpenCode is looked for at `~/.opencode/bin/opencode` and Homebrew locations, then PATH (`HADES_CODEX` and `HADES_OPENCODE` override either).
 - Neither CLI is inside Hades's command sandbox. Codex uses its `read-only` / `workspace-write` sandbox; OpenCode runs with `--auto`. Hades's network decisions, `.git` protection and approval popups do not wrap them. Read **Safety** before using these modes.
-- Notebook, page looks, subagents and Hades permission rules are not bridged into either CLI yet. Each station starts a fresh session.
-- Hades still enforces the task's and the day's token limits when the CLI reports usage, but a Codex turn or OpenCode step can overshoot before reporting it, and each task at work can use what was left of the day when it started. A Codex run that you stop reports no usage.
+- Notebook, page looks, subagents and Hades permission rules are not bridged into those CLIs yet. Codex starts a fresh session each run. Hades' own engine, OpenCode and Pi continue the same station's conversation after a pause, a restart of Hades, a refused hand-in or failed tests sent back to Build, while the program, model and teammate stay the same; a new Review starts fresh. Their kept conversations can be read only by your own user account, and are deleted when the task is merged, cancelled or deleted and when Start fresh deletes the tasks. **Begin again** beside **Resume** on a paused task deletes its kept conversation before resuming.
+- Hades counts the tokens Codex, OpenCode and Pi report toward the task and the day's total, but it sets no per-task token limit for them; **Tokens per task** counts only for Hades's own built-in engine. The daily limit holds back new tasks only; a task that has begun keeps going. A Codex turn or OpenCode step can overshoot before reporting, and a Codex run that you stop reports no usage.
 
-Agents use far more text than a chat does. Start with a small task and look at the cost at your service. Hades starts with limits: 1,000,000 tokens for one task, 2,500,000 for a whole day, and two tasks at once. You can change them in Settings; an empty field is no limit. At a limit the task pauses, also in the middle of its work, until you resume it. Resuming after the day's limit lets that task go on up to its own limit.
+Agents use far more text than a chat does. Start with a small task and look at the cost at your service. Hades starts with limits: 1,000,000 tokens for one task (built-in engine only), 2,500,000 for a whole day, and two tasks at once. You can change them in Settings; an empty field is no limit. The daily limit makes new tasks wait until you resume them or the next day, while tasks that have already begun keep going. Resuming a task held back by the daily limit lets it go on.
 
 ## Several tasks in one project
 
@@ -129,7 +129,9 @@ You can also send a message while an agent works, or press **Take over** and do 
 
 **"The tests could not run."** Try the test command in the terminal inside Hades. An agent's folder is a fresh copy, so files that Git ignores are not in it, and neither are installed packages.
 
-**"The tests reached the time limit."** Raise the minutes per command in Settings, or make the test command run fewer tests.
+**"The tests reached the time limit."** Raise the minutes per command in Settings, or make the test command run fewer tests. With Codex, OpenCode or Pi the task goes on to Review with the tests unconfirmed.
+
+**"Hades could not confirm the tests."** The tests did not run or could not be checked in Hades's sandbox for the reason shown. Look at the tests more closely before you decide at Merge.
 
 **"Agents cannot run commands, because bubblewrap is not installed."** Install it with your system's package manager and try again. Hades does not need a restart.
 

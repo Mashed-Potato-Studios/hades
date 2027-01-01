@@ -116,9 +116,52 @@ priv fn problem_of(status: u64, body: str) -> str {
     "Status $status: ${body.trim()}"
 }
 
+/// Zhipu/Z.ai's plan limit arrives as code 1308, with or without quotes and spaces.
+priv fn has_code_1308(body: str) -> bool {
+    let low = std.text.lower(body)
+    let bytes: [u8] = low
+    let pos = 0u64
+    while pos + 7u64 <= bytes.len {
+        let found_at: Option<u64> = try { .Some(std.text.find_from(low.clone(), "\"code\"", pos)?) } catch { std.NotFound { .. } => .None }
+        let found = match found_at { .Some(x) => x, .None => break }
+        let i = found + 6u64
+        while i < bytes.len && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) { i += 1u64 }
+        if i < bytes.len && bytes[i] == 58u8 {
+            i += 1u64
+            while i < bytes.len && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) { i += 1u64 }
+            if i < bytes.len && bytes[i] == 34u8 { i += 1u64 }
+            if i + 4u64 <= bytes.len && bytes[i] == 49u8 && bytes[i + 1u64] == 51u8 && bytes[i + 2u64] == 48u8 && bytes[i + 3u64] == 56u8 {
+                let next = i + 4u64
+                if next >= bytes.len || bytes[next] < 48u8 || bytes[next] > 57u8 { return true }
+            }
+        }
+        pos = found + 6u64
+    }
+    false
+}
+
+/// A plan, quota or billing limit that trying again will not fix. Ported from Pi's retry.ts.
+priv fn non_retryable_limit(body: str) -> bool {
+    let low = std.text.lower(body)
+    for words in [
+        "GoUsageLimitError", "FreeUsageLimitError", "Monthly usage limit reached", "available balance",
+        "insufficient_quota", "out of budget", "quota exceeded", "billing",
+        "subscription_sharing_usage_limit_exceeded", "subscription_sharing_workplace_individual_usage_limit_exceeded",
+        "Monthly Google AI Ultra allowance reached", "is not available on the Google AI Ultra plan"
+    ] {
+        if low.contains(std.text.lower(words)) { return true }
+    }
+    if low.contains("reached your monthly ") || low.contains("reached today's ") {
+        if low.contains("allowance") || low.contains("limit") { return true }
+    }
+    has_code_1308(body)
+}
+
 priv fn judge(h: Head, body: str) -> Attempt {
     if h.status == 429 && body.contains("\"$LIMIT_CODE\"") { return .Limit }
     let detail = problem_of(h.status, body)
+    // Plan and billing limits are final, not busy, and keep the provider's own words.
+    if non_retryable_limit(body.clone()) { return .Never { status: h.status, detail } }
     let busy = h.status == 408 || h.status == 409 || h.status == 429 || h.status >= 500
     if busy && !h.never_retry { .Again { detail, wait_s: h.retry_after_s } } else { .Never { status: h.status, detail } }
 }
